@@ -1,0 +1,65 @@
+# X 私人归档
+
+把仍可访问的帖子、作者资料、图片和视频保存在自己的 PostgreSQL 和对象存储中。阅读页面只访问归档服务。页面基于 TweetNook 的开源归档界面适配，使用 Next.js、Tailwind CSS 和本地打包的 Iconify 图标。[TweetNook](https://github.com/GezerWezer/TweetNook)
+
+## 在 WSL Ubuntu 启动
+
+需要 Node.js 22.13+ 或 24、npm、Python 3.11+、venv，以及 PostgreSQL 客户端命令。在 Linux x64 上，启动脚本可以在项目内安装独立 PostgreSQL。已有 PostgreSQL 16+ 时，将 `DATABASE_URL` 指向本项目专用的空数据库即可。
+
+```bash
+cd ~/projects/X-archieve-site
+cp -n .env.example .env
+./scripts/run
+```
+
+默认在 [localhost:3000](http://localhost:3000) 阅读。API 监听本机 8810 端口。用 Ctrl-C 停止本次启动的应用进程，独立数据库可以用 `scripts/local-db stop` 停止。端口可在 `.env` 中设置。初始档案为空，示例文件仅在手动导入时显示。
+
+## 保存内容
+
+| 手头的内容 | 操作 | 得到的结果 |
+| --- | --- | --- |
+| 一个公开帖子链接 | 管理归档 → 帖子链接 | 后台读取正文、引用和可取得的附件，媒体单独下载、校验 |
+| 一个公开作者 | 管理归档 → 账号来源 | 先解析稳定用户 ID，再使用游标分页，定期检查新帖 |
+| X 导出的喜欢或书签 | 导入对应的 `like.js`、`bookmark.js` 或 JSON | 直接保存文件中的 ID 和正文。可以选择为可访问的帖子补全资料 |
+| 已有 gallery-dl 目录 | `.venv/bin/python -m worker.cli import-gallery /path/to/archive` | 按本包配置读取 `.post.json`、`.media.json` 和同名媒体文件 |
+| 本项目交换格式 | 网页导入 JSON，或 `.venv/bin/python -m worker.cli import-json examples/first-import.json` | 归档正文、回复、引用和媒体任务；平台 ID 必须是字符串 |
+
+时间线默认从 FxEmbed 的公开接口读取。它接收提交的帖子 ID 或账号，下载图片和视频时，相应 CDN 会看到下载服务器的 IP。日常浏览已验证的附件不向 X、FxEmbed 或图标服务发送请求。上游拒绝访问、帖子消失或限流时，任务会记录原因并暂停，既有档案继续可读。[公开时间线接口](https://docs.fxembed.com/api/twitter/operations/2profilehandlestatuses/) · [公开单帖接口](https://docs.fxembed.com/api/twitter/operations/2statusid/)
+
+需要备用付费来源时，配置 `TWITTERAPI_IO_KEY` 和 `ARCHIVE_ENABLE_PAID_FALLBACK=1` 后重启。公开数据源持续返回服务端错误时，后台才切换至 TwitterAPI.io，并从该提供商自己的游标起点读取。手动运行以下命令会使用已配置的付费搜索接口查询半开日期区间。每轮达到 `ARCHIVE_PAGES_PER_RUN`（默认 25 页）会保留历史游标，等待手动继续。端点翻完只代表该次查询结束。[TwitterAPI.io 分页](https://docs.twitterapi.io/pagination)
+
+```bash
+# 独立运行 CLI 时，先为当前 shell 加载本项目配置。
+set -a; source .env; set +a
+.venv/bin/python -m worker.cli backfill ACCOUNT 2025-01-01 2025-02-01
+.venv/bin/python -m worker.cli import-collection /path/to/like.js
+```
+
+站内喜欢、书签和分享链接用于本地档案。单帖永久删除会写入排除日志并解除所有版本的文件引用。其他帖子或头像仍在使用的文件继续保留。完全相同的图片可按作者设置后续跳过规则，已经归档的图片保持可读。
+
+## 存储与恢复
+
+本机试用默认把媒体写入 `.state/media`。正式使用 R2 时，将 `ARCHIVE_STORAGE` 设为 `r2`，填写 `.env.example` 列出的账户、私有桶和访问密钥。后端通过 S3 API 写入独立对象键、读回核对 SHA-256，再发布站内媒体地址。视频支持单区间 Range。已有本地副本仍需保留原目录。R2 接口与本地磁盘的设置可以从同一份环境文件查看。[Cloudflare R2 S3 API](https://developers.cloudflare.com/r2/api/s3/api/)
+
+```bash
+.venv/bin/python -m worker.cli backup /path/to/new-backup.zip
+# 在新环境中配置独立数据库和对象存储，启动网页和后台之前执行
+.venv/bin/python -m worker.cli restore /path/to/new-backup.zip --journal /path/to/latest-exclusions
+```
+
+备份包含 JSONL、SHA-256 清单、已验证媒体、账号资料、书签、跟踪目标与分页断点。定期将 `ARCHIVE_JOURNAL_DIR`（默认 `.state/exclusions`）独立复制到备份盘；即使从较旧的备份包恢复，也要提供**最新**排除目录。保管 `.state/transfers` 与正在运行的数据库，供中断传输的回收使用。数据库、媒体、私钥和备份包均位于 Git 忽略范围或用户指定的独立目录中。
+
+本机服务仅监听回环地址。如通过自己的 HTTPS 反向代理使用，配置 `ARCHIVE_PUBLIC_ORIGIN` 和 `ARCHIVE_PASSWORD`，让代理传递正确的主机、协议及 Authorization 请求头。归档 API 和媒体请求会验证密码。
+
+## 验证
+
+```bash
+./scripts/test
+cd web
+npm ci
+npx playwright install chromium
+npm test
+```
+
+后端验证使用一次性 PostgreSQL 数据库；浏览器测试覆盖桌面和手机操作。归档只保存实际读到的数据。已封禁账号此前没有存档的帖子、受保护内容和端点未返回的历史，都不会被计作已保存。
+

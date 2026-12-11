@@ -20,7 +20,7 @@ export ARCHIVE_API_PORT="${ARCHIVE_API_PORT:-8810}"
 export ARCHIVE_API_ORIGIN="http://127.0.0.1:$ARCHIVE_API_PORT"
 export NEXT_TELEMETRY_DISABLED=1
 if [[ ! -d web/node_modules ]]; then npm --prefix web ci --no-audit --no-fund; fi
-port="${ARCHIVE_WEB_PORT:-3481}"
+port="${ARCHIVE_WEB_PORT:-3000}"
 .venv/bin/python - "$ARCHIVE_API_PORT" "$port" <<'PY'
 import socket, sys
 for value in sys.argv[1:]:
