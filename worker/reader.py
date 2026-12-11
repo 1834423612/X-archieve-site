@@ -4,6 +4,9 @@ from datetime import date
 
 from .ingest import identifier, timestamp
 
+POST_FROM="""  FROM timeline_events e JOIN posts p ON p.post_id=e.displayed_post_id JOIN post_versions v ON v.version_id=p.selected_version_id
+  LEFT JOIN current_authors a ON a.id=p.author_user_id LEFT JOIN current_authors o ON o.id=e.owner_user_id LEFT JOIN marks m ON m.post_id=p.post_id"""
+
 POST_SELECT="""SELECT p.post_id id,p.source_created_at AS "createdAt",v.full_text AS text,v.rich_text->>'article' article,
   jsonb_build_object('id',a.id,'handle',a.handle,'name',coalesce(a.name,a.handle,a.id,'作者未知'),'bio',a.bio,'avatar',profile_media(a.id,'avatar')) author,
   jsonb_build_object('id',o.id,'handle',o.handle,'name',coalesce(o.name,o.handle,o.id)) owner,
@@ -15,8 +18,7 @@ POST_SELECT="""SELECT p.post_id id,p.source_created_at AS "createdAt",v.full_tex
     'alt',s.alt_text,'url',CASE WHEN mv.state='verified' AND EXISTS(SELECT 1 FROM object_replicas r WHERE r.object_sha256=mv.object_sha256 AND r.state='verified' AND NOT retired)
     THEN '/api/media/'||mv.variant_id END) ORDER BY s.slot_index) FROM media_slots s JOIN media_variants mv USING(slot_id)
     WHERE s.post_version_id=v.version_id AND mv.state<>'not_selected'),'[]') media
-  FROM timeline_events e JOIN posts p ON p.post_id=e.displayed_post_id JOIN post_versions v ON v.version_id=p.selected_version_id
-  LEFT JOIN current_authors a ON a.id=p.author_user_id LEFT JOIN current_authors o ON o.id=e.owner_user_id LEFT JOIN marks m ON m.post_id=p.post_id"""
+""" + POST_FROM
 ORDER=" ORDER BY e.event_at DESC NULLS LAST,e.event_id DESC"
 
 
@@ -50,22 +52,31 @@ def feed(db,args):
         if value:=args.get(key):
             day=date.fromisoformat(value)
             clause("e.event_at "+op+" %s::date"+(" + interval '1 day'" if key=="until" else ""),day)
+    sort=args.get("sort","latest")
+    if sort not in ("oldest","latest"):
+        raise ValueError("Unknown feed order")
+    ascending=sort=="oldest"
+    op=">" if ascending else "<"
+    order=" ORDER BY e.event_at ASC NULLS LAST,e.event_id ASC" if ascending else ORDER
+    total=db.execute("SELECT count(*) AS n "+POST_FROM+" WHERE "+" AND ".join(clauses),params).fetchone()["n"]
     if cursor:=args.get("cursor"):
         try:
-            point,uid=json.loads(base64.urlsafe_b64decode(cursor))
+            point,uid,cursor_sort=json.loads(base64.urlsafe_b64decode(cursor))
+            if cursor_sort!=sort:
+                raise ValueError("Cursor sort mismatch")
             identifier(uid)
             if point is None:
-                clause("e.event_at IS NULL AND e.event_id<%s",int(uid))
+                clause("e.event_at IS NULL AND e.event_id"+op+"%s",int(uid))
             else:
-                clause("((e.event_at,e.event_id)<(%s::timestamptz,%s) OR e.event_at IS NULL)",timestamp(point),int(uid))
+                clause("((e.event_at,e.event_id)"+op+"(%s::timestamptz,%s) OR e.event_at IS NULL)",timestamp(point),int(uid))
         except Exception as exc:
             raise ValueError("Invalid feed cursor") from exc
-    rows=[iso(row) for row in db.execute(POST_SELECT+" WHERE "+" AND ".join(clauses)+ORDER+" LIMIT 41",params).fetchall()]
+    rows=[iso(row) for row in db.execute(POST_SELECT+" WHERE "+" AND ".join(clauses)+order+" LIMIT 41",params).fetchall()]
     cursor=None
     if len(rows)>40:
         rows.pop()
-        cursor=base64.urlsafe_b64encode(json.dumps([rows[-1]["eventAt"],rows[-1]["eventId"]]).encode()).decode()
-    return {"posts":rows,"nextCursor":cursor}
+        cursor=base64.urlsafe_b64encode(json.dumps([rows[-1]["eventAt"],rows[-1]["eventId"],sort]).encode()).decode()
+    return {"posts":rows,"nextCursor":cursor,"total":total}
 
 
 def detail(db,pid):
