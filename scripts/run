@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# Run all three services together. Ctrl-C stops this process group.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+if [[ -f .env ]]; then set -a; source ./.env; set +a; fi
+umask 077
+if ! command -v node >/dev/null; then
+  if [[ -s "$HOME/.nvm/nvm.sh" ]]; then
+    source "$HOME/.nvm/nvm.sh"
+    nvm use --silent 24 >/dev/null
+  fi
+fi
+if [[ -z "${DATABASE_URL:-}" ]]; then scripts/local-db start; fi
+if [[ ! -x .venv/bin/python ]]; then
+  python3 -m venv .venv
+fi
+.venv/bin/python -m pip --disable-pip-version-check install -q -r requirements.txt
+.venv/bin/python -m worker.database
+export ARCHIVE_API_PORT="${ARCHIVE_API_PORT:-8810}"
+export ARCHIVE_API_ORIGIN="http://127.0.0.1:$ARCHIVE_API_PORT"
+export NEXT_TELEMETRY_DISABLED=1
+if [[ ! -d web/node_modules ]]; then npm --prefix web ci --no-audit --no-fund; fi
+port="${ARCHIVE_WEB_PORT:-3481}"
+.venv/bin/python - "$ARCHIVE_API_PORT" "$port" <<'PY'
+import socket, sys
+for value in sys.argv[1:]:
+    with socket.socket() as s:
+        try: s.bind(("127.0.0.1",int(value)))
+        except OSError: raise SystemExit(f"Port {value} is already in use")
+PY
+pids=()
+stop_all() {
+  for pid in "${pids[@]}"; do kill "$pid" 2>/dev/null || true; done
+  wait || true
+}
+trap stop_all EXIT
+trap 'exit 130' INT TERM
+.venv/bin/python -m worker.api & pids+=("$!")
+.venv/bin/python -m worker.jobs & pids+=("$!")
+(cd web && exec node node_modules/next/dist/bin/next dev --hostname 127.0.0.1 --port "$port") & pids+=("$!")
+echo "Archive reader: http://localhost:$port"
+wait -n "${pids[@]}"

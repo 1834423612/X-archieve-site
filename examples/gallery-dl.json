@@ -1,0 +1,41 @@
+{
+  "extractor": {
+    "base-directory": "./archive",
+    "twitter": {
+      "include": ["timeline"],
+      "directory": ["x", "{user[id]}"],
+      "filename": "{tweet_id}_{retweet_id}_{num}.{extension}",
+      "archive": "./state/gallery-downloads.sqlite3",
+      "text-tweets": true,
+      "retweets": true,
+      "replies": true,
+      "quoted": true,
+      "pinned": true,
+      "videos": true,
+      "cards": true,
+      "articles": ["metadata", "cover", "media", "document"],
+      "timeline": {
+        "strategy": "with_replies"
+      },
+      "sleep-request": "6-12",
+      "sleep": "1-3",
+      "ratelimit": "wait",
+      "locked": "abort",
+      "retries-api": 3,
+      "postprocessors": [
+        {
+          "name": "metadata",
+          "event": "post",
+          "mode": "json",
+          "filename": "{tweet_id}_{retweet_id}.post.json"
+        },
+        {
+          "name": "metadata",
+          "event": ["prepare", "after", "skip"],
+          "mode": "json",
+          "filename": "{tweet_id}_{retweet_id}_{num}.media.json"
+        }
+      ]
+    }
+  }
+}

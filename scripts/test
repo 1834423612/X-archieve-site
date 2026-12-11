@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+scripts/local-db start
+export PGHOST="$PWD/.runtime/socket" PGPORT=55432 PGUSER=archive
+test_name="xarchive_test_$(date +%s)_$$"
+createdb "$test_name"
+trap 'dropdb --if-exists "$test_name"' EXIT
+export DATABASE_URL="host='$PGHOST' port=$PGPORT user=archive dbname=$test_name"
+export ARCHIVE_STORAGE=local
+export ARCHIVE_MEDIA_ROOT="$PWD/.runtime/$test_name/media"
+export ARCHIVE_JOURNAL_DIR="$PWD/.runtime/$test_name/journal"
+.venv/bin/python -m worker.database
+.venv/bin/python -m unittest discover -s tests -v

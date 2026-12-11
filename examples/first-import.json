@@ -1,0 +1,19 @@
+{
+  "posts": [
+    {
+      "id": "101",
+      "author": {"id": "10", "handle": "archive_sample", "name": "示例作者"},
+      "createdAt": "2025-01-01T09:00:00Z",
+      "text": "这是一条示例归档。点开正文可以阅读回复，点书签可以加入本地收藏。"
+    },
+    {
+      "id": "102",
+      "author": {"id": "10", "handle": "archive_sample", "name": "示例作者"},
+      "createdAt": "2025-01-01T09:05:00Z",
+      "kind": "reply",
+      "replyTo": "101",
+      "text": "这里是一条示例回复。",
+      "bookmarked": true
+    }
+  ]
+}
