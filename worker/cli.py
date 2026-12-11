@@ -4,6 +4,7 @@ from datetime import date, datetime, time, timezone
 from pathlib import Path
 
 from .backup import export_bundle, recover_exclusions, restore_bundle
+from .backup_verify import export_database_bundle, verify_bundle
 from .database import connect, migrate
 from .imports import import_collection, import_gallery
 from .ingest import handle, ingest_page, queue
@@ -17,6 +18,10 @@ def main():
     for name in ("import-json", "import-gallery", "import-collection", "backup", "restore"):
         cmd = commands.add_parser(name)
         cmd.add_argument("path", type=Path)
+        if name == "backup":
+            cmd.add_argument(
+                "--database-dump", action="store_true", help="Include a native PostgreSQL snapshot"
+            )
         if name == "restore":
             cmd.add_argument("--journal", type=Path, required=True)
         if name == "import-collection":
@@ -24,6 +29,7 @@ def main():
     reading = commands.add_parser("export-reader", help="Write a self-contained offline reading copy")
     reading.add_argument("path", type=Path)
     reading.add_argument("--account", help="Stable account ID or handle; export its timeline")
+    commands.add_parser("verify-backup").add_argument("path", type=Path)
     commands.add_parser("verify-reader").add_argument("path", type=Path)
     commands.add_parser("reparse-failures")
     search = commands.add_parser("backfill")
@@ -34,8 +40,14 @@ def main():
     if args.command == "verify-reader":
         print(json.dumps(verify_reader(args.path)))
         return
+    if args.command == "verify-backup":
+        print(json.dumps(verify_bundle(args.path)))
+        return
     migrate()
     recover_exclusions()
+    if args.command == "backup" and args.database_dump:
+        print(json.dumps(export_database_bundle(args.path)))
+        return
     with connect() as db:
         if args.command == "import-json":
             result = import_document(db, decode_document(args.path.read_text(encoding="utf-8-sig")))

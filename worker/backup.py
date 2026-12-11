@@ -32,6 +32,20 @@ V2_FILES = ("profiles", "relations", "authors", "targets", "progress", "tasks")
 EXTRA_FILES = (*V2_FILES, "parseFailures", "versionTimes")
 
 
+def archive_files(manifest):
+    if manifest["format"] == 3:
+        files = (*BASE_FILES, *EXTRA_FILES)
+    elif manifest["format"] == 2:
+        files = (
+            *BASE_FILES,
+            *V2_FILES,
+            *(name for name in ("parseFailures",) if name in manifest["metadata"]),
+        )
+    else:
+        files = (*BASE_FILES, *(f for f in EXTRA_FILES if f in manifest["metadata"]))
+    return files
+
+
 def lines(archive, name, rows):
     with archive.open(name, "w", force_zip64=True) as stream:
         for row in rows:
@@ -46,7 +60,7 @@ def lines(archive, name, rows):
             )
 
 
-def export_bundle(db, path):
+def export_bundle(db, path, database_dump=False):
     guard(db)
     with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".archive-", suffix=".tmp") as temp:
         with zipfile.ZipFile(temp, "w", allowZip64=True) as archive:
@@ -139,6 +153,14 @@ def export_bundle(db, path):
                 if checksum.hexdigest() != sha or total != r["size_bytes"]:
                     raise ValueError("Stored media failed backup verification")
                 manifest["objects"][sha] = total
+            missing = db.execute("""SELECT 1 FROM media_variants v WHERE v.state='verified' AND NOT EXISTS
+                (SELECT 1 FROM object_replicas r WHERE r.object_sha256=v.object_sha256 AND r.state='verified' AND NOT r.retired) LIMIT 1""").fetchone()
+            if missing:
+                raise ValueError("A verified attachment has no readable replica")
+            if database_dump:
+                from .backup_verify import add_database_dump
+
+                add_database_dump(db, archive, manifest, path.parent)
             for name in (*BASE_FILES, *EXTRA_FILES):
                 with archive.open(name + ".jsonl") as stream:
                     manifest["metadata"][name] = hashlib.file_digest(stream, "sha256").hexdigest()
@@ -160,16 +182,7 @@ def restore_bundle(db, path, latest_journal):
             archive.namelist()
         ):
             raise ValueError("Invalid archive manifest")
-        if manifest["format"] == 3:
-            files = (*BASE_FILES, *EXTRA_FILES)
-        elif manifest["format"] == 2:
-            files = (
-                *BASE_FILES,
-                *V2_FILES,
-                *(name for name in ("parseFailures",) if name in manifest["metadata"]),
-            )
-        else:
-            files = (*BASE_FILES, *(f for f in EXTRA_FILES if f in manifest["metadata"]))
+        files = archive_files(manifest)
         for name in files:
             with archive.open(name + ".jsonl") as f:
                 if hashlib.file_digest(f, "sha256").hexdigest() != manifest["metadata"].get(name):

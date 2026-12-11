@@ -49,10 +49,13 @@ set -a; source .env; set +a
 本机试用默认把媒体写入 `.state/media`。正式使用 R2 时，将 `ARCHIVE_STORAGE` 设为 `r2`，填写 `.env.example` 列出的账户、私有桶和访问密钥。后端通过 S3 API 写入独立对象键、读回核对 SHA-256，再发布站内媒体地址。视频支持单区间 Range。已有本地副本仍需保留原目录。R2 接口与本地磁盘的设置见同一份环境文件。[Cloudflare R2 S3 API](https://developers.cloudflare.com/r2/api/s3/api/)
 
 ```bash
-.venv/bin/python -m worker.cli backup /path/to/new-backup.zip
+.venv/bin/python -m worker.cli backup /path/to/new-backup.zip --database-dump
+.venv/bin/python -m worker.cli verify-backup /path/to/new-backup.zip
 # 在新环境中配置独立数据库和对象存储，启动网页和后台之前执行
 .venv/bin/python -m worker.cli restore /path/to/new-backup.zip --journal /path/to/latest-exclusions
 ```
+
+加上 `--database-dump` 后，同一个 PostgreSQL 快照还会生成原生 `database.dump`，保留项目 schema 的表、队列和索引；清单记录迁移版本。该选项需要与服务器兼容的 `pg_dump`。可以在另一台机器运行 `verify-backup`，逐文件核对散列及媒体引用，无需连接数据库。将备份目的地选到独立磁盘可保留第二份媒体字节。
 
 备份包含 JSONL、SHA-256 清单、已验证媒体、账号资料、书签、跟踪目标与分页断点。定期将 `ARCHIVE_JOURNAL_DIR`（默认 `.state/exclusions`）独立复制到备份盘；即使从较旧的备份包恢复，也要提供**最新**排除目录。保管 `.state/transfers` 与正在运行的数据库，供中断传输的回收使用。数据库、媒体、私钥和备份包均位于 Git 忽略范围或用户指定的独立目录中。
 
