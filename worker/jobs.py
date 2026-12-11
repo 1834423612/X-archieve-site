@@ -9,7 +9,7 @@ from psycopg.types.json import Jsonb
 from .database import ROOT, connect, migrate
 from .ingest import guard, ingest_page, queue
 from .media import UpstreamError, collect_replica, download, publish_file, reap_uploads, variant_info
-from .sources import SourceError, fetch_page
+from .sources import fetch_page, resolve_account
 
 
 class LostLease(Exception):
@@ -42,7 +42,7 @@ def release(db,j,state,delay=0,error=None,reset=False):
                   attempts=CASE WHEN %s THEN 0 ELSE attempts END,last_error_code=%s,updated_at=now()
                   WHERE job_id=%s""",(state,delay,reset,error,j["job_id"]))
     handle=j["payload"].get("handle")
-    if handle and j["job_type"]=="timeline":
+    if handle and j["job_type"]=="timeline" and not j["payload"].get("backlog"):
         target_state={"ready":"syncing","succeeded":"waiting"}.get(state,state)
         db.execute("""UPDATE targets SET state=%s,last_success=CASE WHEN %s THEN now() ELSE last_success END,
                       next_sync=CASE WHEN %s THEN now()+make_interval(secs=>%s) ELSE next_sync END WHERE handle=%s""",
@@ -53,7 +53,7 @@ def schedule(db):
     guard(db)
     for target in db.execute("SELECT * FROM targets WHERE state IN ('ready','waiting') AND next_sync<=now() FOR UPDATE").fetchall():
         run=uuid.uuid4().hex
-        p={"handle":target["handle"],"source":target["source"],"scope":run,"recent":target["last_success"] is not None}
+        p={"handle":target["handle"],"source":target["source"],"scope":run,"recent":bool(target["head_ids"]),"anchors":target["head_ids"],"userId":target["user_id"]}
         queue(db,"timeline",run,p)
         db.execute("UPDATE targets SET state='syncing' WHERE handle=%s",(target["handle"],))
 
@@ -66,9 +66,19 @@ def collect_page(db,j):
     if mode=="status" and db.execute("SELECT 1 FROM exclusions WHERE post_id=%s",(p["id"],)).fetchone():
         release(db,j,"succeeded")
         return
-    items,cursor=fetch_page(p["source"],mode,p["id"] if mode=="status" else p["handle"],progress.get("cursor"),p.get("window"))
+    target=p["id"] if mode=="status" else p["handle"]
+    uid=p.get("userId")
+    if mode=="timeline":
+        tracked=db.execute("SELECT user_id FROM targets WHERE handle=%s",(target,)).fetchone()
+        if tracked:
+            uid=tracked["user_id"] or resolve_account(p["source"],target)
+        if uid:
+            target="id:"+uid
+    items,cursor=fetch_page(p["source"],mode,target,progress.get("cursor"),p.get("window"))
     guard(db)
     fence(db,j)
+    if mode=="timeline" and uid:
+        db.execute("UPDATE targets SET user_id=%s WHERE handle=%s AND user_id IS NULL",(uid,p["handle"]))
     if mode=="status" and p.get("mark"):
         for item in items:
             if item["id"]==p["id"]:
@@ -81,13 +91,33 @@ def collect_page(db,j):
         seen.append(cursor)
     budget=max(1,int(os.getenv("ARCHIVE_PAGES_PER_RUN","25")))
     at_limit=bool(cursor and pages%budget==0)
-    recent_end=p.get("recent") and pages>=max(1,int(os.getenv("ARCHIVE_REFRESH_PAGES","3")))
+    events=[i.get("eventId") or i["id"] for i in items if not i.get("_context")]
+    if mode=="timeline" and pages==1 and events and not p.get("backlog"):
+        db.execute("UPDATE targets SET head_ids=%s WHERE handle=%s",(events[:6],p["handle"]))
+    remaining=set(p.get("anchors",[]))-set(events)
+    recent_end=p.get("recent") and bool(p.get("anchors")) and not remaining and pages>=2
+    if recent_end:
+        at_limit=False
+    if p.get("recent") and p.get("anchors") and not recent_end:
+        # Keep one previous anchor on a first-page match to avoid a lone pin
+        # ending a scan before the next page. Seeing no more anchors is safe
+        # once all anchors matched on that first page and a second page was read.
+        p={**p,"anchors":sorted(remaining),"matchedAnchors":not remaining}
+    if p.get("matchedAnchors") and pages>=2 and not remaining:
+        recent_end=True
+        at_limit=False
+    if mode=="timeline":
+        db.execute("UPDATE jobs SET payload=%s WHERE job_id=%s",(Jsonb(p),j["job_id"]))
     state="repeated_cursor" if cycle else ("page_budget" if at_limit else ("recent_scan" if recent_end else ("in_progress" if cursor else "endpoint_exhausted")))
     db.execute("""INSERT INTO source_progress(scope,cursor,seen,state,pages) VALUES (%s,%s,%s,%s,%s)
                ON CONFLICT(scope) DO UPDATE SET cursor=excluded.cursor,seen=excluded.seen,state=excluded.state,
                pages=excluded.pages,updated_at=now()""",(scope,cursor,seen,state,pages))
     if cycle or at_limit:
         release(db,j,"paused",error=state)
+        if mode=="timeline" and at_limit and not p.get("backlog"):
+            db.execute("UPDATE jobs SET payload=%s WHERE job_id=%s",(Jsonb({**p,"backlog":True}),j["job_id"]))
+            db.execute("UPDATE targets SET state='waiting',next_sync=now()+make_interval(secs=>%s) WHERE handle=%s",
+                       (max(60,int(os.getenv("ARCHIVE_SYNC_SECONDS","3600"))),p["handle"]))
     elif not cursor or recent_end:
         release(db,j,"succeeded")
     else:

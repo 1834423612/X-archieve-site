@@ -92,10 +92,16 @@ def convert(row,paid,depth=0):
     note=row.get("note_tweet") or {}
     quote=row.get("quoted_tweet") or row.get("quote") or {}
     reply=row.get("inReplyToId") or row.get("replying_to_status")
+    if isinstance(row.get("replying_to"),dict):
+        reply=reply or row["replying_to"].get("status")
     item={"id":identifier(row.get("id")),"author":a,"text":note.get("text") or row.get("text"),
           "createdAt":iso_time(row.get("created_timestamp") or row.get("createdAt") or row.get("created_at")),
           "kind":"reply" if reply or row.get("isReply") else "original","media":attachments(row,paid),
           "replyTo":reply,"quoteId":quote.get("id") or row.get("quotedStatusId")}
+    reposter=row.get("reposted_by")
+    if isinstance(reposter,dict) and reposter.get("id"):
+        item.update(kind="repost",owner={"id":identifier(reposter["id"]),"handle":reposter.get("screen_name"),
+                                         "name":reposter.get("name"),"avatar":reposter.get("avatar_url")},eventAt=None)
     article=row.get("article")
     if isinstance(article,dict):
         content=article.get("content")
@@ -106,12 +112,30 @@ def convert(row,paid,depth=0):
             item["article"]=content
     item["_evidence"]=sanitize(row)
     children=convert(quote,paid,depth+1) if depth<2 and quote.get("id") and quote.get("author") and quote.get("type")!="tombstone" else []
+    if depth:
+        item["_context"]=True
     return [item,*children]
+
+
+def resolve_account(source,name):
+    handle(name)
+    if source=="fxembed":
+        body=request_json("https://api.fxtwitter.com/2/profile/"+name,{}, {})
+        profile=body.get("profile") or body.get("user") or {}
+    else:
+        key=os.getenv("TWITTERAPI_IO_KEY")
+        if not key:
+            raise SourceError("TwitterAPI.io key missing")
+        body=request_json("https://api.twitterapi.io/twitter/user/info",{"userName":name},{"X-API-Key":key})
+        profile=body.get("data") or {}
+    return identifier(profile.get("id"))
 
 
 def fetch_page(source,mode,target,cursor,window=None):
     if mode=="status":
         identifier(target)
+    elif mode=="timeline" and target.startswith("id:"):
+        identifier(target[3:])
     else:
         handle(target)
     if source=="fxembed":
@@ -135,7 +159,11 @@ def fetch_page(source,mode,target,cursor,window=None):
             params={"tweet_ids":target}
             endpoint="tweets"
         else:
-            params={"userName":target,"includeReplies":"true","cursor":cursor}
+            params={"includeReplies":"true","cursor":cursor}
+            if target.startswith("id:"):
+                params["userId"]=target[3:]
+            else:
+                params["userName"]=target
             endpoint="user/last_tweets"
         data=request_json("https://api.twitterapi.io/twitter/"+endpoint,params,{"X-API-Key":key})
         if data.get("status") in ("error","failed"):
