@@ -46,7 +46,9 @@ def feed(db, args):
             query[:1000],
         )
     if author := args.get("author"):
-        clause("(o.id=%s OR lower(o.handle)=lower(%s))", author, author.lstrip("@"))
+        clause("(a.id=%s OR lower(a.handle)=lower(%s))", author, author.lstrip("@"))
+    if owner := args.get("owner"):
+        clause("(o.id=%s OR lower(o.handle)=lower(%s))", owner, owner.lstrip("@"))
     kind = args.get("kind")
     if kind in ("original", "reply", "repost"):
         clause("e.event_kind=%s", kind)

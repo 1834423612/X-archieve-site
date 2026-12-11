@@ -515,7 +515,8 @@ export function Feed({ section, id, filters, revision, retry }) {
   const path = section === "authors" ? authorUrl(id) : "/" + section;
   const endpoint = queryPath("/feed", {
     ...filters,
-    author: section === "authors" ? id : filters.author?.replace(/^@/, ""),
+    owner: section === "authors" ? id : undefined,
+    author: filters.author?.replace(/^@/, ""),
     kind: section === "media" ? "media" : filters.kind,
     collection: { likes: "liked", bookmarks: "bookmarked" }[section],
   });

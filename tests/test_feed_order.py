@@ -27,3 +27,24 @@ class FeedOrderTest(unittest.TestCase):
             self.assertEqual(tail["total"], 43)
             self.assertEqual(feed(db, {"q": "missing"})["total"], 0)
             db.rollback()
+
+    def test_search_uses_displayed_author_and_profile_uses_timeline_owner(self):
+        with connect() as db:
+            ingest_page(
+                db,
+                {
+                    "posts": [
+                        {
+                            "id": "822",
+                            "author": {"id": "82", "handle": "author"},
+                            "kind": "repost",
+                            "owner": {"id": "84", "handle": "curator"},
+                            "text": "archived reply",
+                        }
+                    ]
+                },
+            )
+            self.assertEqual(feed(db, {"author": "author"})["total"], 1)
+            self.assertEqual(feed(db, {"author": "curator"})["total"], 0)
+            self.assertEqual(feed(db, {"owner": "curator"})["total"], 1)
+            db.rollback()
