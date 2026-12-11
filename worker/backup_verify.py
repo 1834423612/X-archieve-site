@@ -43,6 +43,8 @@ def add_database_dump(db, archive, manifest, directory):
             check=True,
         )
         manifest["databaseDump"] = {
+            "purpose": "schema inspection and database diagnostics",
+            "applicationRestore": "Use worker.cli restore on the complete ZIP with the latest independent deletion journal.",
             "sha256": hashlib.file_digest(temp, "sha256").hexdigest(),
             "migrations": [
                 r["name"]

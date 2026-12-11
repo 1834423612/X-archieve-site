@@ -57,6 +57,8 @@ set -a; source .env; set +a
 
 加上 `--database-dump` 后，同一个 PostgreSQL 快照还会生成原生 `database.dump`，保留项目 schema 的表、队列和索引；清单记录迁移版本。该选项需要与服务器兼容的 `pg_dump`。可以在另一台机器运行 `verify-backup`，逐文件核对散列及媒体引用，无需连接数据库。将备份目的地选到独立磁盘可保留第二份媒体字节。
 
+恢复可运行的网站时，先准备空数据库和空媒体目录，用上面的 `worker.cli restore` 读取整个 ZIP 并指定最新删除日志，然后启动服务。它会建立迁移记录、重建已验证的媒体副本，并逐条过滤已删除的正文。包内的 `database.dump` 供在隔离数据库中用 `pg_restore` 做取证、核对队列或查询当时的原始表。这个单独文件保存的是快照时的删除状态，包内清单列出迁移文件名，媒体字节位于 `objects/`。
+
 备份包含 JSONL、SHA-256 清单、已验证媒体、账号资料、书签、跟踪目标与分页断点。定期将 `ARCHIVE_JOURNAL_DIR`（默认 `.state/exclusions`）独立复制到备份盘；即使从较旧的备份包恢复，也要提供**最新**排除目录。保管 `.state/transfers` 与正在运行的数据库，供中断传输的回收使用。数据库、媒体、私钥和备份包均位于 Git 忽略范围或用户指定的独立目录中。
 
 本机服务仅监听回环地址。如通过自己的 HTTPS 反向代理使用，配置 `ARCHIVE_PUBLIC_ORIGIN` 和 `ARCHIVE_PASSWORD`，让代理传递正确的主机、协议及 Authorization 请求头。归档 API 和媒体请求会验证密码。
