@@ -14,6 +14,12 @@ class ApiTests(TestCase):
         self.mock=patch("worker.api.connect",return_value=nullcontext(self.db))
         self.mock.start()
         self.addCleanup(self.mock.stop)
+        from tempfile import TemporaryDirectory
+        temp=TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        env=patch.dict("os.environ",{"ARCHIVE_JOURNAL_DIR":temp.name})
+        env.start()
+        self.addCleanup(env.stop)
         self.client=app.test_client()
         self.post={"id":"912","author":{"id":"999","name":"Test","handle":"testfolio"},"text":"星海 archive","createdAt":"2025-01-01T01:02:00Z"}
         ingest_page(self.db,{"posts":[self.post]})

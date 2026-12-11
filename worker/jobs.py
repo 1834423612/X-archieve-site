@@ -63,6 +63,9 @@ def collect_page(db,j):
     scope=p.get("scope",str(j["job_id"]))+":"+p.get("source","fxembed")
     progress=db.execute("SELECT * FROM source_progress WHERE scope=%s",(scope,)).fetchone() or {}
     mode=j["job_type"]
+    if mode=="status" and db.execute("SELECT 1 FROM exclusions WHERE post_id=%s",(p["id"],)).fetchone():
+        release(db,j,"succeeded")
+        return
     items,cursor=fetch_page(p["source"],mode,p["id"] if mode=="status" else p["handle"],progress.get("cursor"),p.get("window"))
     guard(db)
     fence(db,j)
@@ -162,7 +165,9 @@ def tick():
 
 
 def main():
+    from .backup import recover_exclusions
     migrate()
+    recover_exclusions()
     while True:
         if not tick():
             time.sleep(3)

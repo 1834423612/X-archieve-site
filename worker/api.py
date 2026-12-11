@@ -13,6 +13,7 @@ from werkzeug.exceptions import HTTPException
 from werkzeug.http import parse_range_header
 
 from . import reader
+from .backup import remember, recover_exclusions
 from .database import connect, migrate
 from .ingest import exclude, guard, handle, identifier, ingest_page, queue
 from .media import open_object, readable
@@ -116,7 +117,8 @@ def marks(pid):
 @app.delete("/api/posts/<pid>")
 def remove(pid):
     with connect() as db:
-        exclude(db,identifier(pid))
+        remember(identifier(pid))
+        exclude(db,pid)
         return {"excluded":pid}
 
 
@@ -217,5 +219,6 @@ def media(vid):
 
 if __name__=="__main__":
     migrate()
+    recover_exclusions()
     serve(app,host="127.0.0.1",port=int(os.getenv("ARCHIVE_API_PORT","8810")),clear_untrusted_proxy_headers=False)
 
