@@ -5,7 +5,7 @@ from datetime import date
 from .ingest import identifier, timestamp
 
 POST_SELECT="""SELECT p.post_id id,p.source_created_at AS "createdAt",v.full_text AS text,v.rich_text->>'article' article,
-  jsonb_build_object('id',a.id,'handle',a.handle,'name',coalesce(a.name,a.handle,a.id,'作者未知'),'bio',a.bio) author,
+  jsonb_build_object('id',a.id,'handle',a.handle,'name',coalesce(a.name,a.handle,a.id,'作者未知'),'bio',a.bio,'avatar',profile_media(a.id,'avatar')) author,
   jsonb_build_object('id',o.id,'handle',o.handle,'name',coalesce(o.name,o.handle,o.id)) owner,
   e.event_kind kind,e.event_at AS "eventAt",e.event_id::text AS "eventId",
   coalesce(m.liked,false) liked,coalesce(m.bookmarked,false) bookmarked,
@@ -78,7 +78,7 @@ def detail(db,pid):
     return {"post":iso(post),"replies":list(map(iso,replies)),"versions":list(map(iso,versions))}
 
 
-ACCOUNT_SELECT="""SELECT a.id,a.handle,coalesce(a.name,a.handle,a.id) name,a.bio,
+ACCOUNT_SELECT="""SELECT a.id,a.handle,coalesce(a.name,a.handle,a.id) name,a.bio,profile_media(a.id,'avatar') avatar,profile_media(a.id,'banner') banner,
     (SELECT count(DISTINCT displayed_post_id)::int FROM timeline_events WHERE owner_user_id=a.id) count FROM current_authors a"""
 
 

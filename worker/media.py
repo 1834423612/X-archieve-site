@@ -153,16 +153,17 @@ def put(replica,path,mime):
 
 
 def variant_info(db,vid):
-    return db.execute("""SELECT v.*,s.media_kind,p.author_user_id,p.post_id FROM media_variants v JOIN media_slots s USING(slot_id)
-                          JOIN post_versions pv ON pv.version_id=s.post_version_id JOIN posts p USING(post_id)
-                          WHERE v.variant_id=%s AND NOT EXISTS(SELECT 1 FROM exclusions WHERE post_id=p.post_id)""",(vid,)).fetchone()
+    return db.execute("""SELECT v.*,s.media_kind,coalesce(p.author_user_id,us.user_id) author_user_id,p.post_id FROM media_variants v JOIN media_slots s USING(slot_id)
+                          LEFT JOIN post_versions pv ON pv.version_id=s.post_version_id LEFT JOIN posts p ON p.post_id=pv.post_id
+                          LEFT JOIN user_snapshots us ON us.snapshot_id=s.user_snapshot_id WHERE v.variant_id=%s
+                          AND NOT EXISTS(SELECT 1 FROM exclusions WHERE post_id=p.post_id)""",(vid,)).fetchone()
 
 
 def attach(db,vid,sha):
     data=variant_info(db,vid)
     if not data:
         return False
-    if db.execute("SELECT 1 FROM media_rules WHERE user_id=%s AND sha256=%s",(data["author_user_id"],sha)).fetchone():
+    if data["post_id"] and db.execute("SELECT 1 FROM media_rules WHERE user_id=%s AND sha256=%s",(data["author_user_id"],sha)).fetchone():
         db.execute("UPDATE media_variants SET state='not_selected',required_for_slot=false WHERE variant_id=%s",(vid,))
         return False
     db.execute("UPDATE media_variants SET state='verified',object_sha256=%s,verified_at=now(),last_error_code=NULL WHERE variant_id=%s",(sha,vid))

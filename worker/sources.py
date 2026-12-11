@@ -79,7 +79,8 @@ def convert(row,paid,depth=0):
         return []
     author=row.get("author") or {}
     a={"id":identifier(author.get("id")),"handle":author.get("userName") or author.get("screen_name"),
-       "name":author.get("name"),"bio":author.get("description")}
+       "name":author.get("name"),"bio":author.get("description"),
+       "avatar":author.get("avatar_url") or author.get("profilePicture"),"banner":author.get("banner_url") or author.get("coverPicture")}
     original=row.get("retweeted_tweet") or row.get("reposted_status")
     if isinstance(original,dict) and depth<2:
         items=convert(original,paid,depth+1)

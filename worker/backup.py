@@ -64,6 +64,8 @@ def export_bundle(db,path):
              JOIN media_slots s ON s.post_version_id=pv.version_id JOIN media_variants v USING(slot_id)
              WHERE v.state='verified' ORDER BY pv.post_id,pv.version_id,s.slot_index""")
             lines(archive,"media.jsonl",records)
+            lines(archive,"profiles.jsonl",db.execute("""SELECT user_id,role,a.source_url,v.object_sha256 sha FROM profile_assets a
+                  JOIN media_variants v USING(slot_id) WHERE v.state='verified'"""))
             objects=db.execute("""SELECT DISTINCT ON (o.sha256) r.*,o.size_bytes FROM objects o JOIN object_replicas r ON r.object_sha256=o.sha256
              WHERE r.state='verified' AND NOT r.retired AND EXISTS(SELECT 1 FROM media_variants v WHERE v.object_sha256=o.sha256)
              ORDER BY o.sha256,r.replica_id""")
@@ -80,7 +82,7 @@ def export_bundle(db,path):
                 if checksum.hexdigest()!=sha or total!=r["size_bytes"]:
                     raise ValueError("Stored media failed backup verification")
                 manifest["objects"][sha]=total
-            for name in ("posts","marks","rules","exclusions","media"):
+            for name in ("posts","marks","rules","exclusions","media","profiles"):
                 with archive.open(name+".jsonl") as stream:
                     manifest["metadata"][name]=hashlib.file_digest(stream,"sha256").hexdigest()
             archive.writestr("manifest.json",json.dumps(manifest))
@@ -99,7 +101,7 @@ def restore_bundle(db,path,latest_journal):
         manifest=json.loads(archive.read("manifest.json"))
         if manifest.get("format")!=1 or len(set(archive.namelist()))!=len(archive.namelist()):
             raise ValueError("Invalid archive manifest")
-        for name in ("posts","marks","rules","exclusions","media"):
+        for name in ("posts","marks","rules","exclusions","media","profiles"):
             with archive.open(name+".jsonl") as f:
                 if hashlib.file_digest(f,"sha256").hexdigest()!=manifest["metadata"].get(name):
                     raise ValueError("Invalid backup metadata checksum")
@@ -118,8 +120,9 @@ def restore_bundle(db,path,latest_journal):
         for row in records("marks"):
             db.execute("UPDATE marks SET liked=%s,bookmarked=%s WHERE post_id=%s",(row["liked"],row["bookmarked"],row["post_id"]))
         with tempfile.TemporaryDirectory(prefix="xarchive-restore-") as temp:
-            for row in records("media"):
-                if db.execute("SELECT 1 FROM exclusions WHERE post_id=%s",(row["post_id"],)).fetchone():
+            from itertools import chain
+            for row in chain(records("media"),records("profiles")):
+                if "post_id" in row and db.execute("SELECT 1 FROM exclusions WHERE post_id=%s",(row["post_id"],)).fetchone():
                     continue
                 sha=row["sha"]
                 if not isinstance(sha,str) or not re.fullmatch("[0-9a-f]{64}",sha) or sha not in manifest["objects"]:
@@ -134,7 +137,13 @@ def restore_bundle(db,path,latest_journal):
                     with dest.open("rb") as src:
                         if hashlib.file_digest(src,"sha256").hexdigest()!=sha:
                             raise ValueError("Invalid backup object checksum")
-                v=db.execute("""SELECT variant_id FROM post_versions JOIN media_slots ON post_version_id=version_id JOIN media_variants USING(slot_id)
+                if "user_id" in row:
+                    v=db.execute("SELECT variant_id FROM profile_assets a JOIN media_variants USING(slot_id) WHERE user_id=%s AND role=%s AND a.source_url=%s",
+                                 (row["user_id"],row["role"],row["source_url"])).fetchone()
+                    if not v:
+                        continue
+                else:
+                    v=db.execute("""SELECT variant_id FROM post_versions JOIN media_slots ON post_version_id=version_id JOIN media_variants USING(slot_id)
                     WHERE post_id=%s AND content_sha256=%s AND slot_index=%s""",(row["post_id"],row["content_sha256"],row["slot_index"])).fetchone()
                 if not v:
                     raise ValueError("Unable to match restored media slot")

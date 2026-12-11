@@ -48,7 +48,8 @@ def clean_author(item):
     if not isinstance(item,dict):
         raise ValueError("Missing author")
     return {"id": identifier(item.get("id")), "handle": handle(item["handle"]) if item.get("handle") else None,
-            "name": string(item.get("name"),1024), "bio": string(item.get("bio"),10000)}
+            "name": string(item.get("name"),1024), "bio": string(item.get("bio"),10000),
+            "avatar":string(item.get("avatar"),4096),"banner":string(item.get("banner"),4096)}
 
 
 def normalize(item):
@@ -93,6 +94,22 @@ def upsert_author(db,a,rid):
                   VALUES (%s,%s,now(),%s,%s,%s,'{}') ON CONFLICT(user_id,response_id) DO UPDATE SET
                   handle=coalesce(excluded.handle,user_snapshots.handle),display_name=coalesce(excluded.display_name,user_snapshots.display_name),
                   biography=coalesce(excluded.biography,user_snapshots.biography)""",(uid,rid,a["handle"],a["name"],a["bio"]))
+    for role in ("avatar","banner"):
+        url=a.get(role)
+        if not url:
+            continue
+        if not url.startswith("https://"):
+            raise ValueError("Invalid profile media URL")
+        existing=db.execute("UPDATE profile_assets SET last_response_id=%s WHERE user_id=%s AND role=%s AND source_url=%s RETURNING slot_id",(rid,uid,role,url)).fetchone()
+        if existing:
+            continue
+        slot=db.execute("""INSERT INTO media_slots(user_snapshot_id,slot_index,role,media_kind)
+                         SELECT snapshot_id,(SELECT count(*)::int FROM profile_assets WHERE user_id=%s AND role=%s),%s,'image'
+                         FROM user_snapshots WHERE user_id=%s AND response_id=%s RETURNING slot_id""",(uid,role,role,uid,rid)).fetchone()["slot_id"]
+        db.execute("INSERT INTO profile_assets VALUES (%s,%s,%s,%s,%s)",(uid,role,url,slot,rid))
+        vid=db.execute("""INSERT INTO media_variants(slot_id,variant_key,response_id,source_url,source_url_observed_at)
+                         VALUES (%s,'playback',%s,%s,now()) RETURNING variant_id""",(slot,rid,url)).fetchone()["variant_id"]
+        queue(db,"download",str(vid),{"profile":uid},vid)
     if a["handle"]:
         last=db.execute("SELECT * FROM handle_history WHERE user_id=%s AND superseded_observed_at IS NULL ORDER BY history_id DESC LIMIT 1",(uid,)).fetchone()
         if last and last["handle"].lower()==a["handle"].lower():
