@@ -1,0 +1,155 @@
+"use client";
+
+import { useEffect, useState } from "react";
+import Icon from "./Icon";
+import { api, dateLabel, mutate } from "./client";
+import { button, muted, primary } from "./styles";
+
+const labels = {
+  queued: "离线包已排队",
+  running: "正在生成离线包",
+  succeeded: "离线包已就绪",
+  expired: "离线包已过期",
+  revoked: "包中有帖子已删除，下载已撤销",
+  missing: "离线包文件已不可用",
+  failed: "离线包生成失败",
+};
+const working = (job) => job && ["queued", "running"].includes(job.state);
+
+export default function AuthorExport({ accountId }) {
+  const path = "/accounts/" + encodeURIComponent(accountId) + "/exports";
+  const [job, setJob] = useState(null);
+  const [loading, setLoading] = useState(true);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    const controller = new AbortController();
+    api(path, { signal: controller.signal })
+      .then((data) => {
+        if (!controller.signal.aborted) setJob(data.export);
+      })
+      .catch((e) => {
+        if (!controller.signal.aborted) setError(e.message);
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setLoading(false);
+      });
+    return () => controller.abort();
+  }, [path]);
+
+  const id = job?.id,
+    state = job?.state,
+    expires = job?.expiresAt;
+  useEffect(() => {
+    if (!id || !["queued", "running", "succeeded"].includes(state)) return;
+    const controller = new AbortController();
+    // Ready files can still expire or be revoked while the profile stays open.
+    const delay = () =>
+      state === "succeeded"
+        ? Math.max(500, Math.min(30000, Date.parse(expires) - Date.now()))
+        : 1250;
+    let timer;
+    async function poll() {
+      try {
+        const latest = await api("/exports/" + id, {
+          signal: controller.signal,
+        });
+        if (controller.signal.aborted) return;
+        setJob((previous) => (previous?.id === id ? latest : previous));
+        setError("");
+        if (latest.state === state) timer = setTimeout(poll, delay());
+      } catch (e) {
+        if (!controller.signal.aborted) {
+          setError(e.message);
+          timer = setTimeout(poll, 5000);
+        }
+      }
+    }
+    timer = setTimeout(poll, delay());
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [id, state, expires]);
+
+  async function request() {
+    setBusy(true);
+    setError("");
+    try {
+      setJob(await mutate(path, "POST", {}));
+    } catch (e) {
+      setError(e.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function download(event) {
+    event.preventDefault();
+    const href = event.currentTarget.href;
+    setBusy(true);
+    setError("");
+    try {
+      const latest = await api("/exports/" + id);
+      setJob(latest);
+      if (latest.state === "succeeded") {
+        const link = document.createElement("a");
+        link.href = href;
+        document.body.append(link);
+        link.click();
+        link.remove();
+      }
+    } catch (e) {
+      setError(e.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <section className="mt-4" aria-label="作者离线阅读包">
+      <div className="flex flex-wrap items-center gap-2">
+        {state === "succeeded" && (
+          <a
+            className={primary}
+            href={"/api/exports/" + id + "/file"}
+            onClick={download}
+          >
+            <Icon icon="lucide:download" size={16} />
+            下载 ZIP
+          </a>
+        )}
+        <button
+          type="button"
+          className={button}
+          onClick={request}
+          disabled={loading || busy || working(job)}
+        >
+          <Icon icon="lucide:package" size={16} />
+          {job && !working(job) ? "重新生成离线包" : "生成离线包"}
+        </button>
+      </div>
+      {job && (
+        <p className={muted + " mt-2"} role="status">
+          {labels[state] || state}
+          {state === "succeeded" && (
+            <>
+              {" "}
+              · {job.events} 条记录 · 有效至 {dateLabel(job.expiresAt, true)}
+              {job.missingAttachments > 0 && (
+                <> · {job.missingAttachments} 个附件尚未归档</>
+              )}
+            </>
+          )}
+          {state === "failed" && job.error && <>（{job.error}）</>}
+        </p>
+      )}
+      {error && (
+        <p role="alert" className="mt-1 text-sm text-danger">
+          {error}
+        </p>
+      )}
+    </section>
+  );
+}

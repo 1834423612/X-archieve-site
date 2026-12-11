@@ -51,6 +51,7 @@ async function archive(page, { empty = false, pagination = false } = {}) {
     const ok = (json) => route.fulfill({ json });
     if (path === "/accounts")
       return ok({ accounts: posts.length ? [author] : [] });
+    if (path === "/accounts/a1/exports") return ok({ export: null });
     if (path === "/accounts/a1") return ok({ account: author });
     if (path === "/status")
       return ok({
@@ -620,4 +621,69 @@ test("固定上游布局、主题持久化、统计、真实结果总数与排�
   expect(positions.search).toEqual([16, 122, 358, 44]);
   expect(positions.first.slice(0, 3)).toEqual([0, 219, 390]);
   await page.screenshot({ path: info.outputPath("archive-dark-mobile.png") });
+});
+
+test("作者离线包排队、轮询、刷新恢复和撤销后的下载检查", async ({ page }) => {
+  await archive(page);
+  const id = "278ecb3d-3485-451e-bc8e-b09ed66aec3e";
+  let stage = null,
+    polls = 0,
+    submissions = 0,
+    downloads = 0;
+  const summary = () => ({
+    id,
+    accountId: "a1",
+    state: stage,
+    events: 2,
+    missingAttachments: 0,
+    expiresAt: new Date(Date.now() + 3600000).toISOString(),
+  });
+  await page.route("**/api/accounts/a1/exports", async (r) => {
+    if (r.request().method() === "POST") {
+      submissions++;
+      stage = "queued";
+      return r.fulfill({ status: 202, json: summary() });
+    }
+    return r.fulfill({ json: { export: stage ? summary() : null } });
+  });
+  await page.route("**/api/exports/" + id, async (r) => {
+    polls++;
+    if (stage === "queued") stage = "running";
+    else if (stage === "running") stage = "succeeded";
+    return r.fulfill({ json: summary() });
+  });
+  await page.route("**/api/exports/" + id + "/file", async (r) => {
+    downloads++;
+    return r.fulfill({
+      body: "PK",
+      headers: {
+        "Content-Type": "application/zip",
+        "Content-Disposition": 'attachment; filename="archive-a1.zip"',
+      },
+    });
+  });
+  await page.goto("/authors/a1");
+  const region = page.getByRole("region", { name: "作者离线阅读包" });
+  await region.getByRole("button", { name: "生成离线包" }).click();
+  await expect(region.getByRole("status")).toHaveText("离线包已排队");
+  await expect(
+    region.getByRole("button", { name: "生成离线包" }),
+  ).toBeDisabled();
+  await expect(region.getByRole("status")).toHaveText("正在生成离线包");
+  await page.reload();
+  await expect(region.getByRole("link", { name: "下载 ZIP" })).toBeVisible();
+  await Promise.all([
+    page.waitForEvent("download"),
+    region.getByRole("link", { name: "下载 ZIP" }).click(),
+  ]);
+  expect(downloads).toBe(1);
+  expect(submissions).toBe(1);
+  expect(polls).toBeGreaterThanOrEqual(3);
+  stage = "revoked";
+  await region.getByRole("link", { name: "下载 ZIP" }).click();
+  await expect(region.getByRole("status")).toHaveText(
+    "包中有帖子已删除，下载已撤销",
+  );
+  await expect(region.getByRole("link", { name: "下载 ZIP" })).toHaveCount(0);
+  expect(downloads).toBe(1);
 });

@@ -58,6 +58,7 @@ const stateNames = {
   unavailable: "不可用",
 };
 const typeNames = {
+  reading_export: "作者离线包",
   timeline: "账号时间线",
   status: "抓取帖子",
   window: "补全时间段",

@@ -8,6 +8,7 @@ import Icon from "./Icon";
 import { Avatar, Empty, ErrorBox, Loading } from "./Shared";
 import { Feed, PostDetail } from "./Timeline";
 import { Manage } from "./Manage";
+import AuthorExport from "./AuthorExport";
 import { dateLabel, localMedia, queryPath, useResource } from "./client";
 import { cameFromFeed } from "./reading-position";
 import { button, dialogStyle, iconButton, muted } from "./styles";
@@ -264,6 +265,7 @@ function Profile({ id, filters, revision, retry }) {
           {a.bio && (
             <p className="mt-3 whitespace-pre-wrap wrap-anywhere">{a.bio}</p>
           )}
+          <AuthorExport key={a.id} accountId={a.id} />
         </div>
       </section>
       <Feed
