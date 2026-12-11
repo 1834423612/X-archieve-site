@@ -239,7 +239,7 @@ function PostCard({ post, detail = false, onMarks }) {
           查看引用的帖子 <Icon icon="lucide:arrow-up-right" size={14} />
         </Link>
       )}
-      <MediaGrid items={post.media} />
+      <MediaGrid items={post.media} canBlock={Boolean(author.id)} />
       <footer className="mt-2.5 flex items-center gap-4 [&_button]:inline-flex [&_button]:min-h-9 [&_button]:items-center [&_button]:gap-1.5 [&_button]:text-xs [&_button]:text-dim [&_button:hover]:text-iris-dark [&_button[aria-pressed=true]]:text-iris-dark [&_button[aria-pressed=true]_svg]:fill-violet-200">
         <button
           type="button"

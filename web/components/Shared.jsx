@@ -4,7 +4,7 @@ import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
 import Icon from "./Icon";
 import { button, primary, textButton } from "./styles";
-import { localMedia } from "./client";
+import { localMedia, mutate } from "./client";
 
 export function Avatar({ author, small = false }) {
   const url = localMedia(author.avatar);
@@ -128,9 +128,11 @@ function MediaContent({ item, full }) {
 const viewerButton =
   "grid size-11 shrink-0 place-items-center rounded-md bg-white/15 text-white hover:bg-white/25";
 
-function Lightbox({ items, initial, close }) {
+function Lightbox({ items, initial, close, canBlock }) {
   const [index, setIndex] = useState(initial);
   const dialog = useRef(null);
+  const [rule, setRule] = useState({});
+  const [busy, setBusy] = useState(false);
   const step = (n) => setIndex((i) => (i + n + items.length) % items.length);
   useEffect(() => {
     const el = dialog.current;
@@ -144,6 +146,21 @@ function Lightbox({ items, initial, close }) {
     close();
   };
   const item = items[index];
+  async function block() {
+    setBusy(true);
+    try {
+      await mutate(
+        "/media/" + encodeURIComponent(item.id) + "/block",
+        "POST",
+        {},
+      );
+      setRule((old) => ({ ...old, [item.id]: { done: true } }));
+    } catch (e) {
+      setRule((old) => ({ ...old, [item.id]: { error: e.message } }));
+    } finally {
+      setBusy(false);
+    }
+  }
   return (
     <dialog
       className="m-0 h-dvh max-h-dvh w-screen max-w-full flex-col border-0 bg-[#211d2a] p-0 text-white open:flex [&::backdrop]:bg-[#211d2a]"
@@ -205,6 +222,26 @@ function Lightbox({ items, initial, close }) {
           </button>
         )}
       </div>
+      {canBlock && item.kind !== "video" && localMedia(item.url) && (
+        <div className="flex flex-wrap items-center justify-center gap-2 px-4 py-2 text-xs">
+          {rule[item.id]?.done ? (
+            <span role="status">
+              已设置。同一作者今后的相同图片将跳过保存。
+            </span>
+          ) : (
+            <button
+              className="rounded border border-white/40 px-3 py-2 hover:bg-white/10"
+              disabled={busy}
+              onClick={block}
+            >
+              今后跳过此作者的相同图片
+            </button>
+          )}
+          {rule[item.id]?.error && (
+            <span role="alert">{rule[item.id].error}</span>
+          )}
+        </div>
+      )}
       {item.alt && (
         <p className="px-4 pt-2 pb-4 text-center text-[13px] wrap-anywhere">
           {item.alt}
@@ -214,7 +251,7 @@ function Lightbox({ items, initial, close }) {
   );
 }
 
-export function MediaGrid({ items }) {
+export function MediaGrid({ items, canBlock = false }) {
   const [index, setIndex] = useState(null);
   if (!items?.length) return null;
   return (
@@ -239,7 +276,12 @@ export function MediaGrid({ items }) {
         </button>
       ))}
       {index !== null && (
-        <Lightbox items={items} initial={index} close={() => setIndex(null)} />
+        <Lightbox
+          canBlock={canBlock}
+          items={items}
+          initial={index}
+          close={() => setIndex(null)}
+        />
       )}
     </div>
   );

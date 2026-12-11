@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import Icon from "./Icon";
+import Organize from "./Organize";
 import {
   button,
   field,
@@ -369,6 +370,7 @@ export function Manage({ status, refresh }) {
           )}
         </>
       )}
+      <Organize refresh={refresh} />
     </>
   );
 }

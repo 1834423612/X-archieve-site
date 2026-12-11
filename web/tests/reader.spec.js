@@ -312,3 +312,80 @@ test("服务不可用时显示错误，重试后恢复", async ({ page }) => {
   await page.getByRole("main").getByRole("button", { name: "重试" }).click();
   await expect(page.getByRole("article")).toHaveCount(2);
 });
+
+test("官方收藏原文保留长 ID；重复组跨组选择并确认删除", async ({ page }) => {
+  const { calls } = await archive(page);
+  const source =
+    'window.YTD.like.part0 = [{"like":{"tweetId":"1888888888888888888"}}]';
+  await page.route("**/api/import-collection", async (route) => {
+    expect(route.request().postDataJSON()).toEqual({
+      text: source,
+      enrich: false,
+    });
+    await route.fulfill({ json: { saved: 1, excluded: 0 } });
+  });
+  let deleted = null;
+  await page.route("**/api/organize", async (route) =>
+    route.fulfill({
+      json: {
+        duplicates: deleted
+          ? []
+          : [
+              {
+                sha: "a".repeat(64),
+                references: 2,
+                bytes: 10,
+                posts: [first, second],
+              },
+            ],
+        exclusions: deleted
+          ? [{ id: "100", excludedAt: "2025-01-01T00:00:00Z" }]
+          : [],
+        rules: [],
+      },
+    }),
+  );
+  await page.route("**/api/organize/delete", async (route) => {
+    deleted = route.request().postDataJSON();
+    await route.fulfill({ json: { ok: true } });
+  });
+  await page.goto("/manage");
+  await page.getByRole("button", { name: "官方收藏文件" }).click();
+  await page
+    .getByLabel("选择收藏文件")
+    .setInputFiles({
+      name: "like.js",
+      mimeType: "text/javascript",
+      buffer: Buffer.from(source),
+    });
+  await page.getByRole("button", { name: "导入收藏" }).click();
+  await expect(page.getByText("已保存 1 条收藏记录。")).toBeVisible();
+  await page.getByText("整理归档", { exact: true }).click();
+  await page.getByRole("checkbox", { name: first.text }).check();
+  await page.getByRole("button", { name: "删除所选帖子（1）" }).click();
+  expect(deleted).toBeNull();
+  await page.getByRole("button", { name: "确认删除所选帖子" }).click();
+  await expect(page.getByText("帖子 100", { exact: true })).toBeVisible();
+  expect(deleted).toEqual({ ids: ["100"] });
+  expect(calls.some((c) => c.path === "/import")).toBe(false);
+});
+
+test("图片过滤只提交媒体 ID，已有图片继续展示", async ({ page }) => {
+  await archive(page);
+  let sent = false;
+  await page.route("**/api/media/im1/block", async (r) => {
+    expect(r.request().postDataJSON()).toEqual({});
+    sent = true;
+    await r.fulfill({ json: { ok: true } });
+  });
+  await page.goto("/media");
+  await page.getByRole("button", { name: "查看图片 1" }).click();
+  await page.getByRole("button", { name: "今后跳过此作者的相同图片" }).click();
+  await expect(
+    page.getByRole("status").filter({ hasText: "已设置" }),
+  ).toBeVisible();
+  expect(sent).toBe(true);
+  await expect(
+    page.getByRole("dialog").getByRole("img", { name: "横线笔记" }),
+  ).toBeVisible();
+});
