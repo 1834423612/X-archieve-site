@@ -1,3 +1,5 @@
+from contextlib import contextmanager
+import threading
 import os
 import tempfile
 import time
@@ -34,6 +36,34 @@ def claim(db):
         UPDATE jobs j SET state='leased',lease_token=lease_token+1,lease_until=now()+interval '15 minutes',
           lease_owner=%s,attempts=attempts+1,updated_at=now()
         FROM candidate c WHERE j.job_id=c.job_id RETURNING j.*""",(uuid.uuid4().hex,)).fetchone()
+
+
+def renew(db,j):
+    result=db.execute("""UPDATE jobs SET lease_until=clock_timestamp()+interval '15 minutes' WHERE job_id=%s
+        AND state='leased' AND lease_token=%s AND lease_owner=%s AND lease_until>clock_timestamp() RETURNING job_id""",
+        (j["job_id"],j["lease_token"],j["lease_owner"])).fetchone()
+    return bool(result)
+
+
+@contextmanager
+def heartbeat(job):
+    stop=threading.Event()
+    def keep_alive():
+        while not stop.wait(60):
+            try:
+                with connect() as conn:
+                    if not renew(conn,job):
+                        return
+            except Exception:
+                # A transient disconnect can recover on the next beat. Final
+                # attachment still checks the token and lease in PostgreSQL.
+                continue
+    thread=threading.Thread(target=keep_alive,daemon=True)
+    thread.start()
+    try:
+        yield
+    finally:
+        stop.set()
 
 
 def release(db,j,state,delay=0,error=None,reset=False):
@@ -142,7 +172,7 @@ def process(db,j):
             db.commit()
             spool=ROOT/".state"/"spool"
             spool.mkdir(mode=0o700,parents=True,exist_ok=True)
-            with tempfile.NamedTemporaryFile(dir=spool,suffix=".part") as temp:
+            with heartbeat(j),tempfile.NamedTemporaryFile(dir=spool,suffix=".part") as temp:
                 path=Path(temp.name)
                 download(v["source_url"],path)
                 publish_file(db,vid,path,durable=True,validate_lease=lambda c:fence(c,j))
