@@ -5,7 +5,7 @@ from datetime import date
 from .ingest import identifier, timestamp
 
 POST_SELECT="""SELECT p.post_id id,p.source_created_at AS "createdAt",v.full_text AS text,v.rich_text->>'article' article,
-  jsonb_build_object('id',a.id,'handle',a.handle,'name',coalesce(a.name,a.handle,a.id),'bio',a.bio) author,
+  jsonb_build_object('id',a.id,'handle',a.handle,'name',coalesce(a.name,a.handle,a.id,'作者未知'),'bio',a.bio) author,
   jsonb_build_object('id',o.id,'handle',o.handle,'name',coalesce(o.name,o.handle,o.id)) owner,
   e.event_kind kind,e.event_at AS "eventAt",e.event_id::text AS "eventId",
   coalesce(m.liked,false) liked,coalesce(m.bookmarked,false) bookmarked,
@@ -16,7 +16,7 @@ POST_SELECT="""SELECT p.post_id id,p.source_created_at AS "createdAt",v.full_tex
     THEN '/api/media/'||mv.variant_id END) ORDER BY s.slot_index) FROM media_slots s JOIN media_variants mv USING(slot_id)
     WHERE s.post_version_id=v.version_id AND mv.state<>'not_selected'),'[]') media
   FROM timeline_events e JOIN posts p ON p.post_id=e.displayed_post_id JOIN post_versions v ON v.version_id=p.selected_version_id
-  JOIN current_authors a ON a.id=p.author_user_id JOIN current_authors o ON o.id=e.owner_user_id LEFT JOIN marks m ON m.post_id=p.post_id"""
+  LEFT JOIN current_authors a ON a.id=p.author_user_id LEFT JOIN current_authors o ON o.id=e.owner_user_id LEFT JOIN marks m ON m.post_id=p.post_id"""
 ORDER=" ORDER BY e.event_at DESC NULLS LAST,e.event_id DESC"
 
 

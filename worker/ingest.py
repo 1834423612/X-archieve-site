@@ -54,7 +54,7 @@ def clean_author(item):
 def normalize(item):
     if not isinstance(item,dict):
         raise ValueError("Expected a post")
-    p = {"id":identifier(item.get("id")), "author":clean_author(item.get("author")),
+    p = {"id":identifier(item.get("id")), "author":clean_author(item["author"]) if item.get("author") is not None else None,
          "text": string(item.get("text")), "article":string(item.get("article")),
          "createdAt":timestamp(item.get("createdAt")), "kind":item.get("kind","original"),
          "complete":item.get("complete",True), "media":[]}
@@ -111,14 +111,15 @@ def queue(db,job,key,payload,variant=None):
 def save_post(db,p,rid):
     pid=p["id"]
     author=p["author"]
-    upsert_author(db,author,rid)
+    if author:
+        upsert_author(db,author,rid)
     date=p["createdAt"]
     db.execute("""INSERT INTO posts(post_id,author_user_id,source_created_at,source_created_at_provenance,is_stub,availability)
                   VALUES (%s,%s,%s,%s,false,'available') ON CONFLICT(post_id) DO UPDATE SET is_stub=false,availability='available',
                   author_user_id=coalesce(posts.author_user_id,excluded.author_user_id),last_observed_at=now(),
                   source_created_at=coalesce(posts.source_created_at,excluded.source_created_at),
                   source_created_at_provenance=CASE WHEN posts.source_created_at IS NULL THEN excluded.source_created_at_provenance ELSE posts.source_created_at_provenance END""",
-               (pid,author["id"],date,"reported" if date else "unknown"))
+               (pid,author["id"] if author else None,date,"reported" if date else "unknown"))
     content={k:p[k] for k in ("text","article","media","complete")}
     current=db.execute("""SELECT v.raw_post FROM posts p JOIN post_versions v ON v.version_id=p.selected_version_id
                           WHERE p.post_id=%s""",(pid,)).fetchone()
@@ -150,17 +151,21 @@ def save_post(db,p,rid):
             db.execute("INSERT INTO posts(post_id) VALUES (%s) ON CONFLICT DO NOTHING",(p[key],))
             db.execute("""INSERT INTO post_relations VALUES (%s,%s,%s,%s,now()) ON CONFLICT DO NOTHING""",(pid,p[key],relation,rid))
     owner=p.get("owner",author)
-    if owner["id"]!=author["id"]:
+    if owner and owner!=author:
         upsert_author(db,owner,rid)
     repost=p["kind"]=="repost"
     event_time=p["eventAt"] if repost else (p["eventAt"] or date)
     event_id=p.get("eventId") or (None if repost else pid)
     key=f"repost:{event_id or pid+':'+str(event_time)}" if repost else "post:"+pid
+    if owner:
+        db.execute("DELETE FROM timeline_events WHERE displayed_post_id=%s AND owner_user_id IS NULL",(pid,))
+    elif db.execute("SELECT 1 FROM timeline_events WHERE displayed_post_id=%s",(pid,)).fetchone():
+        return
     db.execute("""INSERT INTO timeline_events(owner_user_id,displayed_post_id,event_kind,source_event_id,dedupe_key,event_at,event_at_provenance,response_id,first_observed_at,last_observed_at)
                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s,now(),now()) ON CONFLICT(owner_user_id,dedupe_key) DO UPDATE SET last_observed_at=now(),
                   event_at=coalesce(timeline_events.event_at,excluded.event_at),
                   event_at_provenance=CASE WHEN timeline_events.event_at IS NULL THEN excluded.event_at_provenance ELSE timeline_events.event_at_provenance END""",
-               (owner["id"],pid,p["kind"],event_id,key,event_time,"reported" if event_time else "unknown",rid))
+               (owner["id"] if owner else None,pid,p["kind"],event_id,key,event_time,"reported" if event_time else "unknown",rid))
     db.execute("INSERT INTO marks VALUES (%s,%s,%s) ON CONFLICT DO NOTHING",(pid,p.get("liked",False),p.get("bookmarked",False)))
 
 
