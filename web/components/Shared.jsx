@@ -268,7 +268,12 @@ export function MediaGrid({ items, canBlock = false }) {
       {items.slice(0, 4).map((item, i) => (
         <button
           type="button"
-          className="relative grid aspect-[1.6] max-h-[510px] min-w-0 place-items-center overflow-hidden bg-surface text-secondary focus-visible:-outline-offset-4 [&>img]:size-full [&>img]:object-cover"
+          className={
+            "relative grid min-w-0 place-items-center overflow-hidden bg-surface text-secondary focus-visible:-outline-offset-4 " +
+            (items.length === 1 && item.kind === "image" && localMedia(item.url)
+              ? "min-h-20 [&>img]:h-auto [&>img]:max-h-[510px] [&>img]:w-full [&>img]:object-contain"
+              : "aspect-[1.6] max-h-[510px] [&>img]:size-full [&>img]:object-cover")
+          }
           key={item.id}
           aria-label={`查看${item.kind === "video" ? "视频" : "图片"} ${i + 1}`}
           onClick={() => setIndex(i)}
