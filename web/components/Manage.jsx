@@ -127,7 +127,7 @@ function Intake({ refresh, paidSearchConfigured }) {
             throw new Error("文件中需要一个 posts 数组。");
           const result = await mutate("/import", "POST", data);
           setMessage(
-            `文件已导入，保存 ${result.saved} 条，跳过已排除的 ${result.excluded} 条。`,
+            `文件已导入，保存 ${result.saved} 条，跳过已排除的 ${result.excluded} 条。${result.unidentified ? `另有 ${result.unidentified} 条 RSS 记录缺少帖子 ID。` : ""}`,
           );
         }
         setFile(null);

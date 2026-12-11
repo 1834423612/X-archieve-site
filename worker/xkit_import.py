@@ -21,8 +21,12 @@ def decode_document(text):
     tail = text[end:].strip()
     if tail:
         channel = data.get("channel") if isinstance(data, dict) else None
-        if channel not in CHANNELS or not re.fullmatch(
-            r"\[xkit\] channel=" + re.escape(channel) + r" elapsed=\d+(?:\.\d+)?s", tail
+        if (
+            not isinstance(channel, str)
+            or channel not in CHANNELS
+            or not re.fullmatch(
+                r"\[xkit\] channel=" + re.escape(channel) + r" elapsed=\d+(?:\.\d+)?s", tail
+            )
         ):
             raise ValueError("Unexpected text after JSON export")
     return data
@@ -42,35 +46,42 @@ def import_document(db, data):
         raise ValueError("Expected an export with up to 5000 posts")
     guard(db)
     counts = {"saved": 0, "excluded": 0}
+    unidentified = 0
     for row in rows:
         if not isinstance(row, dict):
             raise ValueError("Invalid muse-xkit post")
+        if channel == "rsshub-twitter-user" and row.get("id") in (None, ""):
+            unidentified += 1
+            continue
         pid = identifier(row.get("id"))
         if db.execute("SELECT 1 FROM exclusions WHERE post_id=%s", (pid,)).fetchone():
             counts["excluded"] += 1
             continue
-        if channel == "rsshub-twitter-user":
-            # RSS summaries include a handle but no stable X user ID.
-            posts = [
-                {
-                    "id": pid,
-                    "author": None,
-                    "text": row.get("text"),
-                    "complete": False,
-                    "createdAt": iso_time(row.get("created_at") or None),
-                    "_evidence": sanitize(
-                        {
-                            "id": pid,
-                            "text": row.get("text"),
-                            "reportedHandle": target,
-                            "created_at": row.get("created_at"),
-                        }
-                    ),
-                }
-            ]
-        else:
-            posts = convert(row, False)
-        result = ingest_page(db, {"posts": posts}, CHANNELS[channel])
+        try:
+            if channel == "rsshub-twitter-user":
+                # RSS summaries include a handle but no stable X user ID.
+                posts = [
+                    {
+                        "id": pid,
+                        "author": None,
+                        "text": row.get("text"),
+                        "complete": False,
+                        "createdAt": iso_time(row.get("created_at") or None),
+                        "_evidence": sanitize(
+                            {
+                                "id": pid,
+                                "text": row.get("text"),
+                                "reportedHandle": target,
+                                "created_at": row.get("created_at"),
+                            }
+                        ),
+                    }
+                ]
+            else:
+                posts = convert(row, False)
+            result = ingest_page(db, {"posts": posts}, CHANNELS[channel])
+        except (ValueError, AttributeError, KeyError, TypeError, OverflowError) as exc:
+            raise ValueError(f"Invalid muse-xkit record for post {pid}") from exc
         for key in counts:
             counts[key] += result[key]
-    return counts
+    return {**counts, "unidentified": unidentified}

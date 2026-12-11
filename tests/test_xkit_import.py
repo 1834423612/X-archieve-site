@@ -54,3 +54,31 @@ class XkitImportTest(unittest.TestCase):
         }
         self.assertEqual(self.client.post("/api/import", json=rss).json["saved"], 1)
         self.assertIsNone(self.client.get("/api/posts/5599").json["post"]["author"]["id"])
+
+    def test_invalid_record_reports_its_position_in_a_file(self):
+        channel = "fxembed-statuses(with_replies=1)"
+        data = {
+            "handle": "example",
+            "channel": channel,
+            "posts": [{"id": "710", "author": ["invalid-profile"]}],
+        }
+        response = self.client.post("/api/import", json=data)
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("710", response.json["error"])
+        malformed = '{"channel":["bad"],"posts":[]}\n[xkit] channel=abc elapsed=1.0s'
+        self.assertEqual(self.client.post("/api/import", json={"xkitFile": malformed}).status_code, 400)
+
+    def test_rss_feed_can_contain_an_entry_without_a_post_id(self):
+        data = {
+            "handle": "sample",
+            "channel": "rsshub-twitter-user",
+            "posts": [
+                {"id": "", "url": "https://example.org/", "text": "RSS notice"},
+                {"id": "714", "text": "retained RSS post"},
+            ],
+        }
+        self.assertEqual(
+            self.client.post("/api/import", json=data).json,
+            {"saved": 1, "excluded": 0, "unidentified": 1},
+        )
+        self.assertEqual(self.client.get("/api/posts/714").json["post"]["text"], "retained RSS post")
