@@ -19,6 +19,7 @@ def main():
             cmd.add_argument("--journal",type=Path,required=True)
         if name=="import-collection":
             cmd.add_argument("--enrich",action="store_true")
+    commands.add_parser("reparse-failures")
     search=commands.add_parser("backfill")
     search.add_argument("handle")
     search.add_argument("since",type=date.fromisoformat)
@@ -33,6 +34,27 @@ def main():
             result=import_gallery(db,args.path)
         elif args.command=="import-collection":
             result=import_collection(db,args.path,args.enrich)
+        elif args.command=="reparse-failures":
+            from .ingest import guard,normalize
+            from .sources import convert
+            guard(db)
+            repaired=0
+            remaining=0
+            for entry in db.execute("SELECT * FROM parse_failures ORDER BY captured_at").fetchall():
+                if entry["body"] is None:
+                    remaining+=1
+                    continue
+                try:
+                    posts=convert(entry["body"],entry["provider"]=="twitterapi")
+                    for post in posts:
+                        normalize(post)
+                except (ValueError,TypeError,KeyError,AttributeError,OverflowError):
+                    remaining+=1
+                    continue
+                ingest_page(db,{"posts":posts},entry["provider"])
+                db.execute("DELETE FROM parse_failures WHERE scope=%s AND record_hash=%s",(entry["scope"],entry["record_hash"]))
+                repaired+=1
+            result={"reparsed":repaired,"remaining":remaining}
         elif args.command=="backup":
             result=export_bundle(db,args.path)
         elif args.command=="restore":

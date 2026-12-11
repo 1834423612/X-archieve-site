@@ -48,7 +48,7 @@ def recover_exclusions():
 
 
 BASE_FILES=("posts","marks","rules","exclusions","media")
-EXTRA_FILES=("profiles","relations","authors","targets","progress","tasks")
+EXTRA_FILES=("profiles","relations","authors","targets","progress","tasks","parseFailures")
 
 
 def lines(archive,name,rows):
@@ -82,6 +82,7 @@ def export_bundle(db,path):
             lines(archive,"progress.jsonl",db.execute("SELECT * FROM source_progress ORDER BY scope"))
             lines(archive,"tasks.jsonl",db.execute("""SELECT job_type,dedupe_key,payload,state,run_after,attempts,max_attempts,last_error_code
                 FROM jobs WHERE job_type IN ('timeline','status','window') AND state<>'succeeded' ORDER BY job_id"""))
+            lines(archive,"parseFailures.jsonl",db.execute("SELECT * FROM parse_failures ORDER BY captured_at"))
             objects=db.execute("""SELECT DISTINCT ON (o.sha256) r.*,o.size_bytes FROM objects o JOIN object_replicas r ON r.object_sha256=o.sha256
              WHERE r.state='verified' AND NOT r.retired AND EXISTS(SELECT 1 FROM media_variants v WHERE v.object_sha256=o.sha256)
              ORDER BY o.sha256,r.replica_id""")
@@ -192,6 +193,11 @@ def restore_bundle(db,path,latest_journal):
         for r in records("progress"):
             db.execute("""INSERT INTO source_progress(scope,cursor,seen,state,pages,updated_at) VALUES (%s,%s,%s,%s,%s,%s)
                         ON CONFLICT(scope) DO NOTHING""",tuple(r[k] for k in ("scope","cursor","seen","state","pages","updated_at")))
+        for r in records("parseFailures"):
+            if r["post_id"] and db.execute("SELECT 1 FROM exclusions WHERE post_id=%s",(r["post_id"],)).fetchone():
+                continue
+            db.execute("""INSERT INTO parse_failures VALUES (%s,%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING""",
+                       (r["scope"],r["provider"],r["record_hash"],r["post_id"],Jsonb(r["body"]) if r["body"] is not None else None,r["error_code"],r["captured_at"]))
         for r in records("tasks"):
             if r["job_type"] not in ("timeline","window","status"):
                 raise ValueError("Unexpected saved job type")

@@ -215,6 +215,7 @@ def exclude(db,pid):
     guard(db)
     identifier(pid)
     db.execute("INSERT INTO exclusions(post_id) VALUES (%s) ON CONFLICT DO NOTHING",(pid,))
+    db.execute("DELETE FROM parse_failures WHERE post_id=%s",(pid,))
     db.execute("DELETE FROM captured_items WHERE post_id=%s",(pid,))
     db.execute("DELETE FROM marks WHERE post_id=%s",(pid,))
     db.execute("DELETE FROM timeline_events WHERE displayed_post_id=%s",(pid,))

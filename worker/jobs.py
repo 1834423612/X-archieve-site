@@ -11,7 +11,7 @@ from psycopg.types.json import Jsonb
 from .database import ROOT, connect, migrate
 from .ingest import guard, ingest_page, queue
 from .media import UpstreamError, collect_replica, download, publish_file, reap_uploads, variant_info
-from .sources import fetch_page, resolve_account
+from .sources import PartialPage, fetch_page, resolve_account
 
 
 class LostLease(Exception):
@@ -104,7 +104,20 @@ def collect_page(db,j):
             uid=tracked["user_id"] or resolve_account(p["source"],target)
         if uid:
             target="id:"+uid
-    items,cursor=fetch_page(p["source"],mode,target,progress.get("cursor"),p.get("window"))
+    try:
+        items,cursor=fetch_page(p["source"],mode,target,progress.get("cursor"),p.get("window"))
+    except PartialPage as exc:
+        guard(db)
+        fence(db,j)
+        ingest_page(db,{"posts":exc.items},p["source"])
+        for sha,pid,record,reason in exc.failures:
+            if pid and db.execute("SELECT 1 FROM exclusions WHERE post_id=%s",(pid,)).fetchone():
+                continue
+            db.execute("""INSERT INTO parse_failures(scope,provider,record_hash,post_id,body,error_code)
+                          VALUES (%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING""",
+                       (scope,p["source"],sha,pid,Jsonb(record) if record is not None else None,reason))
+        release(db,j,"paused",error="unparsed_records")
+        return
     guard(db)
     fence(db,j)
     if mode=="timeline" and uid:

@@ -9,12 +9,19 @@ from urllib.parse import urlencode
 import urllib3
 
 from .evidence import sanitize
-from .ingest import handle, identifier
+from .ingest import digest, handle, identifier, normalize
 from .media import UpstreamError
 
 
 class SourceError(ValueError):
     pass
+
+
+class PartialPage(SourceError):
+    def __init__(self,items,failures):
+        super().__init__("Unparsed provider records")
+        self.items=items
+        self.failures=failures
 
 
 def request_json(endpoint, params, headers):
@@ -181,7 +188,24 @@ def fetch_page(source,mode,target,cursor,window=None):
         raise SourceError("Missing provider result array")
     if next_cursor is not None and (not isinstance(next_cursor,str) or len(next_cursor)>8192):
         raise SourceError("Invalid provider cursor")
-    items=[item for row in rows for item in convert(row,source=="twitterapi")]
+    items=[]
+    failures=[]
+    for row in rows:
+        try:
+            parsed=convert(row,source=="twitterapi")
+            for post in parsed:
+                normalize(post)
+            items.extend(parsed)
+        except (ValueError,TypeError,KeyError,AttributeError,OverflowError) as exc:
+            pid=row.get("id") if isinstance(row,dict) else None
+            try:
+                pid=identifier(pid)
+            except ValueError:
+                pid=None
+            body=sanitize(row) if pid else None
+            failures.append((digest(body if pid else (str(type(row)),len(failures))),pid,body,type(exc).__name__))
+    if failures:
+        raise PartialPage(items,failures)
     if mode=="status" and not any(item["id"]==target or item.get("eventId")==target for item in items):
         raise SourceError("Requested post unavailable")
     return items,next_cursor or None
