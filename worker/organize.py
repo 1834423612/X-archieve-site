@@ -5,13 +5,13 @@ from .database import connect
 from .ingest import exclude, guard, identifier
 from .media import variant_info
 
-organize=Blueprint("organize",__name__)
+organize = Blueprint("organize", __name__)
 
 
 @organize.get("/api/organize")
 def overview():
     with connect() as db:
-        groups=db.execute("""WITH refs AS (
+        groups = db.execute("""WITH refs AS (
           SELECT DISTINCT v.object_sha256 sha,pv.post_id id,left(chosen.full_text,160) text
           FROM media_variants v JOIN media_slots s USING(slot_id) JOIN post_versions pv ON pv.version_id=s.post_version_id
           JOIN posts p ON p.post_id=pv.post_id JOIN post_versions chosen ON chosen.version_id=p.selected_version_id
@@ -20,35 +20,46 @@ def overview():
                  jsonb_agg(jsonb_build_object('id',id,'text',text) ORDER BY id) AS posts
           FROM refs JOIN objects o ON o.sha256=refs.sha GROUP BY refs.sha,o.size_bytes
           HAVING count(*)>1 ORDER BY count(*) DESC,refs.sha LIMIT 100""").fetchall()
-        exclusions=db.execute("""SELECT post_id AS id,excluded_at AS "excludedAt" FROM exclusions ORDER BY excluded_at DESC LIMIT 200""").fetchall()
+        exclusions = db.execute(
+            """SELECT post_id AS id,excluded_at AS "excludedAt" FROM exclusions ORDER BY excluded_at DESC LIMIT 200"""
+        ).fetchall()
         for row in exclusions:
-            row["excludedAt"]=row["excludedAt"].isoformat()
-        rules=db.execute("SELECT user_id author,sha256 sha FROM media_rules ORDER BY user_id,sha256").fetchall()
-        return {"duplicates":groups,"exclusions":exclusions,"rules":rules}
+            row["excludedAt"] = row["excludedAt"].isoformat()
+        rules = db.execute(
+            "SELECT user_id author,sha256 sha FROM media_rules ORDER BY user_id,sha256"
+        ).fetchall()
+        return {"duplicates": groups, "exclusions": exclusions, "rules": rules}
 
 
 @organize.post("/api/organize/delete")
 def batch_delete():
-    payload=request.get_json()
-    ids=payload.get("ids") if isinstance(payload,dict) else None
-    if not isinstance(ids,list) or not 1<=len(ids)<=500:
+    payload = request.get_json()
+    ids = payload.get("ids") if isinstance(payload, dict) else None
+    if not isinstance(ids, list) or not 1 <= len(ids) <= 500:
         raise ValueError("Select 1 to 500 post IDs")
-    ids={identifier(pid) for pid in ids}
+    ids = {identifier(pid) for pid in ids}
     with connect() as db:
         guard(db)
         for pid in sorted(ids):
             remember(pid)
-            exclude(db,pid)
-    return {"excluded":sorted(ids)}
+            exclude(db, pid)
+    return {"excluded": sorted(ids)}
 
 
 @organize.post("/api/media/<int:vid>/block")
 def block_image(vid):
     with connect() as db:
         guard(db)
-        row=variant_info(db,vid)
-        if not row or row["state"]!="verified" or row["media_kind"]!="image" or not row["author_user_id"]:
+        row = variant_info(db, vid)
+        if (
+            not row
+            or row["state"] != "verified"
+            or row["media_kind"] != "image"
+            or not row["author_user_id"]
+        ):
             abort(409)
-        db.execute("INSERT INTO media_rules VALUES (%s,%s) ON CONFLICT DO NOTHING",(row["author_user_id"],row["object_sha256"]))
-        return {"author":row["author_user_id"],"sha":row["object_sha256"]}
-
+        db.execute(
+            "INSERT INTO media_rules VALUES (%s,%s) ON CONFLICT DO NOTHING",
+            (row["author_user_id"], row["object_sha256"]),
+        )
+        return {"author": row["author_user_id"], "sha": row["object_sha256"]}

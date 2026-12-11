@@ -39,7 +39,7 @@ set -a; source .env; set +a
 
 ## 存储与恢复
 
-本机试用默认把媒体写入 `.state/media`。正式使用 R2 时，将 `ARCHIVE_STORAGE` 设为 `r2`，填写 `.env.example` 列出的账户、私有桶和访问密钥。后端通过 S3 API 写入独立对象键、读回核对 SHA-256，再发布站内媒体地址。视频支持单区间 Range。已有本地副本仍需保留原目录。R2 接口与本地磁盘的设置可以从同一份环境文件查看。[Cloudflare R2 S3 API](https://developers.cloudflare.com/r2/api/s3/api/)
+本机试用默认把媒体写入 `.state/media`。正式使用 R2 时，将 `ARCHIVE_STORAGE` 设为 `r2`，填写 `.env.example` 列出的账户、私有桶和访问密钥。后端通过 S3 API 写入独立对象键、读回核对 SHA-256，再发布站内媒体地址。视频支持单区间 Range。已有本地副本仍需保留原目录。R2 接口与本地磁盘的设置见同一份环境文件。[Cloudflare R2 S3 API](https://developers.cloudflare.com/r2/api/s3/api/)
 
 ```bash
 .venv/bin/python -m worker.cli backup /path/to/new-backup.zip

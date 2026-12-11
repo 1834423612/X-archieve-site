@@ -18,3 +18,10 @@ secrets/
 coverage/
 test-results/
 playwright-report/
+*.zip
+*.post.json
+*.media.json
+like.js
+bookmark.js
+bookmarks.js
+.ruff_cache/

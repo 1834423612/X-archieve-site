@@ -1,4 +1,5 @@
 """Transactional ingestion. Write transactions share a small, single-user archive guard."""
+
 import hashlib
 import json
 import re
@@ -41,199 +42,303 @@ def timestamp(value):
 
 
 def digest(data):
-    return hashlib.sha256(json.dumps(data, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
+    return hashlib.sha256(
+        json.dumps(data, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()
+    ).hexdigest()
 
 
 def clean_author(item):
-    if not isinstance(item,dict):
+    if not isinstance(item, dict):
         raise ValueError("Missing author")
-    return {"id": identifier(item.get("id")), "handle": handle(item["handle"]) if item.get("handle") else None,
-            "name": string(item.get("name"),1024), "bio": string(item.get("bio"),10000),
-            "avatar":string(item.get("avatar"),4096),"banner":string(item.get("banner"),4096)}
+    return {
+        "id": identifier(item.get("id")),
+        "handle": handle(item["handle"]) if item.get("handle") else None,
+        "name": string(item.get("name"), 1024),
+        "bio": string(item.get("bio"), 10000),
+        "avatar": string(item.get("avatar"), 4096),
+        "banner": string(item.get("banner"), 4096),
+    }
 
 
 def normalize(item):
-    if not isinstance(item,dict):
+    if not isinstance(item, dict):
         raise ValueError("Expected a post")
-    p = {"id":identifier(item.get("id")), "author":clean_author(item["author"]) if item.get("author") is not None else None,
-         "text": string(item.get("text")), "article":string(item.get("article")),
-         "createdAt":timestamp(item.get("createdAt")), "kind":item.get("kind","original"),
-         "complete":item.get("complete",True), "media":[]}
-    if p["kind"] not in ("original","reply","repost") or type(p["complete"]) is not bool:
+    p = {
+        "id": identifier(item.get("id")),
+        "author": clean_author(item["author"]) if item.get("author") is not None else None,
+        "text": string(item.get("text")),
+        "article": string(item.get("article")),
+        "createdAt": timestamp(item.get("createdAt")),
+        "kind": item.get("kind", "original"),
+        "complete": item.get("complete", True),
+        "media": [],
+    }
+    if p["kind"] not in ("original", "reply", "repost") or type(p["complete"]) is not bool:
         raise ValueError("Invalid post kind or completeness")
-    for key in ("quoteId","replyTo","eventId"):
+    for key in ("quoteId", "replyTo", "eventId"):
         if item.get(key) is not None:
             p[key] = identifier(item[key])
-    if p["kind"]=="repost" and not item.get("owner"):
+    if p["kind"] == "repost" and not item.get("owner"):
         raise ValueError("Reposts require the timeline owner")
     if item.get("owner"):
-        p["owner"]=clean_author(item["owner"])
-    p["eventAt"]=timestamp(item.get("eventAt"))
-    for key in ("liked","bookmarked"):
+        p["owner"] = clean_author(item["owner"])
+    p["eventAt"] = timestamp(item.get("eventAt"))
+    for key in ("liked", "bookmarked"):
         if key in item:
             if type(item[key]) is not bool:
                 raise ValueError("Invalid collection flag")
-            p[key]=item[key]
-    media = item.get("media",[])
-    if not isinstance(media,list) or len(media)>100:
+            p[key] = item[key]
+    media = item.get("media", [])
+    if not isinstance(media, list) or len(media) > 100:
         raise ValueError("Invalid attachment list")
     for m in media:
-        if not isinstance(m,dict) or m.get("kind") not in ("image","video","animated_gif","audio"):
+        if not isinstance(m, dict) or m.get("kind") not in ("image", "video", "animated_gif", "audio"):
             raise ValueError("Invalid attachment")
-        url=string(m.get("url"),4096)
+        url = string(m.get("url"), 4096)
         if url and not url.startswith("https://"):
             raise ValueError("Media URLs require HTTPS")
-        p["media"].append({"kind":m["kind"],"url":url,"alt":string(m.get("alt"),10000)})
+        p["media"].append({"kind": m["kind"], "url": url, "alt": string(m.get("alt"), 10000)})
     return p
 
 
-def upsert_author(db,a,rid):
-    uid=a["id"]
-    db.execute("INSERT INTO users(user_id) VALUES (%s) ON CONFLICT(user_id) DO UPDATE SET last_observed_at=now()", (uid,))
-    db.execute("""INSERT INTO user_snapshots(user_id,response_id,observed_at,handle,display_name,biography,raw_profile)
+def upsert_author(db, a, rid):
+    uid = a["id"]
+    db.execute(
+        "INSERT INTO users(user_id) VALUES (%s) ON CONFLICT(user_id) DO UPDATE SET last_observed_at=now()",
+        (uid,),
+    )
+    db.execute(
+        """INSERT INTO user_snapshots(user_id,response_id,observed_at,handle,display_name,biography,raw_profile)
                   VALUES (%s,%s,now(),%s,%s,%s,'{}') ON CONFLICT(user_id,response_id) DO UPDATE SET
                   handle=coalesce(excluded.handle,user_snapshots.handle),display_name=coalesce(excluded.display_name,user_snapshots.display_name),
-                  biography=coalesce(excluded.biography,user_snapshots.biography)""",(uid,rid,a["handle"],a["name"],a["bio"]))
-    for role in ("avatar","banner"):
-        url=a.get(role)
+                  biography=coalesce(excluded.biography,user_snapshots.biography)""",
+        (uid, rid, a["handle"], a["name"], a["bio"]),
+    )
+    for role in ("avatar", "banner"):
+        url = a.get(role)
         if not url:
             continue
         if not url.startswith("https://"):
             raise ValueError("Invalid profile media URL")
-        existing=db.execute("UPDATE profile_assets SET last_response_id=%s WHERE user_id=%s AND role=%s AND source_url=%s RETURNING slot_id",(rid,uid,role,url)).fetchone()
+        existing = db.execute(
+            "UPDATE profile_assets SET last_response_id=%s WHERE user_id=%s AND role=%s AND source_url=%s RETURNING slot_id",
+            (rid, uid, role, url),
+        ).fetchone()
         if existing:
             continue
-        slot=db.execute("""INSERT INTO media_slots(user_snapshot_id,slot_index,role,media_kind)
+        slot = db.execute(
+            """INSERT INTO media_slots(user_snapshot_id,slot_index,role,media_kind)
                          SELECT snapshot_id,(SELECT count(*)::int FROM profile_assets WHERE user_id=%s AND role=%s),%s,'image'
-                         FROM user_snapshots WHERE user_id=%s AND response_id=%s RETURNING slot_id""",(uid,role,role,uid,rid)).fetchone()["slot_id"]
-        db.execute("INSERT INTO profile_assets VALUES (%s,%s,%s,%s,%s)",(uid,role,url,slot,rid))
-        vid=db.execute("""INSERT INTO media_variants(slot_id,variant_key,response_id,source_url,source_url_observed_at)
-                         VALUES (%s,'playback',%s,%s,now()) RETURNING variant_id""",(slot,rid,url)).fetchone()["variant_id"]
-        queue(db,"download",str(vid),{"profile":uid},vid)
+                         FROM user_snapshots WHERE user_id=%s AND response_id=%s RETURNING slot_id""",
+            (uid, role, role, uid, rid),
+        ).fetchone()["slot_id"]
+        db.execute("INSERT INTO profile_assets VALUES (%s,%s,%s,%s,%s)", (uid, role, url, slot, rid))
+        vid = db.execute(
+            """INSERT INTO media_variants(slot_id,variant_key,response_id,source_url,source_url_observed_at)
+                         VALUES (%s,'playback',%s,%s,now()) RETURNING variant_id""",
+            (slot, rid, url),
+        ).fetchone()["variant_id"]
+        queue(db, "download", str(vid), {"profile": uid}, vid)
     if a["handle"]:
-        last=db.execute("SELECT * FROM handle_history WHERE user_id=%s AND superseded_observed_at IS NULL ORDER BY history_id DESC LIMIT 1",(uid,)).fetchone()
-        if last and last["handle"].lower()==a["handle"].lower():
-            db.execute("UPDATE handle_history SET last_observed_at=clock_timestamp(),last_response_id=%s WHERE history_id=%s",(rid,last["history_id"]))
+        last = db.execute(
+            "SELECT * FROM handle_history WHERE user_id=%s AND superseded_observed_at IS NULL ORDER BY history_id DESC LIMIT 1",
+            (uid,),
+        ).fetchone()
+        if last and last["handle"].lower() == a["handle"].lower():
+            db.execute(
+                "UPDATE handle_history SET last_observed_at=clock_timestamp(),last_response_id=%s WHERE history_id=%s",
+                (rid, last["history_id"]),
+            )
         else:
-            db.execute("UPDATE handle_history SET superseded_observed_at=clock_timestamp() WHERE user_id=%s AND superseded_observed_at IS NULL",(uid,))
-            db.execute("""INSERT INTO handle_history(user_id,handle,first_observed_at,last_observed_at,first_response_id,last_response_id)
-                          VALUES (%s,%s,clock_timestamp(),clock_timestamp(),%s,%s)""",(uid,a["handle"],rid,rid))
+            db.execute(
+                "UPDATE handle_history SET superseded_observed_at=clock_timestamp() WHERE user_id=%s AND superseded_observed_at IS NULL",
+                (uid,),
+            )
+            db.execute(
+                """INSERT INTO handle_history(user_id,handle,first_observed_at,last_observed_at,first_response_id,last_response_id)
+                          VALUES (%s,%s,clock_timestamp(),clock_timestamp(),%s,%s)""",
+                (uid, a["handle"], rid, rid),
+            )
 
 
-def queue(db,job,key,payload,variant=None):
-    db.execute("""INSERT INTO jobs(job_type,dedupe_key,payload,media_variant_id) VALUES (%s,%s,%s,%s)
-                  ON CONFLICT(job_type,dedupe_key) DO NOTHING""",(job,key,Jsonb(payload),variant))
+def queue(db, job, key, payload, variant=None):
+    db.execute(
+        """INSERT INTO jobs(job_type,dedupe_key,payload,media_variant_id) VALUES (%s,%s,%s,%s)
+                  ON CONFLICT(job_type,dedupe_key) DO NOTHING""",
+        (job, key, Jsonb(payload), variant),
+    )
 
 
-def save_post(db,p,rid):
-    pid=p["id"]
-    author=p["author"]
+def save_post(db, p, rid):
+    pid = p["id"]
+    author = p["author"]
     if author:
-        upsert_author(db,author,rid)
-    date=p["createdAt"]
-    db.execute("""INSERT INTO posts(post_id,author_user_id,source_created_at,source_created_at_provenance,is_stub,availability)
+        upsert_author(db, author, rid)
+    date = p["createdAt"]
+    db.execute(
+        """INSERT INTO posts(post_id,author_user_id,source_created_at,source_created_at_provenance,is_stub,availability)
                   VALUES (%s,%s,%s,%s,false,'available') ON CONFLICT(post_id) DO UPDATE SET is_stub=false,availability='available',
                   author_user_id=coalesce(posts.author_user_id,excluded.author_user_id),last_observed_at=now(),
                   source_created_at=coalesce(posts.source_created_at,excluded.source_created_at),
                   source_created_at_provenance=CASE WHEN posts.source_created_at IS NULL THEN excluded.source_created_at_provenance ELSE posts.source_created_at_provenance END""",
-               (pid,author["id"] if author else None,date,"reported" if date else "unknown"))
-    content={k:p[k] for k in ("text","article","media","complete")}
-    current=db.execute("""SELECT v.raw_post FROM posts p JOIN post_versions v ON v.version_id=p.selected_version_id
-                          WHERE p.post_id=%s""",(pid,)).fetchone()
+        (pid, author["id"] if author else None, date, "reported" if date else "unknown"),
+    )
+    content = {k: p[k] for k in ("text", "article", "media", "complete")}
+    current = db.execute(
+        """SELECT v.raw_post FROM posts p JOIN post_versions v ON v.version_id=p.selected_version_id
+                          WHERE p.post_id=%s""",
+        (pid,),
+    ).fetchone()
     if current:
-        old=current["raw_post"]
+        old = current["raw_post"]
         if not content["media"]:
-            content["media"]=old.get("media",[])
+            content["media"] = old.get("media", [])
         if not content["article"]:
-            content["article"]=old.get("article")
+            content["article"] = old.get("article")
         if content["text"] is None:
-            content["text"]=old.get("text")
-    version=db.execute("""INSERT INTO post_versions(post_id,response_id,observed_at,content_sha256,normalizer_version,full_text,is_text_complete,rich_text,raw_post)
+            content["text"] = old.get("text")
+    version = db.execute(
+        """INSERT INTO post_versions(post_id,response_id,observed_at,content_sha256,normalizer_version,full_text,is_text_complete,rich_text,raw_post)
                           VALUES (%s,%s,now(),%s,'1',%s,%s,%s,%s) ON CONFLICT(post_id,content_sha256)
                           DO UPDATE SET post_id=excluded.post_id RETURNING version_id""",
-                       (pid,rid,digest(content),content["text"],p["complete"],Jsonb({"article":content["article"]}),Jsonb(content))).fetchone()["version_id"]
+        (
+            pid,
+            rid,
+            digest(content),
+            content["text"],
+            p["complete"],
+            Jsonb({"article": content["article"]}),
+            Jsonb(content),
+        ),
+    ).fetchone()["version_id"]
     if not current or p["complete"] or not current["raw_post"]["complete"]:
-        db.execute("UPDATE posts SET selected_version_id=%s WHERE post_id=%s",(version,pid))
-    for i,m in enumerate(content["media"]):
-        slot=db.execute("""INSERT INTO media_slots(post_version_id,slot_index,role,media_kind,alt_text) VALUES (%s,%s,'attachment',%s,%s)
+        db.execute("UPDATE posts SET selected_version_id=%s WHERE post_id=%s", (version, pid))
+    for i, m in enumerate(content["media"]):
+        slot = db.execute(
+            """INSERT INTO media_slots(post_version_id,slot_index,role,media_kind,alt_text) VALUES (%s,%s,'attachment',%s,%s)
                            ON CONFLICT(post_version_id,role,slot_index) WHERE post_version_id IS NOT NULL DO UPDATE SET slot_index=excluded.slot_index RETURNING slot_id""",
-                        (version,i,m["kind"],m["alt"])).fetchone()["slot_id"]
-        v=db.execute("""INSERT INTO media_variants(slot_id,variant_key,response_id,source_url,source_url_observed_at,state)
+            (version, i, m["kind"], m["alt"]),
+        ).fetchone()["slot_id"]
+        v = db.execute(
+            """INSERT INTO media_variants(slot_id,variant_key,response_id,source_url,source_url_observed_at,state)
                         VALUES (%s,'playback',%s,%s,now(),%s) ON CONFLICT(slot_id,variant_key) DO NOTHING RETURNING variant_id""",
-                     (slot,rid,m["url"],"queued" if m["url"] else "unavailable")).fetchone()
+            (slot, rid, m["url"], "queued" if m["url"] else "unavailable"),
+        ).fetchone()
         if v and m["url"]:
-            queue(db,"download",str(v["variant_id"]),{"post":pid},v["variant_id"])
-    for key,relation in [("replyTo","reply_to"),("quoteId","quote_of")]:
-        if p.get(key) and p[key]!=pid:
-            db.execute("INSERT INTO posts(post_id) VALUES (%s) ON CONFLICT DO NOTHING",(p[key],))
-            db.execute("""INSERT INTO post_relations VALUES (%s,%s,%s,%s,now()) ON CONFLICT DO NOTHING""",(pid,p[key],relation,rid))
-    owner=p.get("owner",author)
-    if owner and owner!=author:
-        upsert_author(db,owner,rid)
-    repost=p["kind"]=="repost"
-    event_time=p["eventAt"] if repost else (p["eventAt"] or date)
-    event_id=p.get("eventId") or (None if repost else pid)
-    key=f"repost:{event_id or pid+':'+str(event_time)}" if repost else "post:"+pid
+            queue(db, "download", str(v["variant_id"]), {"post": pid}, v["variant_id"])
+    for key, relation in [("replyTo", "reply_to"), ("quoteId", "quote_of")]:
+        if p.get(key) and p[key] != pid:
+            db.execute("INSERT INTO posts(post_id) VALUES (%s) ON CONFLICT DO NOTHING", (p[key],))
+            db.execute(
+                """INSERT INTO post_relations VALUES (%s,%s,%s,%s,now()) ON CONFLICT DO NOTHING""",
+                (pid, p[key], relation, rid),
+            )
+    owner = p.get("owner", author)
+    if owner and owner != author:
+        upsert_author(db, owner, rid)
+    repost = p["kind"] == "repost"
+    event_time = p["eventAt"] if repost else (p["eventAt"] or date)
+    event_id = p.get("eventId") or (None if repost else pid)
+    key = f"repost:{event_id or pid + ':' + str(event_time)}" if repost else "post:" + pid
     if owner:
-        db.execute("DELETE FROM timeline_events WHERE displayed_post_id=%s AND owner_user_id IS NULL",(pid,))
-    elif db.execute("SELECT 1 FROM timeline_events WHERE displayed_post_id=%s",(pid,)).fetchone():
+        db.execute(
+            "DELETE FROM timeline_events WHERE displayed_post_id=%s AND owner_user_id IS NULL", (pid,)
+        )
+    elif db.execute("SELECT 1 FROM timeline_events WHERE displayed_post_id=%s", (pid,)).fetchone():
         return
-    db.execute("""INSERT INTO timeline_events(owner_user_id,displayed_post_id,event_kind,source_event_id,dedupe_key,event_at,event_at_provenance,response_id,first_observed_at,last_observed_at)
+    db.execute(
+        """INSERT INTO timeline_events(owner_user_id,displayed_post_id,event_kind,source_event_id,dedupe_key,event_at,event_at_provenance,response_id,first_observed_at,last_observed_at)
                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s,now(),now()) ON CONFLICT(owner_user_id,dedupe_key) DO UPDATE SET last_observed_at=now(),
                   event_at=coalesce(timeline_events.event_at,excluded.event_at),
                   event_at_provenance=CASE WHEN timeline_events.event_at IS NULL THEN excluded.event_at_provenance ELSE timeline_events.event_at_provenance END""",
-               (owner["id"] if owner else None,pid,p["kind"],event_id,key,event_time,"reported" if event_time else "unknown",rid))
-    db.execute("INSERT INTO marks VALUES (%s,%s,%s) ON CONFLICT DO NOTHING",(pid,p.get("liked",False),p.get("bookmarked",False)))
+        (
+            owner["id"] if owner else None,
+            pid,
+            p["kind"],
+            event_id,
+            key,
+            event_time,
+            "reported" if event_time else "unknown",
+            rid,
+        ),
+    )
+    db.execute(
+        "INSERT INTO marks VALUES (%s,%s,%s) ON CONFLICT DO NOTHING",
+        (pid, p.get("liked", False), p.get("bookmarked", False)),
+    )
 
 
-def ingest_page(db,page,source="import"):
-    if not isinstance(page,dict) or not isinstance(page.get("posts"),list) or len(page["posts"])>5000:
+def ingest_page(db, page, source="import"):
+    if (
+        not isinstance(page, dict)
+        or not isinstance(page.get("posts"), list)
+        or len(page["posts"]) > 5000
+    ):
         raise ValueError("Expected an object with up to 5000 posts")
     guard(db)
-    run=db.execute("""INSERT INTO fetch_runs(source_name,source_version,purpose,state,finished_at)
-                      VALUES (%s,'1','import','finished',now()) RETURNING run_id""",(source,)).fetchone()["run_id"]
-    rid=db.execute("""INSERT INTO raw_responses(run_id,endpoint_name,body_sanitization_version,record_scoped,last_parse_state,last_parsed_at)
-                      VALUES (%s,%s,'normalized-record-v1',true,'parsed',now()) RETURNING response_id""",(run,source)).fetchone()["response_id"]
-    skipped=0
-    for ordinal,item in enumerate(page["posts"]):
-        if not isinstance(item,dict):
+    run = db.execute(
+        """INSERT INTO fetch_runs(source_name,source_version,purpose,state,finished_at)
+                      VALUES (%s,'1','import','finished',now()) RETURNING run_id""",
+        (source,),
+    ).fetchone()["run_id"]
+    rid = db.execute(
+        """INSERT INTO raw_responses(run_id,endpoint_name,body_sanitization_version,record_scoped,last_parse_state,last_parsed_at)
+                      VALUES (%s,%s,'normalized-record-v1',true,'parsed',now()) RETURNING response_id""",
+        (run, source),
+    ).fetchone()["response_id"]
+    skipped = 0
+    for ordinal, item in enumerate(page["posts"]):
+        if not isinstance(item, dict):
             raise ValueError("Expected a post object")
-        pid=identifier(item.get("id"))
-        if db.execute("SELECT 1 FROM exclusions WHERE post_id=%s",(pid,)).fetchone():
-            skipped+=1
+        pid = identifier(item.get("id"))
+        if db.execute("SELECT 1 FROM exclusions WHERE post_id=%s", (pid,)).fetchone():
+            skipped += 1
             continue
-        p=normalize(item)
-        save_post(db,p,rid)
-        db.execute("INSERT INTO captured_items VALUES (%s,%s,%s,%s)",(rid,ordinal,pid,Jsonb(p)))
-        if source in ("fxembed","twitterapi") and isinstance(item.get("_evidence"),dict):
-            raw=item["_evidence"]
-            db.execute("INSERT INTO source_records VALUES (%s,%s,%s,%s,%s,%s)",(rid,ordinal,pid,source,Jsonb(raw),digest(raw)))
-    return {"saved":len(page["posts"])-skipped,"excluded":skipped}
+        p = normalize(item)
+        save_post(db, p, rid)
+        db.execute("INSERT INTO captured_items VALUES (%s,%s,%s,%s)", (rid, ordinal, pid, Jsonb(p)))
+        if source in ("fxembed", "twitterapi") and isinstance(item.get("_evidence"), dict):
+            raw = item["_evidence"]
+            db.execute(
+                "INSERT INTO source_records VALUES (%s,%s,%s,%s,%s,%s)",
+                (rid, ordinal, pid, source, Jsonb(raw), digest(raw)),
+            )
+    return {"saved": len(page["posts"]) - skipped, "excluded": skipped}
 
 
-def exclude(db,pid):
+def exclude(db, pid):
     guard(db)
     identifier(pid)
-    db.execute("INSERT INTO exclusions(post_id) VALUES (%s) ON CONFLICT DO NOTHING",(pid,))
-    db.execute("DELETE FROM parse_failures WHERE post_id=%s",(pid,))
-    db.execute("DELETE FROM captured_items WHERE post_id=%s",(pid,))
-    db.execute("DELETE FROM marks WHERE post_id=%s",(pid,))
-    db.execute("DELETE FROM timeline_events WHERE displayed_post_id=%s",(pid,))
-    db.execute("DELETE FROM post_relations WHERE source_post_id=%s",(pid,))
-    db.execute("UPDATE posts SET selected_version_id=NULL,author_user_id=NULL,source_created_at=NULL,source_created_at_provenance='unknown',is_stub=true WHERE post_id=%s",(pid,))
-    versions="SELECT version_id FROM post_versions WHERE post_id=%s"
-    slots=f"SELECT slot_id FROM media_slots WHERE post_version_id IN ({versions})"
-    db.execute(f"DELETE FROM jobs WHERE media_variant_id IN (SELECT variant_id FROM media_variants WHERE slot_id IN ({slots}))",(pid,))
-    hashes=db.execute(f"DELETE FROM media_variants WHERE slot_id IN ({slots}) RETURNING object_sha256",(pid,)).fetchall()
-    db.execute(f"DELETE FROM media_slots WHERE post_version_id IN ({versions})",(pid,))
-    db.execute("DELETE FROM post_versions WHERE post_id=%s",(pid,))
+    db.execute("INSERT INTO exclusions(post_id) VALUES (%s) ON CONFLICT DO NOTHING", (pid,))
+    db.execute("DELETE FROM parse_failures WHERE post_id=%s", (pid,))
+    db.execute("DELETE FROM captured_items WHERE post_id=%s", (pid,))
+    db.execute("DELETE FROM marks WHERE post_id=%s", (pid,))
+    db.execute("DELETE FROM timeline_events WHERE displayed_post_id=%s", (pid,))
+    db.execute("DELETE FROM post_relations WHERE source_post_id=%s", (pid,))
+    db.execute(
+        "UPDATE posts SET selected_version_id=NULL,author_user_id=NULL,source_created_at=NULL,source_created_at_provenance='unknown',is_stub=true WHERE post_id=%s",
+        (pid,),
+    )
+    versions = "SELECT version_id FROM post_versions WHERE post_id=%s"
+    slots = f"SELECT slot_id FROM media_slots WHERE post_version_id IN ({versions})"
+    db.execute(
+        f"DELETE FROM jobs WHERE media_variant_id IN (SELECT variant_id FROM media_variants WHERE slot_id IN ({slots}))",
+        (pid,),
+    )
+    hashes = db.execute(
+        f"DELETE FROM media_variants WHERE slot_id IN ({slots}) RETURNING object_sha256", (pid,)
+    ).fetchall()
+    db.execute(f"DELETE FROM media_slots WHERE post_version_id IN ({versions})", (pid,))
+    db.execute("DELETE FROM post_versions WHERE post_id=%s", (pid,))
     for sha in {r["object_sha256"] for r in hashes if r["object_sha256"]}:
-        retire_unused(db,sha)
+        retire_unused(db, sha)
 
 
-def retire_unused(db,sha):
-    replicas=db.execute("""UPDATE object_replicas SET retired=true WHERE object_sha256=%s AND NOT retired AND NOT EXISTS
-                        (SELECT 1 FROM media_variants WHERE object_sha256=%s) RETURNING replica_id""",(sha,sha)).fetchall()
+def retire_unused(db, sha):
+    replicas = db.execute(
+        """UPDATE object_replicas SET retired=true WHERE object_sha256=%s AND NOT retired AND NOT EXISTS
+                        (SELECT 1 FROM media_variants WHERE object_sha256=%s) RETURNING replica_id""",
+        (sha, sha),
+    ).fetchall()
     for r in replicas:
-        queue(db,"gc",str(r["replica_id"]),{"replica":r["replica_id"]})
-
+        queue(db, "gc", str(r["replica_id"]), {"replica": r["replica_id"]})

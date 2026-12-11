@@ -1,4 +1,5 @@
 """Portable logical backup with verified bytes and a separately retained deletion journal."""
+
 import contextlib
 import hashlib
 import json
@@ -9,203 +10,354 @@ import tempfile
 import zipfile
 from pathlib import Path
 
-from .database import ROOT
-from .ingest import clean_author, exclude, guard, identifier, ingest_page, upsert_author, queue
 from psycopg.types.json import Jsonb
+
+from .database import ROOT
+from .ingest import (
+    clean_author,
+    exclude,
+    guard,
+    identifier,
+    ingest_page,
+    upsert_author,
+)
 from .media import CHUNK, open_object, publish_file
 
 
 def journal_dir():
-    return Path(os.getenv("ARCHIVE_JOURNAL_DIR",ROOT/".state"/"exclusions"))
+    return Path(os.getenv("ARCHIVE_JOURNAL_DIR", ROOT / ".state" / "exclusions"))
 
 
 def remember(pid):
     """Fsync the ID before acknowledging a deletion, also tolerating a prior interrupted call."""
-    root=journal_dir()
-    root.mkdir(parents=True,mode=0o700,exist_ok=True)
-    with (root/identifier(pid)).open("ab") as marker:
+    root = journal_dir()
+    root.mkdir(parents=True, mode=0o700, exist_ok=True)
+    with (root / identifier(pid)).open("ab") as marker:
         os.fsync(marker.fileno())
-    fd=os.open(root,os.O_DIRECTORY)
+    fd = os.open(root, os.O_DIRECTORY)
     try:
         os.fsync(fd)
     finally:
         os.close(fd)
 
 
-def apply_journal(db,folder):
+def apply_journal(db, folder):
     for entry in folder.iterdir():
-        if entry.is_file() and re.fullmatch(r"[0-9]{1,32}",entry.name):
-            if not db.execute("SELECT 1 FROM exclusions WHERE post_id=%s",(entry.name,)).fetchone():
-                exclude(db,entry.name)
+        if entry.is_file() and re.fullmatch(r"[0-9]{1,32}", entry.name):
+            if not db.execute("SELECT 1 FROM exclusions WHERE post_id=%s", (entry.name,)).fetchone():
+                exclude(db, entry.name)
 
 
 def recover_exclusions():
     from .database import connect
-    root=journal_dir()
-    root.mkdir(mode=0o700,parents=True,exist_ok=True)
+
+    root = journal_dir()
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
     with connect() as db:
-        apply_journal(db,root)
+        apply_journal(db, root)
 
 
-BASE_FILES=("posts","marks","rules","exclusions","media")
-EXTRA_FILES=("profiles","relations","authors","targets","progress","tasks","parseFailures")
+BASE_FILES = ("posts", "marks", "rules", "exclusions", "media")
+EXTRA_FILES = ("profiles", "relations", "authors", "targets", "progress", "tasks", "parseFailures")
 
 
-def lines(archive,name,rows):
-    with archive.open(name,"w",force_zip64=True) as stream:
+def lines(archive, name, rows):
+    with archive.open(name, "w", force_zip64=True) as stream:
         for row in rows:
-            stream.write(json.dumps(row,ensure_ascii=False,separators=(",",":"),default=lambda value:value.isoformat()).encode()+b"\n")
+            stream.write(
+                json.dumps(
+                    row,
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                    default=lambda value: value.isoformat(),
+                ).encode()
+                + b"\n"
+            )
 
 
-def export_bundle(db,path):
+def export_bundle(db, path):
     guard(db)
-    with tempfile.NamedTemporaryFile(dir=path.parent,prefix=".archive-",suffix=".tmp") as temp:
-        with zipfile.ZipFile(temp,"w",allowZip64=True) as archive:
-            lines(archive,"posts.jsonl",(r["body"] for r in db.execute("""SELECT CASE WHEN s.post_id IS NULL THEN c.body ELSE
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".archive-", suffix=".tmp") as temp:
+        with zipfile.ZipFile(temp, "w", allowZip64=True) as archive:
+            lines(
+                archive,
+                "posts.jsonl",
+                (
+                    r["body"]
+                    for r in db.execute("""SELECT CASE WHEN s.post_id IS NULL THEN c.body ELSE
                 c.body || jsonb_build_object('_evidence',s.body,'_provider',s.provider) END AS body FROM captured_items c
-                LEFT JOIN source_records s USING(response_id,ordinal) ORDER BY c.response_id,c.ordinal""")))
-            lines(archive,"marks.jsonl",db.execute("SELECT * FROM marks ORDER BY post_id"))
-            lines(archive,"exclusions.jsonl",db.execute("SELECT post_id FROM exclusions ORDER BY post_id"))
-            lines(archive,"relations.jsonl",db.execute("SELECT source_post_id,target_post_id,relation_type FROM post_relations ORDER BY source_post_id,target_post_id"))
-            lines(archive,"rules.jsonl",db.execute("SELECT * FROM media_rules ORDER BY user_id,sha256"))
-            records=db.execute("""SELECT pv.post_id,pv.content_sha256,s.slot_index,v.object_sha256 sha FROM post_versions pv
+                LEFT JOIN source_records s USING(response_id,ordinal) ORDER BY c.response_id,c.ordinal""")
+                ),
+            )
+            lines(archive, "marks.jsonl", db.execute("SELECT * FROM marks ORDER BY post_id"))
+            lines(
+                archive,
+                "exclusions.jsonl",
+                db.execute("SELECT post_id FROM exclusions ORDER BY post_id"),
+            )
+            lines(
+                archive,
+                "relations.jsonl",
+                db.execute(
+                    "SELECT source_post_id,target_post_id,relation_type FROM post_relations ORDER BY source_post_id,target_post_id"
+                ),
+            )
+            lines(
+                archive, "rules.jsonl", db.execute("SELECT * FROM media_rules ORDER BY user_id,sha256")
+            )
+            records = db.execute("""SELECT pv.post_id,pv.content_sha256,s.slot_index,v.object_sha256 sha FROM post_versions pv
              JOIN media_slots s ON s.post_version_id=pv.version_id JOIN media_variants v USING(slot_id)
              WHERE v.state='verified' ORDER BY pv.post_id,pv.version_id,s.slot_index""")
-            lines(archive,"media.jsonl",records)
-            lines(archive,"profiles.jsonl",db.execute("""SELECT user_id,role,a.source_url,v.object_sha256 sha FROM profile_assets a
-                  JOIN media_variants v USING(slot_id) WHERE v.state='verified'"""))
-            lines(archive,"authors.jsonl",db.execute("""SELECT u.user_id id,u.handle,u.display_name name,u.biography bio,
+            lines(archive, "media.jsonl", records)
+            lines(
+                archive,
+                "profiles.jsonl",
+                db.execute("""SELECT user_id,role,a.source_url,v.object_sha256 sha FROM profile_assets a
+                  JOIN media_variants v USING(slot_id) WHERE v.state='verified'"""),
+            )
+            lines(
+                archive,
+                "authors.jsonl",
+                db.execute("""SELECT u.user_id id,u.handle,u.display_name name,u.biography bio,
                 (SELECT source_url FROM profile_assets a JOIN media_slots s USING(slot_id) WHERE s.user_snapshot_id=u.snapshot_id AND a.role='avatar' LIMIT 1) avatar,
                 (SELECT source_url FROM profile_assets a JOIN media_slots s USING(slot_id) WHERE s.user_snapshot_id=u.snapshot_id AND a.role='banner' LIMIT 1) banner
-                FROM user_snapshots u ORDER BY u.snapshot_id"""))
-            lines(archive,"targets.jsonl",db.execute("SELECT handle,source,state,next_sync,last_success,user_id,head_ids FROM targets ORDER BY handle"))
-            lines(archive,"progress.jsonl",db.execute("SELECT * FROM source_progress ORDER BY scope"))
-            lines(archive,"tasks.jsonl",db.execute("""SELECT job_type,dedupe_key,payload,state,run_after,attempts,max_attempts,last_error_code
-                FROM jobs WHERE job_type IN ('timeline','status','window') AND state<>'succeeded' ORDER BY job_id"""))
-            lines(archive,"parseFailures.jsonl",db.execute("SELECT * FROM parse_failures ORDER BY captured_at"))
-            objects=db.execute("""SELECT DISTINCT ON (o.sha256) r.*,o.size_bytes FROM objects o JOIN object_replicas r ON r.object_sha256=o.sha256
+                FROM user_snapshots u ORDER BY u.snapshot_id"""),
+            )
+            lines(
+                archive,
+                "targets.jsonl",
+                db.execute(
+                    "SELECT handle,source,state,next_sync,last_success,user_id,head_ids FROM targets ORDER BY handle"
+                ),
+            )
+            lines(archive, "progress.jsonl", db.execute("SELECT * FROM source_progress ORDER BY scope"))
+            lines(
+                archive,
+                "tasks.jsonl",
+                db.execute("""SELECT job_type,dedupe_key,payload,state,run_after,attempts,max_attempts,last_error_code
+                FROM jobs WHERE job_type IN ('timeline','status','window') AND state<>'succeeded' ORDER BY job_id"""),
+            )
+            lines(
+                archive,
+                "parseFailures.jsonl",
+                db.execute("SELECT * FROM parse_failures ORDER BY captured_at"),
+            )
+            objects = db.execute("""SELECT DISTINCT ON (o.sha256) r.*,o.size_bytes FROM objects o JOIN object_replicas r ON r.object_sha256=o.sha256
              WHERE r.state='verified' AND NOT r.retired AND EXISTS(SELECT 1 FROM media_variants v WHERE v.object_sha256=o.sha256)
              ORDER BY o.sha256,r.replica_id""")
-            manifest={"format":2,"objects":{},"metadata":{}}
+            manifest = {"format": 2, "objects": {}, "metadata": {}}
             for r in objects:
-                sha=r["object_sha256"]
-                total=0
-                checksum=hashlib.sha256()
-                with contextlib.closing(open_object(r)) as src,archive.open("objects/"+sha,"w",force_zip64=True) as dst:
-                    for chunk in iter(lambda:src.read(CHUNK),b""):
+                sha = r["object_sha256"]
+                total = 0
+                checksum = hashlib.sha256()
+                with (
+                    contextlib.closing(open_object(r)) as src,
+                    archive.open("objects/" + sha, "w", force_zip64=True) as dst,
+                ):
+                    for chunk in iter(lambda: src.read(CHUNK), b""):
                         checksum.update(chunk)
-                        total+=len(chunk)
+                        total += len(chunk)
                         dst.write(chunk)
-                if checksum.hexdigest()!=sha or total!=r["size_bytes"]:
+                if checksum.hexdigest() != sha or total != r["size_bytes"]:
                     raise ValueError("Stored media failed backup verification")
-                manifest["objects"][sha]=total
-            for name in (*BASE_FILES,*EXTRA_FILES):
-                with archive.open(name+".jsonl") as stream:
-                    manifest["metadata"][name]=hashlib.file_digest(stream,"sha256").hexdigest()
-            archive.writestr("manifest.json",json.dumps(manifest))
+                manifest["objects"][sha] = total
+            for name in (*BASE_FILES, *EXTRA_FILES):
+                with archive.open(name + ".jsonl") as stream:
+                    manifest["metadata"][name] = hashlib.file_digest(stream, "sha256").hexdigest()
+            archive.writestr("manifest.json", json.dumps(manifest))
         temp.flush()
         os.fsync(temp.fileno())
-        os.link(temp.name,path)
-    return {"objects":len(manifest["objects"])}
+        os.link(temp.name, path)
+    return {"objects": len(manifest["objects"])}
 
 
-def restore_bundle(db,path,latest_journal):
+def restore_bundle(db, path, latest_journal):
     if not latest_journal.is_dir():
         raise ValueError("Supply the latest independent journal directory")
     guard(db)
-    apply_journal(db,latest_journal)
+    apply_journal(db, latest_journal)
     with zipfile.ZipFile(path) as archive:
-        manifest=json.loads(archive.read("manifest.json"))
-        if manifest.get("format") not in (1,2) or len(set(archive.namelist()))!=len(archive.namelist()):
+        manifest = json.loads(archive.read("manifest.json"))
+        if manifest.get("format") not in (1, 2) or len(set(archive.namelist())) != len(
+            archive.namelist()
+        ):
             raise ValueError("Invalid archive manifest")
-        files=(*BASE_FILES,*EXTRA_FILES) if manifest["format"]==2 else (*BASE_FILES,*(f for f in EXTRA_FILES if f in manifest["metadata"]))
+        files = (
+            (*BASE_FILES, *EXTRA_FILES)
+            if manifest["format"] == 2
+            else (*BASE_FILES, *(f for f in EXTRA_FILES if f in manifest["metadata"]))
+        )
         for name in files:
-            with archive.open(name+".jsonl") as f:
-                if hashlib.file_digest(f,"sha256").hexdigest()!=manifest["metadata"].get(name):
+            with archive.open(name + ".jsonl") as f:
+                if hashlib.file_digest(f, "sha256").hexdigest() != manifest["metadata"].get(name):
                     raise ValueError("Invalid backup metadata checksum")
+
         def records(name):
             if name not in files:
                 return
-            with archive.open(name+".jsonl") as f:
+            with archive.open(name + ".jsonl") as f:
                 for line in f:
                     yield json.loads(line)
+
         for row in records("exclusions"):
-            exclude(db,identifier(row["post_id"]))
+            exclude(db, identifier(row["post_id"]))
         for row in records("rules"):
-            db.execute("INSERT INTO users(user_id) VALUES (%s) ON CONFLICT DO NOTHING",(identifier(row["user_id"]),))
-            db.execute("INSERT INTO media_rules VALUES (%s,%s) ON CONFLICT DO NOTHING",(row["user_id"],row["sha256"]))
-        count=0
+            db.execute(
+                "INSERT INTO users(user_id) VALUES (%s) ON CONFLICT DO NOTHING",
+                (identifier(row["user_id"]),),
+            )
+            db.execute(
+                "INSERT INTO media_rules VALUES (%s,%s) ON CONFLICT DO NOTHING",
+                (row["user_id"], row["sha256"]),
+            )
+        count = 0
         for row in records("posts"):
-            source=row.pop("_provider","restore")
-            if source not in ("fxembed","twitterapi","restore"):
+            source = row.pop("_provider", "restore")
+            if source not in ("fxembed", "twitterapi", "restore"):
                 raise ValueError("Invalid provider in archive")
             if "_evidence" in row:
                 from .evidence import sanitize
-                row["_evidence"]=sanitize(row["_evidence"])
-            count+=ingest_page(db,{"posts":[row]},source)["saved"]
+
+                row["_evidence"] = sanitize(row["_evidence"])
+            count += ingest_page(db, {"posts": [row]}, source)["saved"]
         for profile in records("authors"):
-            run=db.execute("""INSERT INTO fetch_runs(source_name,source_version,purpose,state,finished_at)
-                       VALUES ('restore','1','profile','finished',now()) RETURNING run_id""").fetchone()["run_id"]
-            rid=db.execute("""INSERT INTO raw_responses(run_id,endpoint_name,body_sanitization_version,record_scoped,last_parse_state,last_parsed_at)
-                       VALUES (%s,'profile','normalized-record-v1',true,'parsed',now()) RETURNING response_id""",(run,)).fetchone()["response_id"]
-            upsert_author(db,clean_author(profile),rid)
+            run = db.execute("""INSERT INTO fetch_runs(source_name,source_version,purpose,state,finished_at)
+                       VALUES ('restore','1','profile','finished',now()) RETURNING run_id""").fetchone()[
+                "run_id"
+            ]
+            rid = db.execute(
+                """INSERT INTO raw_responses(run_id,endpoint_name,body_sanitization_version,record_scoped,last_parse_state,last_parsed_at)
+                       VALUES (%s,'profile','normalized-record-v1',true,'parsed',now()) RETURNING response_id""",
+                (run,),
+            ).fetchone()["response_id"]
+            upsert_author(db, clean_author(profile), rid)
         for row in records("relations"):
-            source,target=identifier(row["source_post_id"]),identifier(row["target_post_id"])
-            if db.execute("SELECT 1 FROM exclusions WHERE post_id=%s",(source,)).fetchone():
+            source, target = identifier(row["source_post_id"]), identifier(row["target_post_id"])
+            if db.execute("SELECT 1 FROM exclusions WHERE post_id=%s", (source,)).fetchone():
                 continue
-            for pid in (source,target):
-                db.execute("INSERT INTO posts(post_id) VALUES (%s) ON CONFLICT DO NOTHING",(pid,))
-            db.execute("""INSERT INTO post_relations SELECT %s,%s,%s,response_id,now() FROM captured_items WHERE post_id IN (%s,%s)
-                        ORDER BY response_id DESC LIMIT 1 ON CONFLICT DO NOTHING""",(source,target,row["relation_type"],source,target))
+            for pid in (source, target):
+                db.execute("INSERT INTO posts(post_id) VALUES (%s) ON CONFLICT DO NOTHING", (pid,))
+            db.execute(
+                """INSERT INTO post_relations SELECT %s,%s,%s,response_id,now() FROM captured_items WHERE post_id IN (%s,%s)
+                        ORDER BY response_id DESC LIMIT 1 ON CONFLICT DO NOTHING""",
+                (source, target, row["relation_type"], source, target),
+            )
         for row in records("marks"):
-            db.execute("UPDATE marks SET liked=%s,bookmarked=%s WHERE post_id=%s",(row["liked"],row["bookmarked"],row["post_id"]))
+            db.execute(
+                "UPDATE marks SET liked=%s,bookmarked=%s WHERE post_id=%s",
+                (row["liked"], row["bookmarked"], row["post_id"]),
+            )
         with tempfile.TemporaryDirectory(prefix="xarchive-restore-") as temp:
             from itertools import chain
-            for row in chain(records("media"),records("profiles")):
-                if "post_id" in row and db.execute("SELECT 1 FROM exclusions WHERE post_id=%s",(row["post_id"],)).fetchone():
+
+            for row in chain(records("media"), records("profiles")):
+                if (
+                    "post_id" in row
+                    and db.execute(
+                        "SELECT 1 FROM exclusions WHERE post_id=%s", (row["post_id"],)
+                    ).fetchone()
+                ):
                     continue
-                sha=row["sha"]
-                if not isinstance(sha,str) or not re.fullmatch("[0-9a-f]{64}",sha) or sha not in manifest["objects"]:
+                sha = row["sha"]
+                if (
+                    not isinstance(sha, str)
+                    or not re.fullmatch("[0-9a-f]{64}", sha)
+                    or sha not in manifest["objects"]
+                ):
                     raise ValueError("Missing media manifest entry")
-                dest=Path(temp)/sha
+                dest = Path(temp) / sha
                 if not dest.exists():
-                    info=archive.getinfo("objects/"+sha)
-                    if info.file_size!=manifest["objects"][sha] or info.file_size>int(os.getenv("ARCHIVE_MAX_MEDIA_BYTES",512*1024*1024)):
+                    info = archive.getinfo("objects/" + sha)
+                    if info.file_size != manifest["objects"][sha] or info.file_size > int(
+                        os.getenv("ARCHIVE_MAX_MEDIA_BYTES", 512 * 1024 * 1024)
+                    ):
                         raise ValueError("Invalid backup object size")
-                    with archive.open(info) as src,dest.open("xb") as dst:
-                        shutil.copyfileobj(src,dst,CHUNK)
+                    with archive.open(info) as src, dest.open("xb") as dst:
+                        shutil.copyfileobj(src, dst, CHUNK)
                     with dest.open("rb") as src:
-                        if hashlib.file_digest(src,"sha256").hexdigest()!=sha:
+                        if hashlib.file_digest(src, "sha256").hexdigest() != sha:
                             raise ValueError("Invalid backup object checksum")
                 if "user_id" in row:
-                    v=db.execute("SELECT variant_id FROM profile_assets a JOIN media_variants USING(slot_id) WHERE user_id=%s AND role=%s AND a.source_url=%s",
-                                 (row["user_id"],row["role"],row["source_url"])).fetchone()
+                    v = db.execute(
+                        "SELECT variant_id FROM profile_assets a JOIN media_variants USING(slot_id) WHERE user_id=%s AND role=%s AND a.source_url=%s",
+                        (row["user_id"], row["role"], row["source_url"]),
+                    ).fetchone()
                 else:
-                    v=db.execute("""SELECT variant_id FROM post_versions JOIN media_slots ON post_version_id=version_id JOIN media_variants USING(slot_id)
-                    WHERE post_id=%s AND content_sha256=%s AND slot_index=%s""",(row["post_id"],row["content_sha256"],row["slot_index"])).fetchone()
+                    v = db.execute(
+                        """SELECT variant_id FROM post_versions JOIN media_slots ON post_version_id=version_id JOIN media_variants USING(slot_id)
+                    WHERE post_id=%s AND content_sha256=%s AND slot_index=%s""",
+                        (row["post_id"], row["content_sha256"], row["slot_index"]),
+                    ).fetchone()
                 if not v:
                     raise ValueError("Unable to match restored media slot")
-                publish_file(db,v["variant_id"],dest,restore_verified=True)
-                db.execute("UPDATE jobs SET state='succeeded',lease_owner=NULL,lease_until=NULL WHERE media_variant_id=%s",(v["variant_id"],))
+                publish_file(db, v["variant_id"], dest, restore_verified=True)
+                db.execute(
+                    "UPDATE jobs SET state='succeeded',lease_owner=NULL,lease_until=NULL WHERE media_variant_id=%s",
+                    (v["variant_id"],),
+                )
         for r in records("targets"):
-            db.execute("""INSERT INTO targets(handle,source,state,next_sync,last_success,user_id,head_ids) VALUES (%s,%s,%s,%s,%s,%s,%s)
-                        ON CONFLICT(handle) DO NOTHING""",tuple(r[k] for k in ("handle","source","state","next_sync","last_success","user_id","head_ids")))
+            db.execute(
+                """INSERT INTO targets(handle,source,state,next_sync,last_success,user_id,head_ids) VALUES (%s,%s,%s,%s,%s,%s,%s)
+                        ON CONFLICT(handle) DO NOTHING""",
+                tuple(
+                    r[k]
+                    for k in (
+                        "handle",
+                        "source",
+                        "state",
+                        "next_sync",
+                        "last_success",
+                        "user_id",
+                        "head_ids",
+                    )
+                ),
+            )
         for r in records("progress"):
-            db.execute("""INSERT INTO source_progress(scope,cursor,seen,state,pages,updated_at) VALUES (%s,%s,%s,%s,%s,%s)
-                        ON CONFLICT(scope) DO NOTHING""",tuple(r[k] for k in ("scope","cursor","seen","state","pages","updated_at")))
+            db.execute(
+                """INSERT INTO source_progress(scope,cursor,seen,state,pages,updated_at) VALUES (%s,%s,%s,%s,%s,%s)
+                        ON CONFLICT(scope) DO NOTHING""",
+                tuple(r[k] for k in ("scope", "cursor", "seen", "state", "pages", "updated_at")),
+            )
         for r in records("parseFailures"):
-            if r["post_id"] and db.execute("SELECT 1 FROM exclusions WHERE post_id=%s",(r["post_id"],)).fetchone():
+            if (
+                r["post_id"]
+                and db.execute("SELECT 1 FROM exclusions WHERE post_id=%s", (r["post_id"],)).fetchone()
+            ):
                 continue
-            db.execute("""INSERT INTO parse_failures VALUES (%s,%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING""",
-                       (r["scope"],r["provider"],r["record_hash"],r["post_id"],Jsonb(r["body"]) if r["body"] is not None else None,r["error_code"],r["captured_at"]))
+            db.execute(
+                """INSERT INTO parse_failures VALUES (%s,%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING""",
+                (
+                    r["scope"],
+                    r["provider"],
+                    r["record_hash"],
+                    r["post_id"],
+                    Jsonb(r["body"]) if r["body"] is not None else None,
+                    r["error_code"],
+                    r["captured_at"],
+                ),
+            )
         for r in records("tasks"):
-            if r["job_type"] not in ("timeline","window","status"):
+            if r["job_type"] not in ("timeline", "window", "status"):
                 raise ValueError("Unexpected saved job type")
-            if r["job_type"]=="status" and db.execute("SELECT 1 FROM exclusions WHERE post_id=%s",(r["payload"].get("id"),)).fetchone():
+            if (
+                r["job_type"] == "status"
+                and db.execute(
+                    "SELECT 1 FROM exclusions WHERE post_id=%s", (r["payload"].get("id"),)
+                ).fetchone()
+            ):
                 continue
-            db.execute("""INSERT INTO jobs(job_type,dedupe_key,payload,state,run_after,attempts,max_attempts,last_error_code)
+            db.execute(
+                """INSERT INTO jobs(job_type,dedupe_key,payload,state,run_after,attempts,max_attempts,last_error_code)
                         VALUES (%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT(job_type,dedupe_key) DO NOTHING""",
-                       (r["job_type"],r["dedupe_key"],Jsonb(r["payload"]),"ready" if r["state"]=="leased" else r["state"],
-                        r["run_after"],max(0,r["attempts"]-(r["state"]=="leased")),r["max_attempts"],r["last_error_code"]))
-    return {"recordSnapshots":count}
-
+                (
+                    r["job_type"],
+                    r["dedupe_key"],
+                    Jsonb(r["payload"]),
+                    "ready" if r["state"] == "leased" else r["state"],
+                    r["run_after"],
+                    max(0, r["attempts"] - (r["state"] == "leased")),
+                    r["max_attempts"],
+                    r["last_error_code"],
+                ),
+            )
+    return {"recordSnapshots": count}

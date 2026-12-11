@@ -1,4 +1,5 @@
 """Read public posts from documented providers. Never sends a personal X session."""
+
 import json
 import os
 import time
@@ -18,31 +19,37 @@ class SourceError(ValueError):
 
 
 class PartialPage(SourceError):
-    def __init__(self,items,failures):
+    def __init__(self, items, failures):
         super().__init__("Unparsed provider records")
-        self.items=items
-        self.failures=failures
+        self.items = items
+        self.failures = failures
 
 
 def request_json(endpoint, params, headers):
-    url=endpoint+"?"+urlencode({k:v for k,v in params.items() if v is not None})
-    with urllib3.PoolManager(timeout=urllib3.Timeout(connect=10,read=35)) as pool:
-        with pool.request("GET",url,headers=headers,preload_content=False,redirect=False,retries=False) as response:
-            if response.status==204:
-                return {"code":204,"results":[]}
-            if response.status!=200:
-                raw=response.headers.get("Retry-After","0")
+    url = endpoint + "?" + urlencode({k: v for k, v in params.items() if v is not None})
+    with urllib3.PoolManager(timeout=urllib3.Timeout(connect=10, read=35)) as pool:
+        with pool.request(
+            "GET", url, headers=headers, preload_content=False, redirect=False, retries=False
+        ) as response:
+            if response.status == 204:
+                return {"code": 204, "results": []}
+            if response.status != 200:
+                raw = response.headers.get("Retry-After", "0")
                 try:
-                    wait=int(raw) if raw.isdecimal() else int(parsedate_to_datetime(raw).timestamp()-time.time())
-                except (TypeError,ValueError,OverflowError):
-                    wait=0
-                raise UpstreamError(response.status,max(0,wait))
-            limit=16*1024*1024
-            data=response.read(limit+1)
-            if len(data)>limit:
+                    wait = (
+                        int(raw)
+                        if raw.isdecimal()
+                        else int(parsedate_to_datetime(raw).timestamp() - time.time())
+                    )
+                except (TypeError, ValueError, OverflowError):
+                    wait = 0
+                raise UpstreamError(response.status, max(0, wait))
+            limit = 16 * 1024 * 1024
+            data = response.read(limit + 1)
+            if len(data) > limit:
                 raise SourceError("Provider page exceeded limit")
-            obj=json.loads(data)
-            if not isinstance(obj,dict):
+            obj = json.loads(data)
+            if not isinstance(obj, dict):
                 raise SourceError("Invalid provider page")
             return obj
 
@@ -50,163 +57,224 @@ def request_json(endpoint, params, headers):
 def iso_time(value):
     if value is None:
         return None
-    if isinstance(value,(float,int)):
-        return datetime.fromtimestamp(value,timezone.utc).isoformat()
+    if isinstance(value, (float, int)):
+        return datetime.fromtimestamp(value, timezone.utc).isoformat()
     try:
         return datetime.fromisoformat(value).isoformat()
     except ValueError:
         return parsedate_to_datetime(value).isoformat()
 
 
-def attachments(row,paid):
+def attachments(row, paid):
     if paid:
-        items=(row.get("extendedEntities") or {}).get("media",[])
+        items = (row.get("extendedEntities") or {}).get("media", [])
     else:
-        media=row.get("media") or {}
-        items=media.get("all") or [*media.get("photos",[]),*media.get("videos",[])]
-    result=[]
+        media = row.get("media") or {}
+        items = media.get("all") or [*media.get("photos", []), *media.get("videos", [])]
+    result = []
     for m in items:
-        kind=m.get("type","photo")
-        if kind not in ("gif","video","animated_gif","image","photo"):
+        kind = m.get("type", "photo")
+        if kind not in ("gif", "video", "animated_gif", "image", "photo"):
             continue
-        video=kind in ("gif","video","animated_gif")
+        video = kind in ("gif", "video", "animated_gif")
         if video:
-            variants=(m.get("video_info") or {}).get("variants") or m.get("formats") or []
-            mp4=[v for v in variants if (v.get("content_type") or v.get("contentType"))=="video/mp4" and v.get("url")]
-            url=max(mp4,key=lambda v:v.get("bitrate") or 0)["url"] if mp4 else (None if paid else m.get("url"))
+            variants = (m.get("video_info") or {}).get("variants") or m.get("formats") or []
+            mp4 = [
+                v
+                for v in variants
+                if (v.get("content_type") or v.get("contentType")) == "video/mp4" and v.get("url")
+            ]
+            url = (
+                max(mp4, key=lambda v: v.get("bitrate") or 0)["url"]
+                if mp4
+                else (None if paid else m.get("url"))
+            )
         else:
-            url=m.get("media_url_https") or m.get("url")
-        result.append({"kind":"video" if video else "image","url":url,"alt":m.get("altText") or m.get("alt_text")})
+            url = m.get("media_url_https") or m.get("url")
+        result.append(
+            {
+                "kind": "video" if video else "image",
+                "url": url,
+                "alt": m.get("altText") or m.get("alt_text"),
+            }
+        )
     return result
 
 
-def convert(row,paid,depth=0):
-    if not isinstance(row,dict):
+def convert(row, paid, depth=0):
+    if not isinstance(row, dict):
         raise SourceError("Invalid post record")
-    if row.get("type")=="tombstone":
+    if row.get("type") == "tombstone":
         return []
-    author=row.get("author") or {}
-    a={"id":identifier(author.get("id")),"handle":author.get("userName") or author.get("screen_name"),
-       "name":author.get("name"),"bio":author.get("description"),
-       "avatar":author.get("avatar_url") or author.get("profilePicture"),"banner":author.get("banner_url") or author.get("coverPicture")}
-    original=row.get("retweeted_tweet") or row.get("reposted_status")
-    if isinstance(original,dict) and depth<2:
-        items=convert(original,paid,depth+1)
+    author = row.get("author") or {}
+    a = {
+        "id": identifier(author.get("id")),
+        "handle": author.get("userName") or author.get("screen_name"),
+        "name": author.get("name"),
+        "bio": author.get("description"),
+        "avatar": author.get("avatar_url") or author.get("profilePicture"),
+        "banner": author.get("banner_url") or author.get("coverPicture"),
+    }
+    original = row.get("retweeted_tweet") or row.get("reposted_status")
+    if isinstance(original, dict) and depth < 2:
+        items = convert(original, paid, depth + 1)
         if items:
-            items[0].update(kind="repost",owner=a,eventId=identifier(row["id"]),
-                            eventAt=iso_time(row.get("createdAt") or row.get("created_timestamp")))
+            items[0].update(
+                kind="repost",
+                owner=a,
+                eventId=identifier(row["id"]),
+                eventAt=iso_time(row.get("createdAt") or row.get("created_timestamp")),
+            )
         return items
-    note=row.get("note_tweet") or {}
-    quote=row.get("quoted_tweet") or row.get("quote") or {}
-    reply=row.get("inReplyToId") or row.get("replying_to_status")
-    if isinstance(row.get("replying_to"),dict):
-        reply=reply or row["replying_to"].get("status")
-    item={"id":identifier(row.get("id")),"author":a,"text":note.get("text") or row.get("text"),
-          "createdAt":iso_time(row.get("created_timestamp") or row.get("createdAt") or row.get("created_at")),
-          "kind":"reply" if reply or row.get("isReply") else "original","media":attachments(row,paid),
-          "replyTo":reply,"quoteId":quote.get("id") or row.get("quotedStatusId")}
-    reposter=row.get("reposted_by")
-    if isinstance(reposter,dict) and reposter.get("id"):
-        item.update(kind="repost",owner={"id":identifier(reposter["id"]),"handle":reposter.get("screen_name"),
-                                         "name":reposter.get("name"),"avatar":reposter.get("avatar_url")},eventAt=None)
-    article=row.get("article")
-    if isinstance(article,dict):
-        content=article.get("content")
-        if isinstance(content,dict):
-            blocks=content.get("blocks",[])
-            item["article"]="\n".join(b["text"] for b in blocks if isinstance(b,dict) and isinstance(b.get("text"),str)) or None
-        elif isinstance(content,str):
-            item["article"]=content
-    item["_evidence"]=sanitize(row)
-    children=convert(quote,paid,depth+1) if depth<2 and quote.get("id") and quote.get("author") and quote.get("type")!="tombstone" else []
+    note = row.get("note_tweet") or {}
+    quote = row.get("quoted_tweet") or row.get("quote") or {}
+    reply = row.get("inReplyToId") or row.get("replying_to_status")
+    if isinstance(row.get("replying_to"), dict):
+        reply = reply or row["replying_to"].get("status")
+    item = {
+        "id": identifier(row.get("id")),
+        "author": a,
+        "text": note.get("text") or row.get("text"),
+        "createdAt": iso_time(
+            row.get("created_timestamp") or row.get("createdAt") or row.get("created_at")
+        ),
+        "kind": "reply" if reply or row.get("isReply") else "original",
+        "media": attachments(row, paid),
+        "replyTo": reply,
+        "quoteId": quote.get("id") or row.get("quotedStatusId"),
+    }
+    reposter = row.get("reposted_by")
+    if isinstance(reposter, dict) and reposter.get("id"):
+        item.update(
+            kind="repost",
+            owner={
+                "id": identifier(reposter["id"]),
+                "handle": reposter.get("screen_name"),
+                "name": reposter.get("name"),
+                "avatar": reposter.get("avatar_url"),
+            },
+            eventAt=None,
+        )
+    article = row.get("article")
+    if isinstance(article, dict):
+        content = article.get("content")
+        if isinstance(content, dict):
+            blocks = content.get("blocks", [])
+            item["article"] = (
+                "\n".join(
+                    b["text"] for b in blocks if isinstance(b, dict) and isinstance(b.get("text"), str)
+                )
+                or None
+            )
+        elif isinstance(content, str):
+            item["article"] = content
+    item["_evidence"] = sanitize(row)
+    children = (
+        convert(quote, paid, depth + 1)
+        if depth < 2 and quote.get("id") and quote.get("author") and quote.get("type") != "tombstone"
+        else []
+    )
     if depth:
-        item["_context"]=True
-    return [item,*children]
+        item["_context"] = True
+    return [item, *children]
 
 
-def resolve_account(source,name):
+def resolve_account(source, name):
     handle(name)
-    if source=="fxembed":
-        body=request_json("https://api.fxtwitter.com/2/profile/"+name,{}, {})
-        profile=body.get("profile") or body.get("user") or {}
+    if source == "fxembed":
+        body = request_json("https://api.fxtwitter.com/2/profile/" + name, {}, {})
+        profile = body.get("profile") or body.get("user") or {}
     else:
-        key=os.getenv("TWITTERAPI_IO_KEY")
+        key = os.getenv("TWITTERAPI_IO_KEY")
         if not key:
             raise SourceError("TwitterAPI.io key missing")
-        body=request_json("https://api.twitterapi.io/twitter/user/info",{"userName":name},{"X-API-Key":key})
-        profile=body.get("data") or {}
+        body = request_json(
+            "https://api.twitterapi.io/twitter/user/info", {"userName": name}, {"X-API-Key": key}
+        )
+        profile = body.get("data") or {}
     return identifier(profile.get("id"))
 
 
-def fetch_page(source,mode,target,cursor,window=None):
-    if mode=="status":
+def fetch_page(source, mode, target, cursor, window=None):
+    if mode == "status":
         identifier(target)
-    elif mode=="timeline" and target.startswith("id:"):
+    elif mode == "timeline" and target.startswith("id:"):
         identifier(target[3:])
     else:
         handle(target)
-    if source=="fxembed":
-        if mode=="window":
+    if source == "fxembed":
+        if mode == "window":
             raise SourceError("Date search needs the configured search provider")
-        path=f"status/{target}" if mode=="status" else f"profile/{target}/statuses"
-        data=request_json("https://api.fxtwitter.com/2/"+path,{"count":20,"with_replies":"true","cursor":cursor} if mode!="status" else {},{})
-        if data.get("code",200) not in (200,204):
+        path = f"status/{target}" if mode == "status" else f"profile/{target}/statuses"
+        data = request_json(
+            "https://api.fxtwitter.com/2/" + path,
+            {"count": 20, "with_replies": "true", "cursor": cursor} if mode != "status" else {},
+            {},
+        )
+        if data.get("code", 200) not in (200, 204):
             raise UpstreamError(int(data["code"]))
-        rows=[data.get("status")] if mode=="status" else data.get("results")
-        next_cursor=(data.get("cursor") or {}).get("bottom") if mode!="status" else None
-    elif source=="twitterapi":
-        key=os.getenv("TWITTERAPI_IO_KEY")
+        rows = [data.get("status")] if mode == "status" else data.get("results")
+        next_cursor = (data.get("cursor") or {}).get("bottom") if mode != "status" else None
+    elif source == "twitterapi":
+        key = os.getenv("TWITTERAPI_IO_KEY")
         if not key:
             raise SourceError("TwitterAPI.io key missing")
-        if mode=="window":
-            start,end=window
-            params={"query":f"from:{target} since_time:{start} until_time:{end}","queryType":"Latest","cursor":cursor}
-            endpoint="tweet/advanced_search"
-        elif mode=="status":
-            params={"tweet_ids":target}
-            endpoint="tweets"
+        if mode == "window":
+            start, end = window
+            params = {
+                "query": f"from:{target} since_time:{start} until_time:{end}",
+                "queryType": "Latest",
+                "cursor": cursor,
+            }
+            endpoint = "tweet/advanced_search"
+        elif mode == "status":
+            params = {"tweet_ids": target}
+            endpoint = "tweets"
         else:
-            params={"includeReplies":"true","cursor":cursor}
+            params = {"includeReplies": "true", "cursor": cursor}
             if target.startswith("id:"):
-                params["userId"]=target[3:]
+                params["userId"] = target[3:]
             else:
-                params["userName"]=target
-            endpoint="user/last_tweets"
-        data=request_json("https://api.twitterapi.io/twitter/"+endpoint,params,{"X-API-Key":key})
-        if data.get("status") in ("error","failed"):
+                params["userName"] = target
+            endpoint = "user/last_tweets"
+        data = request_json("https://api.twitterapi.io/twitter/" + endpoint, params, {"X-API-Key": key})
+        if data.get("status") in ("error", "failed"):
             raise SourceError("Provider reported an error")
-        payload=data.get("data",{}) if mode=="timeline" else data
-        rows=payload.get("tweets")
-        if mode=="timeline" and isinstance(rows,list) and payload.get("pin_tweet"):
-            rows=[*rows,payload["pin_tweet"]]
-        next_cursor=data.get("next_cursor") if data.get("has_next_page") else None
+        payload = data.get("data", {}) if mode == "timeline" else data
+        rows = payload.get("tweets")
+        if mode == "timeline" and isinstance(rows, list) and payload.get("pin_tweet"):
+            rows = [*rows, payload["pin_tweet"]]
+        next_cursor = data.get("next_cursor") if data.get("has_next_page") else None
         if data.get("has_next_page") and not next_cursor:
             raise SourceError("Provider omitted next cursor")
     else:
         raise SourceError("Unknown provider")
-    if not isinstance(rows,list) or (mode=="status" and not rows):
+    if not isinstance(rows, list) or (mode == "status" and not rows):
         raise SourceError("Missing provider result array")
-    if next_cursor is not None and (not isinstance(next_cursor,str) or len(next_cursor)>8192):
+    if next_cursor is not None and (not isinstance(next_cursor, str) or len(next_cursor) > 8192):
         raise SourceError("Invalid provider cursor")
-    items=[]
-    failures=[]
+    items = []
+    failures = []
     for row in rows:
         try:
-            parsed=convert(row,source=="twitterapi")
+            parsed = convert(row, source == "twitterapi")
             for post in parsed:
                 normalize(post)
             items.extend(parsed)
-        except (ValueError,TypeError,KeyError,AttributeError,OverflowError) as exc:
-            pid=row.get("id") if isinstance(row,dict) else None
+        except (ValueError, TypeError, KeyError, AttributeError, OverflowError) as exc:
+            pid = row.get("id") if isinstance(row, dict) else None
             try:
-                pid=identifier(pid)
+                pid = identifier(pid)
             except ValueError:
-                pid=None
-            body=sanitize(row) if pid else None
-            failures.append((digest(body if pid else (str(type(row)),len(failures))),pid,body,type(exc).__name__))
+                pid = None
+            body = sanitize(row) if pid else None
+            failures.append(
+                (digest(body if pid else (str(type(row)), len(failures))), pid, body, type(exc).__name__)
+            )
     if failures:
-        raise PartialPage(items,failures)
-    if mode=="status" and not any(item["id"]==target or item.get("eventId")==target for item in items):
+        raise PartialPage(items, failures)
+    if mode == "status" and not any(
+        item["id"] == target or item.get("eventId") == target for item in items
+    ):
         raise SourceError("Requested post unavailable")
-    return items,next_cursor or None
-
+    return items, next_cursor or None

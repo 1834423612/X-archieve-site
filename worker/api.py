@@ -1,4 +1,5 @@
 """Private archive HTTP API. Reads never contact a source provider."""
+
 import contextlib
 import hmac
 import os
@@ -13,52 +14,68 @@ from werkzeug.exceptions import HTTPException
 from werkzeug.http import parse_range_header
 
 from . import reader
-from .backup import remember, recover_exclusions
+from .backup import recover_exclusions, remember
 from .database import connect, migrate
+from .imports import import_collection_text
 from .ingest import exclude, guard, handle, identifier, ingest_page, queue
 from .media import open_object, readable
-
 from .organize import organize
-from .imports import import_collection_text
 
-app=Flask(__name__)
+app = Flask(__name__)
 app.register_blueprint(organize)
-app.config["MAX_CONTENT_LENGTH"]=20*1024*1024
+app.config["MAX_CONTENT_LENGTH"] = 20 * 1024 * 1024
 
 
 def safe_origin(value):
     try:
-        u=urlsplit(value)
-        if u.scheme not in ("http","https") or u.username or u.password:
+        u = urlsplit(value)
+        if u.scheme not in ("http", "https") or u.username or u.password:
             return False
-        if u.hostname in ("127.0.0.1","localhost","::1"):
+        if u.hostname in ("127.0.0.1", "localhost", "::1"):
             return True
-        return bool(os.getenv("ARCHIVE_PASSWORD") and value.rstrip("/")==os.getenv("ARCHIVE_PUBLIC_ORIGIN"))
+        return bool(
+            os.getenv("ARCHIVE_PASSWORD") and value.rstrip("/") == os.getenv("ARCHIVE_PUBLIC_ORIGIN")
+        )
     except ValueError:
         return False
 
 
 @app.before_request
 def private():
-    origin=request.headers.get("Origin")
-    forwarded=request.headers.get("X-Forwarded-Host")
-    if (not safe_origin(request.host_url) or (origin and not safe_origin(origin))
-        or (forwarded and not safe_origin((request.headers.get("X-Forwarded-Proto","http").split(",")[0])+"://"+forwarded))):
+    origin = request.headers.get("Origin")
+    forwarded = request.headers.get("X-Forwarded-Host")
+    if (
+        not safe_origin(request.host_url)
+        or (origin and not safe_origin(origin))
+        or (
+            forwarded
+            and not safe_origin(
+                (request.headers.get("X-Forwarded-Proto", "http").split(",")[0]) + "://" + forwarded
+            )
+        )
+    ):
         abort(403)
-    secret=os.getenv("ARCHIVE_PASSWORD")
+    secret = os.getenv("ARCHIVE_PASSWORD")
     if secret:
-        auth=request.authorization
-        if not auth or auth.type!="basic" or not hmac.compare_digest((auth.password or "").encode(),secret.encode()):
-            return Response(status=401,headers={"WWW-Authenticate":'Basic realm="Private archive", charset="UTF-8"'})
-    if request.method in ("POST","PUT","PATCH") and not request.is_json:
+        auth = request.authorization
+        if (
+            not auth
+            or auth.type != "basic"
+            or not hmac.compare_digest((auth.password or "").encode(), secret.encode())
+        ):
+            return Response(
+                status=401,
+                headers={"WWW-Authenticate": 'Basic realm="Private archive", charset="UTF-8"'},
+            )
+    if request.method in ("POST", "PUT", "PATCH") and not request.is_json:
         abort(415)
 
 
 @app.after_request
 def private_cache(response):
-    response.headers["Cache-Control"]="private, no-store"
-    response.headers["X-Content-Type-Options"]="nosniff"
-    response.headers["Referrer-Policy"]="no-referrer"
+    response.headers["Cache-Control"] = "private, no-store"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Referrer-Policy"] = "no-referrer"
     return response
 
 
@@ -66,17 +83,17 @@ def private_cache(response):
 @app.errorhandler(DataError)
 @app.errorhandler(IntegrityError)
 def invalid(exc):
-    return jsonify(error=str(exc)[:180] if isinstance(exc,ValueError) else "Invalid archive data"),400
+    return jsonify(error=str(exc)[:180] if isinstance(exc, ValueError) else "Invalid archive data"), 400
 
 
 @app.errorhandler(HTTPException)
 def http_error(exc):
-    return jsonify(error=exc.name),exc.code
+    return jsonify(error=exc.name), exc.code
 
 
 def body():
-    data=request.get_json()
-    if not isinstance(data,dict):
+    data = request.get_json()
+    if not isinstance(data, dict):
         raise ValueError("Expected a JSON object")
     return data
 
@@ -84,37 +101,40 @@ def body():
 @app.get("/api/feed")
 def feed():
     with connect() as db:
-        return reader.feed(db,request.args)
+        return reader.feed(db, request.args)
 
 
 @app.get("/api/accounts")
 def all_accounts():
     with connect() as db:
-        return {"accounts":reader.accounts(db)}
+        return {"accounts": reader.accounts(db)}
 
 
 @app.get("/api/accounts/<uid>")
 def account(uid):
     with connect() as db:
-        result=reader.accounts(db,uid)
-        return {"account":result} if result else abort(404)
+        result = reader.accounts(db, uid)
+        return {"account": result} if result else abort(404)
 
 
 @app.get("/api/posts/<pid>")
 def detail(pid):
     with connect() as db:
-        return reader.detail(db,identifier(pid)) or abort(404)
+        return reader.detail(db, identifier(pid)) or abort(404)
 
 
 @app.put("/api/posts/<pid>/marks")
 def marks(pid):
-    data=body()
-    if not data or any(k not in ("liked","bookmarked") or type(v) is not bool for k,v in data.items()):
+    data = body()
+    if not data or any(k not in ("liked", "bookmarked") or type(v) is not bool for k, v in data.items()):
         raise ValueError("Invalid collection selection")
     with connect() as db:
         guard(db)
-        row=db.execute("""UPDATE marks SET liked=coalesce(%s,liked),bookmarked=coalesce(%s,bookmarked)
-                         WHERE post_id=%s RETURNING liked,bookmarked""",(data.get("liked"),data.get("bookmarked"),identifier(pid))).fetchone()
+        row = db.execute(
+            """UPDATE marks SET liked=coalesce(%s,liked),bookmarked=coalesce(%s,bookmarked)
+                         WHERE post_id=%s RETURNING liked,bookmarked""",
+            (data.get("liked"), data.get("bookmarked"), identifier(pid)),
+        ).fetchone()
         return row or abort(404)
 
 
@@ -122,116 +142,143 @@ def marks(pid):
 def remove(pid):
     with connect() as db:
         remember(identifier(pid))
-        exclude(db,pid)
-        return {"excluded":pid}
+        exclude(db, pid)
+        return {"excluded": pid}
 
 
 @app.post("/api/import")
 def import_page():
     with connect() as db:
-        return ingest_page(db,body())
+        return ingest_page(db, body())
 
 
 @app.post("/api/import-collection")
 def collection_file():
-    data=body()
-    if not isinstance(data.get("text"),str) or type(data.get("enrich",False)) is not bool:
+    data = body()
+    if not isinstance(data.get("text"), str) or type(data.get("enrich", False)) is not bool:
         raise ValueError("Expected an export file as text")
     with connect() as db:
-        return import_collection_text(db,data["text"],data.get("enrich",False))
+        return import_collection_text(db, data["text"], data.get("enrich", False))
 
 
 @app.post("/api/targets")
 def target():
-    data=body()
-    name=handle(str(data.get("handle","")).strip().lstrip("@")).lower()
+    data = body()
+    name = handle(str(data.get("handle", "")).strip().lstrip("@")).lower()
     with connect() as db:
-        db.execute("INSERT INTO targets(handle,source) VALUES (%s,'fxembed') ON CONFLICT DO NOTHING",(name,))
-        return {"handle":name},201
+        db.execute(
+            "INSERT INTO targets(handle,source) VALUES (%s,'fxembed') ON CONFLICT DO NOTHING", (name,)
+        )
+        return {"handle": name}, 201
 
 
 def status_id(url):
-    if not isinstance(url,str):
+    if not isinstance(url, str):
         raise ValueError("Expected a post URL")
-    u=urlsplit(url)
-    m=re.fullmatch(r"/(?:[A-Za-z0-9_]{1,15}|i/web)/status/([0-9]{1,32})/?",u.path)
-    if u.scheme!="https" or u.netloc.lower() not in ("x.com","twitter.com","www.x.com","www.twitter.com","mobile.twitter.com") or not m:
+    u = urlsplit(url)
+    m = re.fullmatch(r"/(?:[A-Za-z0-9_]{1,15}|i/web)/status/([0-9]{1,32})/?", u.path)
+    if (
+        u.scheme != "https"
+        or u.netloc.lower()
+        not in ("x.com", "twitter.com", "www.x.com", "www.twitter.com", "mobile.twitter.com")
+        or not m
+    ):
         raise ValueError("Invalid X post URL")
     return m[1]
 
 
 @app.post("/api/capture")
 def capture():
-    pid=status_id(body().get("url"))
+    pid = status_id(body().get("url"))
     with connect() as db:
         guard(db)
-        if db.execute("SELECT 1 FROM exclusions WHERE post_id=%s",(pid,)).fetchone():
+        if db.execute("SELECT 1 FROM exclusions WHERE post_id=%s", (pid,)).fetchone():
             abort(409)
-        queue(db,"status",uuid.uuid4().hex,{"id":pid,"source":"fxembed"})
-        return {"queued":pid},202
+        queue(db, "status", uuid.uuid4().hex, {"id": pid, "source": "fxembed"})
+        return {"queued": pid}, 202
 
 
 @app.get("/api/status")
 def status():
     with connect() as db:
-        totals=db.execute("""SELECT (SELECT count(*) FROM posts WHERE NOT is_stub) posts,(SELECT count(*) FROM users) accounts,
+        totals = db.execute("""SELECT (SELECT count(*) FROM posts WHERE NOT is_stub) posts,(SELECT count(*) FROM users) accounts,
             count(*) AS "discoveredMedia",count(*) FILTER(WHERE is_complete) AS "verifiedMedia" FROM media_slot_completion""").fetchone()
-        jobs=db.execute("""SELECT job_id::text id,job_type type,state,last_error_code error FROM jobs ORDER BY updated_at DESC,job_id DESC LIMIT 100""").fetchall()
-        targets=db.execute('SELECT handle,source,state,last_success AS "lastSuccess" FROM targets ORDER BY handle').fetchall()
-        windows=db.execute('SELECT scope,state,pages,updated_at AS "updatedAt" FROM source_progress ORDER BY updated_at DESC LIMIT 60').fetchall()
-        return {**totals,"jobs":jobs,"targets":list(map(reader.iso,targets)),"coverage":list(map(reader.iso,windows))}
+        jobs = db.execute(
+            """SELECT job_id::text id,job_type type,state,last_error_code error FROM jobs ORDER BY updated_at DESC,job_id DESC LIMIT 100"""
+        ).fetchall()
+        targets = db.execute(
+            'SELECT handle,source,state,last_success AS "lastSuccess" FROM targets ORDER BY handle'
+        ).fetchall()
+        windows = db.execute(
+            'SELECT scope,state,pages,updated_at AS "updatedAt" FROM source_progress ORDER BY updated_at DESC LIMIT 60'
+        ).fetchall()
+        return {
+            **totals,
+            "jobs": jobs,
+            "targets": list(map(reader.iso, targets)),
+            "coverage": list(map(reader.iso, windows)),
+        }
 
 
 @app.post("/api/jobs/<int:jid>/retry")
 def retry(jid):
     with connect() as db:
         guard(db)
-        row=db.execute("""UPDATE jobs SET state='ready',attempts=0,run_after=CASE WHEN last_error_code='http_429' THEN greatest(run_after,now())
-                       ELSE now() END,updated_at=now() WHERE job_id=%s AND state IN ('paused','dead_letter') RETURNING job_id""",(jid,)).fetchone()
-        return {"queued":str(jid)} if row else abort(409)
+        row = db.execute(
+            """UPDATE jobs SET state='ready',attempts=0,run_after=CASE WHEN last_error_code='http_429' THEN greatest(run_after,now())
+                       ELSE now() END,updated_at=now() WHERE job_id=%s AND state IN ('paused','dead_letter') RETURNING job_id""",
+            (jid,),
+        ).fetchone()
+        return {"queued": str(jid)} if row else abort(409)
 
 
 @app.get("/api/media/<int:vid>")
 def media(vid):
     with connect() as db:
-        r=readable(db,vid)
+        r = readable(db, vid)
     if not r:
         abort(404)
-    size=r["size_bytes"]
-    start,end=0,size
-    status=200
-    headers={"Accept-Ranges":"bytes"}
-    if val:=request.headers.get("Range"):
-        header=parse_range_header(val)
-        pair=header.range_for_length(size) if header else None
+    size = r["size_bytes"]
+    start, end = 0, size
+    status = 200
+    headers = {"Accept-Ranges": "bytes"}
+    if val := request.headers.get("Range"):
+        header = parse_range_header(val)
+        pair = header.range_for_length(size) if header else None
         if pair is None:
-            return Response(status=416,headers={"Content-Range":f"bytes */{size}"})
-        start,end=pair
-        status=206
-        headers["Content-Range"]=f"bytes {start}-{end-1}/{size}"
-    headers["Content-Length"]=str(end-start)
-    if request.method=="HEAD":
-        return Response(status=status,headers=headers,content_type=r["content_type"])
+            return Response(status=416, headers={"Content-Range": f"bytes */{size}"})
+        start, end = pair
+        status = 206
+        headers["Content-Range"] = f"bytes {start}-{end - 1}/{size}"
+    headers["Content-Length"] = str(end - start)
+    if request.method == "HEAD":
+        return Response(status=status, headers=headers, content_type=r["content_type"])
     try:
-        stream=open_object(r,start,end-1)
+        stream = open_object(r, start, end - 1)
     except FileNotFoundError:
         abort(410)
+
     def chunks():
-        remaining=end-start
+        remaining = end - start
         with contextlib.closing(stream):
             while remaining:
-                data=stream.read(min(256*1024,remaining))
+                data = stream.read(min(256 * 1024, remaining))
                 if not data:
                     break
-                remaining-=len(data)
+                remaining -= len(data)
                 yield data
-    response=Response(chunks(),status=status,headers=headers,content_type=r["content_type"])
+
+    response = Response(chunks(), status=status, headers=headers, content_type=r["content_type"])
     response.call_on_close(stream.close)
     return response
 
 
-if __name__=="__main__":
+if __name__ == "__main__":
     migrate()
     recover_exclusions()
-    serve(app,host="127.0.0.1",port=int(os.getenv("ARCHIVE_API_PORT","8810")),clear_untrusted_proxy_headers=False)
-
+    serve(
+        app,
+        host="127.0.0.1",
+        port=int(os.getenv("ARCHIVE_API_PORT", "8810")),
+        clear_untrusted_proxy_headers=False,
+    )
