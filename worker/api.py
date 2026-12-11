@@ -18,6 +18,7 @@ from . import reader
 from .backup import recover_exclusions
 from .database import connect, migrate
 from .deletions import remove_posts
+from .export_jobs import exports, prepare_export_retry
 from .imports import import_collection_text
 from .ingest import guard, handle, identifier, queue
 from .media import open_object, readable
@@ -26,6 +27,7 @@ from .xkit_import import import_document
 
 app = Flask(__name__)
 app.register_blueprint(organize)
+app.register_blueprint(exports)
 app.config["MAX_CONTENT_LENGTH"] = 20 * 1024 * 1024
 
 
@@ -273,6 +275,8 @@ def request_backfill():
 def retry(jid):
     with connect() as db:
         guard(db)
+        if not prepare_export_retry(db, jid):
+            abort(409)
         row = db.execute(
             """UPDATE jobs SET state='ready',attempts=0,run_after=CASE WHEN last_error_code='http_429' THEN greatest(run_after,now())
                        ELSE now() END,updated_at=now() WHERE job_id=%s AND state IN ('paused','dead_letter') RETURNING job_id""",

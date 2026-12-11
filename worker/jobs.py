@@ -10,6 +10,7 @@ from pathlib import Path
 from psycopg.types.json import Jsonb
 
 from .database import ROOT, connect, migrate
+from .export_jobs import build_export, reap_exports
 from .ingest import guard, ingest_page, queue
 from .media import (
     UpstreamError,
@@ -26,12 +27,13 @@ class LostLease(Exception):
     pass
 
 
-def fence(db, j):
+def fence(db, j, *, lock=True):
     if (
         j["state"] != "leased"
         or not db.execute(
             """SELECT 1 FROM jobs WHERE job_id=%s AND state='leased'
-        AND lease_token=%s AND lease_owner=%s AND lease_until>clock_timestamp() FOR UPDATE""",
+        AND lease_token=%s AND lease_owner=%s AND lease_until>clock_timestamp()"""
+            + (" FOR UPDATE" if lock else ""),
             (j["job_id"], j["lease_token"], j["lease_owner"]),
         ).fetchone()
     ):
@@ -287,7 +289,10 @@ def process(db, j):
     if kind in ("timeline", "status", "window"):
         collect_page(db, j)
         return
-    if kind == "gc":
+    if kind == "reading_export":
+        with heartbeat(j):
+            build_export(db, j, validate_lease=lambda: fence(db, j, lock=False))
+    elif kind == "gc":
         guard(db)
         fence(db, j)
         collect_replica(db, j["payload"]["replica"])
@@ -341,6 +346,7 @@ def tick():
     with connect() as db:
         schedule(db)
         reap_uploads(db)
+        reap_exports(db)
         j = claim(db)
     if not j:
         return False

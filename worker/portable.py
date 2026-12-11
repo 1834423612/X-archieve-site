@@ -83,13 +83,15 @@ class ArchivedMedia:
         return name
 
 
-def export_reader(db, path, account=None):
+def export_reader(db, path, account=None, *, record_member=None):
+    """Stream a timeline. Job callers record actual members and check exclusions before publication."""
     if path.exists():
         raise FileExistsError(path)
     css = subprocess.run(
         ["node", "scripts/reader-css.mjs"], cwd=ROOT / "web", stdout=subprocess.PIPE, check=True
     ).stdout
-    guard(db)
+    if record_member is None:
+        guard(db)
     profile = reader.accounts(db, account.lstrip("@")) if account else None
     if account and profile is None:
         raise ValueError("Unknown archive account")
@@ -112,6 +114,8 @@ def export_reader(db, path, account=None):
                         attachment["url"] = media.local_path(attachment["url"])
                         if not attachment["url"]:
                             missing += 1
+                    if record_member is not None:
+                        record_member(post["id"])
                     spool.write(json_bytes(post) + b"\n")
                     count += 1
             write_data(archive, spool, title)
