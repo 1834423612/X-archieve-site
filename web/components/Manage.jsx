@@ -23,12 +23,17 @@ const methods = [
   { id: "collection", name: "官方收藏文件", icon: "lucide:bookmark" },
   { id: "url", name: "帖子链接", icon: "lucide:link-2" },
   { id: "handle", name: "账号来源", icon: "lucide:at-sign" },
+  { id: "window", name: "历史时间段", icon: "lucide:calendar-range" },
 ];
 const stateNames = {
   ready: "排队中",
   leased: "进行中",
   dead_letter: "重试已用尽",
   endpoint_exhausted: "已读至来源末尾",
+  page_budget: "已达本轮页数上限",
+  repeated_cursor: "来源重复返回游标",
+  recent_scan: "已衔接上次同步",
+  unparsed_records: "有记录待解析",
   observed: "已观察",
   in_progress: "进行中",
   unattempted: "尚未开始",
@@ -69,11 +74,14 @@ const typeNames = {
 };
 const textState = (state) => stateNames[state] || state;
 
-function Intake({ refresh }) {
+function Intake({ refresh, paidSearchConfigured }) {
   const [mode, setMode] = useState("json");
   const [busy, setBusy] = useState(false);
   const [file, setFile] = useState(null);
   const [enrich, setEnrich] = useState(false);
+  const [since, setSince] = useState("");
+  const [until, setUntil] = useState("");
+  const [consent, setConsent] = useState(false);
   const fromFile = mode === "json" || mode === "collection";
   const [value, setValue] = useState("");
   const [error, setError] = useState("");
@@ -85,6 +93,7 @@ function Intake({ refresh }) {
     setMessage("");
     setValue("");
     setFile(null);
+    setConsent(false);
   };
   async function submit(event) {
     event.preventDefault();
@@ -125,6 +134,15 @@ function Intake({ refresh }) {
         await mutate("/capture", "POST", { url: value.trim() });
         setValue("");
         setMessage("已提交帖子链接。请查看下方任务状态。");
+      } else if (mode === "window") {
+        const result = await mutate("/backfill", "POST", {
+          handle: value.trim(),
+          since,
+          until,
+          confirmPaid: consent,
+        });
+        setMessage(`历史搜索任务 ${result.id} · ${textState(result.state)}。`);
+        setConsent(false);
       } else {
         await mutate("/targets", "POST", {
           handle: value.trim().replace(/^@/, ""),
@@ -214,14 +232,72 @@ function Intake({ refresh }) {
                 mode === "url" ? "https://x.com/用户名/status/…" : "@用户名"
               }
               value={value}
-              onChange={(event) => setValue(event.target.value)}
+              onChange={(event) => {
+                setValue(event.target.value);
+                setConsent(false);
+              }}
             />
           </label>
+        )}
+        {mode === "window" && (
+          <div className="mt-3 grid gap-3 text-sm">
+            <div className="grid gap-3 sm:grid-cols-2">
+              <label>
+                开始日期（UTC）
+                <input
+                  required
+                  type="date"
+                  className={field}
+                  value={since}
+                  onChange={(e) => {
+                    setSince(e.target.value);
+                    setConsent(false);
+                  }}
+                />
+              </label>
+              <label>
+                结束日期（UTC，不含当日）
+                <input
+                  required
+                  type="date"
+                  className={field}
+                  value={until}
+                  onChange={(e) => {
+                    setUntil(e.target.value);
+                    setConsent(false);
+                  }}
+                />
+              </label>
+            </div>
+            {paidSearchConfigured ? (
+              <label className="flex items-center gap-2">
+                <input
+                  type="checkbox"
+                  checked={consent}
+                  onChange={(e) => setConsent(e.target.checked)}
+                />
+                我同意为这个时间段使用 TwitterAPI.io 付费搜索。
+              </label>
+            ) : (
+              <p className="text-secondary">
+                配置 TwitterAPI.io 密钥并重启服务后可提交历史搜索。
+              </p>
+            )}
+          </div>
         )}
         <button
           className={primary + " mt-3"}
           type="submit"
-          disabled={busy || (fromFile ? !file : !value.trim())}
+          disabled={
+            busy ||
+            (fromFile ? !file : !value.trim()) ||
+            (mode === "window" &&
+              (!paidSearchConfigured ||
+                !consent ||
+                !since ||
+                !until ||
+                since >= until))
+          }
         >
           {busy
             ? "正在提交…"
@@ -230,6 +306,7 @@ function Intake({ refresh }) {
                 collection: "导入收藏",
                 url: "保存帖子",
                 handle: "添加账号",
+                window: "提交历史搜索",
               }[mode]}
         </button>
         {error && <ErrorBox text={error} />}
@@ -321,7 +398,10 @@ export function Manage({ status, refresh }) {
           {status.data.discoveredMedia}。
         </p>
       )}
-      <Intake refresh={refresh} />
+      <Intake
+        refresh={refresh}
+        paidSearchConfigured={status.data?.paidSearchConfigured}
+      />
       <div className="mt-6 mb-3 flex items-center justify-between gap-2 [&_h2]:text-lg [&_h2]:font-semibold">
         <h2>归档任务</h2>
         <button type="button" className={textButton} onClick={refresh}>
@@ -362,15 +442,44 @@ export function Manage({ status, refresh }) {
                 <h2 className="text-lg font-semibold">采集进度</h2>
               </div>
               <ul className={records}>
-                {status.data.coverage.map((w, i) => (
-                  <li key={w.scope + i}>
+                {status.data.coverage.map((w) => (
+                  <li key={w.scope}>
                     <div>
-                      <b>{w.scope}</b>
-                      <small>{dateLabel(w.updatedAt, true)}</small>
+                      <b>
+                        {typeNames[w.mode] || "历史记录"}{" "}
+                        {w.target &&
+                          (w.mode === "status" ? w.target : "@" + w.target)}
+                      </b>
+                      <small>
+                        {w.provider || "来源未知"} · 成功读取 {w.pages} 页 ·{" "}
+                        {textState(w.state)}
+                        {w.jobState && w.jobState !== w.state
+                          ? " · " + textState(w.jobState)
+                          : ""}
+                      </small>
+                      {w.error && (
+                        <small className="text-danger">
+                          {/^http_\d{3}$/.test(w.error)
+                            ? "来源返回 HTTP " + w.error.slice(5)
+                            : textState(w.error)}
+                        </small>
+                      )}
+                      {w.requestedFrom && w.requestedUntil && (
+                        <small>
+                          请求日期（UTC） {w.requestedFrom.slice(0, 10)} 至{" "}
+                          {w.requestedUntil.slice(0, 10)} 前
+                        </small>
+                      )}
+                      <small>
+                        {w.observedFrom && w.observedUntil
+                          ? "已观察帖子（UTC） " +
+                            w.observedFrom.slice(0, 19).replace("T", " ") +
+                            " 至 " +
+                            w.observedUntil.slice(0, 19).replace("T", " ")
+                          : "尚无可确认的帖子时间"}
+                      </small>
+                      <small>更新于 {dateLabel(w.updatedAt, true)}</small>
                     </div>
-                    <span className="text-xs text-secondary">
-                      {w.pages} 页 · {textState(w.state)}
-                    </span>
                   </li>
                 ))}
               </ul>
