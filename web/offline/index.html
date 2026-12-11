@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="zh-CN"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' file:; style-src 'self' file:; img-src 'self' file:; media-src 'self' file:; base-uri 'none'; form-action 'none'">
+<title>离线归档</title><link rel="stylesheet" href="./reader.css">
+<script defer src="./data.js"></script><script defer src="./reader.js"></script>
+</head><body>
+<main class="mx-auto min-h-screen max-w-[600px] border-x border-line">
+<header class="border-b border-line px-4 py-3"><h1 class="text-xl font-bold" id="title">离线归档</h1></header>
+<div class="space-y-3 border-b border-line px-4 py-3">
+<label class="block"><span class="sr-only">搜索帖子、文章或作者</span><input type="search" id="query" placeholder="搜索帖子、文章或作者" class="h-11 w-full rounded-full bg-surface px-4"></label>
+<div class="flex flex-wrap items-center gap-3 text-sm">
+<select aria-label="集合" id="collection" class="rounded border border-outline p-1"><option value="">全部帖子</option><option value="liked">喜欢</option><option value="bookmarked">书签</option><option value="media">媒体</option></select>
+<span id="count" aria-live="polite" class="text-secondary"></span>
+<a id="back" hidden href="#" class="ml-auto text-link hover:underline">查看全部</a>
+</div></div>
+<div id="feed" class="divide-y divide-line"></div>
+<button hidden id="more" class="w-full border-t border-line px-4 py-3 text-link hover:bg-surface">加载更多</button>
+</main></body></html>

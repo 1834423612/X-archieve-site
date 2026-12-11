@@ -7,6 +7,7 @@ from .backup import export_bundle, recover_exclusions, restore_bundle
 from .database import connect, migrate
 from .imports import import_collection, import_gallery
 from .ingest import handle, ingest_page, queue
+from .portable import export_reader, verify_reader
 
 
 def main():
@@ -19,12 +20,19 @@ def main():
             cmd.add_argument("--journal", type=Path, required=True)
         if name == "import-collection":
             cmd.add_argument("--enrich", action="store_true")
+    reading = commands.add_parser("export-reader", help="Write a self-contained offline reading copy")
+    reading.add_argument("path", type=Path)
+    reading.add_argument("--account", help="Stable account ID or handle; export its timeline")
+    commands.add_parser("verify-reader").add_argument("path", type=Path)
     commands.add_parser("reparse-failures")
     search = commands.add_parser("backfill")
     search.add_argument("handle")
     search.add_argument("since", type=date.fromisoformat)
     search.add_argument("until", type=date.fromisoformat)
     args = cli.parse_args()
+    if args.command == "verify-reader":
+        print(json.dumps(verify_reader(args.path)))
+        return
     migrate()
     recover_exclusions()
     with connect() as db:
@@ -59,6 +67,8 @@ def main():
                 )
                 repaired += 1
             result = {"reparsed": repaired, "remaining": remaining}
+        elif args.command == "export-reader":
+            result = export_reader(db, args.path, args.account)
         elif args.command == "backup":
             result = export_bundle(db, args.path)
         elif args.command == "restore":
