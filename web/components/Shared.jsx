@@ -15,7 +15,7 @@ export function Avatar({ author, small = false }) {
         "grid shrink-0 place-items-center overflow-hidden bg-[#e6e2f5] font-semibold text-[#51438b] [&_img]:size-full [&_img]:object-cover " +
         (small
           ? "size-8 rounded-[9px] text-sm"
-          : "size-10 rounded-[13px] text-[17px]")
+          : "size-[38px] rounded-full text-[17px]")
       }
       aria-hidden="true"
     >
@@ -53,7 +53,7 @@ export function ErrorBox({ text, retry }) {
 
 export function Empty({ title, info, manage = false, clear }) {
   return (
-    <div className="flex min-h-[335px] flex-col items-center justify-center rounded-2xl border border-stroke bg-white px-5 py-10 text-center rail:min-h-[365px] [&>h2]:text-[21px] [&>h2]:font-semibold [&>h2]:tracking-tight [&>p]:mt-2 [&>p]:mb-[18px] [&>p]:max-w-[31em] [&>p]:text-sm [&>p]:text-dim">
+    <div className="flex min-h-[335px] flex-col items-center justify-center border-b border-stroke bg-white px-5 py-10 text-center rail:min-h-[365px] [&>h2]:text-[21px] [&>h2]:font-semibold [&>h2]:tracking-tight [&>p]:mt-2 [&>p]:mb-[18px] [&>p]:max-w-[31em] [&>p]:text-sm [&>p]:text-dim">
       <div
         className="relative isolate mb-2 h-[131px] w-[202px]"
         aria-hidden="true"
@@ -131,6 +131,7 @@ const viewerButton =
 function Lightbox({ items, initial, close, canBlock }) {
   const [index, setIndex] = useState(initial);
   const dialog = useRef(null);
+  const touch = useRef(null);
   const [rule, setRule] = useState({});
   const [busy, setBusy] = useState(false);
   const step = (n) => setIndex((i) => (i + n + items.length) % items.length);
@@ -193,7 +194,27 @@ function Lightbox({ items, initial, close, canBlock }) {
           <Icon icon="lucide:x" />
         </button>
       </div>
-      <div className="relative flex min-h-0 flex-1 items-center justify-center">
+      <div
+        className="relative flex min-h-0 flex-1 touch-pan-y items-center justify-center"
+        onTouchStart={(e) => {
+          touch.current =
+            e.touches.length === 1
+              ? [e.touches[0].clientX, e.touches[0].clientY]
+              : null;
+        }}
+        onTouchCancel={() => {
+          touch.current = null;
+        }}
+        onTouchEnd={(e) => {
+          if (!touch.current || !e.changedTouches.length) return;
+          const [x, y] = touch.current;
+          touch.current = null;
+          const dx = e.changedTouches[0].clientX - x,
+            dy = e.changedTouches[0].clientY - y;
+          if (Math.abs(dx) > 45 && Math.abs(dx) > Math.abs(dy) * 1.25)
+            step(dx < 0 ? 1 : -1);
+        }}
+      >
         {items.length > 1 && (
           <button
             aria-label="上一个媒体"

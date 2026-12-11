@@ -2,8 +2,10 @@
 
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useRef, useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import Icon from "./Icon";
+import Share from "./Share";
+import { rememberFeed, returnPosition, cameFromFeed } from "./reading-position";
 import {
   button,
   field,
@@ -47,10 +49,10 @@ function Filters({ section, id, filters }) {
           ["article", "文章"],
         ];
   return (
-    <div className="mb-4">
-      <div className="flex min-h-11 items-center justify-between gap-2.5 border-b border-stroke">
+    <div className="sticky top-0 z-10 border-b border-stroke bg-white/95 px-3.5 backdrop-blur rail:px-5">
+      <div className="flex min-h-11 items-center justify-between gap-2.5">
         <div
-          className="flex min-w-0 items-stretch gap-1 self-stretch overflow-x-auto xl:gap-3"
+          className="flex min-w-0 items-stretch flex-1 self-stretch justify-between gap-1 overflow-x-auto rail:justify-start rail:gap-7"
           aria-label="内容类型"
         >
           {choices.map(([value, name]) => (
@@ -58,7 +60,15 @@ function Filters({ section, id, filters }) {
               key={value}
               className="inline-flex min-h-10 min-w-9 shrink-0 items-center justify-center border-b-2 border-transparent px-1 text-[13px] text-dim hover:text-iris-dark aria-[current=page]:border-iris aria-[current=page]:font-semibold aria-[current=page]:text-iris-dark rail:text-sm"
               aria-current={kind === value ? "page" : undefined}
-              href={queryPath(path, { ...filters, kind: value })}
+              prefetch={false}
+              onClick={() => {
+                if (section === "")
+                  document.cookie = `archive_timeline_kind=${value || "all"}; Path=/; Max-Age=31536000; SameSite=Strict`;
+              }}
+              href={queryPath(path, {
+                ...filters,
+                kind: section === "" ? value || "all" : value,
+              })}
             >
               {name}
             </Link>
@@ -138,7 +148,7 @@ function Filters({ section, id, filters }) {
   );
 }
 
-function PostCard({ post, detail = false, onMarks }) {
+function PostCard({ post, detail = false, onMarks, remember }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const toggle = async (key) => {
@@ -149,16 +159,17 @@ function PostCard({ post, detail = false, onMarks }) {
     try {
       await mutate(postUrl(post.id) + "/marks", "PUT", values);
       onMarks(post.id, values);
+      return true;
     } catch (e) {
       setError(e.message);
     } finally {
       setBusy(false);
     }
   };
+  const router = useRouter();
   const author = post.author;
   const authorInfo = (
     <>
-      <Avatar author={author} />
       <span>
         <b>{author.name}</b>
         {author.handle && <small>@{author.handle}</small>}
@@ -167,12 +178,39 @@ function PostCard({ post, detail = false, onMarks }) {
   );
   const authorClass =
     identity +
-    " max-w-[72%] [&_b]:block [&_b]:truncate [&_b]:text-sm [&_small]:block [&_small]:truncate [&_small]:text-xs [&_small]:text-dim";
+    " max-w-[73%] [&_b]:truncate [&_b]:text-[15px] [&_small]:truncate [&_small]:text-[13px] [&_small]:text-dim [&>span:last-child]:flex [&>span:last-child]:items-baseline [&>span:last-child]:gap-1.5";
   return (
     <article
       className={
-        "min-w-0 px-3.5 pt-4 pb-2.5 rail:px-5 " + (detail ? panel : "")
+        "relative min-w-0 bg-white px-3.5 py-3 rail:px-5 " +
+        (detail
+          ? "border-b border-stroke"
+          : "cursor-pointer hover:bg-[#fafafa]")
       }
+      onClickCapture={(e) => {
+        if (
+          !remember ||
+          e.button !== 0 ||
+          e.ctrlKey ||
+          e.metaKey ||
+          e.shiftKey ||
+          e.altKey
+        )
+          return;
+        const href = e.target.closest("a[href]")?.getAttribute("href");
+        if (href?.startsWith("/posts/"))
+          remember(decodeURIComponent(href.slice(7)));
+      }}
+      onClick={(e) => {
+        if (
+          detail ||
+          e.target.closest("a,button,input,dialog,video,label,summary") ||
+          window.getSelection()?.toString()
+        )
+          return;
+        remember?.(post.id);
+        router.push(postUrl(post.id));
+      }}
     >
       {post.kind === "repost" && (
         <div className="mb-3 flex items-center gap-1.5 text-xs text-dim [&_time]:ml-auto">
@@ -187,98 +225,123 @@ function PostCard({ post, detail = false, onMarks }) {
           )}
         </div>
       )}
-      <header className="flex items-center justify-between gap-2.5">
+      <div className="grid grid-cols-[38px_minmax(0,1fr)] items-start gap-2.5">
         {author.id ? (
-          <Link className={authorClass} href={authorUrl(author.id)}>
-            {authorInfo}
+          <Link href={authorUrl(author.id)} aria-label="查看作者主页">
+            <Avatar author={author} />
           </Link>
         ) : (
-          <div className={authorClass}>{authorInfo}</div>
+          <Avatar author={author} />
         )}
-        <Link
-          className="shrink-0 text-[11px] text-dim hover:underline rail:text-xs"
-          href={postUrl(post.id)}
-        >
-          <time dateTime={post.createdAt || undefined}>
-            {dateLabel(post.createdAt, detail)}
-          </time>
-        </Link>
-      </header>
-      {post.replyTo && (
-        <Link className={related} href={postUrl(post.replyTo)}>
-          <Icon icon="lucide:message-square" size={14} />
-          回复的帖子
-        </Link>
-      )}
-      {post.text &&
-        (detail ? (
-          <p className="mt-3 mb-2.5 text-lg leading-relaxed whitespace-pre-wrap wrap-anywhere">
-            {post.text}
-          </p>
-        ) : (
-          <Link
-            href={postUrl(post.id)}
-            className="mt-3 mb-2.5 block leading-relaxed whitespace-pre-wrap wrap-anywhere hover:text-[#49415d]"
-          >
-            {post.text}
-          </Link>
-        ))}
-      {post.article &&
-        (detail ? (
-          <section className="mt-4 border-t border-stroke pt-3 [&_h2]:text-base [&_h2]:font-semibold [&_p]:mt-2 [&_p]:leading-loose [&_p]:whitespace-pre-wrap [&_p]:wrap-anywhere">
-            <h2>文章正文</h2>
-            <p>{post.article}</p>
-          </section>
-        ) : (
-          <Link className={related + " font-semibold"} href={postUrl(post.id)}>
-            阅读文章 <Icon icon="lucide:arrow-up-right" size={14} />
-          </Link>
-        ))}
-      {post.quoteId && (
-        <Link className={related} href={postUrl(post.quoteId)}>
-          查看引用的帖子 <Icon icon="lucide:arrow-up-right" size={14} />
-        </Link>
-      )}
-      <MediaGrid items={post.media} canBlock={Boolean(author.id)} />
-      <footer className="mt-2.5 flex items-center gap-4 [&_button]:inline-flex [&_button]:min-h-9 [&_button]:items-center [&_button]:gap-1.5 [&_button]:text-xs [&_button]:text-dim [&_button:hover]:text-iris-dark [&_button[aria-pressed=true]]:text-iris-dark [&_button[aria-pressed=true]_svg]:fill-violet-200">
-        <button
-          type="button"
-          aria-label={post.liked ? "取消喜欢" : "喜欢这条帖子"}
-          aria-pressed={Boolean(post.liked)}
-          disabled={busy}
-          onClick={() => toggle("liked")}
-        >
-          <Icon icon="lucide:heart" size={17} />
-          <span>喜欢</span>
-        </button>
-        <button
-          type="button"
-          aria-label={post.bookmarked ? "移除书签" : "加入书签"}
-          aria-pressed={Boolean(post.bookmarked)}
-          disabled={busy}
-          onClick={() => toggle("bookmarked")}
-        >
-          <Icon icon="lucide:bookmark" size={17} />
-          <span>书签</span>
-        </button>
-        {!detail && (
-          <Link
-            className="ml-auto inline-flex min-h-9 items-center gap-1 text-xs text-dim hover:text-iris-dark"
-            href={postUrl(post.id)}
-          >
-            详情
-            <Icon icon="lucide:arrow-up-right" size={14} />
-          </Link>
-        )}
-      </footer>
-      {error && <ErrorBox text={error} />}
+        <div className="min-w-0">
+          <header className="flex items-baseline justify-between gap-2">
+            {author.id ? (
+              <Link className={authorClass} href={authorUrl(author.id)}>
+                {authorInfo}
+              </Link>
+            ) : (
+              <div className={authorClass}>{authorInfo}</div>
+            )}
+            <Link
+              className="shrink-0 text-[11px] text-dim hover:underline rail:text-xs"
+              href={postUrl(post.id)}
+            >
+              <time dateTime={post.createdAt || undefined}>
+                {dateLabel(post.createdAt, detail)}
+              </time>
+            </Link>
+          </header>
+          {post.replyTo && (
+            <Link className={related} href={postUrl(post.replyTo)}>
+              <Icon icon="lucide:message-square" size={14} />
+              回复的帖子
+            </Link>
+          )}
+          {post.text &&
+            (detail ? (
+              <p className="my-1 text-lg leading-relaxed whitespace-pre-wrap wrap-anywhere">
+                {post.text}
+              </p>
+            ) : (
+              <Link
+                href={postUrl(post.id)}
+                className="my-1 block leading-relaxed whitespace-pre-wrap wrap-anywhere hover:text-[#49415d]"
+              >
+                {post.text}
+              </Link>
+            ))}
+          {post.article &&
+            (detail ? (
+              <section className="mt-4 border-t border-stroke pt-3 [&_h2]:text-base [&_h2]:font-semibold [&_p]:mt-2 [&_p]:leading-loose [&_p]:whitespace-pre-wrap [&_p]:wrap-anywhere">
+                <h2>文章正文</h2>
+                <p>{post.article}</p>
+              </section>
+            ) : (
+              <Link
+                className={related + " font-semibold"}
+                href={postUrl(post.id)}
+              >
+                阅读文章 <Icon icon="lucide:arrow-up-right" size={14} />
+              </Link>
+            ))}
+          {post.quoteId && (
+            <Link className={related} href={postUrl(post.quoteId)}>
+              查看引用的帖子 <Icon icon="lucide:arrow-up-right" size={14} />
+            </Link>
+          )}
+          <MediaGrid items={post.media} canBlock={Boolean(author.id)} />
+          <footer className="mt-1 flex max-w-lg items-center justify-between gap-3 [&>button]:inline-flex [&>button]:min-h-9 [&>button]:items-center [&>button]:gap-1.5 [&>button]:text-xs [&>button]:text-dim [&>button:hover]:text-iris-dark [&>button[aria-pressed=true]]:text-iris-dark [&>button[aria-pressed=true]_svg]:fill-violet-200">
+            <button
+              type="button"
+              aria-label={post.liked ? "取消喜欢" : "喜欢这条帖子"}
+              aria-pressed={Boolean(post.liked)}
+              disabled={busy}
+              onClick={() => toggle("liked")}
+            >
+              <Icon icon="lucide:heart" size={17} />
+              <span>喜欢</span>
+            </button>
+            <button
+              type="button"
+              aria-label={post.bookmarked ? "移除书签" : "加入书签"}
+              aria-pressed={Boolean(post.bookmarked)}
+              disabled={busy}
+              onClick={() => toggle("bookmarked")}
+            >
+              <Icon icon="lucide:bookmark" size={17} />
+              <span>书签</span>
+            </button>
+            <Share post={post} busy={busy} toggle={toggle} />
+            {!detail && (
+              <Link
+                className="inline-flex min-h-9 items-center gap-1 text-xs text-dim hover:text-iris-dark"
+                href={postUrl(post.id)}
+              >
+                详情
+                <Icon icon="lucide:arrow-up-right" size={14} />
+              </Link>
+            )}
+          </footer>
+          {error && <ErrorBox text={error} />}
+        </div>
+      </div>
     </article>
   );
 }
 
 function FeedResults({ endpoint, section, filters, path, revision, retry }) {
   const first = useResource(endpoint, revision);
-  const [extra, setExtra] = useState(null);
+  const restoring = useRef(returnPosition(endpoint));
+  const [extra, setExtra] = useState(() => restoring.current?.extra || null);
+  useLayoutEffect(() => {
+    if (!first.data || !restoring.current) return;
+    const { y } = restoring.current;
+    const frame = requestAnimationFrame(() => {
+      window.scrollTo(0, y);
+      restoring.current = null;
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [first.data]);
   const [busy, setBusy] = useState(false);
   const [moreError, setMoreError] = useState("");
   const [marks, setMarks] = useState({});
@@ -335,10 +398,11 @@ function FeedResults({ endpoint, section, filters, path, revision, retry }) {
           manage={!filtered && (section === "" || section === "media")}
         />
       )}
-      <div className="divide-y divide-stroke overflow-hidden rounded-xl border border-stroke bg-white empty:hidden">
+      <div className="divide-y divide-stroke border-b border-stroke bg-white empty:hidden">
         {posts.map((p) => (
           <PostCard
             key={p.eventId || p.id}
+            remember={(postId) => rememberFeed(endpoint, postId, extra)}
             post={p}
             onMarks={(id, values) =>
               setMarks((old) => ({ ...old, [id]: { ...old[id], ...values } }))
@@ -411,7 +475,17 @@ export function PostDetail({ id, revision, retry }) {
   return (
     <>
       <div className="mb-3.5 flex items-center gap-2 [&_h1]:text-2xl [&_h1]:font-bold">
-        <Link href="/" aria-label="返回时间线" className={iconButton}>
+        <Link
+          href="/"
+          aria-label="返回时间线"
+          className={iconButton}
+          onClick={(e) => {
+            if (cameFromFeed(id)) {
+              e.preventDefault();
+              router.back();
+            }
+          }}
+        >
           <Icon icon="lucide:arrow-left" size={19} />
         </Link>
         <h1>帖子详情</h1>

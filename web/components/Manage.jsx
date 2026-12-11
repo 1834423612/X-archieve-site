@@ -313,6 +313,13 @@ export function Manage({ status, refresh }) {
   }, [active, refresh, status.data]);
   return (
     <>
+      {status.data && (
+        <p className="mb-3 text-sm text-dim context:hidden">
+          已归档 {status.data.posts} 条帖子、{status.data.accounts}{" "}
+          位作者，媒体已校验 {status.data.verifiedMedia} /{" "}
+          {status.data.discoveredMedia}。
+        </p>
+      )}
       <Intake refresh={refresh} />
       <div className="mt-6 mb-3 flex items-center justify-between gap-2 [&_h2]:text-lg [&_h2]:font-semibold">
         <h2>归档任务</h2>

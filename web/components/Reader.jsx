@@ -15,11 +15,11 @@ import {
 import { Feed, PostDetail } from "./Timeline";
 import { Manage } from "./Manage";
 import { Avatar, Empty, ErrorBox, Loading } from "./Shared";
-import { queryPath, useResource } from "./client";
+import { localMedia, queryPath, useResource } from "./client";
 
 const groups = [
   [
-    ["", "时间线", "lucide:list"],
+    ["", "首页", "lucide:house"],
     ["authors", "归档作者", "lucide:users"],
     ["media", "媒体库", "lucide:images"],
   ],
@@ -30,7 +30,7 @@ const groups = [
   [["manage", "管理归档", "lucide:folder-input"]],
 ];
 const sections = {
-  "": "归档时间线",
+  "": "时间线",
   authors: "归档作者",
   media: "媒体库",
   bookmarks: "书签",
@@ -118,54 +118,56 @@ function SearchForm({ initial = "" }) {
   );
 }
 
-function Aside({ status, accounts, retry }) {
+function Aside({ status, accounts, retry, manage }) {
   return (
     <aside
-      className="sticky top-5 hidden min-w-0 gap-4 context:grid"
+      className="sticky top-5 hidden min-w-0 gap-4 p-2 context:grid"
       aria-label="归档概览"
     >
-      <div className={panel + " min-w-0 overflow-hidden px-4 pt-4"}>
-        <h2 className={smallHeading}>
-          <Icon icon="lucide:database" size={17} />
-          馆藏概览
-        </h2>
-        {status.error ? (
-          <ErrorBox text={status.error} retry={retry} />
-        ) : !status.data ? (
-          <Loading />
-        ) : (
-          <>
-            <dl className="my-4 grid grid-cols-2 gap-2 [&_dt]:text-xs [&_dt]:text-dim [&_dd]:text-[27px] [&_dd]:leading-snug [&_dd]:font-semibold [&_dd]:tabular-nums">
-              <div>
-                <dt>归档帖子</dt>
-                <dd>{status.data.posts.toLocaleString()}</dd>
+      {manage && (
+        <div className={panel + " min-w-0 overflow-hidden px-4 pt-4"}>
+          <h2 className={smallHeading}>
+            <Icon icon="lucide:database" size={17} />
+            馆藏概览
+          </h2>
+          {status.error ? (
+            <ErrorBox text={status.error} retry={retry} />
+          ) : !status.data ? (
+            <Loading />
+          ) : (
+            <>
+              <dl className="my-4 grid grid-cols-2 gap-2 [&_dt]:text-xs [&_dt]:text-dim [&_dd]:text-[27px] [&_dd]:leading-snug [&_dd]:font-semibold [&_dd]:tabular-nums">
+                <div>
+                  <dt>归档帖子</dt>
+                  <dd>{status.data.posts.toLocaleString()}</dd>
+                </div>
+                <div>
+                  <dt>归档作者</dt>
+                  <dd>{status.data.accounts.toLocaleString()}</dd>
+                </div>
+              </dl>
+              <div className="text-xs text-dim [&>div]:mb-2 [&>div]:flex [&>div]:justify-between [&_progress]:block [&_progress]:h-1.5 [&_progress]:w-full [&_progress]:appearance-none [&_progress]:overflow-hidden [&_progress]:rounded-full [&_progress]:bg-lilac [&_progress::-webkit-progress-bar]:bg-lilac [&_progress::-webkit-progress-value]:bg-iris [&_progress::-moz-progress-bar]:bg-iris">
+                <div>
+                  <span>已校验媒体</span>
+                  <strong>
+                    {status.data.verifiedMedia} / {status.data.discoveredMedia}
+                  </strong>
+                </div>
+                <progress
+                  aria-label="已校验媒体"
+                  value={status.data.verifiedMedia}
+                  max={status.data.discoveredMedia || 1}
+                />
               </div>
-              <div>
-                <dt>归档作者</dt>
-                <dd>{status.data.accounts.toLocaleString()}</dd>
-              </div>
-            </dl>
-            <div className="text-xs text-dim [&>div]:mb-2 [&>div]:flex [&>div]:justify-between [&_progress]:block [&_progress]:h-1.5 [&_progress]:w-full [&_progress]:appearance-none [&_progress]:overflow-hidden [&_progress]:rounded-full [&_progress]:bg-lilac [&_progress::-webkit-progress-bar]:bg-lilac [&_progress::-webkit-progress-value]:bg-iris [&_progress::-moz-progress-bar]:bg-iris">
-              <div>
-                <span>已校验媒体</span>
-                <strong>
-                  {status.data.verifiedMedia} / {status.data.discoveredMedia}
-                </strong>
-              </div>
-              <progress
-                aria-label="已校验媒体"
-                value={status.data.verifiedMedia}
-                max={status.data.discoveredMedia || 1}
-              />
-            </div>
-          </>
-        )}
-        <Link className={rowLink} href="/manage">
-          查看归档任务
-          <Icon icon="lucide:chevron-right" size={15} />
-        </Link>
-      </div>
-      <div className={panel + " min-w-0 overflow-hidden px-4 pt-4"}>
+            </>
+          )}
+          <Link className={rowLink} href="/manage">
+            查看归档任务
+            <Icon icon="lucide:chevron-right" size={15} />
+          </Link>
+        </div>
+      )}
+      <div className="min-w-0 px-4 pt-4">
         <h2 className={smallHeading}>
           <Icon icon="lucide:users" size={17} />
           作者索引
@@ -184,7 +186,7 @@ function Aside({ status, accounts, retry }) {
                   <Avatar author={a} small />
                   <span>
                     <b>{a.name}</b>
-                    <small>@{a.handle}</small>
+                    {a.handle && <small>@{a.handle}</small>}
                   </span>
                 </Link>
               </li>
@@ -222,7 +224,7 @@ function Authors({ accounts, retry }) {
           <Avatar author={author} />
           <div>
             <strong>{author.name}</strong>
-            <small>@{author.handle}</small>
+            {author.handle && <small>@{author.handle}</small>}
             {author.bio && <p>{author.bio}</p>}
           </div>
           <Icon icon="lucide:chevron-right" size={18} />
@@ -248,10 +250,17 @@ function Profile({ id, filters, revision, retry }) {
           " mb-4 flex flex-wrap items-center gap-3 p-5 [&_h1]:text-2xl [&_h1]:font-bold [&_p]:w-full [&_p]:whitespace-pre-wrap [&_p]:wrap-anywhere [&_p]:text-sm [&_p]:text-dim [&>div>span]:text-sm [&>div>span]:text-dim"
         }
       >
+        {localMedia(a.banner) && (
+          <img
+            className="h-36 w-full rounded-lg object-cover"
+            src={localMedia(a.banner)}
+            alt=""
+          />
+        )}
         <Avatar author={a} />
         <div>
           <h1>{a.name}</h1>
-          <span>@{a.handle}</span>
+          {a.handle && <span>@{a.handle}</span>}
         </div>
         {a.bio && <p>{a.bio}</p>}
       </header>
@@ -269,25 +278,25 @@ function Profile({ id, filters, revision, retry }) {
 export default function Reader({ section, id, filters }) {
   const [revision, setRevision] = useState(0);
   const refresh = useCallback(() => setRevision((n) => n + 1), []);
-  const status = useResource("/status", revision);
+  const status = useResource(section === "manage" ? "/status" : null, revision);
   const accounts = useResource("/accounts", revision);
   const menu = useRef(null);
   const close = () => menu.current?.close();
   useEffect(close, [section, id]);
   return (
-    <div className="mx-auto grid min-h-dvh max-w-[1920px] grid-cols-1 rail:grid-cols-[180px_minmax(0,1fr)] xl:grid-cols-[218px_minmax(0,1fr)]">
+    <div className="mx-auto grid min-h-dvh max-w-[1220px] grid-cols-1 bg-white rail:grid-cols-[174px_minmax(0,1fr)] xl:grid-cols-[205px_minmax(0,1fr)]">
       <a
         className="fixed -top-20 left-4 z-50 rounded bg-white px-4 py-2 focus:top-3"
         href="#reading"
       >
         跳到正文
       </a>
-      <aside className="sticky top-0 hidden h-dvh flex-col border-r border-stroke bg-[#eeedf4] px-3 pt-7 pb-5 rail:flex xl:px-[18px]">
+      <aside className="sticky top-0 hidden h-dvh flex-col border-r border-stroke bg-white px-3 pt-6 pb-5 rail:flex xl:px-[18px]">
         <Navigation section={section} />
       </aside>
       <dialog
         ref={menu}
-        className="m-0 h-dvh max-h-none w-[min(290px,85vw)] border-none bg-[#eeedf4] text-ink [&>div]:flex [&>div]:h-full [&>div]:flex-col [&>div]:overflow-auto [&>div]:px-4 [&>div]:py-6"
+        className="m-0 h-dvh max-h-none w-[min(290px,85vw)] border-none bg-white text-ink [&>div]:flex [&>div]:h-full [&>div]:flex-col [&>div]:overflow-auto [&>div]:px-4 [&>div]:py-6"
         aria-label="导航菜单"
         onClick={(event) => {
           if (event.target === menu.current) close();
@@ -306,7 +315,7 @@ export default function Reader({ section, id, filters }) {
         </div>
       </dialog>
       <div className="flex min-h-dvh min-w-0 flex-col">
-        <header className="flex min-h-[60px] items-center justify-between gap-3 border-b border-stroke bg-white px-3.5 py-2.5 rail:min-h-[75px] rail:gap-5 rail:px-[clamp(22px,3vw,55px)]">
+        <header className="flex min-h-14 items-center justify-between gap-3 border-b border-stroke bg-white px-3.5 py-2 rail:px-5">
           <div className="flex items-center gap-1 text-[13px] whitespace-nowrap text-dim rail:gap-2 [&>a]:hidden [&>a]:hover:underline rail:[&>a]:block [&>svg]:hidden rail:[&>svg]:block [&>span]:font-semibold [&>span]:text-ink">
             <button
               className={iconButton + " rail:hidden"}
@@ -315,24 +324,30 @@ export default function Reader({ section, id, filters }) {
             >
               <Icon icon="lucide:menu" size={21} />
             </button>
-            <Icon icon="lucide:archive" size={16} />
-            <Link href="/">我的归档</Link>
-            <Icon icon="lucide:chevron-right" size={14} />
-            <span>{sections[section]}</span>
+            {section === "posts" || (section === "authors" && id) ? (
+              <span>{sections[section]}</span>
+            ) : (
+              <h1 className="text-lg font-bold text-ink">
+                {sections[section]}
+              </h1>
+            )}
           </div>
           <SearchForm initial={filters.q} key={filters.q || ""} />
         </header>
-        <div className="mx-auto grid w-full max-w-[1470px] grid-cols-1 items-start gap-5 px-3.5 pt-[22px] pb-9 rail:px-[clamp(22px,3vw,55px)] rail:py-9 context:grid-cols-[minmax(0,1fr)_minmax(200px,250px)] xl:gap-8">
+        <div className="mx-auto grid flex-1 w-full grid-cols-1 items-start pb-9 context:grid-cols-[minmax(0,1fr)_230px] xl:grid-cols-[minmax(0,1fr)_255px]">
           <main
-            className="min-w-0 focus:outline-none focus-visible:outline-2"
+            className={
+              "min-w-0 min-h-full focus:outline-none focus-visible:outline-2 context:border-r context:border-stroke " +
+              (["manage", "posts", "authors"].includes(section)
+                ? "p-4 rail:p-5"
+                : "")
+            }
             id="reading"
             tabIndex={-1}
           >
-            {section !== "posts" && !(section === "authors" && id) && (
+            {(section === "manage" || (section === "search" && filters.q)) && (
               <header className="mb-4 flex items-center justify-between gap-3 rail:mb-5 [&_h1]:text-[clamp(28px,2.45vw,38px)] [&_h1]:leading-tight [&_h1]:font-bold [&_h1]:tracking-tight [&_p]:mt-2 [&_p]:text-xs [&_p]:text-dim rail:[&_p]:text-sm">
                 <div>
-                  <h1>{sections[section]}</h1>
-                  {section === "" && <p>按时间浏览已保存的帖子与转帖。</p>}
                   {section === "manage" && (
                     <p>添加归档来源，查看任务和媒体保存进度。</p>
                   )}
@@ -340,12 +355,6 @@ export default function Reader({ section, id, filters }) {
                     <p>检索词「{filters.q}」</p>
                   )}
                 </div>
-                {section === "" && (
-                  <Link className={button + " shrink-0"} href="/manage">
-                    <Icon icon="lucide:folder-input" size={16} />
-                    导入归档
-                  </Link>
-                )}
               </header>
             )}
             {section === "authors" ? (
@@ -378,9 +387,35 @@ export default function Reader({ section, id, filters }) {
               />
             )}
           </main>
-          <Aside status={status} accounts={accounts} retry={refresh} />
+          <Aside
+            manage={section === "manage"}
+            status={status}
+            accounts={accounts}
+            retry={refresh}
+          />
         </div>
-        <footer className="mt-auto flex items-center justify-center gap-2 border-t border-stroke p-4 text-xs text-dim">
+        <nav
+          aria-label="底部导航"
+          className="fixed inset-x-0 bottom-0 z-20 flex justify-around border-t border-stroke bg-white pb-[env(safe-area-inset-bottom)] rail:hidden"
+        >
+          {[
+            ["", "首页", "lucide:house"],
+            ["search", "搜索", "lucide:search"],
+            ["bookmarks", "书签", "lucide:bookmark"],
+            ["media", "媒体库", "lucide:images"],
+          ].map(([path, name, icon]) => (
+            <Link
+              key={path}
+              href={"/" + path}
+              aria-current={section === path ? "page" : undefined}
+              className="flex min-h-12 flex-1 flex-col items-center justify-center gap-0.5 text-[10px] text-dim aria-[current=page]:font-semibold aria-[current=page]:text-iris-dark"
+            >
+              <Icon icon={icon} size={19} />
+              {name}
+            </Link>
+          ))}
+        </nav>
+        <footer className="mt-auto mb-12 flex rail:mb-0 items-center justify-center gap-2 border-t border-stroke p-4 text-xs text-dim">
           <Icon icon="lucide:book-open" size={14} />
           叠存私人归档
         </footer>

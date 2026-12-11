@@ -1,3 +1,4 @@
+import { cookies } from "next/headers";
 import { notFound } from "next/navigation";
 import Reader from "../../components/Reader";
 
@@ -40,6 +41,12 @@ export default async function Page({ params, searchParams }) {
         typeof value === "string",
     ),
   );
+  if (section === "" && !Object.keys(raw).length) {
+    const remembered = (await cookies()).get("archive_timeline_kind")?.value;
+    if (["original", "reply", "repost", "article"].includes(remembered))
+      filters.kind = remembered;
+  }
+  if (filters.kind === "all") delete filters.kind;
   return (
     <Reader
       key={segments.join("/")}

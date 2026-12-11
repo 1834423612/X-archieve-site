@@ -351,13 +351,11 @@ test("官方收藏原文保留长 ID；重复组跨组选择并确认删除", as
   });
   await page.goto("/manage");
   await page.getByRole("button", { name: "官方收藏文件" }).click();
-  await page
-    .getByLabel("选择收藏文件")
-    .setInputFiles({
-      name: "like.js",
-      mimeType: "text/javascript",
-      buffer: Buffer.from(source),
-    });
+  await page.getByLabel("选择收藏文件").setInputFiles({
+    name: "like.js",
+    mimeType: "text/javascript",
+    buffer: Buffer.from(source),
+  });
   await page.getByRole("button", { name: "导入收藏" }).click();
   await expect(page.getByText("已保存 1 条收藏记录。")).toBeVisible();
   await page.getByText("整理归档", { exact: true }).click();
@@ -388,4 +386,166 @@ test("图片过滤只提交媒体 ID，已有图片继续展示", async ({ page 
   await expect(
     page.getByRole("dialog").getByRole("img", { name: "横线笔记" }),
   ).toBeVisible();
+});
+
+test("首页记住标签，分享面板复制本地链接并切换书签", async ({
+  page,
+  context,
+}) => {
+  await archive(page);
+  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+  await page.goto("/");
+  await page.getByRole("link", { name: "原创", exact: true }).click();
+  await expect(page.getByRole("article")).toHaveCount(1);
+  await page.goto("/");
+  await expect(
+    page.getByRole("link", { name: "原创", exact: true }),
+  ).toHaveAttribute("aria-current", "page");
+  await expect(page.getByRole("heading", { name: "馆藏概览" })).toHaveCount(0);
+  await page
+    .getByRole("article")
+    .getByRole("button", { name: "分享帖子" })
+    .click();
+  const share = page.getByRole("dialog", { name: "分享帖子" });
+  await share.getByRole("button", { name: "复制本地链接" }).click();
+  await expect(share.getByRole("status")).toHaveText("本地链接已复制。");
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(
+    new URL("/posts/100", page.url()).href,
+  );
+  await share.getByRole("button", { name: "保存到书签" }).click();
+  await expect(share).not.toBeVisible();
+  await expect(
+    page.getByRole("article").getByRole("button", { name: "移除书签" }),
+  ).toHaveAttribute("aria-pressed", "true");
+  await page.getByRole("link", { name: "全部", exact: true }).click();
+  await page.goto("/");
+  await expect(page.getByRole("article")).toHaveCount(2);
+});
+
+test("打开第二页帖子空白处再返回，恢复准确滚动位置及分页", async ({ page }) => {
+  await archive(page);
+  const rows = Array.from({ length: 40 }, (_, i) => ({
+    ...first,
+    media: [],
+    id: String(1000 + i),
+    text: "阅读记录 " + i,
+  }));
+  await page.route("**/api/feed*", (route) => {
+    const after = new URL(route.request().url()).searchParams.has("cursor");
+    return route.fulfill({
+      json: {
+        posts: after
+          ? [{ ...first, media: [] }, ...rows.slice(24)]
+          : rows.slice(0, 24),
+        nextCursor: after ? null : "next",
+      },
+    });
+  });
+  await page.goto("/");
+  await page.getByRole("button", { name: "加载更多" }).click();
+  const entry = page.getByRole("article").filter({ hasText: "夏日阅读笔记" });
+  await entry.evaluate((el) => el.scrollIntoView({ block: "center" }));
+  const before = await page.evaluate(() => window.scrollY);
+  expect(before).toBeGreaterThan(1500);
+  await entry.click({ position: { x: 5, y: 20 } });
+  await expect(page).toHaveURL(/\/posts\/100$/);
+  await page.getByRole("link", { name: "返回时间线" }).click();
+  await expect(entry).toBeVisible();
+  await expect(page.getByRole("article")).toHaveCount(41);
+  await expect.poll(() => page.evaluate(() => window.scrollY)).toBe(before);
+});
+
+test("触屏滑动媒体，离线图标和未知作者保持可读", async ({ page }) => {
+  await archive(page);
+  const external = [];
+  page.on("request", (r) => {
+    if (new URL(r.url()).hostname !== "127.0.0.1") external.push(r.url());
+  });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.route("**/api/feed*", (r) =>
+    r.fulfill({
+      json: {
+        posts: [
+          { ...first, author: { id: null, handle: null, name: "作者未知" } },
+        ],
+        nextCursor: null,
+      },
+    }),
+  );
+  await page.goto("/");
+  await expect(page.getByRole("article").getByText("作者未知")).toBeVisible();
+  expect(
+    await page.getByRole("article").locator('a[href*="/authors"]').count(),
+  ).toBe(0);
+  const bottom = page.getByRole("navigation", { name: "底部导航" });
+  await expect(
+    bottom.getByRole("link", { name: "首页" }).locator("svg path").first(),
+  ).toBeAttached();
+  await page.getByRole("button", { name: "查看图片 1" }).click();
+  const panel = page.getByRole("dialog", { name: "媒体查看器" });
+  const cdp = await page.context().newCDPSession(page);
+  await cdp.send("Emulation.setTouchEmulationEnabled", {
+    enabled: true,
+    maxTouchPoints: 1,
+  });
+  await cdp.send("Input.dispatchTouchEvent", {
+    type: "touchStart",
+    touchPoints: [{ x: 300, y: 360 }],
+  });
+  await cdp.send("Input.dispatchTouchEvent", {
+    type: "touchMove",
+    touchPoints: [{ x: 180, y: 360 }],
+  });
+  await cdp.send("Input.dispatchTouchEvent", {
+    type: "touchMove",
+    touchPoints: [{ x: 60, y: 362 }],
+  });
+  await cdp.send("Input.dispatchTouchEvent", {
+    type: "touchEnd",
+    touchPoints: [],
+  });
+  await expect(panel.getByText("视频　2 / 3")).toBeVisible();
+  expect(external).toEqual([]);
+});
+
+test("桌面与手机时间线在有内容时维持正文对齐", async ({ page }, info) => {
+  await archive(page);
+  const diary = { id: "a2", handle: "fieldnotes", name: "野外笔记" };
+  const texts = [
+    "走过河岸时看见水鸟停在旧木桩上。回家翻了图鉴，才认出那是普通鸬鹚。",
+    "读书会整理了上周提到的三本书。下次见面前，把最喜欢的一段留在笔记里。",
+    "今天修好了那盏旧台灯。拆开才发现，开关旁边藏着一张维修日期的小贴纸。",
+    "把旅行时录下的雨声重新听了一遍。城市的声音和记忆里有些不一样。",
+    "几点随想，留到周末接着读。",
+  ];
+  const rows = texts.map((text, i) => ({
+    ...first,
+    id: String(300 + i),
+    text,
+    media: [],
+    author: i % 2 ? diary : author,
+    liked: i === 1,
+    bookmarked: i === 2,
+    kind: i === 2 ? "repost" : "original",
+    owner: diary,
+  }));
+  await page.route("**/api/feed*", (r) =>
+    r.fulfill({ json: { posts: rows, nextCursor: null } }),
+  );
+  await page.route("**/api/accounts", (r) =>
+    r.fulfill({ json: { accounts: [author, diary] } }),
+  );
+  await page.goto("/");
+  await expect(page.getByRole("article")).toHaveCount(5);
+  await page.screenshot({ path: info.outputPath("populated-desktop.png") });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(
+    page.getByRole("navigation", { name: "底部导航" }),
+  ).toBeVisible();
+  expect(
+    await page.evaluate(
+      () => document.documentElement.scrollWidth <= innerWidth,
+    ),
+  ).toBe(true);
+  await page.screenshot({ path: info.outputPath("populated-mobile.png") });
 });
