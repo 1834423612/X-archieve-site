@@ -5,6 +5,7 @@ import hmac
 import os
 import re
 import uuid
+from datetime import date, datetime, time, timezone
 from urllib.parse import urlsplit
 
 from flask import Flask, Response, abort, jsonify, request
@@ -209,15 +210,62 @@ def status():
         targets = db.execute(
             'SELECT handle,source,state,last_success AS "lastSuccess" FROM targets ORDER BY handle'
         ).fetchall()
-        windows = db.execute(
-            'SELECT scope,state,pages,updated_at AS "updatedAt" FROM source_progress ORDER BY updated_at DESC LIMIT 60'
-        ).fetchall()
+        windows = db.execute("""
+            WITH history AS (SELECT coalesce(p.scope,t.scope) scope, coalesce(p.provider,t.provider) provider,
+                coalesce(p.target,t.target) target, coalesce(p.mode,t.mode) mode, t.job_id::text AS "jobId",
+                coalesce(p.state,t.job_state) state, t.job_state AS "jobState",t.last_error_code error,
+                coalesce(p.pages,0) pages, coalesce(p.requested_from,t.requested_from) AS "requestedFrom",
+                coalesce(p.requested_until,t.requested_until) AS "requestedUntil",
+                p.observed_from AS "observedFrom",p.observed_until AS "observedUntil",
+                greatest(p.updated_at,t.updated_at) AS "updatedAt"
+            FROM source_progress p FULL JOIN collection_tasks t USING(scope))
+            SELECT * FROM history WHERE "jobState" IS NOT NULL AND "jobState"<>'succeeded'
+            UNION ALL (SELECT * FROM history WHERE "jobState" IS NULL OR "jobState"='succeeded'
+                       ORDER BY "updatedAt" DESC,scope LIMIT 100)
+            ORDER BY "updatedAt" DESC,scope""").fetchall()
+        for entry in windows:
+            for key in ("requestedFrom", "requestedUntil", "observedFrom", "observedUntil", "updatedAt"):
+                if entry[key] is not None:
+                    entry[key] = entry[key].isoformat()
         return {
             **totals,
             "jobs": jobs,
             "targets": list(map(reader.iso, targets)),
-            "coverage": list(map(reader.iso, windows)),
+            "coverage": windows,
+            "paidSearchConfigured": bool(os.getenv("TWITTERAPI_IO_KEY", "").strip()),
         }
+
+
+@app.post("/api/backfill")
+def request_backfill():
+    data = body()
+    if data.get("confirmPaid") is not True:
+        raise ValueError("请先确认使用付费历史搜索。")
+    if not os.getenv("TWITTERAPI_IO_KEY", "").strip():
+        return jsonify(error="尚未配置 TwitterAPI.io 密钥。"), 409
+    name = handle(str(data.get("handle", "")).strip().removeprefix("@")).lower()
+    days = []
+    for field in ("since", "until"):
+        value = data.get(field)
+        if not isinstance(value, str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
+            raise ValueError("日期格式应为 YYYY-MM-DD。")
+        days.append(date.fromisoformat(value))
+    if days[0] >= days[1]:
+        raise ValueError("结束日期须晚于开始日期。")
+    key = f"{name}:{days[0]}:{days[1]}"
+    window = [int(datetime.combine(d, time.min, timezone.utc).timestamp()) for d in days]
+    with connect() as db:
+        guard(db)
+        queue(
+            db,
+            "window",
+            key,
+            {"handle": name, "source": "twitterapi", "window": window, "scope": "window:" + key},
+        )
+        job = db.execute(
+            "SELECT job_id::text id,state FROM jobs WHERE job_type='window' AND dedupe_key=%s", (key,)
+        ).fetchone()
+    return job, 202
 
 
 @app.post("/api/jobs/<int:jid>/retry")

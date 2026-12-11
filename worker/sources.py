@@ -19,10 +19,11 @@ class SourceError(ValueError):
 
 
 class PartialPage(SourceError):
-    def __init__(self, items, failures):
+    def __init__(self, items, failures, cursor=None):
         super().__init__("Unparsed provider records")
         self.items = items
         self.failures = failures
+        self.cursor = cursor
 
 
 def request_json(endpoint, params, headers):
@@ -131,6 +132,8 @@ def convert(row, paid, depth=0):
     if isinstance(original, dict) and depth < 2:
         items = convert(original, paid, depth + 1)
         if items:
+            if not depth:
+                items[0].pop("_context", None)
             items[0].update(
                 kind="repost",
                 owner=a,
@@ -195,6 +198,8 @@ def resolve_account(source, name):
     handle(name)
     if source == "fxembed":
         body = request_json("https://api.fxtwitter.com/2/profile/" + name, {}, {})
+        if body.get("code", 200) != 200:
+            raise UpstreamError(int(body["code"]))
         profile = body.get("profile") or body.get("user") or {}
     else:
         key = os.getenv("TWITTERAPI_IO_KEY")
@@ -269,6 +274,16 @@ def fetch_page(source, mode, target, cursor, window=None):
     failures = []
     for row in rows:
         try:
+            # Search sometimes returns records just outside the requested window.
+            # Filter the top-level event before expanding its quoted context.
+            if mode == "window":
+                if not isinstance(row, dict) or not row.get("createdAt"):
+                    raise SourceError("Unknown search event time")
+                stamp = datetime.fromisoformat(iso_time(row["createdAt"]))
+                if stamp.tzinfo is None:
+                    raise SourceError("Unknown search event timezone")
+                if not window[0] <= stamp.timestamp() < window[1]:
+                    continue
             parsed = convert(row, source == "twitterapi")
             for post in parsed:
                 normalize(post)
@@ -284,7 +299,7 @@ def fetch_page(source, mode, target, cursor, window=None):
                 (digest(body if pid else (str(type(row)), len(failures))), pid, body, type(exc).__name__)
             )
     if failures:
-        raise PartialPage(items, failures)
+        raise PartialPage(items, failures, next_cursor or None)
     if mode == "status" and not any(
         item["id"] == target or item.get("eventId") == target for item in items
     ):

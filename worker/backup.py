@@ -311,9 +311,23 @@ def restore_bundle(db, path, latest_journal):
             )
         for r in records("progress"):
             db.execute(
-                """INSERT INTO source_progress(scope,cursor,seen,state,pages,updated_at) VALUES (%s,%s,%s,%s,%s,%s)
+                """INSERT INTO source_progress(scope,cursor,seen,state,pages,updated_at,provider,target,mode,
+                    requested_from,requested_until,observed_from,observed_until)
+                    VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
                         ON CONFLICT(scope) DO NOTHING""",
-                tuple(r[k] for k in ("scope", "cursor", "seen", "state", "pages", "updated_at")),
+                tuple(r[k] for k in ("scope", "cursor", "seen", "state", "pages", "updated_at"))
+                + tuple(
+                    r.get(k)
+                    for k in (
+                        "provider",
+                        "target",
+                        "mode",
+                        "requested_from",
+                        "requested_until",
+                        "observed_from",
+                        "observed_until",
+                    )
+                ),
             )
         for r in records("parseFailures"):
             if (

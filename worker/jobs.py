@@ -4,6 +4,7 @@ import threading
 import time
 import uuid
 from contextlib import contextmanager
+from datetime import datetime
 from pathlib import Path
 
 from psycopg.types.json import Jsonb
@@ -127,6 +128,46 @@ def schedule(db):
         db.execute("UPDATE targets SET state='syncing' WHERE handle=%s", (target["handle"],))
 
 
+def record_progress(db, scope, payload, mode, items, cursor, seen, state, pages):
+    times = []
+    main = [item for item in items if not item.get("_context")]
+    excluded = {
+        r["post_id"]
+        for r in db.execute(
+            "SELECT post_id FROM exclusions WHERE post_id=ANY(%s)", ([item["id"] for item in main],)
+        )
+    }
+    for item in main:
+        stamp = item.get("eventAt") or (item.get("createdAt") if item.get("kind") != "repost" else None)
+        if stamp and item["id"] not in excluded:
+            times.append(datetime.fromisoformat(stamp))
+    start, end = payload.get("window") or (None, None)
+    db.execute(
+        """INSERT INTO source_progress(scope,cursor,seen,state,pages,provider,target,mode,
+               requested_from,requested_until,observed_from,observed_until)
+           VALUES (%s,%s,%s,%s,%s,%s,%s,%s,to_timestamp(%s),to_timestamp(%s),%s,%s)
+           ON CONFLICT(scope) DO UPDATE SET cursor=excluded.cursor,seen=excluded.seen,state=excluded.state,
+               pages=excluded.pages,provider=excluded.provider,target=excluded.target,mode=excluded.mode,
+               requested_from=excluded.requested_from,requested_until=excluded.requested_until,
+               observed_from=least(source_progress.observed_from,excluded.observed_from),
+               observed_until=greatest(source_progress.observed_until,excluded.observed_until),updated_at=now()""",
+        (
+            scope,
+            cursor,
+            seen,
+            state,
+            pages,
+            payload["source"],
+            payload.get("handle") or payload.get("id"),
+            mode,
+            start,
+            end,
+            min(times, default=None),
+            max(times, default=None),
+        ),
+    )
+
+
 def collect_page(db, j):
     p = j["payload"]
     scope = p.get("scope", str(j["job_id"])) + ":" + p.get("source", "fxembed")
@@ -151,17 +192,32 @@ def collect_page(db, j):
     except PartialPage as exc:
         guard(db)
         fence(db, j)
-        ingest_page(db, {"posts": exc.items}, p["source"])
+        failures = 0
         for sha, pid, record, reason in exc.failures:
             if pid and db.execute("SELECT 1 FROM exclusions WHERE post_id=%s", (pid,)).fetchone():
                 continue
+            failures += 1
             db.execute(
                 """INSERT INTO parse_failures(scope,provider,record_hash,post_id,body,error_code)
                           VALUES (%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING""",
                 (scope, p["source"], sha, pid, Jsonb(record) if record is not None else None, reason),
             )
-        release(db, j, "paused", error="unparsed_records")
-        return
+        if failures:
+            ingest_page(db, {"posts": exc.items}, p["source"])
+            record_progress(
+                db,
+                scope,
+                p,
+                mode,
+                exc.items,
+                progress.get("cursor"),
+                progress.get("seen", []),
+                "unparsed_records",
+                progress.get("pages", 0),
+            )
+            release(db, j, "paused", error="unparsed_records")
+            return
+        items, cursor = exc.items, exc.cursor
     guard(db)
     fence(db, j)
     if mode == "timeline" and uid:
@@ -206,12 +262,7 @@ def collect_page(db, j):
             else ("recent_scan" if recent_end else ("in_progress" if cursor else "endpoint_exhausted"))
         )
     )
-    db.execute(
-        """INSERT INTO source_progress(scope,cursor,seen,state,pages) VALUES (%s,%s,%s,%s,%s)
-               ON CONFLICT(scope) DO UPDATE SET cursor=excluded.cursor,seen=excluded.seen,state=excluded.state,
-               pages=excluded.pages,updated_at=now()""",
-        (scope, cursor, seen, state, pages),
-    )
+    record_progress(db, scope, p, mode, items, cursor, seen, state, pages)
     if cycle or at_limit:
         release(db, j, "paused", error=state)
         if mode == "timeline" and at_limit and not p.get("backlog"):
