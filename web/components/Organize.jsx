@@ -43,7 +43,7 @@ export default function Organize({ refresh }) {
   }
   return (
     <details
-      className="my-6 border-y border-stroke py-3"
+      className="my-6 border-y border-line py-3"
       onToggle={(e) => setOpen(e.currentTarget.open)}
     >
       <summary className="py-1 text-lg font-semibold">整理归档</summary>
@@ -61,11 +61,11 @@ export default function Organize({ refresh }) {
             <fieldset
               disabled={busy}
               aria-label="含重复媒体的帖子"
-              className="mt-3 divide-y divide-stroke"
+              className="mt-3 divide-y divide-line"
             >
               {result.data.duplicates.map((group) => (
                 <div key={group.sha} className="py-3">
-                  <div className="text-xs text-dim">
+                  <div className="text-xs text-secondary">
                     <span title={group.sha}>{group.sha.slice(0, 12)}</span> ·{" "}
                     {group.bytes.toLocaleString()} 字节 · {group.references}{" "}
                     处引用
@@ -83,7 +83,7 @@ export default function Organize({ refresh }) {
                         </span>
                       </label>
                       <Link
-                        className="shrink-0 text-xs text-iris-dark hover:underline"
+                        className="shrink-0 text-xs text-link hover:underline"
                         href={"/posts/" + encodeURIComponent(p.id)}
                       >
                         查看帖子
@@ -94,10 +94,10 @@ export default function Organize({ refresh }) {
               ))}
             </fieldset>
           ) : (
-            <p className="mt-2 text-sm text-dim">未发现重复媒体。</p>
+            <p className="mt-2 text-sm text-secondary">未发现重复媒体。</p>
           )}
           {selected.length > 0 && (
-            <div className="my-3 rounded-md border border-rose-200 p-3">
+            <div className="my-3 rounded-md border border-danger/35 p-3">
               {confirm ? (
                 <>
                   <p className="mb-2 text-sm">
@@ -112,7 +112,7 @@ export default function Organize({ refresh }) {
                     取消
                   </button>{" "}
                   <button
-                    className={button + " text-rose-800"}
+                    className={button + " text-danger"}
                     disabled={busy}
                     onClick={remove}
                   >
@@ -132,7 +132,7 @@ export default function Organize({ refresh }) {
               {result.data.exclusions.map((p) => (
                 <li key={p.id} className="flex justify-between gap-2 py-1">
                   <span>帖子 {p.id}</span>
-                  <time className="text-dim">
+                  <time className="text-secondary">
                     {dateLabel(p.excludedAt, true)}
                   </time>
                 </li>
@@ -157,7 +157,7 @@ export default function Organize({ refresh }) {
         </>
       )}
       {feedback && (
-        <p className="mt-2 text-sm text-green-800" role="status">
+        <p className="mt-2 text-sm text-link" role="status">
           {feedback}
         </p>
       )}

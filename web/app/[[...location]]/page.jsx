@@ -1,5 +1,5 @@
 import { cookies } from "next/headers";
-import { notFound } from "next/navigation";
+import { notFound, redirect } from "next/navigation";
 import Reader from "../../components/Reader";
 
 const titles = {
@@ -37,12 +37,16 @@ export default async function Page({ params, searchParams }) {
   const filters = Object.fromEntries(
     Object.entries(raw).filter(
       ([key, value]) =>
-        ["q", "kind", "since", "until", "author"].includes(key) &&
+        ["q", "kind", "since", "until", "author", "sort"].includes(key) &&
         typeof value === "string",
     ),
   );
   if (section === "" && !Object.keys(raw).length) {
-    const remembered = (await cookies()).get("archive_timeline_kind")?.value;
+    const prefs = await cookies();
+    const collection = prefs.get("archive_collection")?.value;
+    if (["likes", "bookmarks", "media"].includes(collection))
+      redirect("/" + collection);
+    const remembered = prefs.get("archive_timeline_kind")?.value;
     if (["original", "reply", "repost", "article"].includes(remembered))
       filters.kind = remembered;
   }

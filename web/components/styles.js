@@ -1,19 +1,16 @@
 export const button =
-  "inline-flex min-h-10 items-center justify-center gap-2 rounded-lg border border-stroke bg-white px-3 py-2 text-[13px] leading-snug font-semibold text-zinc-700 enabled:hover:border-violet-300 hover:bg-lilac";
+  "inline-flex min-h-9 items-center justify-center gap-2 rounded-full border border-outline bg-canvas px-4 text-sm font-bold text-content hover:bg-surface";
 export const primary =
-  "inline-flex min-h-10 items-center justify-center gap-2 rounded-lg bg-iris px-3.5 py-2 text-[13px] leading-snug font-semibold text-white hover:bg-iris-dark";
+  "inline-flex min-h-9 items-center justify-center gap-2 rounded-full bg-content px-4 text-sm font-bold text-canvas hover:opacity-90";
 export const iconButton =
-  "inline-flex size-9 shrink-0 items-center justify-center rounded-md text-dim hover:bg-lilac hover:text-iris-dark";
+  "inline-flex size-9 shrink-0 items-center justify-center rounded-full text-secondary hover:bg-surface hover:text-content";
 export const textButton =
-  "inline-flex items-center justify-center gap-1.5 text-[13px] text-iris-dark hover:underline";
-export const panel = "rounded-xl border border-stroke bg-white";
+  "inline-flex items-center justify-center gap-1.5 text-sm font-medium text-link hover:underline";
+export const panel = "border-b border-line bg-canvas";
 export const smallHeading =
-  "flex items-center gap-2 text-[15px] font-semibold text-ink [&>svg]:text-iris";
-export const muted = "text-sm text-dim";
+  "flex items-center gap-2 text-[17px] font-bold text-content";
+export const muted = "text-sm text-secondary";
 export const field =
-  "mt-1 block min-h-10 w-full min-w-0 rounded-md border border-stroke bg-white px-2.5 py-2 text-sm text-ink";
-export const miniLine = "block truncate leading-snug";
-export const identity =
-  "flex min-w-0 items-center gap-2.5 [&>span:last-child]:min-w-0";
-export const rowLink =
-  "mt-4 flex items-center justify-between border-t border-stroke py-3 text-xs font-semibold text-iris-dark hover:underline";
+  "mt-1.5 block min-h-10 w-full min-w-0 rounded-lg border border-outline bg-canvas px-3 py-2 text-sm text-content";
+export const dialogStyle =
+  "fixed inset-0 m-auto max-h-[85dvh] w-[min(95vw,480px)] overflow-y-auto rounded-2xl border border-line bg-canvas p-5 text-content shadow-2xl";

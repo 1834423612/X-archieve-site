@@ -9,7 +9,7 @@ export default function Share({ post, toggle, busy }) {
   const [notice, setNotice] = useState("");
   const [fallback, setFallback] = useState("");
   const action =
-    "flex min-h-11 w-full items-center gap-3 rounded-lg px-3 text-sm hover:bg-lilac";
+    "flex min-h-11 w-full items-center gap-3 rounded-lg px-3 text-sm hover:bg-surface";
   async function copy() {
     const url = new URL(
       "/posts/" + encodeURIComponent(post.id),
@@ -40,7 +40,7 @@ export default function Share({ post, toggle, busy }) {
       <dialog
         ref={dialog}
         aria-label="分享帖子"
-        className="fixed inset-x-0 top-auto bottom-0 mx-auto mb-0 w-full max-w-sm rounded-t-2xl border border-stroke bg-white p-4 text-ink rail:inset-y-0 rail:my-auto rail:rounded-xl"
+        className="fixed inset-x-0 top-auto bottom-0 mx-auto mb-0 w-full max-w-sm rounded-t-2xl border border-line bg-canvas p-4 text-content sm:inset-y-0 sm:my-auto sm:rounded-xl"
         onClick={(e) => {
           if (e.target === dialog.current) dialog.current.close();
         }}
@@ -72,13 +72,13 @@ export default function Share({ post, toggle, busy }) {
           {post.bookmarked ? "从书签移除" : "保存到书签"}
         </button>
         {notice && (
-          <p role="status" className="mt-2 text-xs text-dim">
+          <p role="status" className="mt-2 text-xs text-secondary">
             {notice}
           </p>
         )}
         {fallback && (
           <input
-            className="mt-2 w-full rounded border border-stroke p-2"
+            className="mt-2 w-full rounded border border-line p-2"
             aria-label="本地链接"
             readOnly
             value={fallback}

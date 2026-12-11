@@ -17,7 +17,7 @@ import { ErrorBox, Loading } from "./Shared";
 
 const records =
   panel +
-  " divide-y divide-stroke [&>li]:flex [&>li]:items-center [&>li]:gap-2.5 [&>li]:px-4 [&>li]:py-3 [&_li>div]:min-w-0 [&_li>div]:flex-1 [&_b]:text-sm [&_small]:block [&_small]:text-xs [&_small]:wrap-anywhere [&_small]:text-dim";
+  " divide-y divide-line [&>li]:flex [&>li]:items-center [&>li]:gap-2.5 [&>li]:px-4 [&>li]:py-3 [&_li>div]:min-w-0 [&_li>div]:flex-1 [&_b]:text-sm [&_small]:block [&_small]:text-xs [&_small]:wrap-anywhere [&_small]:text-secondary";
 const methods = [
   { id: "json", name: "导入文件", icon: "lucide:file-json" },
   { id: "collection", name: "官方收藏文件", icon: "lucide:bookmark" },
@@ -140,13 +140,13 @@ function Intake({ refresh }) {
     }
   }
   return (
-    <section className={panel + " p-4 rail:p-5"}>
+    <section className={panel + " p-4 sm:p-5"}>
       <h2 className={smallHeading}>
         <Icon icon="lucide:folder-input" size={19} />
         添加归档
       </h2>
       <div
-        className="mt-3 flex flex-wrap gap-1 border-b border-stroke [&>button]:inline-flex [&>button]:min-h-10 [&>button]:items-center [&>button]:gap-1.5 [&>button]:border-b-2 [&>button]:border-transparent [&>button]:px-2 [&>button]:text-[13px] [&>button]:text-dim [&>button[aria-pressed=true]]:border-iris [&>button[aria-pressed=true]]:font-semibold [&>button[aria-pressed=true]]:text-iris-dark"
+        className="mt-3 flex flex-wrap gap-1 border-b border-line [&>button]:inline-flex [&>button]:min-h-10 [&>button]:items-center [&>button]:gap-1.5 [&>button]:border-b-2 [&>button]:border-transparent [&>button]:px-2 [&>button]:text-[13px] [&>button]:text-secondary [&>button[aria-pressed=true]]:border-accent [&>button[aria-pressed=true]]:font-semibold [&>button[aria-pressed=true]]:text-link"
         aria-label="归档方式"
       >
         {methods.map(({ id, name, icon }) => (
@@ -165,12 +165,12 @@ function Intake({ refresh }) {
       <form onSubmit={submit}>
         {fromFile ? (
           <>
-            <p className="my-3 text-[13px] text-dim">
+            <p className="my-3 text-[13px] text-secondary">
               {mode === "json"
                 ? "选择包含 posts 数组的归档 JSON 文件。"
                 : "从 X 官方数据导出包中选择 like.js 或 bookmark.js。原始文件会按文本解析。"}{" "}
             </p>
-            <label className="relative flex min-h-[85px] items-center justify-center gap-3 rounded-lg border border-dashed border-[#aaa0c8] bg-[#f7f5fb] p-4 text-center wrap-anywhere text-[#615580] focus-within:outline-2 focus-within:outline-iris [&>input]:absolute [&>input]:inset-0 [&>input]:size-full [&>input]:cursor-pointer [&>input]:opacity-0">
+            <label className="relative flex min-h-[85px] items-center justify-center gap-3 rounded-lg border border-dashed border-outline bg-surface p-4 text-center wrap-anywhere text-secondary focus-within:outline-2 focus-within:outline-accent [&>input]:absolute [&>input]:inset-0 [&>input]:size-full [&>input]:cursor-pointer [&>input]:opacity-0">
               <Icon icon="lucide:upload" size={24} />
               <span>
                 {file
@@ -203,7 +203,7 @@ function Intake({ refresh }) {
             )}
           </>
         ) : (
-          <label className="mt-4 block text-[13px] font-medium text-dim">
+          <label className="mt-4 block text-[13px] font-medium text-secondary">
             {mode === "url" ? "X 帖子链接" : "X 用户名"}
             <input
               className={field}
@@ -235,7 +235,7 @@ function Intake({ refresh }) {
         {error && <ErrorBox text={error} />}
         {message && (
           <p
-            className="mt-3 flex items-center gap-2 text-[13px] text-green-800"
+            className="mt-3 flex items-center gap-2 text-[13px] text-link"
             role="status"
           >
             <Icon icon="lucide:check" size={16} />
@@ -272,14 +272,15 @@ function TaskList({ jobs, refresh }) {
               <b>{typeNames[j.type] || j.type}</b>
               <small title={j.id}>{j.id}</small>
               {j.error && (
-                <p className="mt-1 text-[13px] whitespace-pre-wrap wrap-anywhere text-rose-800">
+                <p className="mt-1 text-[13px] whitespace-pre-wrap wrap-anywhere text-danger">
                   {j.error}
                 </p>
               )}
             </div>
             <span
               className={
-                "shrink-0 text-xs " + (j.error ? "text-rose-800" : "text-dim")
+                "shrink-0 text-xs " +
+                (j.error ? "text-danger" : "text-secondary")
               }
             >
               {textState(j.state)}
@@ -314,7 +315,7 @@ export function Manage({ status, refresh }) {
   return (
     <>
       {status.data && (
-        <p className="mb-3 text-sm text-dim context:hidden">
+        <p className="mb-3 text-sm text-secondary ">
           已归档 {status.data.posts} 条帖子、{status.data.accounts}{" "}
           位作者，媒体已校验 {status.data.verifiedMedia} /{" "}
           {status.data.discoveredMedia}。
@@ -346,7 +347,7 @@ export function Manage({ status, refresh }) {
                     <b>@{t.handle}</b>
                     <small>{t.source}</small>
                   </div>
-                  <span className="shrink-0 text-xs text-dim">
+                  <span className="shrink-0 text-xs text-secondary">
                     {textState(t.state)}
                   </span>
                 </li>
@@ -367,7 +368,7 @@ export function Manage({ status, refresh }) {
                       <b>{w.scope}</b>
                       <small>{dateLabel(w.updatedAt, true)}</small>
                     </div>
-                    <span className="text-xs text-dim">
+                    <span className="text-xs text-secondary">
                       {w.pages} 页 · {textState(w.state)}
                     </span>
                   </li>

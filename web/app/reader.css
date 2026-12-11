@@ -1,30 +1,50 @@
+/* Classic theme roles adapted from TweetNook v1.6.0. See TWEETNOOK-NOTICE.md. */
 @import "tailwindcss";
 @source "../components";
 
 @theme {
-  --color-ink: #292638;
-  --color-dim: #696779;
-  --color-iris: #6151b8;
-  --color-iris-dark: #493b96;
-  --color-lilac: #eeecfa;
-  --color-stroke: #dfdfe7;
-  --color-page: #f7f7fa;
+  --color-canvas: #fff;
+  --color-surface: #f7f9f9;
+  --color-content: #0f1419;
+  --color-secondary: #536471;
+  --color-line: #eff3f4;
+  --color-outline: #cfd9de;
+  --color-accent: #1d9bf0;
+  --color-link: #096da6;
+  --color-liked: #d91370;
+  --color-danger: #bc2537;
+  --color-hover: #f7f7f7;
+  --color-avatar: #374151;
   --font-sans:
-    "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", system-ui, sans-serif;
-  --breakpoint-rail: 43rem;
-  --breakpoint-context: 64rem;
+    -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei",
+    "PingFang SC", Helvetica, Arial, sans-serif;
 }
-
 @layer base {
+  html {
+    color-scheme: light;
+  }
+  html[data-theme="dark"] {
+    color-scheme: dark;
+    --color-canvas: #000;
+    --color-surface: #202327;
+    --color-content: #e7e9ea;
+    --color-secondary: #929ba2;
+    --color-line: #2f3336;
+    --color-outline: #42474a;
+    --color-link: #53b9fc;
+    --color-liked: #f91880;
+    --color-danger: #ff7785;
+    --color-hover: #0b0b0b;
+  }
   body {
-    @apply bg-page font-sans text-[15px] leading-relaxed text-ink antialiased;
+    @apply bg-canvas font-sans text-[15px] leading-[1.35] text-content antialiased;
   }
   button,
   summary {
     @apply cursor-pointer;
   }
   button:disabled {
-    @apply cursor-default opacity-55;
+    @apply cursor-default opacity-45;
   }
   a,
   button,
@@ -33,12 +53,12 @@
     @apply touch-manipulation;
   }
   :focus-visible {
-    @apply outline-2 outline-offset-2 outline-iris-dark;
+    @apply outline-2 outline-offset-2 outline-accent;
   }
   ::selection {
-    @apply bg-violet-200;
+    @apply bg-accent/30;
   }
   dialog::backdrop {
-    @apply bg-slate-950/50;
+    background: rgb(91 112 131 / 0.4);
   }
 }

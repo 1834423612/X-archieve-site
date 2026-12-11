@@ -6,16 +6,18 @@ import Icon from "./Icon";
 import { button, primary, textButton } from "./styles";
 import { localMedia, mutate } from "./client";
 
-export function Avatar({ author, small = false }) {
+export function Avatar({ author, small = false, large = false }) {
   const url = localMedia(author.avatar);
   const [failed, setFailed] = useState(null);
   return (
     <span
       className={
-        "grid shrink-0 place-items-center overflow-hidden bg-[#e6e2f5] font-semibold text-[#51438b] [&_img]:size-full [&_img]:object-cover " +
-        (small
-          ? "size-8 rounded-[9px] text-sm"
-          : "size-[38px] rounded-full text-[17px]")
+        "grid shrink-0 place-items-center overflow-hidden rounded-full bg-avatar font-bold text-white [&_img]:size-full [&_img]:object-cover " +
+        (large
+          ? "size-16 text-2xl"
+          : small
+            ? "size-8 text-sm"
+            : "size-10 text-[17px]")
       }
       aria-hidden="true"
     >
@@ -30,7 +32,7 @@ export function Avatar({ author, small = false }) {
 
 export function Loading() {
   return (
-    <p className="p-3.5 text-sm text-dim" role="status">
+    <p className="p-3.5 text-sm text-secondary" role="status">
       正在读取归档…
     </p>
   );
@@ -38,7 +40,7 @@ export function Loading() {
 export function ErrorBox({ text, retry }) {
   return (
     <div
-      className="mt-3 flex flex-wrap items-center gap-2 rounded-lg bg-rose-50 px-3 py-2 text-[13px] wrap-anywhere text-rose-800"
+      className="mt-3 flex flex-wrap items-center gap-2 rounded-lg bg-danger/10 px-3 py-2 text-[13px] wrap-anywhere text-danger"
       role="alert"
     >
       <span>{text}</span>
@@ -53,24 +55,7 @@ export function ErrorBox({ text, retry }) {
 
 export function Empty({ title, info, manage = false, clear }) {
   return (
-    <div className="flex min-h-[335px] flex-col items-center justify-center border-b border-stroke bg-white px-5 py-10 text-center rail:min-h-[365px] [&>h2]:text-[21px] [&>h2]:font-semibold [&>h2]:tracking-tight [&>p]:mt-2 [&>p]:mb-[18px] [&>p]:max-w-[31em] [&>p]:text-sm [&>p]:text-dim">
-      <div
-        className="relative isolate mb-2 h-[131px] w-[202px]"
-        aria-hidden="true"
-      >
-        <div className="absolute inset-0 bg-[radial-gradient(#c3bcd8_1px,transparent_1px)] bg-size-[11px_11px] mask-[radial-gradient(ellipse,black_23%,transparent_72%)]" />
-        <div className="absolute top-[103px] left-11 h-3 w-[115px] rounded-[50%] bg-[#3a365a24] blur-[5px]" />
-        <div className="absolute top-[38px] left-[50px] h-[65px] w-[100px] -skew-y-7 -rotate-3 rounded-[5px] border border-[#7664a9] bg-[#7567ab] before:absolute before:-top-[7px] before:-left-px before:h-3 before:w-[37px] before:rounded-t-[5px] before:bg-[#7567ab] before:content-['']" />
-        <div className="absolute top-8 left-[58px] h-[66px] w-20 -rotate-[10deg] rounded border border-[#d7ba8e] bg-[#edce98]" />
-        <div className="absolute top-[35px] left-[68px] h-[66px] w-20 rotate-[5deg] rounded border border-[#c0b8d3] bg-[#faf7ff] p-2 [&_i]:my-[3px] [&_i]:block [&_i]:h-0.5 [&_i]:w-3/5 [&_i]:bg-[#d5cbdf]">
-          <i />
-          <i />
-          <i />
-        </div>
-        <div className="absolute top-[58px] left-[52px] flex h-[50px] w-[103px] -skew-x-[9deg] -rotate-[4deg] items-end justify-end rounded-t-sm rounded-b-lg border border-[#9280ba] bg-linear-140 from-[#b3a2db] to-[#9e8ac8] px-2 py-1 text-[#65558b] shadow-[inset_0_2px_0_#d2c5eb]">
-          <Icon icon="lucide:layers" size={20} strokeWidth={1.5} />
-        </div>
-      </div>
+    <div className="px-6 py-8 text-center text-secondary [&>h2]:font-medium [&>p]:mt-1 [&>p]:mb-4 [&>p]:text-sm">
       <h2>{title}</h2>
       <p>{info}</p>
       {manage && (
@@ -110,7 +95,7 @@ function MediaContent({ item, full }) {
         onError={() => setFailed(true)}
       />
     ) : (
-      <span className="grid size-full content-center justify-items-center gap-1.5 bg-[#e1ddec] text-[13px] text-[#564771]">
+      <span className="grid size-full content-center justify-items-center gap-1.5 bg-surface text-[13px] text-secondary">
         <Icon icon="lucide:video" size={25} />
         <span>播放视频</span>
       </span>
@@ -126,7 +111,7 @@ function MediaContent({ item, full }) {
 }
 
 const viewerButton =
-  "grid size-11 shrink-0 place-items-center rounded-md bg-white/15 text-white hover:bg-white/25";
+  "grid size-11 shrink-0 place-items-center rounded-full bg-white/15 text-white hover:bg-white/25";
 
 function Lightbox({ items, initial, close, canBlock }) {
   const [index, setIndex] = useState(initial);
@@ -164,7 +149,7 @@ function Lightbox({ items, initial, close, canBlock }) {
   }
   return (
     <dialog
-      className="m-0 h-dvh max-h-dvh w-screen max-w-full flex-col border-0 bg-[#211d2a] p-0 text-white open:flex [&::backdrop]:bg-[#211d2a]"
+      className="m-0 h-dvh max-h-dvh w-screen max-w-full flex-col border-0 bg-black p-0 text-white open:flex [&::backdrop]:bg-black"
       ref={dialog}
       aria-label="媒体查看器"
       onCancel={(event) => {
@@ -220,7 +205,7 @@ function Lightbox({ items, initial, close, canBlock }) {
             aria-label="上一个媒体"
             className={
               viewerButton +
-              " absolute top-1/2 left-1 z-10 -translate-y-1/2 rail:left-3"
+              " absolute top-1/2 left-1 z-10 -translate-y-1/2 sm:left-3"
             }
             onClick={() => step(-1)}
           >
@@ -235,7 +220,7 @@ function Lightbox({ items, initial, close, canBlock }) {
             aria-label="下一个媒体"
             className={
               viewerButton +
-              " absolute top-1/2 right-1 z-10 -translate-y-1/2 rail:right-3"
+              " absolute top-1/2 right-1 z-10 -translate-y-1/2 sm:right-3"
             }
             onClick={() => step(1)}
           >
@@ -277,20 +262,20 @@ export function MediaGrid({ items, canBlock = false }) {
   if (!items?.length) return null;
   return (
     <div
-      className="mt-3 grid grid-cols-2 gap-[3px] overflow-hidden rounded-lg data-[count=1]:grid-cols-1"
+      className="mt-2 grid grid-cols-2 gap-[3px] overflow-hidden rounded-2xl border border-outline data-[count=1]:grid-cols-1"
       data-count={Math.min(items.length, 4)}
     >
       {items.slice(0, 4).map((item, i) => (
         <button
           type="button"
-          className="relative grid aspect-[1.9] max-h-[390px] min-w-0 place-items-center overflow-hidden bg-[#eeedf3] text-dim focus-visible:-outline-offset-4 [&>img]:size-full [&>img]:object-cover"
+          className="relative grid aspect-[1.6] max-h-[510px] min-w-0 place-items-center overflow-hidden bg-surface text-secondary focus-visible:-outline-offset-4 [&>img]:size-full [&>img]:object-cover"
           key={item.id}
           aria-label={`查看${item.kind === "video" ? "视频" : "图片"} ${i + 1}`}
           onClick={() => setIndex(i)}
         >
           <MediaContent item={item} />
           {i === 3 && items.length > 4 && (
-            <span className="absolute inset-0 grid place-items-center bg-[#332b4a9c] text-xl text-white">
+            <span className="absolute inset-0 grid place-items-center bg-black/60 text-xl text-white">
               +{items.length - 4}
             </span>
           )}

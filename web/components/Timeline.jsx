@@ -2,15 +2,15 @@
 
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import Icon from "./Icon";
 import Share from "./Share";
-import { rememberFeed, returnPosition, cameFromFeed } from "./reading-position";
+import { AuthorCard, PostMenu } from "./PostMenus";
+import { rememberFeed, returnPosition } from "./reading-position";
 import {
   button,
   field,
   iconButton,
-  identity,
   muted,
   panel,
   smallHeading,
@@ -20,7 +20,7 @@ import { api, dateLabel, mutate, queryPath, useResource } from "./client";
 import { Avatar, Empty, ErrorBox, Loading, MediaGrid } from "./Shared";
 
 const related =
-  "inline-flex items-center gap-1.5 py-1 text-[13px] text-iris-dark hover:underline";
+  "inline-flex items-center gap-1.5 py-1 text-[13px] text-link hover:underline";
 const postUrl = (id) => "/posts/" + encodeURIComponent(id);
 const authorUrl = (id) => "/authors/" + encodeURIComponent(id);
 const emptyLabels = {
@@ -30,122 +30,202 @@ const emptyLabels = {
   authors: ["还没有这位作者的帖子", "已归档的作者内容会显示在这里。"],
 };
 
-function Filters({ section, id, filters }) {
-  const router = useRouter();
-  const form = useRef(null);
+function Filters({ section, id, filters, total, loading }) {
+  const router = useRouter(),
+    form = useRef(null);
+  const [open, setOpen] = useState(false),
+    [q, setQ] = useState(filters.q || "");
   const path = section === "authors" ? authorUrl(id) : "/" + section;
-  const [expanded, setExpanded] = useState(
-    Boolean(filters.since || filters.until || filters.author),
-  );
-  const kind = filters.kind || "";
-  const choices =
-    section === "media"
-      ? []
-      : [
-          ["", "全部"],
-          ["original", "原创"],
-          ["reply", "回复"],
-          ["repost", "转帖"],
-          ["article", "文章"],
-        ];
+  const update = (values) =>
+    router.push(
+      queryPath(path, {
+        ...filters,
+        ...values,
+        ...(section === "" ? { collection: "all" } : {}),
+      }),
+    );
+  const options = [
+    ["", "全部内容"],
+    ["original", "原创"],
+    ["reply", "回复"],
+    ["repost", "转帖"],
+    ["article", "文章"],
+  ];
   return (
-    <div className="sticky top-0 z-10 border-b border-stroke bg-white/95 px-3.5 backdrop-blur rail:px-5">
-      <div className="flex min-h-11 items-center justify-between gap-2.5">
-        <div
-          className="flex min-w-0 items-stretch flex-1 self-stretch justify-between gap-1 overflow-x-auto rail:justify-start rail:gap-7"
-          aria-label="内容类型"
-        >
-          {choices.map(([value, name]) => (
-            <Link
-              key={value}
-              className="inline-flex min-h-10 min-w-9 shrink-0 items-center justify-center border-b-2 border-transparent px-1 text-[13px] text-dim hover:text-iris-dark aria-[current=page]:border-iris aria-[current=page]:font-semibold aria-[current=page]:text-iris-dark rail:text-sm"
-              aria-current={kind === value ? "page" : undefined}
-              prefetch={false}
-              onClick={() => {
-                if (section === "")
-                  document.cookie = `archive_timeline_kind=${value || "all"}; Path=/; Max-Age=31536000; SameSite=Strict`;
-              }}
-              href={queryPath(path, {
-                ...filters,
-                kind: section === "" ? value || "all" : value,
-              })}
-            >
-              {name}
-            </Link>
-          ))}
-        </div>
-        <button
-          type="button"
-          className={
-            iconButton +
-            " w-auto gap-1.5 px-2 text-xs aria-expanded:bg-lilac aria-expanded:text-iris-dark [&>span]:hidden rail:[&>span]:inline"
-          }
-          aria-expanded={expanded}
-          aria-label="筛选条件"
-          onClick={() => setExpanded(!expanded)}
-        >
-          <Icon icon="lucide:list-filter" size={17} />
-          <span>筛选</span>
-        </button>
-      </div>
-      {expanded && (
+    <>
+      <div className="px-4 pt-3 pb-1">
         <form
-          className="flex flex-wrap items-end gap-2.5 pt-3.5 [&_label]:min-w-0 [&_label]:flex-[1_1_115px] [&_label]:text-xs [&_label]:text-dim"
-          ref={form}
-          onSubmit={(event) => {
-            event.preventDefault();
-            const values = Object.fromEntries(
-              new FormData(event.currentTarget),
-            );
-            const until = event.currentTarget.elements.until;
-            if (values.since && values.until && values.since > values.until) {
-              until.setCustomValidity("结束日期不能早于起始日期");
-              until.reportValidity();
-              return;
-            }
-            router.push(queryPath(path, { ...filters, ...values }));
+          role="search"
+          onSubmit={(e) => {
+            e.preventDefault();
+            update({ q: q.trim() });
           }}
-          onChange={() => form.current?.elements.until.setCustomValidity("")}
+          className="flex min-h-11 items-center gap-2.5 rounded-full border border-transparent bg-surface px-4 text-secondary focus-within:border-accent focus-within:bg-canvas focus-within:ring-1 focus-within:ring-accent"
         >
-          {section !== "authors" && (
+          <button aria-label="提交搜索" type="submit">
+            <Icon icon="lucide:search" size={18} />
+          </button>
+          <input
+            className="min-w-0 flex-1 bg-transparent py-2.5 text-sm leading-[22px] text-content outline-none! placeholder:text-secondary"
+            type="search"
+            aria-label="搜索归档"
+            value={q}
+            onChange={(e) => setQ(e.target.value)}
+            placeholder="搜索我的归档"
+          />
+          {q && (
+            <button
+              type="button"
+              aria-label="清除搜索"
+              onClick={() => {
+                setQ("");
+                update({ q: "" });
+              }}
+            >
+              <Icon icon="lucide:circle-x" size={17} />
+            </button>
+          )}
+          <button
+            type="button"
+            aria-label="筛选条件"
+            aria-expanded={open}
+            onClick={() => setOpen(!open)}
+          >
+            <Icon icon="lucide:sliders-horizontal" size={16} />
+          </button>
+        </form>
+        {open && (
+          <form
+            ref={form}
+            className="mt-2 grid grid-cols-2 gap-2 rounded-xl border border-outline bg-canvas p-3 text-[13px] text-secondary"
+            onSubmit={(e) => {
+              e.preventDefault();
+              const values = Object.fromEntries(new FormData(e.currentTarget));
+              if (values.since && values.until && values.since > values.until) {
+                e.currentTarget.elements.until.setCustomValidity(
+                  "结束日期不能早于起始日期",
+                );
+                e.currentTarget.elements.until.reportValidity();
+                return;
+              }
+              if (section === "")
+                document.cookie =
+                  "archive_timeline_kind=" +
+                  (values.kind || "all") +
+                  "; Path=/; Max-Age=31536000; SameSite=Strict";
+              update(values);
+            }}
+            onChange={() => form.current?.elements.until.setCustomValidity("")}
+          >
+            {section !== "authors" && (
+              <label>
+                作者
+                <input
+                  name="author"
+                  className={field}
+                  defaultValue={filters.author}
+                  placeholder="@用户名"
+                />
+              </label>
+            )}
+            {section !== "media" && (
+              <label>
+                内容类型
+                <select
+                  name="kind"
+                  className={field}
+                  defaultValue={filters.kind || ""}
+                >
+                  {options.map(([v, name]) => (
+                    <option key={v} value={v}>
+                      {name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
             <label>
-              作者
+              起始日期
               <input
+                name="since"
+                type="date"
                 className={field}
-                name="author"
-                defaultValue={filters.author}
-                placeholder="@用户名"
+                defaultValue={filters.since}
               />
             </label>
-          )}
-          <label>
-            起始日期
-            <input
-              className={field}
-              type="date"
-              name="since"
-              defaultValue={filters.since}
-            />
-          </label>
-          <label>
-            结束日期
-            <input
-              className={field}
-              type="date"
-              name="until"
-              defaultValue={filters.until}
-            />
-          </label>
-          <button className={button} type="submit">
-            应用筛选
-          </button>
-          <Link className={textButton} href={queryPath(path, { q: filters.q })}>
-            清除
-          </Link>
-        </form>
-      )}
-    </div>
+            <label>
+              结束日期
+              <input
+                name="until"
+                type="date"
+                className={field}
+                defaultValue={filters.until}
+              />
+            </label>
+            <button className={button} type="submit">
+              应用筛选
+            </button>
+            <button
+              className={textButton}
+              type="button"
+              onClick={() => {
+                if (section === "")
+                  document.cookie =
+                    "archive_timeline_kind=all; Path=/; Max-Age=31536000; SameSite=Strict";
+                router.push(queryPath(path, { collection: "all" }));
+              }}
+            >
+              清除筛选
+            </button>
+          </form>
+        )}
+      </div>
+      <div className="flex min-h-11 max-[640px]:min-h-[49px] items-center justify-between gap-2 border-b border-line pr-2 pb-1 pl-4">
+        <span role="status" className="text-[13px] leading-4 text-secondary">
+          {loading
+            ? "读取中…"
+            : total === null
+              ? ""
+              : typeof total === "number"
+                ? total.toLocaleString() + " 条结果"
+                : total}
+        </span>
+        <label className="relative inline-flex min-h-10 items-center rounded-full px-3 hover:bg-surface">
+          <select
+            aria-label="排列顺序"
+            className="cursor-pointer appearance-none bg-canvas/0 py-2 pr-6 text-sm font-bold text-content"
+            value={filters.sort === "oldest" ? "oldest" : "latest"}
+            onChange={(e) => update({ sort: e.target.value })}
+          >
+            <option value="latest">最新在前</option>
+            <option value="oldest">最早在前</option>
+          </select>
+          <Icon
+            className="pointer-events-none absolute right-3"
+            icon="lucide:chevron-down"
+            size={16}
+          />
+        </label>
+      </div>
+    </>
   );
+}
+
+function shortDate(value) {
+  if (!value || Number.isNaN(Date.parse(value))) return "日期未知";
+  const d = new Date(value),
+    now = new Date(),
+    seconds = Math.floor((now - d) / 1000);
+  if (seconds >= 0 && seconds < 60) return "刚刚";
+  if (seconds >= 60 && seconds < 3600)
+    return Math.floor(seconds / 60) + " 分钟前";
+  if (seconds >= 3600 && seconds < 86400)
+    return Math.floor(seconds / 3600) + " 小时前";
+  return new Intl.DateTimeFormat("zh-CN", {
+    ...(d.getFullYear() !== now.getFullYear() ? { year: "numeric" } : {}),
+    month: "short",
+    day: "numeric",
+  }).format(d);
 }
 
 function PostCard({ post, detail = false, onMarks, remember }) {
@@ -168,24 +248,11 @@ function PostCard({ post, detail = false, onMarks, remember }) {
   };
   const router = useRouter();
   const author = post.author;
-  const authorInfo = (
-    <>
-      <span>
-        <b>{author.name}</b>
-        {author.handle && <small>@{author.handle}</small>}
-      </span>
-    </>
-  );
-  const authorClass =
-    identity +
-    " max-w-[73%] [&_b]:truncate [&_b]:text-[15px] [&_small]:truncate [&_small]:text-[13px] [&_small]:text-dim [&>span:last-child]:flex [&>span:last-child]:items-baseline [&>span:last-child]:gap-1.5";
   return (
     <article
       className={
-        "relative min-w-0 bg-white px-3.5 py-3 rail:px-5 " +
-        (detail
-          ? "border-b border-stroke"
-          : "cursor-pointer hover:bg-[#fafafa]")
+        "relative min-w-0 bg-canvas px-4 py-3 max-[640px]:px-[9px] " +
+        (detail ? "border-b border-line" : "cursor-pointer hover:bg-hover")
       }
       onClickCapture={(e) => {
         if (
@@ -199,7 +266,7 @@ function PostCard({ post, detail = false, onMarks, remember }) {
           return;
         const href = e.target.closest("a[href]")?.getAttribute("href");
         if (href?.startsWith("/posts/"))
-          remember(decodeURIComponent(href.slice(7)));
+          remember(decodeURIComponent(href.slice(7).split("#")[0]));
       }}
       onClick={(e) => {
         if (
@@ -213,7 +280,7 @@ function PostCard({ post, detail = false, onMarks, remember }) {
       }}
     >
       {post.kind === "repost" && (
-        <div className="mb-3 flex items-center gap-1.5 text-xs text-dim [&_time]:ml-auto">
+        <div className="mb-3 flex items-center gap-1.5 text-xs text-secondary [&_time]:ml-auto">
           <Icon icon="lucide:repeat-2" size={14} />
           {post.owner?.id ? (
             <Link href={authorUrl(post.owner.id)}>{post.owner.name} 转帖</Link>
@@ -225,7 +292,7 @@ function PostCard({ post, detail = false, onMarks, remember }) {
           )}
         </div>
       )}
-      <div className="grid grid-cols-[38px_minmax(0,1fr)] items-start gap-2.5">
+      <div className="grid grid-cols-[40px_minmax(0,1fr)] max-[640px]:grid-cols-[48px_minmax(0,1fr)] max-[640px]:[&>a>span]:size-12 max-[640px]:[&>span]:size-12 items-start gap-2">
         {author.id ? (
           <Link href={authorUrl(author.id)} aria-label="查看作者主页">
             <Avatar author={author} />
@@ -233,23 +300,27 @@ function PostCard({ post, detail = false, onMarks, remember }) {
         ) : (
           <Avatar author={author} />
         )}
-        <div className="min-w-0">
-          <header className="flex items-baseline justify-between gap-2">
-            {author.id ? (
-              <Link className={authorClass} href={authorUrl(author.id)}>
-                {authorInfo}
+        <div className="min-w-0 max-[640px]:-mt-[3.5px]">
+          <header className="flex items-start justify-between gap-1 max-[640px]:mb-[1.5px]">
+            <div className="flex min-w-0 items-baseline gap-1 text-[15px] leading-5">
+              <AuthorCard author={author} />
+              {author.handle && (
+                <span className="min-w-0 truncate text-secondary">
+                  @{author.handle}
+                </span>
+              )}
+              <span className="text-secondary">·</span>
+              <Link
+                className="shrink-0 text-secondary hover:underline"
+                href={postUrl(post.id)}
+                title={dateLabel(post.createdAt, true)}
+              >
+                <time dateTime={post.createdAt || undefined}>
+                  {shortDate(post.createdAt)}
+                </time>
               </Link>
-            ) : (
-              <div className={authorClass}>{authorInfo}</div>
-            )}
-            <Link
-              className="shrink-0 text-[11px] text-dim hover:underline rail:text-xs"
-              href={postUrl(post.id)}
-            >
-              <time dateTime={post.createdAt || undefined}>
-                {dateLabel(post.createdAt, detail)}
-              </time>
-            </Link>
+            </div>
+            <PostMenu id={post.id} detail={detail} />
           </header>
           {post.replyTo && (
             <Link className={related} href={postUrl(post.replyTo)}>
@@ -265,14 +336,14 @@ function PostCard({ post, detail = false, onMarks, remember }) {
             ) : (
               <Link
                 href={postUrl(post.id)}
-                className="my-1 block leading-relaxed whitespace-pre-wrap wrap-anywhere hover:text-[#49415d]"
+                className="block leading-5 max-[640px]:text-[15.5px] max-[640px]:leading-[20.67px] whitespace-pre-wrap wrap-anywhere hover:text-content"
               >
                 {post.text}
               </Link>
             ))}
           {post.article &&
             (detail ? (
-              <section className="mt-4 border-t border-stroke pt-3 [&_h2]:text-base [&_h2]:font-semibold [&_p]:mt-2 [&_p]:leading-loose [&_p]:whitespace-pre-wrap [&_p]:wrap-anywhere">
+              <section className="mt-4 border-t border-line pt-3 [&_h2]:text-base [&_h2]:font-semibold [&_p]:mt-2 [&_p]:leading-loose [&_p]:whitespace-pre-wrap [&_p]:wrap-anywhere">
                 <h2>文章正文</h2>
                 <p>{post.article}</p>
               </section>
@@ -290,8 +361,19 @@ function PostCard({ post, detail = false, onMarks, remember }) {
             </Link>
           )}
           <MediaGrid items={post.media} canBlock={Boolean(author.id)} />
-          <footer className="mt-1 flex max-w-lg items-center justify-between gap-3 [&>button]:inline-flex [&>button]:min-h-9 [&>button]:items-center [&>button]:gap-1.5 [&>button]:text-xs [&>button]:text-dim [&>button:hover]:text-iris-dark [&>button[aria-pressed=true]]:text-iris-dark [&>button[aria-pressed=true]_svg]:fill-violet-200">
+          <footer className="mt-2 flex items-center justify-between text-secondary">
+            <Link
+              className={iconButton + " -ml-2 size-8"}
+              aria-label="查看已归档回复"
+              href={postUrl(post.id) + "#replies"}
+            >
+              <Icon icon="lucide:message-circle" size={17} />
+            </Link>
             <button
+              className={
+                iconButton +
+                " size-8 aria-pressed:text-liked aria-pressed:[&_svg]:fill-current"
+              }
               type="button"
               aria-label={post.liked ? "取消喜欢" : "喜欢这条帖子"}
               aria-pressed={Boolean(post.liked)}
@@ -299,9 +381,12 @@ function PostCard({ post, detail = false, onMarks, remember }) {
               onClick={() => toggle("liked")}
             >
               <Icon icon="lucide:heart" size={17} />
-              <span>喜欢</span>
             </button>
             <button
+              className={
+                iconButton +
+                " size-8 aria-pressed:text-accent aria-pressed:[&_svg]:fill-current"
+              }
               type="button"
               aria-label={post.bookmarked ? "移除书签" : "加入书签"}
               aria-pressed={Boolean(post.bookmarked)}
@@ -309,18 +394,8 @@ function PostCard({ post, detail = false, onMarks, remember }) {
               onClick={() => toggle("bookmarked")}
             >
               <Icon icon="lucide:bookmark" size={17} />
-              <span>书签</span>
             </button>
             <Share post={post} busy={busy} toggle={toggle} />
-            {!detail && (
-              <Link
-                className="inline-flex min-h-9 items-center gap-1 text-xs text-dim hover:text-iris-dark"
-                href={postUrl(post.id)}
-              >
-                详情
-                <Icon icon="lucide:arrow-up-right" size={14} />
-              </Link>
-            )}
           </footer>
           {error && <ErrorBox text={error} />}
         </div>
@@ -329,8 +404,16 @@ function PostCard({ post, detail = false, onMarks, remember }) {
   );
 }
 
-function FeedResults({ endpoint, section, filters, path, revision, retry }) {
-  const first = useResource(endpoint, revision);
+function FeedResults({
+  updateCount,
+  endpoint,
+  section,
+  filters,
+  path,
+  revision,
+  retry,
+  first,
+}) {
   const restoring = useRef(returnPosition(endpoint));
   const [extra, setExtra] = useState(() => restoring.current?.extra || null);
   useLayoutEffect(() => {
@@ -398,15 +481,20 @@ function FeedResults({ endpoint, section, filters, path, revision, retry }) {
           manage={!filtered && (section === "" || section === "media")}
         />
       )}
-      <div className="divide-y divide-stroke border-b border-stroke bg-white empty:hidden">
+      <div className="divide-y divide-line border-b border-line bg-canvas empty:hidden">
         {posts.map((p) => (
           <PostCard
             key={p.eventId || p.id}
             remember={(postId) => rememberFeed(endpoint, postId, extra)}
             post={p}
-            onMarks={(id, values) =>
-              setMarks((old) => ({ ...old, [id]: { ...old[id], ...values } }))
-            }
+            onMarks={(id, values) => {
+              setMarks((old) => ({ ...old, [id]: { ...old[id], ...values } }));
+              if (
+                (section === "likes" && values.liked === false) ||
+                (section === "bookmarks" && values.bookmarked === false)
+              )
+                updateCount();
+            }}
           />
         ))}
       </div>
@@ -431,15 +519,41 @@ export function Feed({ section, id, filters, revision, retry }) {
     kind: section === "media" ? "media" : filters.kind,
     collection: { likes: "liked", bookmarks: "bookmarked" }[section],
   });
+  const first = useResource(endpoint, revision);
+  const [count, setCount] = useState(null);
+  async function updateCount() {
+    try {
+      const data = await api(endpoint);
+      setCount({
+        endpoint,
+        revision,
+        total: data.total ?? (!data.nextCursor ? data.posts.length : null),
+      });
+    } catch {
+      /* Keep the last confirmed count while offline. */
+    }
+  }
   return (
     <>
       <Filters
-        key={JSON.stringify(filters)}
         section={section}
         id={id}
         filters={filters}
+        key={JSON.stringify(filters)}
+        total={
+          (count?.endpoint === endpoint && count.revision === revision
+            ? count.total
+            : null) ??
+          first.data?.total ??
+          (first.data && !first.data.nextCursor
+            ? first.data.posts.length
+            : null)
+        }
+        loading={!first.data && !first.error}
       />
       <FeedResults
+        updateCount={updateCount}
+        first={first}
         key={endpoint + ":" + revision}
         endpoint={endpoint}
         section={section}
@@ -454,6 +568,15 @@ export function Feed({ section, id, filters, revision, retry }) {
 
 export function PostDetail({ id, revision, retry }) {
   const { data, error } = useResource(postUrl(id), revision);
+  useEffect(() => {
+    if (!data) return;
+    const anchor = window.location.hash.slice(1);
+    if (anchor !== "versions" && anchor !== "replies") return;
+    const el = document.getElementById(anchor);
+    if (!el) return;
+    if (anchor === "versions") el.open = true;
+    el.scrollIntoView();
+  }, [data]);
   const [marks, setMarks] = useState({});
   const onMarks = (id, value) =>
     setMarks((old) => ({ ...old, [id]: { ...old[id], ...value } }));
@@ -474,22 +597,6 @@ export function PostDetail({ id, revision, retry }) {
   }
   return (
     <>
-      <div className="mb-3.5 flex items-center gap-2 [&_h1]:text-2xl [&_h1]:font-bold">
-        <Link
-          href="/"
-          aria-label="返回时间线"
-          className={iconButton}
-          onClick={(e) => {
-            if (cameFromFeed(id)) {
-              e.preventDefault();
-              router.back();
-            }
-          }}
-        >
-          <Icon icon="lucide:arrow-left" size={19} />
-        </Link>
-        <h1>帖子详情</h1>
-      </div>
       {error ? (
         <ErrorBox text={error} retry={retry} />
       ) : !data ? (
@@ -501,8 +608,11 @@ export function PostDetail({ id, revision, retry }) {
             post={{ ...data.post, ...marks[id] }}
             onMarks={onMarks}
           />
-          <section className="mt-6 space-y-3 [&>article]:bg-white">
-            <h2 className={smallHeading}>
+          <section
+            id="replies"
+            className="mt-5 scroll-mt-16 space-y-3 [&>article]:bg-canvas"
+          >
+            <h2 className={smallHeading + " px-4"}>
               <Icon icon="lucide:message-square" size={17} />
               已归档的回复
             </h2>
@@ -515,13 +625,14 @@ export function PostDetail({ id, revision, retry }) {
                 />
               ))
             ) : (
-              <p className={muted}>尚未归档回复。</p>
+              <p className={muted + " px-4"}>尚未归档回复。</p>
             )}
           </section>
           <details
+            id="versions"
             className={
               panel +
-              " mt-6 px-4 py-3 [&_summary]:text-sm [&_summary]:font-semibold [&_summary_svg]:mx-1 [&_summary_svg]:inline [&_summary_span]:ml-1 [&_summary_span]:text-dim [&>div]:mt-3 [&>div]:border-t [&>div]:border-stroke [&>div]:pt-3 [&_time]:text-xs [&_time]:text-dim [&_p]:text-sm [&_p]:whitespace-pre-wrap [&_p]:wrap-anywhere"
+              " mt-6 px-4 py-3 [&_summary]:text-sm [&_summary]:font-semibold [&_summary_svg]:mx-1 [&_summary_svg]:inline [&_summary_span]:ml-1 [&_summary_span]:text-secondary [&>div]:mt-3 [&>div]:border-t [&>div]:border-line [&>div]:pt-3 [&_time]:text-xs [&_time]:text-secondary [&_p]:text-sm [&_p]:whitespace-pre-wrap [&_p]:wrap-anywhere"
             }
           >
             <summary>
@@ -539,9 +650,9 @@ export function PostDetail({ id, revision, retry }) {
               <p className={muted}>尚无历史版本。</p>
             )}
           </details>
-          <div className="mt-6">
+          <div className="mx-4 my-6">
             {confirm ? (
-              <div className="rounded-lg border border-rose-200 bg-white p-3.5 [&>p]:mb-2 [&>button+button]:ml-2">
+              <div className="rounded-lg border border-danger/35 bg-canvas p-3.5 [&>p]:mb-2 [&>button+button]:ml-2">
                 <p>确定从本地归档删除这条帖子？</p>
                 <button
                   className={button}
@@ -551,7 +662,7 @@ export function PostDetail({ id, revision, retry }) {
                   取消
                 </button>
                 <button
-                  className={button + " text-rose-800"}
+                  className={button + " text-danger"}
                   disabled={busy}
                   onClick={remove}
                 >
