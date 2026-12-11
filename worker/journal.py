@@ -18,6 +18,9 @@ def journal_dir():
 def write_marker(name, contents):
     root = journal_dir()
     root.mkdir(parents=True, mode=0o700, exist_ok=True)
+    path = root / name
+    if path.is_file() and path.read_bytes() == contents:
+        return
     with tempfile.NamedTemporaryFile(dir=root, prefix=".decision-", delete=False) as temp:
         try:
             temp.write(contents)
@@ -73,6 +76,32 @@ def apply_journal(db, folder):
             elif not db.execute("SELECT 1 FROM exclusions WHERE post_id=%s", (entry.name,)).fetchone():
                 exclude(db, entry.name)
     return allowed
+
+
+def restore_decisions(db, supplied):
+    local = journal_dir()
+    local.mkdir(parents=True, mode=0o700, exist_ok=True)
+    released = apply_journal(db, local)
+    if local.resolve() != supplied.resolve():
+        # The caller explicitly supplies their latest independent journal.
+        for marker in supplied.iterdir():
+            if marker.is_file() and re.fullmatch(r"[0-9]{1,32}", marker.name):
+                released.pop(marker.name, None)
+        released.update(apply_journal(db, supplied))
+    return released
+
+
+def retain_restored_decisions(db, supplied):
+    if journal_dir().resolve() != supplied.resolve():
+        for marker in supplied.iterdir():
+            if marker.is_file() and re.fullmatch(
+                r"(?:[0-9]{1,32}|image-[0-9]{1,32}-[0-9a-f]{64})", marker.name
+            ):
+                write_marker(marker.name, marker.read_bytes())
+    for row in db.execute("SELECT post_id FROM exclusions"):
+        remember(row["post_id"])
+    for row in db.execute("SELECT user_id,sha256 FROM media_rules"):
+        remember_rule(row["user_id"], row["sha256"])
 
 
 def recover_exclusions():

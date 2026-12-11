@@ -22,9 +22,10 @@ from .ingest import (
     ingest_page,
     upsert_author,
 )
-from .journal import apply_journal
+from .journal import apply_journal as apply_journal
 from .journal import recover_exclusions as recover_exclusions
 from .journal import remember as remember
+from .journal import restore_decisions, retain_restored_decisions
 from .media import CHUNK, open_object, publish_file
 
 BASE_FILES = ("posts", "marks", "rules", "exclusions", "media")
@@ -175,7 +176,7 @@ def restore_bundle(db, path, latest_journal):
     if not latest_journal.is_dir():
         raise ValueError("Supply the latest independent journal directory")
     guard(db)
-    released = apply_journal(db, latest_journal)
+    released = restore_decisions(db, latest_journal)
     with zipfile.ZipFile(path) as archive:
         manifest = json.loads(archive.read("manifest.json"))
         if manifest.get("format") not in (1, 2, 3) or len(set(archive.namelist())) != len(
@@ -385,4 +386,5 @@ def restore_bundle(db, path, latest_journal):
                     r["last_error_code"],
                 ),
             )
+    retain_restored_decisions(db, latest_journal)
     return {"recordSnapshots": count}

@@ -48,3 +48,24 @@ class DecisionTests(unittest.TestCase):
                 apply_journal(db, journal)
                 self.assertTrue(db.execute("SELECT 1 FROM exclusions WHERE post_id='681'").fetchone())
                 db.rollback()
+
+    def test_restored_journal_survives_a_second_recovery(self):
+        with tempfile.TemporaryDirectory() as tmp, connect() as db:
+            root = Path(tmp)
+            supplied = root / "supplied"
+            local = root / "local"
+            supplied.mkdir()
+            (supplied / "691").touch()
+            row = {"id": "691", "author": {"id": "690"}, "text": "older snapshot"}
+            ingest_page(db, {"posts": [row]})
+            export_bundle(db, root / "old.zip")
+            db.rollback()
+            with patch.dict("os.environ", {"ARCHIVE_JOURNAL_DIR": str(local)}):
+                restore_bundle(db, root / "old.zip", supplied)
+                db.rollback()
+                self.assertTrue((local / "691").is_file())
+                restore_bundle(db, root / "old.zip", local)
+                self.assertIsNone(
+                    db.execute("SELECT 1 FROM post_versions WHERE post_id='691'").fetchone()
+                )
+                db.rollback()
