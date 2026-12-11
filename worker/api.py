@@ -141,6 +141,7 @@ def marks(pid):
 @app.delete("/api/posts/<pid>")
 def remove(pid):
     with connect() as db:
+        guard(db)
         remember(identifier(pid))
         exclude(db, pid)
         return {"excluded": pid}

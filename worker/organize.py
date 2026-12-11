@@ -3,6 +3,7 @@ from flask import Blueprint, abort, request
 from .backup import remember
 from .database import connect
 from .ingest import exclude, guard, identifier
+from .journal import allow_future, remember_rule
 from .media import variant_info
 
 organize = Blueprint("organize", __name__)
@@ -58,8 +59,15 @@ def block_image(vid):
             or not row["author_user_id"]
         ):
             abort(409)
+        remember_rule(row["author_user_id"], row["object_sha256"])
         db.execute(
             "INSERT INTO media_rules VALUES (%s,%s) ON CONFLICT DO NOTHING",
             (row["author_user_id"], row["object_sha256"]),
         )
         return {"author": row["author_user_id"], "sha": row["object_sha256"]}
+
+
+@organize.delete("/api/exclusions/x/<pid>")
+def release_exclusion(pid):
+    with connect() as db:
+        return {"released": pid} if allow_future(db, pid) else abort(404)

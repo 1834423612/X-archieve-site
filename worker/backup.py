@@ -7,12 +7,12 @@ import os
 import re
 import shutil
 import tempfile
+import time
 import zipfile
 from pathlib import Path
 
 from psycopg.types.json import Jsonb
 
-from .database import ROOT
 from .ingest import (
     clean_author,
     exclude,
@@ -21,41 +21,10 @@ from .ingest import (
     ingest_page,
     upsert_author,
 )
+from .journal import apply_journal
+from .journal import recover_exclusions as recover_exclusions
+from .journal import remember as remember
 from .media import CHUNK, open_object, publish_file
-
-
-def journal_dir():
-    return Path(os.getenv("ARCHIVE_JOURNAL_DIR", ROOT / ".state" / "exclusions"))
-
-
-def remember(pid):
-    """Fsync the ID before acknowledging a deletion, also tolerating a prior interrupted call."""
-    root = journal_dir()
-    root.mkdir(parents=True, mode=0o700, exist_ok=True)
-    with (root / identifier(pid)).open("ab") as marker:
-        os.fsync(marker.fileno())
-    fd = os.open(root, os.O_DIRECTORY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-
-
-def apply_journal(db, folder):
-    for entry in folder.iterdir():
-        if entry.is_file() and re.fullmatch(r"[0-9]{1,32}", entry.name):
-            if not db.execute("SELECT 1 FROM exclusions WHERE post_id=%s", (entry.name,)).fetchone():
-                exclude(db, entry.name)
-
-
-def recover_exclusions():
-    from .database import connect
-
-    root = journal_dir()
-    root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with connect() as db:
-        apply_journal(db, root)
-
 
 BASE_FILES = ("posts", "marks", "rules", "exclusions", "media")
 V2_FILES = ("profiles", "relations", "authors", "targets", "progress", "tasks")
@@ -153,7 +122,7 @@ def export_bundle(db, path):
             objects = db.execute("""SELECT DISTINCT ON (o.sha256) r.*,o.size_bytes FROM objects o JOIN object_replicas r ON r.object_sha256=o.sha256
              WHERE r.state='verified' AND NOT r.retired AND EXISTS(SELECT 1 FROM media_variants v WHERE v.object_sha256=o.sha256)
              ORDER BY o.sha256,r.replica_id""")
-            manifest = {"format": 3, "objects": {}, "metadata": {}}
+            manifest = {"format": 3, "capturedAtNs": time.time_ns(), "objects": {}, "metadata": {}}
             for r in objects:
                 sha = r["object_sha256"]
                 total = 0
@@ -183,7 +152,7 @@ def restore_bundle(db, path, latest_journal):
     if not latest_journal.is_dir():
         raise ValueError("Supply the latest independent journal directory")
     guard(db)
-    apply_journal(db, latest_journal)
+    released = apply_journal(db, latest_journal)
     with zipfile.ZipFile(path) as archive:
         manifest = json.loads(archive.read("manifest.json"))
         if manifest.get("format") not in (1, 2, 3) or len(set(archive.namelist())) != len(
@@ -210,7 +179,17 @@ def restore_bundle(db, path, latest_journal):
                 return
             with archive.open(name + ".jsonl") as f:
                 for line in f:
-                    yield json.loads(line)
+                    row = json.loads(line)
+                    if name == "exclusions" and row["post_id"] in released:
+                        continue
+                    pid = row.get("post_id") or row.get("source_post_id")
+                    if name == "posts":
+                        pid = row.get("id")
+                    elif name == "tasks" and row["job_type"] == "status":
+                        pid = row["payload"].get("id")
+                    if pid in released and manifest.get("capturedAtNs", 0) <= released[pid]:
+                        continue
+                    yield row
 
         for row in records("exclusions"):
             exclude(db, identifier(row["post_id"]))
