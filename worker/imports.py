@@ -88,7 +88,11 @@ def import_gallery(db,directory):
 
 
 def import_collection(db,path,enrich=False):
-    text=path.read_text(encoding="utf-8-sig").strip()
+    return import_collection_text(db,path.read_text(encoding="utf-8-sig"),enrich)
+
+
+def import_collection_text(db,text,enrich=False):
+    text=text.lstrip("\ufeff").strip()
     text=re.sub(r"^window\.YTD\.(?:like|likes|bookmark|bookmarks)\.part[0-9]+\s*=\s*","",text)
     items=json.loads(text.removesuffix(";").strip())
     if not isinstance(items,list):

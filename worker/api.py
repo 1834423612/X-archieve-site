@@ -18,7 +18,11 @@ from .database import connect, migrate
 from .ingest import exclude, guard, handle, identifier, ingest_page, queue
 from .media import open_object, readable
 
+from .organize import organize
+from .imports import import_collection_text
+
 app=Flask(__name__)
+app.register_blueprint(organize)
 app.config["MAX_CONTENT_LENGTH"]=20*1024*1024
 
 
@@ -126,6 +130,15 @@ def remove(pid):
 def import_page():
     with connect() as db:
         return ingest_page(db,body())
+
+
+@app.post("/api/import-collection")
+def collection_file():
+    data=body()
+    if not isinstance(data.get("text"),str) or type(data.get("enrich",False)) is not bool:
+        raise ValueError("Expected an export file as text")
+    with connect() as db:
+        return import_collection_text(db,data["text"],data.get("enrich",False))
 
 
 @app.post("/api/targets")
