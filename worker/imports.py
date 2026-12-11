@@ -1,6 +1,7 @@
 """Import the kit's gallery-dl output and X's own collection export, without executing JS."""
 import json
 import re
+from html.parser import HTMLParser
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -25,6 +26,32 @@ def load_sidecar(path,root):
     return json.loads(path.read_text(encoding="utf-8-sig"))
 
 
+class ArticleText(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.parts=[]
+        self.hidden=0
+
+    def handle_starttag(self,tag,attrs):
+        if tag in ("script","style","template","head"):
+            self.hidden+=1
+        elif not self.hidden and tag in ("p","br","li","h1","h2","h3","div"):
+            self.parts.append("\n")
+
+    def handle_endtag(self,tag):
+        if tag in ("script","style","template","head"):
+            self.hidden=max(0,self.hidden-1)
+        elif not self.hidden and tag in ("p","li","h1","h2","h3","div"):
+            self.parts.append("\n")
+
+    def handle_data(self,data):
+        if not self.hidden:
+            self.parts.append(data)
+
+    def text(self):
+        return "\n".join(line.strip() for line in "".join(self.parts).splitlines() if line.strip())
+
+
 def import_gallery(db,directory):
     root=directory.resolve(strict=True)
     saved=skipped=missing=0
@@ -45,6 +72,8 @@ def import_gallery(db,directory):
         if not 0<=count<=100:
             raise ValueError("Invalid gallery attachment count")
         by_num={}
+        documents=set()
+        article_text=None
         for side in path.parent.glob(stem+"_*.media.json"):
             m=load_sidecar(side,root)
             n=int(m["num"])
@@ -56,16 +85,28 @@ def import_gallery(db,directory):
             local=side.with_name(f"{stem}_{n}.{ext}").resolve()
             if not local.is_relative_to(root):
                 raise ValueError("Attachment outside import directory")
+            if ext.lower() in ("html","htm") and str(m.get("type","")).startswith("article"):
+                documents.add(n)
+                if local.is_file():
+                    if local.stat().st_size>8*1024*1024:
+                        raise ValueError("Article document too large")
+                    parsed=ArticleText()
+                    parsed.feed(local.read_text(encoding="utf-8-sig"))
+                    parsed.close()
+                    article_text=parsed.text()
+                else:
+                    missing+=1
+                continue
             kind="video" if ext.lower() in ("mp4","webm","mov") or m.get("type") in ("video","animated_gif") else "image"
             by_num[n]=({"kind":kind,"alt":m.get("description"),"url":None},local)
-        attachments=[by_num.get(n,({"kind":"image","url":None},None)) for n in range(1,max(count,max(by_num,default=0))+1)]
+        attachments=[by_num.get(n,({"kind":"image","url":None},None)) for n in range(1,max(count,max(by_num,default=0))+1) if n not in documents]
         p={"id":pid,"text":meta.get("content"),"author":gallery_author(meta.get("author") or meta["user"]),
-           "createdAt":None if repost else gallery_date(meta.get("date")),
+           "createdAt":gallery_date(meta.get("date_original") if repost else meta.get("date")),"article":article_text,
            "media":[m for m,_ in attachments]}
         if meta.get("reply_id") and str(meta["reply_id"])!="0":
             p.update(replyTo=str(meta["reply_id"]),kind="reply")
         if repost:
-            p.update(kind="repost",owner=gallery_author(meta["user"]),eventId=wrapper,eventAt=None)
+            p.update(kind="repost",owner=gallery_author(meta["user"]),eventId=wrapper,eventAt=gallery_date(meta.get("date")))
         ingest_page(db,{"posts":[p]},"gallery-dl")
         if meta.get("quote_id") and str(meta["quote_id"])!="0":
             parent=identifier(str(meta["quote_id"]))
