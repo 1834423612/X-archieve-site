@@ -10,7 +10,8 @@ import zipfile
 from pathlib import Path
 
 from .database import ROOT
-from .ingest import exclude, guard, identifier, ingest_page
+from .ingest import clean_author, exclude, guard, identifier, ingest_page, upsert_author, queue
+from psycopg.types.json import Jsonb
 from .media import CHUNK, open_object, publish_file
 
 
@@ -46,10 +47,14 @@ def recover_exclusions():
         apply_journal(db,root)
 
 
+BASE_FILES=("posts","marks","rules","exclusions","media")
+EXTRA_FILES=("profiles","relations","authors","targets","progress","tasks")
+
+
 def lines(archive,name,rows):
     with archive.open(name,"w",force_zip64=True) as stream:
         for row in rows:
-            stream.write(json.dumps(row,ensure_ascii=False,separators=(",",":")).encode()+b"\n")
+            stream.write(json.dumps(row,ensure_ascii=False,separators=(",",":"),default=lambda value:value.isoformat()).encode()+b"\n")
 
 
 def export_bundle(db,path):
@@ -69,10 +74,18 @@ def export_bundle(db,path):
             lines(archive,"media.jsonl",records)
             lines(archive,"profiles.jsonl",db.execute("""SELECT user_id,role,a.source_url,v.object_sha256 sha FROM profile_assets a
                   JOIN media_variants v USING(slot_id) WHERE v.state='verified'"""))
+            lines(archive,"authors.jsonl",db.execute("""SELECT u.user_id id,u.handle,u.display_name name,u.biography bio,
+                (SELECT source_url FROM profile_assets a JOIN media_slots s USING(slot_id) WHERE s.user_snapshot_id=u.snapshot_id AND a.role='avatar' LIMIT 1) avatar,
+                (SELECT source_url FROM profile_assets a JOIN media_slots s USING(slot_id) WHERE s.user_snapshot_id=u.snapshot_id AND a.role='banner' LIMIT 1) banner
+                FROM user_snapshots u ORDER BY u.snapshot_id"""))
+            lines(archive,"targets.jsonl",db.execute("SELECT handle,source,state,next_sync,last_success,user_id,head_ids FROM targets ORDER BY handle"))
+            lines(archive,"progress.jsonl",db.execute("SELECT * FROM source_progress ORDER BY scope"))
+            lines(archive,"tasks.jsonl",db.execute("""SELECT job_type,dedupe_key,payload,state,run_after,attempts,max_attempts,last_error_code
+                FROM jobs WHERE job_type IN ('timeline','status','window') AND state<>'succeeded' ORDER BY job_id"""))
             objects=db.execute("""SELECT DISTINCT ON (o.sha256) r.*,o.size_bytes FROM objects o JOIN object_replicas r ON r.object_sha256=o.sha256
              WHERE r.state='verified' AND NOT r.retired AND EXISTS(SELECT 1 FROM media_variants v WHERE v.object_sha256=o.sha256)
              ORDER BY o.sha256,r.replica_id""")
-            manifest={"format":1,"objects":{},"metadata":{}}
+            manifest={"format":2,"objects":{},"metadata":{}}
             for r in objects:
                 sha=r["object_sha256"]
                 total=0
@@ -85,7 +98,7 @@ def export_bundle(db,path):
                 if checksum.hexdigest()!=sha or total!=r["size_bytes"]:
                     raise ValueError("Stored media failed backup verification")
                 manifest["objects"][sha]=total
-            for name in ("posts","marks","rules","exclusions","media","profiles","relations"):
+            for name in (*BASE_FILES,*EXTRA_FILES):
                 with archive.open(name+".jsonl") as stream:
                     manifest["metadata"][name]=hashlib.file_digest(stream,"sha256").hexdigest()
             archive.writestr("manifest.json",json.dumps(manifest))
@@ -102,13 +115,16 @@ def restore_bundle(db,path,latest_journal):
     apply_journal(db,latest_journal)
     with zipfile.ZipFile(path) as archive:
         manifest=json.loads(archive.read("manifest.json"))
-        if manifest.get("format")!=1 or len(set(archive.namelist()))!=len(archive.namelist()):
+        if manifest.get("format") not in (1,2) or len(set(archive.namelist()))!=len(archive.namelist()):
             raise ValueError("Invalid archive manifest")
-        for name in ("posts","marks","rules","exclusions","media","profiles","relations"):
+        files=(*BASE_FILES,*EXTRA_FILES) if manifest["format"]==2 else (*BASE_FILES,*(f for f in EXTRA_FILES if f in manifest["metadata"]))
+        for name in files:
             with archive.open(name+".jsonl") as f:
                 if hashlib.file_digest(f,"sha256").hexdigest()!=manifest["metadata"].get(name):
                     raise ValueError("Invalid backup metadata checksum")
         def records(name):
+            if name not in files:
+                return
             with archive.open(name+".jsonl") as f:
                 for line in f:
                     yield json.loads(line)
@@ -126,6 +142,12 @@ def restore_bundle(db,path,latest_journal):
                 from .evidence import sanitize
                 row["_evidence"]=sanitize(row["_evidence"])
             count+=ingest_page(db,{"posts":[row]},source)["saved"]
+        for profile in records("authors"):
+            run=db.execute("""INSERT INTO fetch_runs(source_name,source_version,purpose,state,finished_at)
+                       VALUES ('restore','1','profile','finished',now()) RETURNING run_id""").fetchone()["run_id"]
+            rid=db.execute("""INSERT INTO raw_responses(run_id,endpoint_name,body_sanitization_version,record_scoped,last_parse_state,last_parsed_at)
+                       VALUES (%s,'profile','normalized-record-v1',true,'parsed',now()) RETURNING response_id""",(run,)).fetchone()["response_id"]
+            upsert_author(db,clean_author(profile),rid)
         for row in records("relations"):
             source,target=identifier(row["source_post_id"]),identifier(row["target_post_id"])
             if db.execute("SELECT 1 FROM exclusions WHERE post_id=%s",(source,)).fetchone():
@@ -157,8 +179,6 @@ def restore_bundle(db,path,latest_journal):
                 if "user_id" in row:
                     v=db.execute("SELECT variant_id FROM profile_assets a JOIN media_variants USING(slot_id) WHERE user_id=%s AND role=%s AND a.source_url=%s",
                                  (row["user_id"],row["role"],row["source_url"])).fetchone()
-                    if not v:
-                        continue
                 else:
                     v=db.execute("""SELECT variant_id FROM post_versions JOIN media_slots ON post_version_id=version_id JOIN media_variants USING(slot_id)
                     WHERE post_id=%s AND content_sha256=%s AND slot_index=%s""",(row["post_id"],row["content_sha256"],row["slot_index"])).fetchone()
@@ -166,5 +186,20 @@ def restore_bundle(db,path,latest_journal):
                     raise ValueError("Unable to match restored media slot")
                 publish_file(db,v["variant_id"],dest,restore_verified=True)
                 db.execute("UPDATE jobs SET state='succeeded',lease_owner=NULL,lease_until=NULL WHERE media_variant_id=%s",(v["variant_id"],))
+        for r in records("targets"):
+            db.execute("""INSERT INTO targets(handle,source,state,next_sync,last_success,user_id,head_ids) VALUES (%s,%s,%s,%s,%s,%s,%s)
+                        ON CONFLICT(handle) DO NOTHING""",tuple(r[k] for k in ("handle","source","state","next_sync","last_success","user_id","head_ids")))
+        for r in records("progress"):
+            db.execute("""INSERT INTO source_progress(scope,cursor,seen,state,pages,updated_at) VALUES (%s,%s,%s,%s,%s,%s)
+                        ON CONFLICT(scope) DO NOTHING""",tuple(r[k] for k in ("scope","cursor","seen","state","pages","updated_at")))
+        for r in records("tasks"):
+            if r["job_type"] not in ("timeline","window","status"):
+                raise ValueError("Unexpected saved job type")
+            if r["job_type"]=="status" and db.execute("SELECT 1 FROM exclusions WHERE post_id=%s",(r["payload"].get("id"),)).fetchone():
+                continue
+            db.execute("""INSERT INTO jobs(job_type,dedupe_key,payload,state,run_after,attempts,max_attempts,last_error_code)
+                        VALUES (%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT(job_type,dedupe_key) DO NOTHING""",
+                       (r["job_type"],r["dedupe_key"],Jsonb(r["payload"]),"ready" if r["state"]=="leased" else r["state"],
+                        r["run_after"],max(0,r["attempts"]-(r["state"]=="leased")),r["max_attempts"],r["last_error_code"]))
     return {"recordSnapshots":count}
 
