@@ -2,6 +2,8 @@
 import contextlib
 import hashlib
 import ipaddress
+import json
+import time
 import os
 import re
 import shutil
@@ -159,24 +161,24 @@ def variant_info(db,vid):
                           AND NOT EXISTS(SELECT 1 FROM exclusions WHERE post_id=p.post_id)""",(vid,)).fetchone()
 
 
-def attach(db,vid,sha):
+def attach(db,vid,sha,restore_verified=False):
     data=variant_info(db,vid)
     if not data:
         return False
-    if data["post_id"] and db.execute("SELECT 1 FROM media_rules WHERE user_id=%s AND sha256=%s",(data["author_user_id"],sha)).fetchone():
+    if not restore_verified and data["post_id"] and db.execute("SELECT 1 FROM media_rules WHERE user_id=%s AND sha256=%s",(data["author_user_id"],sha)).fetchone():
         db.execute("UPDATE media_variants SET state='not_selected',required_for_slot=false WHERE variant_id=%s",(vid,))
         return False
     db.execute("UPDATE media_variants SET state='verified',object_sha256=%s,verified_at=now(),last_error_code=NULL WHERE variant_id=%s",(sha,vid))
     return True
 
 
-def plan_upload(db,vid,sha,size,mime):
+def plan_upload(db,vid,sha,size,mime,restore_verified=False):
     guard(db)
     if not variant_info(db,vid):
         return None,False
     existing=db.execute("SELECT * FROM object_replicas WHERE object_sha256=%s AND state='verified' AND NOT retired LIMIT 1",(sha,)).fetchone()
     if existing:
-        attach(db,vid,sha)
+        attach(db,vid,sha,restore_verified)
         return existing,False
     backend=os.getenv("ARCHIVE_STORAGE","local")
     if backend not in ("local","r2"):
@@ -189,11 +191,11 @@ def plan_upload(db,vid,sha,size,mime):
     return row,True
 
 
-def finish_upload(db,vid,r):
+def finish_upload(db,vid,r,restore_verified=False):
     guard(db)
     other=db.execute("""SELECT replica_id FROM object_replicas WHERE object_sha256=%s AND state='verified'
                         AND NOT retired AND replica_id<>%s LIMIT 1""",(r["object_sha256"],r["replica_id"])).fetchone()
-    keep=attach(db,vid,r["object_sha256"])
+    keep=attach(db,vid,r["object_sha256"],restore_verified)
     if other or not keep:
         db.execute("UPDATE object_replicas SET retired=true WHERE replica_id=%s",(r["replica_id"],))
         queue(db,"gc",str(r["replica_id"]),{"replica":r["replica_id"]})
@@ -203,7 +205,30 @@ def finish_upload(db,vid,r):
     return r["replica_id"]
 
 
-def publish_file(db,vid,path,*,durable=False,validate_lease=None):
+def intent_dir(db):
+    identity=db.execute("SELECT identity FROM archive_identity").fetchone()["identity"]
+    return Path(os.getenv("ARCHIVE_INTENT_DIR",ROOT/".state"/"transfers"))/str(identity)
+
+
+def record_intent(db,r):
+    root=intent_dir(db)
+    root.mkdir(mode=0o700,exist_ok=True,parents=True)
+    name=r["location_key"].split("/")[-1]
+    # Stage the record and fsync the directory before the first external write.
+    temp=root/(name+".tmp")
+    with temp.open("x") as f:
+        json.dump({k:r[k] for k in ("backend","storage_name","location_key")},f)
+        f.flush()
+        os.fsync(f.fileno())
+    temp.rename(root/name)
+    fd=os.open(root,os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def publish_file(db,vid,path,*,durable=False,validate_lease=None,restore_verified=False):
     data=variant_info(db,vid)
     if not data:
         return None
@@ -211,9 +236,10 @@ def publish_file(db,vid,path,*,durable=False,validate_lease=None):
     guard(db)
     if validate_lease:
         validate_lease(db)
-    r,fresh=plan_upload(db,vid,sha,size,mime)
+    r,fresh=plan_upload(db,vid,sha,size,mime,restore_verified)
     if not fresh:
         return r["replica_id"] if r else None
+    record_intent(db,r)
     if durable:
         db.execute("SELECT pg_advisory_lock(735399402,hashtext(%s))",(r["location_key"],))
         db.commit()
@@ -222,7 +248,7 @@ def publish_file(db,vid,path,*,durable=False,validate_lease=None):
         guard(db)
         if validate_lease:
             validate_lease(db)
-        result=finish_upload(db,vid,r)
+        result=finish_upload(db,vid,r,restore_verified)
         if durable:
             db.commit()
         return result
@@ -238,15 +264,41 @@ def collect_replica(db,rid):
     r=db.execute("SELECT * FROM object_replicas WHERE replica_id=%s AND retired",(rid,)).fetchone()
     if not r:
         return
+    delete_object(r)
+    db.execute("DELETE FROM object_replicas WHERE replica_id=%s",(rid,))
+
+
+def delete_object(r):
     if r["backend"]=="r2":
         bucket_client().delete_object(Bucket=r["storage_name"],Key=r["location_key"])
     else:
         local_path(r["location_key"]).unlink(missing_ok=True)
-    db.execute("DELETE FROM object_replicas WHERE replica_id=%s",(rid,))
 
 
 def reap_uploads(db):
     guard(db)
+    root=intent_dir(db)
+    for path in root.glob("*"):
+        if not re.fullmatch("[0-9a-f]{32}",path.name):
+            continue
+        entry=json.loads(path.read_text())
+        key=entry["location_key"]
+        if not db.execute("SELECT pg_try_advisory_xact_lock(735399402,hashtext(%s)) AS ok",(key,)).fetchone()["ok"]:
+            continue
+        state=db.execute("SELECT state,retired FROM object_replicas WHERE location_key=%s",(key,)).fetchone()
+        if state and state["state"]=="verified" and not state["retired"]:
+            path.unlink(missing_ok=True)
+        elif not state:
+            # A rolled back transfer may still have committed to object storage.
+            # Keep retrying ambiguous R2 keys, including a delayed provider write.
+            if entry["backend"]=="r2" and path.stat().st_mtime>time.time():
+                continue
+            delete_object(entry)
+            if entry["backend"]=="r2":
+                next_check=time.time()+86400
+                os.utime(path,(next_check,next_check))
+            else:
+                path.unlink(missing_ok=True)
     pending=db.execute("SELECT replica_id,location_key FROM object_replicas WHERE state='pending' AND NOT retired").fetchall()
     for row in pending:
         if db.execute("SELECT pg_try_advisory_xact_lock(735399402,hashtext(%s)) AS ok",(row["location_key"],)).fetchone()["ok"]:

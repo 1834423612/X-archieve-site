@@ -8,6 +8,7 @@ createdb "$test_name"
 trap 'dropdb --if-exists "$test_name"' EXIT
 export DATABASE_URL="host='$PGHOST' port=$PGPORT user=archive dbname=$test_name"
 export ARCHIVE_STORAGE=local
+export ARCHIVE_INTENT_DIR="$PWD/.runtime/$test_name/transfers"
 export ARCHIVE_MEDIA_ROOT="$PWD/.runtime/$test_name/media"
 export ARCHIVE_JOURNAL_DIR="$PWD/.runtime/$test_name/journal"
 .venv/bin/python -m worker.database

@@ -61,6 +61,7 @@ def export_bundle(db,path):
                 LEFT JOIN source_records s USING(response_id,ordinal) ORDER BY c.response_id,c.ordinal""")))
             lines(archive,"marks.jsonl",db.execute("SELECT * FROM marks ORDER BY post_id"))
             lines(archive,"exclusions.jsonl",db.execute("SELECT post_id FROM exclusions ORDER BY post_id"))
+            lines(archive,"relations.jsonl",db.execute("SELECT source_post_id,target_post_id,relation_type FROM post_relations ORDER BY source_post_id,target_post_id"))
             lines(archive,"rules.jsonl",db.execute("SELECT * FROM media_rules ORDER BY user_id,sha256"))
             records=db.execute("""SELECT pv.post_id,pv.content_sha256,s.slot_index,v.object_sha256 sha FROM post_versions pv
              JOIN media_slots s ON s.post_version_id=pv.version_id JOIN media_variants v USING(slot_id)
@@ -84,7 +85,7 @@ def export_bundle(db,path):
                 if checksum.hexdigest()!=sha or total!=r["size_bytes"]:
                     raise ValueError("Stored media failed backup verification")
                 manifest["objects"][sha]=total
-            for name in ("posts","marks","rules","exclusions","media","profiles"):
+            for name in ("posts","marks","rules","exclusions","media","profiles","relations"):
                 with archive.open(name+".jsonl") as stream:
                     manifest["metadata"][name]=hashlib.file_digest(stream,"sha256").hexdigest()
             archive.writestr("manifest.json",json.dumps(manifest))
@@ -103,7 +104,7 @@ def restore_bundle(db,path,latest_journal):
         manifest=json.loads(archive.read("manifest.json"))
         if manifest.get("format")!=1 or len(set(archive.namelist()))!=len(archive.namelist()):
             raise ValueError("Invalid archive manifest")
-        for name in ("posts","marks","rules","exclusions","media","profiles"):
+        for name in ("posts","marks","rules","exclusions","media","profiles","relations"):
             with archive.open(name+".jsonl") as f:
                 if hashlib.file_digest(f,"sha256").hexdigest()!=manifest["metadata"].get(name):
                     raise ValueError("Invalid backup metadata checksum")
@@ -125,6 +126,14 @@ def restore_bundle(db,path,latest_journal):
                 from .evidence import sanitize
                 row["_evidence"]=sanitize(row["_evidence"])
             count+=ingest_page(db,{"posts":[row]},source)["saved"]
+        for row in records("relations"):
+            source,target=identifier(row["source_post_id"]),identifier(row["target_post_id"])
+            if db.execute("SELECT 1 FROM exclusions WHERE post_id=%s",(source,)).fetchone():
+                continue
+            for pid in (source,target):
+                db.execute("INSERT INTO posts(post_id) VALUES (%s) ON CONFLICT DO NOTHING",(pid,))
+            db.execute("""INSERT INTO post_relations SELECT %s,%s,%s,response_id,now() FROM captured_items WHERE post_id IN (%s,%s)
+                        ORDER BY response_id DESC LIMIT 1 ON CONFLICT DO NOTHING""",(source,target,row["relation_type"],source,target))
         for row in records("marks"):
             db.execute("UPDATE marks SET liked=%s,bookmarked=%s WHERE post_id=%s",(row["liked"],row["bookmarked"],row["post_id"]))
         with tempfile.TemporaryDirectory(prefix="xarchive-restore-") as temp:
@@ -155,7 +164,7 @@ def restore_bundle(db,path,latest_journal):
                     WHERE post_id=%s AND content_sha256=%s AND slot_index=%s""",(row["post_id"],row["content_sha256"],row["slot_index"])).fetchone()
                 if not v:
                     raise ValueError("Unable to match restored media slot")
-                publish_file(db,v["variant_id"],dest)
+                publish_file(db,v["variant_id"],dest,restore_verified=True)
                 db.execute("UPDATE jobs SET state='succeeded',lease_owner=NULL,lease_until=NULL WHERE media_variant_id=%s",(v["variant_id"],))
     return {"recordSnapshots":count}
 
