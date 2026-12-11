@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# Isolated Linux x64 workstation database with a private socket.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+state="$(pwd)/.runtime"
+native="$state/node_modules/@embedded-postgres/linux-x64/native"
+mkdir -p -m 700 "$state/socket"
+case "${1:-start}" in
+  start)
+    if [[ ! -x "$native/bin/postgres" ]] || ! "$native/bin/postgres" --version | grep -q ' 18\.'; then
+      npm install --prefix "$state" --no-audit --no-fund @embedded-postgres/linux-x64@18.7.0-beta.19
+    fi
+    if [[ ! -s "$state/pgdata/PG_VERSION" ]]; then
+      "$native/bin/initdb" -D "$state/pgdata" --auth-local=trust --auth-host=reject --locale=C --encoding=UTF8 -U archive >/dev/null
+    fi
+    if ! "$native/bin/pg_ctl" -D "$state/pgdata" status >/dev/null; then
+      "$native/bin/pg_ctl" -D "$state/pgdata" -l "$state/postgres.log" -o "-k '$state/socket' -c listen_addresses='' -p 55432" -w start
+    fi ;;
+  stop) "$native/bin/pg_ctl" -D "$state/pgdata" -m fast -w stop ;;
+  *) echo 'Usage: scripts/local-db [start|stop]' >&2; exit 2 ;;
+esac
