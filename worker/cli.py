@@ -8,6 +8,7 @@ from .database import connect, migrate
 from .imports import import_collection, import_gallery
 from .ingest import handle, ingest_page, queue
 from .portable import export_reader, verify_reader
+from .xkit_import import decode_document, import_document
 
 
 def main():
@@ -37,7 +38,7 @@ def main():
     recover_exclusions()
     with connect() as db:
         if args.command == "import-json":
-            result = ingest_page(db, json.loads(args.path.read_text()))
+            result = import_document(db, decode_document(args.path.read_text(encoding="utf-8-sig")))
         elif args.command == "import-gallery":
             result = import_gallery(db, args.path)
         elif args.command == "import-collection":

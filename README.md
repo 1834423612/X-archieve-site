@@ -22,6 +22,7 @@ cp -n .env.example .env
 | 一个公开作者 | 管理归档 → 账号来源 | 先解析稳定用户 ID，再使用游标分页，定期检查新帖 |
 | X 导出的喜欢或书签 | 导入对应的 `like.js`、`bookmark.js` 或 JSON | 直接保存文件中的 ID 和正文。可以选择为可访问的帖子补全资料 |
 | 已有 gallery-dl 目录 | `.venv/bin/python -m worker.cli import-gallery /path/to/archive` | 按本包配置读取 `.post.json`、`.media.json` 和同名媒体文件 |
+| muse-xkit 已保存的时间线 | 在「导入文件」选择其时间线 JSON，或运行下方的 `import-json` | 可直接读带末尾状态行的原始导出。保留 FxEmbed 帖子的来源和附件，RSS 摘要标为不完整。 |
 | 本项目交换格式 | 网页导入 JSON，或 `.venv/bin/python -m worker.cli import-json examples/first-import.json` | 归档正文、回复、引用和媒体任务；平台 ID 必须是字符串 |
 
 时间线默认从 FxEmbed 的公开接口读取。它接收提交的帖子 ID 或账号，下载图片和视频时，相应 CDN 会看到下载服务器的 IP。日常浏览已验证的附件不向 X、FxEmbed 或图标服务发送请求。上游拒绝访问、帖子消失或限流时，任务会记录原因并暂停，既有档案继续可读。[公开时间线接口](https://docs.fxembed.com/api/twitter/operations/2profilehandlestatuses/) · [公开单帖接口](https://docs.fxembed.com/api/twitter/operations/2statusid/)

@@ -13,6 +13,7 @@ from pathlib import Path
 
 from psycopg.types.json import Jsonb
 
+from .evidence import EVIDENCE_SOURCES
 from .ingest import (
     clean_author,
     exclude,
@@ -205,7 +206,7 @@ def restore_bundle(db, path, latest_journal):
         count = 0
         for row in records("posts"):
             source = row.pop("_provider", "restore")
-            if source not in ("fxembed", "twitterapi", "restore"):
+            if source != "restore" and source not in EVIDENCE_SOURCES:
                 raise ValueError("Invalid provider in archive")
             if "_evidence" in row:
                 from .evidence import sanitize

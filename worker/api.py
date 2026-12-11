@@ -19,9 +19,10 @@ from .backup import recover_exclusions
 from .database import connect, migrate
 from .deletions import remove_posts
 from .imports import import_collection_text
-from .ingest import guard, handle, identifier, ingest_page, queue
+from .ingest import guard, handle, identifier, queue
 from .media import open_object, readable
 from .organize import organize
+from .xkit_import import import_document
 
 app = Flask(__name__)
 app.register_blueprint(organize)
@@ -150,7 +151,7 @@ def remove(pid):
 @app.post("/api/import")
 def import_page():
     with connect() as db:
-        return ingest_page(db, body())
+        return import_document(db, body())
 
 
 @app.post("/api/import-collection")

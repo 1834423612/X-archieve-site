@@ -116,12 +116,14 @@ function Intake({ refresh, paidSearchConfigured }) {
           );
         } else {
           let data;
+          const text = await file.text();
           try {
-            data = JSON.parse(await file.text());
+            data = JSON.parse(text);
           } catch {
-            throw new Error("无法解析 JSON。请检查文件格式后重新选择。");
+            if (/^\[xkit\] channel=/m.test(text)) data = { xkitFile: text };
+            else throw new Error("无法解析 JSON。请检查文件格式后重新选择。");
           }
-          if (!data || !Array.isArray(data.posts))
+          if (!data || (!data.xkitFile && !Array.isArray(data.posts)))
             throw new Error("文件中需要一个 posts 数组。");
           const result = await mutate("/import", "POST", data);
           setMessage(
@@ -185,7 +187,7 @@ function Intake({ refresh, paidSearchConfigured }) {
           <>
             <p className="my-3 text-[13px] text-secondary">
               {mode === "json"
-                ? "选择包含 posts 数组的归档 JSON 文件。"
+                ? "选择归档 JSON 或 muse-xkit 的时间线导出文件。"
                 : "从 X 官方数据导出包中选择 like.js 或 bookmark.js。原始文件会按文本解析。"}{" "}
             </p>
             <label className="relative flex min-h-[85px] items-center justify-center gap-3 rounded-lg border border-dashed border-outline bg-surface p-4 text-center wrap-anywhere text-secondary focus-within:outline-2 focus-within:outline-accent [&>input]:absolute [&>input]:inset-0 [&>input]:size-full [&>input]:cursor-pointer [&>input]:opacity-0">

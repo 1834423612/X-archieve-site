@@ -3,6 +3,8 @@
 import re
 from urllib.parse import urlsplit, urlunsplit
 
+EVIDENCE_SOURCES = {"fxembed", "twitterapi", "muse-xkit-fxembed", "muse-xkit-rsshub"}
+
 SENSITIVE = re.compile(
     r"cookie|authorization|password|api.?key|access.?token|auth.?token|secret|signature|x-amz-|credential|refresh.?token|bearer|^ct0$",
     re.I,
