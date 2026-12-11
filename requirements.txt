@@ -4,3 +4,5 @@ boto3==1.44.23
 defusedxml==0.7.1
 waitress==3.0.2
 pillow==13.0.0
+av==19.0.2
+m3u8==6.0.0

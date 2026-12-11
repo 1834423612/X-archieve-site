@@ -5,7 +5,7 @@ import os
 import time
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
-from urllib.parse import urlencode
+from urllib.parse import parse_qsl, urlencode, urlsplit
 
 import urllib3
 
@@ -79,18 +79,30 @@ def attachments(row, paid):
         video = kind in ("gif", "video", "animated_gif")
         if video:
             variants = (m.get("video_info") or {}).get("variants") or m.get("formats") or []
-            mp4 = [
-                v
-                for v in variants
-                if (v.get("content_type") or v.get("contentType")) == "video/mp4" and v.get("url")
-            ]
-            url = (
-                max(mp4, key=lambda v: v.get("bitrate") or 0)["url"]
-                if mp4
-                else (None if paid else m.get("url"))
-            )
+            formats = []
+            for v in variants:
+                container = str(
+                    v.get("container") or v.get("content_type") or v.get("contentType") or ""
+                ).lower()
+                rank = {
+                    "mp4": 2,
+                    "video/mp4": 2,
+                    "m3u8": 1,
+                    "application/x-mpegurl": 1,
+                    "application/vnd.apple.mpegurl": 1,
+                }.get(container)
+                if rank and v.get("url"):
+                    formats.append((rank, v.get("bitrate") or 0, v["url"]))
+            url = max(formats)[2] if formats else (None if paid else m.get("url"))
         else:
             url = m.get("media_url_https") or m.get("url")
+            if url:
+                parts = urlsplit(url)
+                if parts.hostname == "pbs.twimg.com" and parts.path.startswith("/media/"):
+                    params = [
+                        (k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True) if k != "name"
+                    ]
+                    url = parts._replace(query=urlencode([*params, ("name", "orig")])).geturl()
         result.append(
             {
                 "kind": "video" if video else "image",

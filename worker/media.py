@@ -8,8 +8,11 @@ import os
 import re
 import shutil
 import socket
+import tempfile
 import time
 import uuid
+from email.utils import parsedate_to_datetime
+from itertools import chain
 from pathlib import Path
 from urllib.parse import urljoin, urlsplit
 
@@ -19,6 +22,7 @@ from PIL import Image
 
 from .database import ROOT
 from .ingest import guard, queue
+from .video import capture_hls, probe_video
 
 CHUNK = 256 * 1024
 MEDIA_HOSTS = {"pbs.twimg.com", "video.twimg.com", "abs.twimg.com"}
@@ -45,7 +49,13 @@ class UpstreamError(Exception):
         super().__init__(f"Upstream HTTP {status}")
 
 
-def download(url, path):
+@contextlib.contextmanager
+def media_response(url, byte_range=None):
+    """Only this transport may resolve URLs or follow media redirects."""
+    headers = {"Accept-Encoding": "identity"}
+    if byte_range:
+        start, length = byte_range
+        headers["Range"] = f"bytes={start}-{start + length - 1}"
     for _ in range(4):
         parts = validated_url(url)
         addresses = [
@@ -65,7 +75,7 @@ def download(url, path):
             with pool.urlopen(
                 "GET",
                 query,
-                headers={"Host": parts.hostname, "Accept-Encoding": "identity"},
+                headers={**headers, "Host": parts.hostname},
                 preload_content=False,
                 redirect=False,
                 retries=False,
@@ -73,25 +83,53 @@ def download(url, path):
                 if response.status in (301, 302, 303, 307, 308) and response.headers.get("Location"):
                     url = urljoin(url, response.headers["Location"])
                     continue
-                if response.status != 200:
-                    raise UpstreamError(response.status)
-                limit = int(os.environ.get("ARCHIVE_MAX_MEDIA_BYTES", 512 * 1024 * 1024))
-                total = 0
-                with path.open("wb") as out:
-                    for chunk in response.stream(CHUNK, decode_content=False):
-                        total += len(chunk)
-                        if total > limit:
-                            raise ValueError("Attachment exceeds configured limit")
-                        out.write(chunk)
+                if response.status != (206 if byte_range else 200):
+                    retry = response.headers.get("Retry-After", "0")
+                    try:
+                        wait = (
+                            int(retry)
+                            if retry.isdecimal()
+                            else int(parsedate_to_datetime(retry).timestamp() - time.time())
+                        )
+                    except (ValueError, TypeError, OverflowError):
+                        wait = 0
+                    raise UpstreamError(response.status, max(0, wait))
+                if byte_range and not re.fullmatch(
+                    rf"bytes {start}-{start + length - 1}/(?:\d+|\*)",
+                    response.headers.get("Content-Range", ""),
+                ):
+                    raise ValueError("Invalid media byte range")
+                yield url, response.stream(CHUNK, decode_content=False)
                 return
         finally:
             pool.close()
     raise ValueError("Too many media redirects")
 
 
-def inspect_file(path, kind):
+def download(url, path):
+    limit = int(os.environ.get("ARCHIVE_MAX_MEDIA_BYTES", "536870912"))
+    direct_limit = min(limit, int(os.getenv("ARCHIVE_MAX_SPOOL_BYTES", str(2 * limit))))
+    with tempfile.TemporaryDirectory(dir=path.parent, prefix=".capture-") as temp:
+        root = Path(temp)
+        output = root / "media"
+        with media_response(url) as (final_url, chunks):
+            chunks = iter(chunks)
+            first = next(chunks, b"")
+            chunks = chain((first,), chunks)
+            if first.startswith(b"#EXTM3U") or urlsplit(final_url).path.lower().endswith(".m3u8"):
+                capture_hls(final_url, chunks, output, limit, media_response, validated_url)
+            else:
+                with output.open("xb") as stream:
+                    for part in chunks:
+                        if stream.tell() + len(part) > direct_limit:
+                            raise ValueError("Attachment exceeds configured limit")
+                        stream.write(part)
+        os.replace(output, path)
+
+
+def _inspect(path, kind):
     size = path.stat().st_size
-    if size <= 0 or size > int(os.getenv("ARCHIVE_MAX_MEDIA_BYTES", 512 * 1024 * 1024)):
+    if size <= 0 or size > int(os.getenv("ARCHIVE_MAX_MEDIA_BYTES", "536870912")):
         raise ValueError("Invalid attachment size")
     if kind == "image":
         with Image.open(path) as im:
@@ -104,33 +142,20 @@ def inspect_file(path, kind):
             }.get(im.format)
             if not mime:
                 raise ValueError("Unsupported image format")
+            metadata = (im.width, im.height, None, None)
             im.verify()
     elif kind in ("video", "animated_gif"):
-        # Require a self-contained MP4 with media payload and movie metadata.
-        boxes = set()
-        with path.open("rb") as f:
-            while f.tell() < size:
-                offset = f.tell()
-                header = f.read(8)
-                if len(header) != 8:
-                    raise ValueError("Truncated MP4")
-                length = int.from_bytes(header[:4], "big")
-                if length == 1:
-                    length = int.from_bytes(f.read(8), "big")
-                if length == 0:
-                    length = size - offset
-                if length < f.tell() - offset or offset + length > size:
-                    raise ValueError("Invalid MP4 box")
-                boxes.add(header[4:])
-                f.seek(offset + length)
-        if not {b"ftyp", b"moov", b"mdat"} <= boxes:
-            raise ValueError("Unsupported video container")
+        metadata = probe_video(path)
         mime = "video/mp4"
     else:
         raise ValueError("Unsupported playback format")
     with path.open("rb") as f:
         sha = hashlib.file_digest(f, "sha256").hexdigest()
-    return sha, size, mime
+    return sha, size, mime, metadata
+
+
+def inspect_file(path, kind):
+    return _inspect(path, kind)[:3]
 
 
 def local_path(key):
@@ -298,10 +323,16 @@ def publish_file(db, vid, path, *, durable=False, validate_lease=None, restore_v
     data = variant_info(db, vid)
     if not data:
         return None
-    sha, size, mime = inspect_file(path, data["media_kind"])
+    sha, size, mime, metadata = _inspect(path, data["media_kind"])
     guard(db)
     if validate_lease:
         validate_lease(db)
+    width, height, duration, codec = metadata
+    db.execute(
+        """UPDATE media_variants SET width=%s,height=%s,duration_seconds=%s,video_codec=%s,
+           source_content_type=%s WHERE variant_id=%s""",
+        (width, height, duration, codec, mime, vid),
+    )
     r, fresh = plan_upload(db, vid, sha, size, mime, restore_verified)
     if not fresh:
         return r["replica_id"] if r else None

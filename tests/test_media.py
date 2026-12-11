@@ -52,6 +52,10 @@ class MediaTest(unittest.TestCase):
 
                 a, b, c = map(vid, ("701", "702", "703"))
                 first = publish_file(db, a, image)
+                dimensions = db.execute(
+                    "SELECT width,height FROM media_variants WHERE variant_id=%s", (a,)
+                ).fetchone()
+                self.assertEqual(dimensions, {"width": 3, "height": 3})
                 self.assertEqual(first, publish_file(db, b, image))
                 exclude(db, "701")
                 self.assertFalse(

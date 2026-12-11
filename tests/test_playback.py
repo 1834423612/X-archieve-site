@@ -4,6 +4,8 @@ from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import patch
 
+from test_video import make_video
+
 from worker.api import app
 from worker.database import connect
 from worker.ingest import ingest_page
@@ -13,11 +15,7 @@ from worker.media import publish_file
 
 class PlaybackTest(unittest.TestCase):
     def test_partial_playback_and_unsatisfiable_range(self):
-        # Small MP4 box fixture to verify HTTP transport; browser decoding is tested separately.
-        def box(kind, data):
-            return (len(data) + 8).to_bytes(4, "big") + kind + data
-
-        data = box(b"ftyp", b"isom") + box(b"moov", b"") + box(b"mdat", b"video bytes")
+        data = make_video()
         with (
             connect() as db,
             tempfile.TemporaryDirectory() as tmp,
@@ -49,6 +47,14 @@ class PlaybackTest(unittest.TestCase):
             self.assertFalse(renew(db, {**j, "lease_token": 0}))
             vid = j["media_variant_id"]
             publish_file(db, vid, p)
+            meta = db.execute(
+                "SELECT width,height,duration_seconds,video_codec FROM media_variants WHERE variant_id=%s",
+                (vid,),
+            ).fetchone()
+            self.assertEqual(
+                (meta["width"], meta["height"], float(meta["duration_seconds"]), meta["video_codec"]),
+                (32, 24, 2, "h264"),
+            )
             with patch("worker.api.connect", return_value=nullcontext(db)):
                 c = app.test_client()
                 url = f"/api/media/{vid}"
