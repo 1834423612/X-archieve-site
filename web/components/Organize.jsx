@@ -24,6 +24,19 @@ export default function Organize({ refresh }) {
         : [...ids, id],
     );
   }
+  async function release(id) {
+    setBusy(true);
+    setError("");
+    try {
+      await mutate("/exclusions/x/" + encodeURIComponent(id), "DELETE");
+      setFeedback("已允许再次归档帖子 " + id + "。再次采集后才会出现正文。");
+      reload();
+    } catch (e) {
+      setError(e.message);
+    } finally {
+      setBusy(false);
+    }
+  }
   async function remove() {
     setBusy(true);
     setError("");
@@ -126,6 +139,22 @@ export default function Organize({ refresh }) {
               )}
             </div>
           )}
+          {result.data.operations?.length > 0 && (
+            <section className="mt-4">
+              <div className="flex items-center justify-between">
+                <h3 className="font-semibold">最近删除</h3>
+                <button className="text-sm text-link hover:underline" onClick={reload}>刷新清理进度</button>
+              </div>
+              <ul className="divide-y divide-line">
+                {result.data.operations.map((op) => (
+                  <li key={op.operationId} className="py-2 text-sm">
+                    <p>已删除 {op.excluded.length} 条帖子 · 保留 {op.sharedObjects} 份共享文件</p>
+                    <p className={muted}>副本清理：完成 {op.cleanup.succeeded ?? 0}，待处理 {(op.cleanup.ready ?? 0) + (op.cleanup.leased ?? 0)}，需检查 {(op.cleanup.paused ?? 0) + (op.cleanup.dead_letter ?? 0)}</p>
+                  </li>
+                ))}
+              </ul>
+            </section>
+          )}
           <h3 className="mt-4 mb-1 font-semibold">排除记录</h3>
           {result.data.exclusions.length ? (
             <ul className="text-sm">
@@ -135,6 +164,7 @@ export default function Organize({ refresh }) {
                   <time className="text-secondary">
                     {dateLabel(p.excludedAt, true)}
                   </time>
+                  <button className="text-link hover:underline" disabled={busy} onClick={() => release(p.id)}>允许再次归档</button>
                 </li>
               ))}
             </ul>

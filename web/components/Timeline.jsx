@@ -584,6 +584,7 @@ export function PostDetail({ id, revision, retry }) {
   const [confirm, setConfirm] = useState(false);
   const [busy, setBusy] = useState(false);
   const [removeError, setRemoveError] = useState("");
+  const preview = useResource(confirm ? postUrl(id) + "/deletion-preview" : null);
   const router = useRouter();
   async function remove() {
     setBusy(true);
@@ -655,6 +656,12 @@ export function PostDetail({ id, revision, retry }) {
             {confirm ? (
               <div className="rounded-lg border border-danger/35 bg-canvas p-3.5 [&>p]:mb-2 [&>button+button]:ml-2">
                 <p>确定从本地归档删除这条帖子？</p>
+                {preview.data?.sharedObjects !== undefined && (
+                  <p className={muted}>
+                    保留 {preview.data.sharedObjects} 份共享文件，预计回收 {preview.data.reclaimableObjects} 份文件（{preview.data.reclaimableBytes.toLocaleString()} 字节）。
+                  </p>
+                )}
+                {preview.error && <ErrorBox text={preview.error} />}
                 <button
                   className={button}
                   disabled={busy}
