@@ -1,0 +1,38 @@
+import unittest
+from unittest.mock import patch
+from worker.database import connect
+from worker.ingest import queue
+from worker.jobs import claim, process, handle_failure, LostLease
+from worker.media import UpstreamError
+
+
+class JobTests(unittest.TestCase):
+    def test_claim_pagination_cycle_pause_and_rollback(self):
+        with connect() as db:
+            queue(db,"timeline","test:job",{"handle":"folio","source":"fxembed","scope":"test:folio"})
+            job=claim(db)
+            with patch("worker.jobs.fetch_page",return_value=([],"next")):
+                process(db,job)
+            job=db.execute("SELECT * FROM jobs WHERE job_type='timeline' AND dedupe_key='test:job'").fetchone()
+            self.assertEqual(job["state"],"ready")
+            db.execute("UPDATE jobs SET run_after=now() WHERE job_id=%s",(job["job_id"],))
+            second=claim(db)
+            self.assertGreater(second["lease_token"],1)
+            with self.assertRaises(LostLease):
+                process(db,job)
+            with patch("worker.jobs.fetch_page",return_value=([],"next")):
+                process(db,second)
+            self.assertEqual(db.execute("SELECT state FROM jobs WHERE job_id=%s",(job["job_id"],)).fetchone()["state"],"paused")
+            db.rollback()
+
+    def test_429_pauses_without_switching_providers(self):
+        with connect() as db:
+            queue(db,"status","test:paused",{"id":"123","source":"fxembed"})
+            job=claim(db)
+            handle_failure(db,job,UpstreamError(429,120))
+            row=db.execute("SELECT state,payload,run_after>now() AS deferred FROM jobs WHERE job_id=%s",(job["job_id"],)).fetchone()
+            self.assertEqual(row["state"],"paused")
+            self.assertEqual(row["payload"]["source"],"fxembed")
+            self.assertTrue(row["deferred"])
+            db.rollback()
+

@@ -1,0 +1,173 @@
+import os
+import tempfile
+import time
+import uuid
+from pathlib import Path
+
+from psycopg.types.json import Jsonb
+
+from .database import ROOT, connect, migrate
+from .ingest import guard, ingest_page, queue
+from .media import UpstreamError, collect_replica, download, publish_file, reap_uploads, variant_info
+from .sources import SourceError, fetch_page
+
+
+class LostLease(Exception):
+    pass
+
+
+def fence(db,j):
+    if j["state"]!="leased" or not db.execute("""SELECT 1 FROM jobs WHERE job_id=%s AND state='leased'
+        AND lease_token=%s AND lease_owner=%s AND lease_until>clock_timestamp() FOR UPDATE""",
+        (j["job_id"],j["lease_token"],j["lease_owner"])).fetchone():
+        raise LostLease()
+
+
+def claim(db):
+    db.execute("""UPDATE jobs SET state='dead_letter',lease_owner=NULL,lease_until=NULL,last_error_code='lease_expired'
+                  WHERE state='leased' AND lease_until<now() AND attempts>=max_attempts""")
+    return db.execute("""WITH candidate AS (
+        SELECT job_id FROM jobs WHERE attempts<max_attempts AND
+          ((state='ready' AND run_after<=now()) OR (state='leased' AND lease_until<now()))
+        ORDER BY CASE WHEN job_type IN ('download','gc') THEN 0 ELSE 1 END,priority,run_after,job_id
+        FOR UPDATE SKIP LOCKED LIMIT 1)
+        UPDATE jobs j SET state='leased',lease_token=lease_token+1,lease_until=now()+interval '15 minutes',
+          lease_owner=%s,attempts=attempts+1,updated_at=now()
+        FROM candidate c WHERE j.job_id=c.job_id RETURNING j.*""",(uuid.uuid4().hex,)).fetchone()
+
+
+def release(db,j,state,delay=0,error=None,reset=False):
+    fence(db,j)
+    db.execute("""UPDATE jobs SET state=%s,lease_owner=NULL,lease_until=NULL,run_after=now()+make_interval(secs=>%s),
+                  attempts=CASE WHEN %s THEN 0 ELSE attempts END,last_error_code=%s,updated_at=now()
+                  WHERE job_id=%s""",(state,delay,reset,error,j["job_id"]))
+    handle=j["payload"].get("handle")
+    if handle and j["job_type"]=="timeline":
+        target_state={"ready":"syncing","succeeded":"waiting"}.get(state,state)
+        db.execute("""UPDATE targets SET state=%s,last_success=CASE WHEN %s THEN now() ELSE last_success END,
+                      next_sync=CASE WHEN %s THEN now()+make_interval(secs=>%s) ELSE next_sync END WHERE handle=%s""",
+                   (target_state,state=="succeeded",state=="succeeded",max(60,int(os.getenv("ARCHIVE_SYNC_SECONDS","3600"))),handle))
+
+
+def schedule(db):
+    guard(db)
+    for target in db.execute("SELECT * FROM targets WHERE state IN ('ready','waiting') AND next_sync<=now() FOR UPDATE").fetchall():
+        run=uuid.uuid4().hex
+        p={"handle":target["handle"],"source":target["source"],"scope":run,"recent":target["last_success"] is not None}
+        queue(db,"timeline",run,p)
+        db.execute("UPDATE targets SET state='syncing' WHERE handle=%s",(target["handle"],))
+
+
+def collect_page(db,j):
+    p=j["payload"]
+    scope=p.get("scope",str(j["job_id"]))+":"+p.get("source","fxembed")
+    progress=db.execute("SELECT * FROM source_progress WHERE scope=%s",(scope,)).fetchone() or {}
+    mode=j["job_type"]
+    items,cursor=fetch_page(p["source"],mode,p["id"] if mode=="status" else p["handle"],progress.get("cursor"),p.get("window"))
+    guard(db)
+    fence(db,j)
+    if mode=="status" and p.get("mark"):
+        for item in items:
+            if item["id"]==p["id"]:
+                item[p["mark"]]=True
+    ingest_page(db,{"posts":items},p["source"])
+    seen=list(progress.get("seen",[]))
+    pages=progress.get("pages",0)+1
+    cycle=bool(cursor and cursor in seen)
+    if cursor and not cycle:
+        seen.append(cursor)
+    budget=max(1,int(os.getenv("ARCHIVE_PAGES_PER_RUN","25")))
+    at_limit=bool(cursor and pages%budget==0)
+    recent_end=p.get("recent") and pages>=max(1,int(os.getenv("ARCHIVE_REFRESH_PAGES","3")))
+    state="repeated_cursor" if cycle else ("page_budget" if at_limit else ("recent_scan" if recent_end else ("in_progress" if cursor else "endpoint_exhausted")))
+    db.execute("""INSERT INTO source_progress(scope,cursor,seen,state,pages) VALUES (%s,%s,%s,%s,%s)
+               ON CONFLICT(scope) DO UPDATE SET cursor=excluded.cursor,seen=excluded.seen,state=excluded.state,
+               pages=excluded.pages,updated_at=now()""",(scope,cursor,seen,state,pages))
+    if cycle or at_limit:
+        release(db,j,"paused",error=state)
+    elif not cursor or recent_end:
+        release(db,j,"succeeded")
+    else:
+        release(db,j,"ready",delay=max(1,int(os.getenv("ARCHIVE_PAGE_INTERVAL","6"))),reset=True)
+
+
+def process(db,j):
+    if j["state"]!="leased":
+        raise LostLease()
+    kind=j["job_type"]
+    if kind in ("timeline","status","window"):
+        collect_page(db,j)
+        return
+    if kind=="gc":
+        guard(db)
+        fence(db,j)
+        collect_replica(db,j["payload"]["replica"])
+    elif kind=="download":
+        vid=j["media_variant_id"]
+        v=variant_info(db,vid)
+        if v and v["source_url"] and v["state"]!="verified":
+            db.commit()
+            spool=ROOT/".state"/"spool"
+            spool.mkdir(mode=0o700,parents=True,exist_ok=True)
+            with tempfile.NamedTemporaryFile(dir=spool,suffix=".part") as temp:
+                path=Path(temp.name)
+                download(v["source_url"],path)
+                publish_file(db,vid,path,durable=True,validate_lease=lambda c:fence(c,j))
+        guard(db)
+    else:
+        raise ValueError("Unsupported job type")
+    release(db,j,"succeeded")
+
+
+def handle_failure(db,j,exc):
+    guard(db)
+    fence(db,j)
+    status=exc.status if isinstance(exc,UpstreamError) else None
+    error=f"http_{status}" if status else type(exc).__name__
+    delay=max(min(3600,15*2**min(j["attempts"],8)),getattr(exc,"retry_after",0))
+    if status in (401,402,403,404,410,429) or isinstance(exc,(ValueError,KeyError)):
+        release(db,j,"paused",delay,error)
+    elif (status and status>=500 and j["attempts"]>=2 and j["job_type"] in ("timeline","status")
+          and j["payload"].get("source")=="fxembed" and os.getenv("TWITTERAPI_IO_KEY")
+          and os.getenv("ARCHIVE_ENABLE_PAID_FALLBACK")=="1"):
+        p={**j["payload"],"source":"twitterapi"}
+        db.execute("UPDATE jobs SET payload=%s WHERE job_id=%s",(Jsonb(p),j["job_id"]))
+        release(db,j,"ready",delay,"provider_fallback",True)
+    else:
+        release(db,j,"dead_letter" if j["attempts"]>=j["max_attempts"] else "ready",delay,error)
+    if j["media_variant_id"]:
+        db.execute("UPDATE media_variants SET state='failed',last_error_code=%s WHERE variant_id=%s AND state<>'verified'",
+                   (error,j["media_variant_id"]))
+
+
+def tick():
+    with connect() as db:
+        schedule(db)
+        reap_uploads(db)
+        j=claim(db)
+    if not j:
+        return False
+    try:
+        with connect() as db:
+            process(db,j)
+    except LostLease:
+        pass
+    except Exception as exc:
+        try:
+            with connect() as db:
+                handle_failure(db,j,exc)
+        except LostLease:
+            pass
+    return True
+
+
+def main():
+    migrate()
+    while True:
+        if not tick():
+            time.sleep(3)
+
+
+if __name__=="__main__":
+    main()
+
