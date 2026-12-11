@@ -202,7 +202,7 @@ test("分页、标记、作者主页、搜索和日期筛选", async ({ page }) 
     .click();
   await expect(page.getByRole("heading", { name: "林清" })).toBeVisible();
   await expect
-    .poll(() => calls.some((c) => c.params.author === "a1"))
+    .poll(() => calls.some((c) => c.params.owner === "a1"))
     .toBe(true);
   await page.getByRole("searchbox").fill("夏日");
   await page.getByRole("button", { name: "提交搜索" }).click();
