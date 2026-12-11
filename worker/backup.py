@@ -58,7 +58,8 @@ def recover_exclusions():
 
 
 BASE_FILES = ("posts", "marks", "rules", "exclusions", "media")
-EXTRA_FILES = ("profiles", "relations", "authors", "targets", "progress", "tasks", "parseFailures")
+V2_FILES = ("profiles", "relations", "authors", "targets", "progress", "tasks")
+EXTRA_FILES = (*V2_FILES, "parseFailures", "versionTimes")
 
 
 def lines(archive, name, rows):
@@ -87,6 +88,13 @@ def export_bundle(db, path):
                     for r in db.execute("""SELECT CASE WHEN s.post_id IS NULL THEN c.body ELSE
                 c.body || jsonb_build_object('_evidence',s.body,'_provider',s.provider) END AS body FROM captured_items c
                 LEFT JOIN source_records s USING(response_id,ordinal) ORDER BY c.response_id,c.ordinal""")
+                ),
+            )
+            lines(
+                archive,
+                "versionTimes.jsonl",
+                db.execute(
+                    "SELECT post_id,content_sha256,observed_at FROM post_versions ORDER BY version_id"
                 ),
             )
             lines(archive, "marks.jsonl", db.execute("SELECT * FROM marks ORDER BY post_id"))
@@ -145,7 +153,7 @@ def export_bundle(db, path):
             objects = db.execute("""SELECT DISTINCT ON (o.sha256) r.*,o.size_bytes FROM objects o JOIN object_replicas r ON r.object_sha256=o.sha256
              WHERE r.state='verified' AND NOT r.retired AND EXISTS(SELECT 1 FROM media_variants v WHERE v.object_sha256=o.sha256)
              ORDER BY o.sha256,r.replica_id""")
-            manifest = {"format": 2, "objects": {}, "metadata": {}}
+            manifest = {"format": 3, "objects": {}, "metadata": {}}
             for r in objects:
                 sha = r["object_sha256"]
                 total = 0
@@ -178,15 +186,20 @@ def restore_bundle(db, path, latest_journal):
     apply_journal(db, latest_journal)
     with zipfile.ZipFile(path) as archive:
         manifest = json.loads(archive.read("manifest.json"))
-        if manifest.get("format") not in (1, 2) or len(set(archive.namelist())) != len(
+        if manifest.get("format") not in (1, 2, 3) or len(set(archive.namelist())) != len(
             archive.namelist()
         ):
             raise ValueError("Invalid archive manifest")
-        files = (
-            (*BASE_FILES, *EXTRA_FILES)
-            if manifest["format"] == 2
-            else (*BASE_FILES, *(f for f in EXTRA_FILES if f in manifest["metadata"]))
-        )
+        if manifest["format"] == 3:
+            files = (*BASE_FILES, *EXTRA_FILES)
+        elif manifest["format"] == 2:
+            files = (
+                *BASE_FILES,
+                *V2_FILES,
+                *(name for name in ("parseFailures",) if name in manifest["metadata"]),
+            )
+        else:
+            files = (*BASE_FILES, *(f for f in EXTRA_FILES if f in manifest["metadata"]))
         for name in files:
             with archive.open(name + ".jsonl") as f:
                 if hashlib.file_digest(f, "sha256").hexdigest() != manifest["metadata"].get(name):
@@ -220,6 +233,11 @@ def restore_bundle(db, path, latest_journal):
 
                 row["_evidence"] = sanitize(row["_evidence"])
             count += ingest_page(db, {"posts": [row]}, source)["saved"]
+        for row in records("versionTimes"):
+            db.execute(
+                "UPDATE post_versions SET observed_at=%s WHERE post_id=%s AND content_sha256=%s",
+                (row["observed_at"], identifier(row["post_id"]), row["content_sha256"]),
+            )
         for profile in records("authors"):
             run = db.execute("""INSERT INTO fetch_runs(source_name,source_version,purpose,state,finished_at)
                        VALUES ('restore','1','profile','finished',now()) RETURNING run_id""").fetchone()[
