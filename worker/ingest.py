@@ -205,6 +205,9 @@ def ingest_page(db,page,source="import"):
         p=normalize(item)
         save_post(db,p,rid)
         db.execute("INSERT INTO captured_items VALUES (%s,%s,%s,%s)",(rid,ordinal,pid,Jsonb(p)))
+        if source in ("fxembed","twitterapi") and isinstance(item.get("_evidence"),dict):
+            raw=item["_evidence"]
+            db.execute("INSERT INTO source_records VALUES (%s,%s,%s,%s,%s,%s)",(rid,ordinal,pid,source,Jsonb(raw),digest(raw)))
     return {"saved":len(page["posts"])-skipped,"excluded":skipped}
 
 

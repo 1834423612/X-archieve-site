@@ -8,6 +8,7 @@ from urllib.parse import urlencode
 
 import urllib3
 
+from .evidence import sanitize
 from .ingest import handle, identifier
 from .media import UpstreamError
 
@@ -103,6 +104,7 @@ def convert(row,paid,depth=0):
             item["article"]="\n".join(b["text"] for b in blocks if isinstance(b,dict) and isinstance(b.get("text"),str)) or None
         elif isinstance(content,str):
             item["article"]=content
+    item["_evidence"]=sanitize(row)
     children=convert(quote,paid,depth+1) if depth<2 and quote.get("id") and quote.get("author") and quote.get("type")!="tombstone" else []
     return [item,*children]
 

@@ -56,7 +56,9 @@ def export_bundle(db,path):
     guard(db)
     with tempfile.NamedTemporaryFile(dir=path.parent,prefix=".archive-",suffix=".tmp") as temp:
         with zipfile.ZipFile(temp,"w",allowZip64=True) as archive:
-            lines(archive,"posts.jsonl",(r["body"] for r in db.execute("SELECT body FROM captured_items ORDER BY response_id,ordinal")))
+            lines(archive,"posts.jsonl",(r["body"] for r in db.execute("""SELECT CASE WHEN s.post_id IS NULL THEN c.body ELSE
+                c.body || jsonb_build_object('_evidence',s.body,'_provider',s.provider) END AS body FROM captured_items c
+                LEFT JOIN source_records s USING(response_id,ordinal) ORDER BY c.response_id,c.ordinal""")))
             lines(archive,"marks.jsonl",db.execute("SELECT * FROM marks ORDER BY post_id"))
             lines(archive,"exclusions.jsonl",db.execute("SELECT post_id FROM exclusions ORDER BY post_id"))
             lines(archive,"rules.jsonl",db.execute("SELECT * FROM media_rules ORDER BY user_id,sha256"))
@@ -116,7 +118,13 @@ def restore_bundle(db,path,latest_journal):
             db.execute("INSERT INTO media_rules VALUES (%s,%s) ON CONFLICT DO NOTHING",(row["user_id"],row["sha256"]))
         count=0
         for row in records("posts"):
-            count+=ingest_page(db,{"posts":[row]},"restore")["saved"]
+            source=row.pop("_provider","restore")
+            if source not in ("fxembed","twitterapi","restore"):
+                raise ValueError("Invalid provider in archive")
+            if "_evidence" in row:
+                from .evidence import sanitize
+                row["_evidence"]=sanitize(row["_evidence"])
+            count+=ingest_page(db,{"posts":[row]},source)["saved"]
         for row in records("marks"):
             db.execute("UPDATE marks SET liked=%s,bookmarked=%s WHERE post_id=%s",(row["liked"],row["bookmarked"],row["post_id"]))
         with tempfile.TemporaryDirectory(prefix="xarchive-restore-") as temp:
