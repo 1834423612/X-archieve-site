@@ -1,0 +1,44 @@
+@import "tailwindcss";
+@source "../components";
+
+@theme {
+  --color-ink: #292638;
+  --color-dim: #696779;
+  --color-iris: #6151b8;
+  --color-iris-dark: #493b96;
+  --color-lilac: #eeecfa;
+  --color-stroke: #dfdfe7;
+  --color-page: #f7f7fa;
+  --font-sans:
+    "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", system-ui, sans-serif;
+  --breakpoint-rail: 43rem;
+  --breakpoint-context: 64rem;
+}
+
+@layer base {
+  body {
+    @apply bg-page font-sans text-[15px] leading-relaxed text-ink antialiased;
+  }
+  button,
+  summary {
+    @apply cursor-pointer;
+  }
+  button:disabled {
+    @apply cursor-default opacity-55;
+  }
+  a,
+  button,
+  input,
+  summary {
+    @apply touch-manipulation;
+  }
+  :focus-visible {
+    @apply outline-2 outline-offset-2 outline-iris-dark;
+  }
+  ::selection {
+    @apply bg-violet-200;
+  }
+  dialog::backdrop {
+    @apply bg-slate-950/50;
+  }
+}

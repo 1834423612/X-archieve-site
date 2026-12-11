@@ -1,0 +1,23 @@
+{
+  "name": "private-archive-reader",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "dev": "next dev --hostname 127.0.0.1",
+    "build": "next build",
+    "start": "next start --hostname 127.0.0.1",
+    "test": "npm run build && playwright test"
+  },
+  "dependencies": {
+    "@iconify-json/lucide": "1.2.165",
+    "@iconify/react": "6.0.5",
+    "@tailwindcss/postcss": "4.3.5",
+    "next": "16.5.1",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "tailwindcss": "4.3.5"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.66.0"
+  }
+}
