@@ -14,10 +14,11 @@ from werkzeug.exceptions import HTTPException
 from werkzeug.http import parse_range_header
 
 from . import reader
-from .backup import recover_exclusions, remember
+from .backup import recover_exclusions
 from .database import connect, migrate
+from .deletions import remove_posts
 from .imports import import_collection_text
-from .ingest import exclude, guard, handle, identifier, ingest_page, queue
+from .ingest import guard, handle, identifier, ingest_page, queue
 from .media import open_object, readable
 from .organize import organize
 
@@ -141,10 +142,8 @@ def marks(pid):
 @app.delete("/api/posts/<pid>")
 def remove(pid):
     with connect() as db:
-        guard(db)
-        remember(identifier(pid))
-        exclude(db, pid)
-        return {"excluded": pid}
+        result = remove_posts(db, [pid], request.headers.get("Idempotency-Key"))
+        return {**result, "excluded": pid}
 
 
 @app.post("/api/import")

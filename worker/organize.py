@@ -1,8 +1,8 @@
 from flask import Blueprint, abort, request
 
-from .backup import remember
 from .database import connect
-from .ingest import exclude, guard, identifier
+from .deletions import impact, objects_for, receipt, remove_posts
+from .ingest import guard, identifier
 from .journal import allow_future, remember_rule
 from .media import variant_info
 
@@ -29,22 +29,33 @@ def overview():
         rules = db.execute(
             "SELECT user_id author,sha256 sha FROM media_rules ORDER BY user_id,sha256"
         ).fetchall()
-        return {"duplicates": groups, "exclusions": exclusions, "rules": rules}
+        recent = db.execute(
+            "SELECT operation_id FROM deletion_operations ORDER BY created_at DESC LIMIT 12"
+        )
+        operations = [receipt(db, r["operation_id"]) for r in recent.fetchall()]
+        return {"duplicates": groups, "exclusions": exclusions, "rules": rules, "operations": operations}
 
 
+@organize.get("/api/posts/<pid>/deletion-preview")
+def deletion_preview(pid):
+    with connect() as db:
+        return impact(objects_for(db, [identifier(pid)]))
+
+
+@organize.get("/api/deletion-operations/<uuid:key>")
+def deletion_operation(key):
+    with connect() as db:
+        return receipt(db, key) or abort(404)
+
+
+@organize.post("/api/posts/batch-delete")
 @organize.post("/api/organize/delete")
 def batch_delete():
     payload = request.get_json()
-    ids = payload.get("ids") if isinstance(payload, dict) else None
-    if not isinstance(ids, list) or not 1 <= len(ids) <= 500:
-        raise ValueError("Select 1 to 500 post IDs")
-    ids = {identifier(pid) for pid in ids}
+    if not isinstance(payload, dict):
+        raise ValueError("Expected a JSON object")
     with connect() as db:
-        guard(db)
-        for pid in sorted(ids):
-            remember(pid)
-            exclude(db, pid)
-    return {"excluded": sorted(ids)}
+        return remove_posts(db, payload.get("post_ids", payload.get("ids")), payload.get("request_id"))
 
 
 @organize.post("/api/media/<int:vid>/block")
