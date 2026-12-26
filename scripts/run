@@ -1,7 +1,12 @@
 #!/usr/bin/env bash
-# Run all three services together. Ctrl-C stops this process group.
+# Start the archive services. Only stop processes started by this invocation.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+case "${1:-}" in
+  "") start_web=1 ;;
+  --backend-only) start_web=0 ;;
+  *) echo "Usage: scripts/run [--backend-only]" >&2; exit 2 ;;
+esac
 if [[ -f .env ]]; then set -a; source ./.env; set +a; fi
 umask 077
 if ! command -v node >/dev/null; then
@@ -19,9 +24,11 @@ fi
 export ARCHIVE_API_PORT="${ARCHIVE_API_PORT:-8810}"
 export ARCHIVE_API_ORIGIN="http://127.0.0.1:$ARCHIVE_API_PORT"
 export NEXT_TELEMETRY_DISABLED=1
-if [[ ! -d web/node_modules ]]; then npm --prefix web ci --no-audit --no-fund; fi
+if [[ "$start_web" == 1 && ! -d web/node_modules ]]; then npm --prefix web ci --no-audit --no-fund; fi
 port="${ARCHIVE_WEB_PORT:-3000}"
-.venv/bin/python - "$ARCHIVE_API_PORT" "$port" <<'PY'
+ports=("$ARCHIVE_API_PORT")
+if [[ "$start_web" == 1 ]]; then ports+=("$port"); fi
+.venv/bin/python - "${ports[@]}" <<'PY'
 import socket, sys
 for value in sys.argv[1:]:
     with socket.socket() as s:
@@ -37,6 +44,10 @@ trap stop_all EXIT
 trap 'exit 130' INT TERM
 .venv/bin/python -m worker.api & pids+=("$!")
 .venv/bin/python -m worker.jobs & pids+=("$!")
-(cd web && exec node node_modules/next/dist/bin/next dev --hostname 127.0.0.1 --port "$port") & pids+=("$!")
-echo "Archive reader: http://localhost:$port"
+if [[ "$start_web" == 1 ]]; then
+  (cd web && exec node node_modules/next/dist/bin/next dev --hostname 127.0.0.1 --port "$port") & pids+=("$!")
+  echo "Archive reader: http://localhost:$port"
+else
+  echo "Archive API: $ARCHIVE_API_ORIGIN"
+fi
 wait -n "${pids[@]}"

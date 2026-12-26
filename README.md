@@ -1,6 +1,6 @@
-# X 私人归档
+# 备份站 · 私人归档
 
-把仍可访问的帖子、作者资料、图片和视频保存在自己的 PostgreSQL 和对象存储中。阅读页面只访问归档服务。页面基于 TweetNook 的开源归档界面适配，使用 Next.js、Tailwind CSS 和本地打包的 Iconify 图标。[TweetNook](https://github.com/GezerWezer/TweetNook)
+把仍可访问的帖子、作者资料、图片和视频保存在自己的 PostgreSQL 和对象存储中。阅读页面只访问归档服务。备份站独立运行，使用 Next.js、Tailwind CSS 和本地打包的 Iconify 图标。部分归档组件源自 [TweetNook](https://github.com/GezerWezer/TweetNook)，详见[署名说明](web/TWEETNOOK-NOTICE.md)。
 
 ## 在 WSL Ubuntu 启动
 
@@ -14,11 +14,21 @@ cp -n .env.example .env
 
 默认在 [localhost:3000](http://localhost:3000) 阅读。API 监听本机 8810 端口。用 Ctrl-C 停止本次启动的应用进程，独立数据库可以用 `scripts/local-db stop` 停止。端口可在 `.env` 中设置。初始档案为空，示例文件仅在手动导入时显示。
 
+若已经单独运行了本项目的 Next.js 开发服务器，在另一个 WSL 终端运行 `./scripts/run --backend-only` 即可启动 API 和抓取进程。两者默认使用本机 8810 端口通信。后端首次启动时自动应用数据库迁移，已有归档建议先保留数据库与对象存储的一致备份。
+
+## 浏览和更新快照
+
+- 首页「为你推荐」默认按发帖时间展示本站原帖。「正在关注」只显示本站同步列表中的账号。点顶栏的加号可按日期、内容类型、作者、发帖时间或归档时间筛选。账号的「关注」会开启定期同步，暂停时保留已存的内容。
+- 点击正文查看帖子、引用、父帖和已归档的多级回复。单次最多显示 500 条回复，打开子帖可继续查看。互动数字取自已保存的来源记录。本地喜欢和书签单独记录。
+- 点帖子右上角的省略号，再选「更新归档快照」重新请求此帖及公开回复。内容变更时可在详情底部「历史版本」查看不同版本的正文、文章及本地附件。相同内容会复用已有版本。抓取失败不会清空旧版本，尚未下载校验的媒体无法离线播放。
+- 手机可横滑切换首页时间线，点左上角头像打开导航。桌面按 `N` 快捷备份，`/` 搜索，`?` 打开设置。灯箱支持左右方向键、轻扫和缩放，按 Esc 退出。
+- [抓取管理](http://localhost:3000/crawl) 支持按行批量提交最多 50 条帖子链接或账号，查看队列和错误原因，暂停、恢复、重试任务或立即同步账号。[管理归档](http://localhost:3000/manage) 保留本地导入、历史搜索和重复内容整理。
+
 ## 保存内容
 
 | 手头的内容 | 操作 | 得到的结果 |
 | --- | --- | --- |
-| 一个公开帖子链接 | 管理归档 → 帖子链接 | 后台读取正文、引用和可取得的附件，媒体单独下载、校验 |
+| 一个公开帖子链接 | 首页备份或抓取管理 | 后台读取正文、引用、可见回复和可取得的附件，媒体单独下载、校验 |
 | 一个公开作者 | 管理归档 → 账号来源 | 先解析稳定用户 ID，再使用游标分页，定期检查新帖 |
 | X 导出的喜欢或书签 | 导入对应的 `like.js`、`bookmark.js` 或 JSON | 直接保存文件中的 ID 和正文。可以选择为可访问的帖子补全资料 |
 | 已有 gallery-dl 目录 | `.venv/bin/python -m worker.cli import-gallery /path/to/archive` | 按本包配置读取 `.post.json`、`.media.json` 和同名媒体文件 |
@@ -26,6 +36,10 @@ cp -n .env.example .env
 | 本项目交换格式 | 网页导入 JSON，或 `.venv/bin/python -m worker.cli import-json examples/first-import.json` | 归档正文、回复、引用和媒体任务；平台 ID 必须是字符串 |
 
 时间线默认从 FxEmbed 的公开接口读取。它接收提交的帖子 ID 或账号，下载图片和视频时，相应 CDN 会看到下载服务器的 IP。日常浏览已验证的附件不向 X、FxEmbed 或图标服务发送请求。上游拒绝访问、帖子消失或限流时，任务会记录原因并暂停，既有档案继续可读。[公开时间线接口](https://docs.fxembed.com/api/twitter/operations/2profilehandlestatuses/) · [公开单帖接口](https://docs.fxembed.com/api/twitter/operations/2statusid/)
+
+单帖任务优先使用 FxEmbed 的 `/2/conversation/{id}`。会话第一页返回 404、服务错误或内容不可用时，可依次尝试 `/2/status/{id}` 和 `/status/{id}`。这些都是 FxEmbed 公开端点。后两者只能保存单帖。账号同步不逐条展开评论。要补抓某条帖子的回复，请另外提交该帖链接。程序不读浏览器登录信息。
+
+同一工作进程对同一个公开 API 主机的请求默认间隔 6 秒，可通过 `ARCHIVE_PAGE_INTERVAL` 修改。收到限流时记录来源冷却期，遵守 Retry-After。会话默认按热度翻页，去重后若直接回复数仍低于来源声明，在页数预算内尝试按时间补抓。管理页分别显示所有已存评论、其中的直接回复及来源声明数。来源翻完或数字相等均无法证明全部评论可见。
 
 需要备用付费来源时，配置 `TWITTERAPI_IO_KEY` 和 `ARCHIVE_ENABLE_PAID_FALLBACK=1` 后重启。公开数据源持续返回服务端错误时，后台才切换至 TwitterAPI.io，并从该提供商自己的游标起点读取。手动运行以下命令会使用已配置的付费搜索接口查询半开日期区间。每轮达到 `ARCHIVE_PAGES_PER_RUN`（默认 25 页）会保留历史游标，等待手动继续。端点翻完只代表该次查询结束。[TwitterAPI.io 分页](https://docs.twitterapi.io/pagination)
 
