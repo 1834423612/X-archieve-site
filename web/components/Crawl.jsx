@@ -1,0 +1,360 @@
+"use client";
+
+import Link from "next/link";
+import { useEffect, useRef, useState } from "react";
+import { api, mutate } from "./client";
+import { JobRow, TargetRow } from "./CrawlRows";
+import Icon from "./Icon";
+import { ErrorBox, Loading } from "./Shared";
+import { iconButton, primary, textButton } from "./styles";
+
+const filters = {
+  all: "全部",
+  active: "进行中",
+  paused: "待处理",
+  done: "已完成",
+  targets: "账号",
+};
+const empty = {
+  all: "还没有抓取任务",
+  active: "没有进行中的任务",
+  paused: "没有待处理的任务",
+  done: "还没有完成的任务",
+  targets: "还没有同步账号",
+};
+
+function Intake({ data, busy, submit }) {
+  const [text, setText] = useState("");
+  const count = text.split(/\r?\n/).filter((line) => line.trim()).length;
+  const locked = busy || count < 1 || count > 50;
+  return (
+    <form
+      className="px-4 pt-4 pb-3"
+      onSubmit={async (e) => {
+        e.preventDefault();
+        if (!locked && (await submit(text))) setText("");
+      }}
+    >
+      <div className="flex items-start gap-3">
+        <label
+          htmlFor="crawl-input"
+          className="grid size-10 shrink-0 cursor-text place-items-center rounded-full bg-content text-canvas"
+        >
+          <Icon icon="lucide:download" size={21} />
+        </label>
+        <div className="group min-w-0 flex-1">
+          <textarea
+            id="crawl-input"
+            className="block min-h-17 w-full resize-y bg-transparent pt-1.5 text-[17px] leading-6 text-content placeholder:text-secondary focus-visible:outline-none sm:text-[19px]"
+            rows={2}
+            aria-label="帖子链接或账号"
+            aria-describedby="crawl-hint"
+            placeholder="粘贴帖子链接或 @用户名"
+            autoComplete="off"
+            spellCheck={false}
+            autoCapitalize="none"
+            disabled={busy}
+            value={text}
+            maxLength={102400}
+            onChange={(e) => setText(e.target.value)}
+            onKeyDown={(e) => {
+              if (
+                (e.ctrlKey || e.metaKey) &&
+                e.key === "Enter" &&
+                !e.nativeEvent.isComposing
+              )
+                e.currentTarget.form.requestSubmit();
+            }}
+          />
+          <p
+            id="crawl-hint"
+            className="mt-1 border-b border-line pb-3 text-[13px] text-secondary group-focus-within:border-accent"
+          >
+            每行一项，最多 50 项。帖子会一并抓取公开评论，账号会定时同步。
+          </p>
+          <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
+            <Link href="/manage" className={textButton}>
+              <Icon icon="lucide:file-up" size={17} />
+              导入文件
+            </Link>
+            <div className="ml-auto flex items-center gap-3">
+              {count > 0 && (
+                <span
+                  className={
+                    "text-[13px] tabular-nums " +
+                    (count > 50 ? "text-danger" : "text-secondary")
+                  }
+                >
+                  {count}/50
+                </span>
+              )}
+              <button type="submit" disabled={locked} className={primary}>
+                加入队列
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+      <details className="mt-2 text-[13px] leading-5 text-secondary">
+        <summary className="flex min-h-9 w-fit list-none items-center gap-1.5 hover:text-link">
+          <Icon icon="lucide:globe-2" size={15} />
+          {data?.paidFallback
+            ? "FxEmbed · 已启用付费备用来源"
+            : "公开来源与隐私"}
+          <Icon icon="lucide:chevron-down" size={14} />
+        </summary>
+        <div className="space-y-1.5 pt-1 pl-5">
+          <p>
+            抓取时向 FxEmbed 提交帖子 ID
+            或账号，下载媒体时内容分发服务会收到服务器
+            IP。查看本页只读取本地记录。
+          </p>
+          {data?.paidFallback && (
+            <p>公开来源持续出错时，服务器可能改用 TwitterAPI.io，产生费用。</p>
+          )}
+          {data && (
+            <p>
+              同批任务错开 {data.interval} 秒，每轮最多 {data.pageBudget}{" "}
+              页。账号每{" "}
+              {data.syncSeconds % 60 === 0
+                ? data.syncSeconds / 60 + " 分钟"
+                : data.syncSeconds + " 秒"}{" "}
+              同步一次。
+            </p>
+          )}
+          <p>
+            达到页数上限后可从断点继续。来源提供的评论可能不完整。暂停不删除已有备份，已发出的请求仍可能完成。
+          </p>
+        </div>
+      </details>
+    </form>
+  );
+}
+
+function summary({ queued, added, duplicates, excluded }) {
+  return (
+    [
+      queued && "已加入 " + queued + " 条帖子",
+      added && "新增 " + added + " 个同步账号",
+      duplicates && "跳过 " + duplicates + " 个重复项",
+      excluded && "跳过 " + excluded + " 条已排除的帖子",
+    ]
+      .filter(Boolean)
+      .join("，") + "。"
+  );
+}
+
+function useDashboard(filter, page) {
+  const [snapshot, setSnapshot] = useState(null);
+  const [revision, setRevision] = useState(0);
+  const path =
+    "/crawl?filter=" +
+    (filter === "targets" ? "all" : filter) +
+    "&page=" +
+    page;
+  useEffect(() => {
+    const controller = new AbortController();
+    let timer;
+    async function load() {
+      try {
+        const data = await api(path, { signal: controller.signal });
+        if (!controller.signal.aborted)
+          setSnapshot({ path, data, updated: new Date() });
+      } catch (error) {
+        if (!controller.signal.aborted)
+          setSnapshot((prev) => ({
+            ...(prev?.path === path ? prev : null),
+            path,
+            error: error.message,
+          }));
+      } finally {
+        if (!controller.signal.aborted)
+          timer = setTimeout(() => {
+            if (!document.hidden) load();
+          }, 8000);
+      }
+    }
+    const visible = () => {
+      if (!document.hidden) {
+        clearTimeout(timer);
+        setRevision((r) => r + 1);
+      }
+    };
+    load();
+    document.addEventListener("visibilitychange", visible);
+    return () => {
+      controller.abort();
+      clearTimeout(timer);
+      document.removeEventListener("visibilitychange", visible);
+    };
+  }, [path, revision]);
+  return {
+    ...(snapshot?.path === path ? snapshot : null),
+    refresh: () => setRevision((r) => r + 1),
+  };
+}
+
+export function Crawl() {
+  const [filter, setFilter] = useState("all");
+  const [page, setPage] = useState(1);
+  const { data, error, updated, refresh } = useDashboard(filter, page);
+  const [busy, setBusy] = useState(false);
+  const [notice, setNotice] = useState(null);
+  const toolbar = useRef(null);
+  function switchTo(next) {
+    setFilter(next);
+    setPage(1);
+    setNotice(null);
+  }
+  async function act(path, message, body = {}) {
+    if (busy) return false;
+    setBusy(true);
+    setNotice(null);
+    try {
+      const result = await mutate(path, "POST", body);
+      if (path === "/crawl")
+        switchTo(result.added && !result.queued ? "targets" : "all");
+      setNotice({ text: message || summary(result) });
+      return true;
+    } catch (e) {
+      setNotice({ error: e.message });
+      return false;
+    } finally {
+      setBusy(false);
+      refresh();
+    }
+  }
+  const targets = filter === "targets";
+  const rows = targets ? data?.targets : data?.jobs;
+  function paginate(next) {
+    setPage(next);
+    toolbar.current?.scrollIntoView({ block: "start" });
+  }
+  return (
+    <>
+      <section className="border-b border-line" aria-label="添加抓取任务">
+        <Intake
+          data={data}
+          busy={busy}
+          submit={(text) => act("/crawl", null, { text })}
+        />
+        {notice && (
+          <div className="px-4 pb-3">
+            {notice.error ? (
+              <ErrorBox text={notice.error} />
+            ) : (
+              <p role="status" className="text-sm text-link">
+                {notice.text}
+              </p>
+            )}
+          </div>
+        )}
+      </section>
+      <section aria-label="抓取队列">
+        <div
+          ref={toolbar}
+          className="flex min-h-12 scroll-mt-14 items-center justify-between gap-2 px-4 pt-1"
+        >
+          <h2 className="text-[17px] font-bold">
+            {targets ? "定时同步" : "抓取队列"}
+            {data && (
+              <span className="ml-1.5 text-sm font-normal text-secondary">
+                {targets ? rows.length : data.counts[filter]}
+              </span>
+            )}
+          </h2>
+          <div className="flex items-center gap-1 text-[13px] text-secondary">
+            {updated && (
+              <span>
+                更新于 {updated.toLocaleTimeString("zh-CN", { hour12: false })}
+              </span>
+            )}
+            <button
+              className={iconButton}
+              aria-label="刷新抓取状态"
+              title="刷新抓取状态"
+              onClick={refresh}
+            >
+              <Icon icon="lucide:refresh-cw" size={17} />
+            </button>
+          </div>
+        </div>
+        <div
+          className="grid grid-cols-5 border-b border-line"
+          role="group"
+          aria-label="筛选抓取任务"
+        >
+          {Object.entries(filters).map(([key, label]) => (
+            <button
+              key={key}
+              aria-pressed={filter === key}
+              className="flex min-h-12 items-stretch justify-center text-sm text-secondary hover:bg-surface aria-pressed:font-bold aria-pressed:text-content sm:text-[15px]"
+              onClick={() => switchTo(key)}
+            >
+              <span className="relative grid place-items-center px-1">
+                {label}
+                {filter === key && (
+                  <span className="absolute inset-x-0 bottom-0 h-1 rounded-full bg-accent" />
+                )}
+              </span>
+            </button>
+          ))}
+        </div>
+        {error && (
+          <div className="px-4">
+            <ErrorBox text={error} retry={refresh} />
+          </div>
+        )}
+        {!data ? (
+          !error && <Loading />
+        ) : rows.length ? (
+          <ul>
+            {targets
+              ? rows.map((target) => (
+                  <TargetRow
+                    key={target.handle}
+                    target={target}
+                    busy={busy}
+                    act={act}
+                    onFailures={() => switchTo("paused")}
+                  />
+                ))
+              : rows.map((job) => (
+                  <JobRow key={job.id} job={job} busy={busy} act={act} />
+                ))}
+          </ul>
+        ) : (
+          <div className="mx-auto max-w-[360px] px-6 py-10">
+            <h3 className="text-[19px] font-bold">{empty[filter]}</h3>
+            <p className="mt-2 text-sm text-secondary">
+              {targets
+                ? "在上方输入 @用户名，即可定时检查新帖。"
+                : filter === "all"
+                  ? "在上方粘贴 X 链接。抓取开始后，可在这里查看来源、进度和评论。"
+                  : "切换到「全部」查看其他抓取任务。"}
+            </p>
+          </div>
+        )}
+        {!targets && data?.pages > 1 && (
+          <div className="flex items-center justify-center gap-5 py-4 text-sm text-secondary">
+            <button
+              className={textButton}
+              disabled={data.page === 1}
+              onClick={() => paginate(data.page - 1)}
+            >
+              上一页
+            </button>
+            {data.page} / {data.pages}
+            <button
+              className={textButton}
+              disabled={data.page === data.pages}
+              onClick={() => paginate(data.page + 1)}
+            >
+              下一页
+            </button>
+          </div>
+        )}
+      </section>
+    </>
+  );
+}
