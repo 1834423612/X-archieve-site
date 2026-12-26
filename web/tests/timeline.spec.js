@@ -175,6 +175,7 @@ test("多级回复保留父帖链接，历史版本展示文章与本地媒体",
       .getByRole("link", { name: /回复.*@reader/ }),
   ).toHaveAttribute("href", "/posts/201");
   await expect(replies).toContainText("超过 500 条");
+  await expect(page.locator("#versions img, #versions video")).toHaveCount(0);
   await page.getByRole("link", { name: "查看帖子历史" }).first().click();
   const history = page.locator("#versions");
   await expect(history.getByText("旧版文章内容")).toBeVisible();

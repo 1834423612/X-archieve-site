@@ -1032,6 +1032,7 @@ export function PostDetail({ id, revision, retry }) {
   const thread = new Map(data?.replies.map((p) => [p.id, p]));
   if (data) thread.set(id, data.post);
   const [confirm, setConfirm] = useState(false);
+  const [historyOpen, setHistoryOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [removeError, setRemoveError] = useState("");
   const preview = useResource(
@@ -1109,6 +1110,7 @@ export function PostDetail({ id, revision, retry }) {
           </section>
           <details
             id="versions"
+            onToggle={(event) => setHistoryOpen(event.currentTarget.open)}
             className="group/history scroll-mt-16 border-b border-line"
           >
             <summary className="flex list-none items-center gap-3 px-4 py-3 font-bold transition-colors hover:bg-hover">
@@ -1123,7 +1125,7 @@ export function PostDetail({ id, revision, retry }) {
                 className="ml-auto text-secondary motion-safe:transition-transform group-open/history:rotate-180"
               />
             </summary>
-            {data.versions.length ? (
+            {!historyOpen ? null : data.versions.length ? (
               data.versions.map((v, i) => (
                 <div
                   key={v.id ?? v.observedAt + ":" + i}
