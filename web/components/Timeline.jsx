@@ -48,6 +48,7 @@ function Filters({ section, id, filters, total, loading, grid, setGrid }) {
   const path = section === "authors" ? authorUrl(id) : "/" + section;
   function update(values) {
     const next = { ...filters, ...values };
+    if (section === "authors") next.kind ||= "all";
     if (section === "") {
       next.collection = "all";
       next.kind ||= "all";
@@ -398,7 +399,26 @@ function Quote({ id, known }) {
   );
 }
 
-function MarkButton({ type, active, busy, toggle, size }) {
+const countLabel = (n) =>
+  n >= 10000
+    ? new Intl.NumberFormat("zh-CN", {
+        notation: "compact",
+        maximumFractionDigits: 1,
+      }).format(n)
+    : n.toLocaleString("zh-CN");
+
+function SnapshotCount({ value, label }) {
+  return Number.isSafeInteger(value) && value > 0 ? (
+    <span
+      title={"抓取时的" + label + "数 " + value.toLocaleString("zh-CN")}
+      className="ml-1 whitespace-nowrap text-[13px] tabular-nums max-[375px]:text-xs"
+    >
+      {countLabel(value)}
+    </span>
+  ) : null;
+}
+
+function MarkButton({ type, active, busy, toggle, size, count }) {
   const like = type === "liked";
   const label = like
     ? active
@@ -410,7 +430,7 @@ function MarkButton({ type, active, busy, toggle, size }) {
   return (
     <button
       className={
-        "inline-flex size-9 shrink-0 items-center justify-center rounded-full transition-colors duration-200 aria-pressed:[&_svg_path]:fill-current motion-safe:active:scale-90 disabled:opacity-100 " +
+        "inline-flex h-9 min-w-9 shrink-0 items-center justify-center rounded-full transition-colors duration-200 aria-pressed:[&_svg_path]:fill-current motion-safe:active:scale-90 disabled:opacity-100 " +
         (like
           ? "hover:bg-liked/10 hover:text-liked focus-visible:text-liked aria-pressed:text-liked"
           : "hover:bg-accent/10 hover:text-accent focus-visible:text-accent aria-pressed:text-accent")
@@ -441,6 +461,7 @@ function MarkButton({ type, active, busy, toggle, size }) {
       }}
     >
       <Icon icon={like ? "lucide:heart" : "lucide:bookmark"} size={size} />
+      <SnapshotCount value={count} label={like ? "喜欢" : "书签"} />
     </button>
   );
 }
@@ -478,6 +499,7 @@ function PostCard({
   const router = useRouter();
   const author = post.author;
   const size = detail ? 21 : 18;
+  const metrics = post.metrics || {};
   const share = (
     <Share
       post={current}
@@ -490,6 +512,7 @@ function PostCard({
   const bookmark = (
     <MarkButton
       type="bookmarked"
+      count={detail ? metrics.bookmarks : undefined}
       size={size}
       active={!!current.bookmarked}
       busy={busy}
@@ -590,6 +613,13 @@ function PostCard({
           <time dateTime={post.createdAt || undefined}>
             {dateLabel(post.createdAt, true)}
           </time>
+          {metrics.views != null && (
+            <span title="抓取时的浏览量">
+              {" "}
+              · <b className="text-content">{countLabel(metrics.views)}</b>{" "}
+              次查看
+            </span>
+          )}
         </Link>
       )}
       <footer
@@ -599,38 +629,54 @@ function PostCard({
         }
       >
         <Link
-          className={actionIcon + " -ml-2 relative"}
+          className={actionIcon + " -ml-2 relative !w-auto min-w-9 pl-1"}
           aria-label="查看已归档回复"
           title="查看已归档回复"
           href={href + "#replies"}
         >
           <Icon icon="lucide:message-circle" size={size} />
-          {!!replyCount && (
-            <span className="absolute left-full text-[13px] tabular-nums">
-              {replyCount}
-            </span>
-          )}
+          <SnapshotCount value={metrics.replies ?? replyCount} label="回复" />
         </Link>
-        <Link
-          className={actionIcon}
-          title="查看历史版本"
-          aria-label="查看帖子历史"
-          href={href + "#versions"}
-          onClick={() => {
-            if (detail) document.getElementById("versions").open = true;
-          }}
-        >
-          <Icon icon="lucide:history" size={size} />
-        </Link>
+        {metrics.reposts != null && (
+          <span className="inline-flex h-9 items-center" title="抓取时的转帖数">
+            <Icon icon="lucide:repeat-2" size={size} />
+            <SnapshotCount value={metrics.reposts} label="转帖" />
+          </span>
+        )}
+        {metrics.reposts == null && (
+          <Link
+            className={actionIcon}
+            title="查看历史版本"
+            aria-label="查看帖子历史"
+            href={href + "#versions"}
+            onClick={() => {
+              if (detail) document.getElementById("versions").open = true;
+            }}
+          >
+            <Icon icon="lucide:history" size={size} />
+          </Link>
+        )}
         <MarkButton
           type="liked"
+          count={metrics.likes}
           size={size}
           active={!!current.liked}
           busy={busy}
           toggle={toggle}
         />
-        {bookmark}
-        {share}
+        {!detail && metrics.views != null && (
+          <span
+            className="inline-flex h-9 items-center max-[375px]:hidden"
+            title="抓取时的浏览量"
+          >
+            <Icon icon="lucide:chart-no-axes-column" size={size} />
+            <SnapshotCount value={metrics.views} label="浏览" />
+          </span>
+        )}
+        <div className="flex items-center">
+          {bookmark}
+          {share}
+        </div>
       </footer>
       {error && <ErrorBox text={error} />}
     </>
@@ -639,7 +685,7 @@ function PostCard({
     <article
       className={
         tile
-          ? "group/tile relative min-w-0 bg-surface"
+          ? "group/tile relative aspect-square min-w-0 bg-surface"
           : "relative min-w-0 bg-canvas px-4 pt-3 " +
             (detail
               ? "border-b border-line"
@@ -725,6 +771,42 @@ function PostCard({
     </article>
   );
 }
+// Wait for a deliberate scroll. Short feeds and restored history keep a manual
+// pager, so a stalled or empty cursor cannot trigger a loop of requests.
+function MorePosts({ load, busy, error }) {
+  const end = useRef(null);
+  useEffect(() => {
+    if (busy || error) return;
+    let timer;
+    const nearEnd = () => {
+      if (end.current?.getBoundingClientRect().top > window.innerHeight + 300) {
+        clearTimeout(timer);
+        timer = null;
+      } else if (window.scrollY > 0 && !timer) {
+        timer = setTimeout(load, 130);
+      }
+    };
+    window.addEventListener("scroll", nearEnd, { passive: true });
+    return () => {
+      window.removeEventListener("scroll", nearEnd);
+      clearTimeout(timer);
+    };
+  }, [load, busy, error]);
+  return (
+    <div ref={end} className="mx-auto mt-5 text-center">
+      <button className={button} disabled={busy} onClick={load}>
+        <Icon
+          icon={busy ? "lucide:loader-circle" : "lucide:chevron-down"}
+          className={busy ? "animate-spin" : ""}
+          size={16}
+        />
+        {busy ? "读取中…" : "加载更多"}
+      </button>
+      {error && <ErrorBox text={error} />}
+    </div>
+  );
+}
+
 function FeedResults({
   grid,
   updateCount,
@@ -789,10 +871,12 @@ function FeedResults({
   const filtered = hasFilters(section, filters);
   const [title, info] = filtered
     ? ["没有匹配的帖子", "试试其他关键词，或放宽日期和内容类型。"]
-    : emptyLabels[section] || [
-        "归档里还没有帖子",
-        "添加账号、保存帖子链接，或导入已有的 JSON 归档。",
-      ];
+    : filters.following === "1"
+      ? ["这里还没有帖子", "在归档作者中关注账号，已备份的帖子就会出现在这里。"]
+      : emptyLabels[section] || [
+          "归档里还没有帖子",
+          "添加账号、保存帖子链接，或导入已有的 JSON 归档。",
+        ];
   return (
     <>
       {!posts.length && (
@@ -800,10 +884,23 @@ function FeedResults({
           title={title}
           info={info}
           clear={filtered ? (section ? path : "/?kind=all") : null}
-          manage={!filtered && (section === "" || section === "media")}
+          manage={
+            !filtered &&
+            filters.following !== "1" &&
+            (section === "" || section === "media")
+          }
         />
       )}
+      {!posts.length && !filtered && filters.following === "1" && (
+        <Link
+          className="mx-auto block w-fit font-bold text-link hover:underline"
+          href="/authors"
+        >
+          查看归档作者
+        </Link>
+      )}
       {!posts.length &&
+        filters.following !== "1" &&
         !section &&
         filters.kind === "original" &&
         !filtered && (
@@ -840,13 +937,7 @@ function FeedResults({
         ))}
       </div>
       {cursor && (
-        <div className="mx-auto mt-5 text-center">
-          <button className={button} disabled={busy} onClick={loadMore}>
-            <Icon icon="lucide:chevron-down" size={16} />
-            {busy ? "读取中…" : "加载更多"}
-          </button>
-          {moreError && <ErrorBox text={moreError} />}
-        </div>
+        <MorePosts key={cursor} load={loadMore} busy={busy} error={moreError} />
       )}
     </>
   );

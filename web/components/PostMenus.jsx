@@ -4,6 +4,7 @@ import Link from "next/link";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import Icon from "./Icon";
 import { Avatar } from "./Shared";
+import { mutate } from "./client";
 import { button, iconButton, primary } from "./styles";
 
 export const actionIcon =
@@ -44,7 +45,7 @@ export function PostPopover({
         close();
     };
     window.addEventListener("resize", close);
-    window.addEventListener("scroll", close);
+    if (mode === "preview") window.addEventListener("scroll", close);
     document.addEventListener("keydown", dismiss);
     document.addEventListener("pointerdown", outside);
     return () => {
@@ -167,7 +168,9 @@ export function AuthorCard({ author }) {
     >
       {(close) => (
         <div className="p-4 pt-2 sm:pt-4">
-          <Avatar author={author} large />
+          <div className="size-16 [&>span]:text-2xl">
+            <Avatar author={author} large />
+          </div>
           <h3 className="mt-3 text-[17px] font-bold wrap-anywhere">
             {author.name}
           </h3>
@@ -198,6 +201,51 @@ export function AuthorCard({ author }) {
         </div>
       )}
     </PostPopover>
+  );
+}
+
+function Recapture({ id }) {
+  const [result, setResult] = useState(null);
+  const [busy, setBusy] = useState(false);
+  async function capture() {
+    if (busy) return;
+    setBusy(true);
+    try {
+      const r = await mutate("/crawl", "POST", {
+        text: "https://x.com/i/web/status/" + id,
+      });
+      setResult({
+        message: r.queued
+          ? "已加入抓取队列"
+          : r.excluded
+            ? "此帖已排除"
+            : "已有任务，请在抓取管理中查看",
+      });
+    } catch (e) {
+      setResult({ error: e.message });
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <>
+      {result?.message ? (
+        <Link className={menuItem + " text-link"} href="/crawl">
+          <Icon icon="lucide:list-checks" />
+          <span role="status">{result.message}</span>
+        </Link>
+      ) : (
+        <button className={menuItem} disabled={busy} onClick={capture}>
+          <Icon icon="lucide:refresh-cw" size={20} />
+          {busy ? "正在排队…" : "更新归档快照"}
+        </button>
+      )}
+      {result?.error && (
+        <p role="alert" className="px-4 pb-2 text-sm text-danger">
+          {result.error}
+        </p>
+      )}
+    </>
   );
 }
 
@@ -232,6 +280,7 @@ export function PostMenu({ id, detail }) {
             <Icon icon="lucide:history" />
             查看历史版本
           </Link>
+          {/^\d+$/.test(id) && <Recapture id={id} />}
         </>
       )}
     </PostPopover>

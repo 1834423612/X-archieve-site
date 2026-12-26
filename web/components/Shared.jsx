@@ -8,17 +8,32 @@ import { localMedia, mutate } from "./client";
 
 export function Avatar({ author, small = false, large = false }) {
   const url = localMedia(author.avatar);
+  const colors = [
+    "#0067a2",
+    "#167258",
+    "#af4363",
+    "#6851a3",
+    "#84521d",
+    "#33547c",
+  ];
+  const tone =
+    Array.from(String(author.id || author.name || "?")).reduce(
+      (n, c) => n + c.codePointAt(0),
+      0,
+    ) % colors.length;
+
   const [failed, setFailed] = useState(null);
   return (
     <span
       className={
         "grid shrink-0 place-items-center overflow-hidden rounded-full bg-avatar font-bold text-white [&_img]:size-full [&_img]:object-cover " +
         (large
-          ? "size-16 text-2xl"
+          ? "size-full text-[clamp(28px,6vw,48px)]"
           : small
             ? "size-8 text-sm"
             : "size-10 text-[17px]")
       }
+      style={{ backgroundColor: colors[tone] }}
       aria-hidden="true"
     >
       {url && failed !== url ? (
@@ -32,8 +47,9 @@ export function Avatar({ author, small = false, large = false }) {
 
 export function Loading() {
   return (
-    <p className="p-3.5 text-sm text-secondary" role="status">
-      正在读取归档…
+    <p className="flex justify-center p-5 text-accent" role="status">
+      <span className="size-6 animate-spin rounded-full border-[3px] border-accent/20 border-t-accent" />
+      <span className="sr-only">正在读取归档…</span>
     </p>
   );
 }
@@ -55,7 +71,7 @@ export function ErrorBox({ text, retry }) {
 
 export function Empty({ title, info, manage = false, clear }) {
   return (
-    <div className="px-6 py-8 text-center text-secondary [&>h2]:font-medium [&>p]:mt-1 [&>p]:mb-4 [&>p]:text-sm">
+    <div className="mx-auto max-w-[384px] px-8 py-10 [&>h2]:text-[30px] [&>h2]:leading-9 [&>h2]:font-extrabold [&>p]:mt-2 [&>p]:mb-6 [&>p]:text-secondary">
       <h2>{title}</h2>
       <p>{info}</p>
       {manage && (
@@ -73,7 +89,7 @@ export function Empty({ title, info, manage = false, clear }) {
   );
 }
 
-function MediaContent({ item, full }) {
+function MediaContent({ item, full, onZoom, zoom }) {
   const url = localMedia(item.url);
   const [failed, setFailed] = useState(false);
   if (!url || failed)
@@ -95,16 +111,29 @@ function MediaContent({ item, full }) {
         onError={() => setFailed(true)}
       />
     ) : (
-      <span className="grid size-full content-center justify-items-center gap-1.5 bg-surface text-[13px] text-secondary">
-        <Icon icon="lucide:video" size={25} />
-        <span>播放视频</span>
-      </span>
+      <>
+        <video
+          className="absolute inset-0 size-full object-cover"
+          muted
+          playsInline
+          preload="metadata"
+          src={url + "#t=0.1"}
+          aria-hidden="true"
+        />
+        <span className="relative grid size-11 place-items-center rounded-full border-2 border-white bg-accent text-white shadow-sm">
+          <Icon icon="lucide:play" fill="currentColor" size={21} />
+        </span>
+      </>
     );
   return (
     <img
       src={url}
       alt={item.alt || "归档图片"}
       loading={full ? "eager" : "lazy"}
+      onDoubleClick={onZoom}
+      className={
+        full ? (zoom ? "cursor-zoom-out" : "cursor-zoom-in") : undefined
+      }
       onError={() => setFailed(true)}
     />
   );
@@ -119,7 +148,14 @@ function Lightbox({ items, initial, close, canBlock }) {
   const touch = useRef(null);
   const [rule, setRule] = useState({});
   const [busy, setBusy] = useState(false);
-  const step = (n) => setIndex((i) => (i + n + items.length) % items.length);
+  const [zoom, setZoom] = useState(false);
+  function step(n) {
+    // The zoom or download button can disappear when switching items.
+    // Move focus to a stable control before that happens.
+    if (dialog.current) dialog.current.focus({ preventScroll: true });
+    setZoom(false);
+    setIndex((i) => (i + n + items.length) % items.length);
+  }
   useEffect(() => {
     const el = dialog.current;
     if (!el.open) el.showModal();
@@ -152,6 +188,7 @@ function Lightbox({ items, initial, close, canBlock }) {
       className="m-0 h-dvh max-h-dvh w-screen max-w-full flex-col border-0 bg-black p-0 text-white open:flex [&::backdrop]:bg-black"
       ref={dialog}
       aria-label="媒体查看器"
+      tabIndex={-1}
       onCancel={(event) => {
         event.preventDefault();
         dismiss();
@@ -160,6 +197,7 @@ function Lightbox({ items, initial, close, canBlock }) {
         if (event.target === dialog.current) dismiss();
       }}
       onKeyDown={(event) => {
+        if (event.target.tagName === "VIDEO") return;
         if (event.key === "ArrowRight" || event.key === "ArrowLeft") {
           event.preventDefault();
           step(event.key === "ArrowRight" ? 1 : -1);
@@ -171,19 +209,45 @@ function Lightbox({ items, initial, close, canBlock }) {
           {item.kind === "video" ? "视频" : "图片"}　{index + 1} /{" "}
           {items.length}
         </span>
-        <button
-          aria-label="关闭媒体"
-          className={viewerButton}
-          onClick={dismiss}
-        >
-          <Icon icon="lucide:x" />
-        </button>
+        <div className="flex gap-2">
+          {localMedia(item.url) && (
+            <>
+              {item.kind !== "video" && (
+                <button
+                  className={viewerButton}
+                  aria-label={zoom ? "还原图片" : "放大图片"}
+                  onClick={() => setZoom((v) => !v)}
+                >
+                  <Icon icon={zoom ? "lucide:zoom-out" : "lucide:zoom-in"} />
+                </button>
+              )}
+              <a
+                href={localMedia(item.url)}
+                download
+                className={viewerButton}
+                aria-label="下载当前媒体"
+              >
+                <Icon icon="lucide:download" />
+              </a>
+            </>
+          )}
+          <button
+            aria-label="关闭媒体"
+            className={viewerButton}
+            onClick={dismiss}
+          >
+            <Icon icon="lucide:x" />
+          </button>
+        </div>
       </div>
       <div
-        className="relative flex min-h-0 flex-1 touch-pan-y items-center justify-center"
+        className={
+          "relative flex min-h-0 flex-1 items-center justify-center " +
+          (zoom ? "touch-auto" : "touch-pan-y")
+        }
         onTouchStart={(e) => {
           touch.current =
-            e.touches.length === 1
+            !zoom && e.touches.length === 1
               ? [e.touches[0].clientX, e.touches[0].clientY]
               : null;
         }}
@@ -212,8 +276,20 @@ function Lightbox({ items, initial, close, canBlock }) {
             <Icon icon="lucide:chevron-left" />
           </button>
         )}
-        <div className="grid size-full min-h-0 place-items-center [&>img]:size-full [&>img]:min-h-0 [&>img]:object-contain [&>video]:size-full [&>video]:min-h-0 [&>video]:object-contain">
-          <MediaContent key={item.id} item={item} full />
+        <div
+          className={
+            zoom
+              ? "size-full overflow-auto [&>img]:h-[200%] [&>img]:w-[200%] [&>img]:max-w-none [&>img]:object-contain"
+              : "grid size-full min-h-0 place-items-center [&>img]:size-full [&>img]:min-h-0 [&>img]:object-contain [&>video]:size-full [&>video]:min-h-0 [&>video]:object-contain"
+          }
+        >
+          <MediaContent
+            key={item.id}
+            item={item}
+            full
+            zoom={zoom}
+            onZoom={() => setZoom((v) => !v)}
+          />
         </div>
         {items.length > 1 && (
           <button
@@ -257,35 +333,61 @@ function Lightbox({ items, initial, close, canBlock }) {
   );
 }
 
-export function MediaGrid({ items, canBlock = false }) {
+export function MediaGrid({ items, canBlock = false, tile = false }) {
   const [index, setIndex] = useState(null);
   if (!items?.length) return null;
+  const count = tile ? 1 : Math.min(items.length, 4);
+  const single = count === 1 && !tile;
+  const box = tile
+    ? "size-full"
+    : count === 1
+      ? "grid-cols-1"
+      : count === 2
+        ? "aspect-[16/9] grid-cols-2"
+        : "aspect-[16/9] grid-cols-2 grid-rows-2";
   return (
     <div
-      className="mt-2 grid grid-cols-2 gap-[3px] overflow-hidden rounded-2xl border border-outline data-[count=1]:grid-cols-1"
-      data-count={Math.min(items.length, 4)}
+      className={
+        "grid gap-0.5 overflow-hidden " +
+        box +
+        (tile ? "" : " mt-3 rounded-2xl border border-outline/70")
+      }
+      data-count={count}
     >
-      {items.slice(0, 4).map((item, i) => (
-        <button
-          type="button"
-          className={
-            "relative grid min-w-0 place-items-center overflow-hidden bg-surface text-secondary focus-visible:-outline-offset-4 " +
-            (items.length === 1 && item.kind === "image" && localMedia(item.url)
-              ? "min-h-20 [&>img]:h-auto [&>img]:max-h-[510px] [&>img]:w-full [&>img]:object-contain"
-              : "aspect-[1.6] max-h-[510px] [&>img]:size-full [&>img]:object-cover")
-          }
-          key={item.id}
-          aria-label={`查看${item.kind === "video" ? "视频" : "图片"} ${i + 1}`}
-          onClick={() => setIndex(i)}
-        >
-          <MediaContent item={item} />
-          {i === 3 && items.length > 4 && (
-            <span className="absolute inset-0 grid place-items-center bg-black/60 text-xl text-white">
-              +{items.length - 4}
-            </span>
-          )}
-        </button>
-      ))}
+      {items.slice(0, count).map((item, i) => {
+        const natural = single && item.kind !== "video" && localMedia(item.url);
+        return (
+          <button
+            type="button"
+            key={item.id}
+            className={
+              "relative grid min-h-0 min-w-0 place-items-center overflow-hidden bg-surface text-secondary focus-visible:-outline-offset-4 [&>img]:w-full [&>img]:object-cover " +
+              (natural
+                ? "min-h-24 [&>img]:h-auto [&>img]:max-h-[610px]"
+                : single
+                  ? "aspect-video w-full"
+                  : "size-full [&>img]:absolute [&>img]:h-full") +
+              (count === 3 && i === 0 ? " row-span-2" : "")
+            }
+            aria-label={
+              "查看" + (item.kind === "video" ? "视频" : "图片") + " " + (i + 1)
+            }
+            onClick={() => setIndex(i)}
+          >
+            <MediaContent item={item} />
+            {tile && items.length > 1 && (
+              <span className="absolute top-2 right-2 text-white drop-shadow">
+                <Icon icon="lucide:layers" size={19} />
+              </span>
+            )}
+            {i === 3 && items.length > 4 && (
+              <span className="absolute inset-0 grid place-items-center bg-black/60 text-xl text-white">
+                +{items.length - 4}
+              </span>
+            )}
+          </button>
+        );
+      })}
       {index !== null && (
         <Lightbox
           canBlock={canBlock}
