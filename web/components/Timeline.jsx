@@ -4,16 +4,17 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import Icon from "./Icon";
+import { previewText, textParts } from "./post-text.mjs";
 import Share from "./Share";
-import { AuthorCard, PostMenu } from "./PostMenus";
+import { actionIcon, AuthorCard, PostMenu } from "./PostMenus";
 import { rememberFeed, returnPosition } from "./reading-position";
 import {
   button,
   field,
   iconButton,
   muted,
-  panel,
-  smallHeading,
+  primary,
+  dialogStyle,
   textButton,
 } from "./styles";
 import { api, dateLabel, mutate, queryPath, useResource } from "./client";
@@ -30,183 +31,235 @@ const emptyLabels = {
   authors: ["还没有这位作者的帖子", "已归档的作者内容会显示在这里。"],
 };
 
-function Filters({ section, id, filters, total, loading }) {
-  const router = useRouter(),
-    form = useRef(null);
-  const [open, setOpen] = useState(false),
-    [q, setQ] = useState(filters.q || "");
+function hasFilters(section, filters) {
+  const defaultKind = !section && filters.kind === "original";
+  return !!(
+    filters.q ||
+    filters.author ||
+    filters.since ||
+    filters.until ||
+    (filters.kind && !defaultKind)
+  );
+}
+
+function Filters({ section, id, filters, total, loading, grid, setGrid }) {
+  const router = useRouter();
+  const dialog = useRef(null);
   const path = section === "authors" ? authorUrl(id) : "/" + section;
-  const update = (values) =>
-    router.push(
-      queryPath(path, {
-        ...filters,
-        ...values,
-        ...(section === "" ? { collection: "all" } : {}),
-      }),
-    );
-  const options = [
-    ["", "全部内容"],
-    ["original", "原创"],
-    ["reply", "回复"],
-    ["repost", "转帖"],
-    ["article", "文章"],
-  ];
+  function update(values) {
+    const next = { ...filters, ...values };
+    if (section === "") {
+      next.collection = "all";
+      next.kind ||= "all";
+      if (Object.hasOwn(values, "kind"))
+        document.cookie =
+          "archive_timeline_kind=" +
+          (values.kind || "all") +
+          "; Path=/; Max-Age=31536000; SameSite=Strict";
+    }
+    dialog.current.close();
+    router.push(queryPath(path, next));
+  }
+  const active = hasFilters(section, filters);
+  const showBar = Boolean(section || active);
+  const resultCount = (
+    <span
+      role="status"
+      className="min-w-0 flex-1 truncate text-[13px] text-secondary"
+    >
+      {loading
+        ? "读取中…"
+        : typeof total === "number"
+          ? total.toLocaleString() + " 条结果"
+          : total}
+      {filters.q && section !== "search" && " · " + filters.q}
+    </span>
+  );
+  const sorting = (
+    <>
+      <option value="latest">最新在前</option>
+      <option value="oldest">最早在前</option>
+      <option value="archived">最近归档</option>
+    </>
+  );
   return (
     <>
-      <div className="px-4 pt-3 pb-1">
-        <form
-          role="search"
-          onSubmit={(e) => {
-            e.preventDefault();
-            update({ q: q.trim() });
-          }}
-          className="flex min-h-11 items-center gap-2.5 rounded-full border border-transparent bg-surface px-4 text-secondary focus-within:border-accent focus-within:bg-canvas focus-within:ring-1 focus-within:ring-accent"
-        >
-          <button aria-label="提交搜索" type="submit">
-            <Icon icon="lucide:search" size={18} />
-          </button>
-          <input
-            className="min-w-0 flex-1 bg-transparent py-2.5 text-sm leading-[22px] text-content outline-none! placeholder:text-secondary"
-            type="search"
-            aria-label="搜索归档"
-            value={q}
-            onChange={(e) => setQ(e.target.value)}
-            placeholder="搜索我的归档"
-          />
-          {q && (
+      {showBar && (
+        <div className="flex h-11 items-center gap-1 border-b border-line pr-2 pl-4 text-[13px] text-secondary">
+          {resultCount}
+          {setGrid && (
             <button
-              type="button"
-              aria-label="清除搜索"
-              onClick={() => {
-                setQ("");
-                update({ q: "" });
-              }}
+              className={iconButton}
+              aria-label={grid ? "切换到列表" : "切换到网格"}
+              onClick={() => setGrid(!grid)}
             >
-              <Icon icon="lucide:circle-x" size={17} />
+              <Icon icon={grid ? "lucide:list" : "lucide:grid-3x3"} size={17} />
             </button>
           )}
-          <button
-            type="button"
-            aria-label="筛选条件"
-            aria-expanded={open}
-            onClick={() => setOpen(!open)}
-          >
-            <Icon icon="lucide:sliders-horizontal" size={16} />
-          </button>
-        </form>
-        {open && (
-          <form
-            ref={form}
-            className="mt-2 grid grid-cols-2 gap-2 rounded-xl border border-outline bg-canvas p-3 text-[13px] text-secondary"
-            onSubmit={(e) => {
-              e.preventDefault();
-              const values = Object.fromEntries(new FormData(e.currentTarget));
-              if (values.since && values.until && values.since > values.until) {
-                e.currentTarget.elements.until.setCustomValidity(
-                  "结束日期不能早于起始日期",
-                );
-                e.currentTarget.elements.until.reportValidity();
-                return;
-              }
-              if (section === "")
-                document.cookie =
-                  "archive_timeline_kind=" +
-                  (values.kind || "all") +
-                  "; Path=/; Max-Age=31536000; SameSite=Strict";
-              update(values);
-            }}
-            onChange={() => form.current?.elements.until.setCustomValidity("")}
-          >
-            {section !== "authors" && (
-              <label>
-                作者
-                <input
-                  name="author"
-                  className={field}
-                  defaultValue={filters.author}
-                  placeholder="@用户名"
-                />
-              </label>
-            )}
-            {section !== "media" && (
-              <label>
-                内容类型
-                <select
-                  name="kind"
-                  className={field}
-                  defaultValue={filters.kind || ""}
-                >
-                  {options.map(([v, name]) => (
-                    <option key={v} value={v}>
-                      {name}
-                    </option>
-                  ))}
-                </select>
-              </label>
-            )}
-            <label>
-              起始日期
-              <input
-                name="since"
-                type="date"
-                className={field}
-                defaultValue={filters.since}
-              />
-            </label>
-            <label>
-              结束日期
-              <input
-                name="until"
-                type="date"
-                className={field}
-                defaultValue={filters.until}
-              />
-            </label>
-            <button className={button} type="submit">
-              应用筛选
+          <label className="relative inline-flex min-h-9 items-center rounded-full px-2 transition-colors hover:bg-surface">
+            <select
+              aria-label="排列顺序"
+              className="cursor-pointer appearance-none bg-transparent py-2 pr-5 text-[13px] font-bold text-content [&>option]:bg-canvas"
+              value={filters.sort || "latest"}
+              onChange={(e) => update({ sort: e.target.value })}
+            >
+              {sorting}
+            </select>
+            <Icon
+              className="pointer-events-none absolute right-2"
+              icon="lucide:chevron-down"
+              size={15}
+            />
+          </label>
+          {section && (
+            <button
+              className={actionIcon + (active ? " text-accent" : "")}
+              aria-label="筛选条件"
+              title="筛选条件"
+              aria-haspopup="dialog"
+              onClick={() => dialog.current.showModal()}
+            >
+              <Icon icon="lucide:sliders-horizontal" size={17} />
             </button>
+          )}
+        </div>
+      )}
+      <dialog
+        id="feed-filters"
+        ref={dialog}
+        aria-label="筛选条件"
+        className={dialogStyle}
+        onClick={(event) => {
+          if (event.target !== dialog.current) return;
+          const b = event.currentTarget.getBoundingClientRect();
+          if (
+            event.clientX < b.left ||
+            event.clientX > b.right ||
+            event.clientY < b.top ||
+            event.clientY > b.bottom
+          )
+            dialog.current.close();
+        }}
+      >
+        <div className="mb-5 flex items-center gap-3">
+          <button
+            className={iconButton}
+            aria-label="关闭筛选"
+            onClick={() => dialog.current.close()}
+          >
+            <Icon icon="lucide:x" />
+          </button>
+          <h2 className="text-xl font-bold">筛选条件</h2>
+          {resultCount}
+        </div>
+        <form
+          className="grid grid-cols-2 gap-4 text-sm text-secondary max-[380px]:grid-cols-1 [&>label]:min-w-0"
+          onSubmit={(e) => {
+            e.preventDefault();
+            const values = Object.fromEntries(new FormData(e.currentTarget));
+            if (values.since && values.until && values.since > values.until) {
+              const until = e.currentTarget.elements.until;
+              until.setCustomValidity("结束日期不能早于起始日期");
+              until.reportValidity();
+              return;
+            }
+            if (values.sort === "latest") values.sort = "";
+            values.q = values.q.trim();
+            if (values.author) values.author = values.author.trim();
+            update(values);
+          }}
+          onChange={(e) => e.currentTarget.elements.until.setCustomValidity("")}
+        >
+          <label className="col-span-full">
+            排列顺序
+            <select
+              name="sort"
+              className={field}
+              defaultValue={filters.sort || "latest"}
+            >
+              {sorting}
+            </select>
+          </label>
+          <label className="col-span-full">
+            {section === "authors"
+              ? "在此作者的归档中搜索"
+              : "在当前列表中搜索"}
+            <input
+              name="q"
+              className={field}
+              defaultValue={filters.q}
+              placeholder="关键词或话题"
+            />
+          </label>
+          {section !== "authors" && (
+            <label className={section === "media" ? "col-span-full" : ""}>
+              作者
+              <input
+                name="author"
+                className={field}
+                defaultValue={filters.author}
+                placeholder="@用户名"
+              />
+            </label>
+          )}
+          {section !== "media" && (
+            <label className={section === "authors" ? "col-span-full" : ""}>
+              内容类型
+              <select
+                name="kind"
+                className={field}
+                defaultValue={filters.kind || ""}
+              >
+                <option value="">全部内容</option>
+                <option value="original">原创</option>
+                <option value="reply">回复</option>
+                <option value="repost">转帖</option>
+                <option value="article">文章</option>
+                <option value="media">媒体</option>
+              </select>
+            </label>
+          )}
+          <label>
+            起始日期
+            <input
+              name="since"
+              type="date"
+              className={field}
+              defaultValue={filters.since}
+            />
+          </label>
+          <label>
+            结束日期
+            <input
+              name="until"
+              type="date"
+              className={field}
+              defaultValue={filters.until}
+            />
+          </label>
+          <div className="col-span-full mt-2 flex items-center justify-between">
             <button
               className={textButton}
               type="button"
-              onClick={() => {
-                if (section === "")
-                  document.cookie =
-                    "archive_timeline_kind=all; Path=/; Max-Age=31536000; SameSite=Strict";
-                router.push(queryPath(path, { collection: "all" }));
-              }}
+              onClick={() =>
+                update({
+                  q: "",
+                  author: "",
+                  kind: "",
+                  since: "",
+                  until: "",
+                  sort: "",
+                })
+              }
             >
               清除筛选
             </button>
-          </form>
-        )}
-      </div>
-      <div className="flex min-h-11 max-[640px]:min-h-[49px] items-center justify-between gap-2 border-b border-line pr-2 pb-1 pl-4">
-        <span role="status" className="text-[13px] leading-4 text-secondary">
-          {loading
-            ? "读取中…"
-            : total === null
-              ? ""
-              : typeof total === "number"
-                ? total.toLocaleString() + " 条结果"
-                : total}
-        </span>
-        <label className="relative inline-flex min-h-10 items-center rounded-full px-3 hover:bg-surface">
-          <select
-            aria-label="排列顺序"
-            className="cursor-pointer appearance-none bg-canvas/0 py-2 pr-6 text-sm font-bold text-content"
-            value={filters.sort === "oldest" ? "oldest" : "latest"}
-            onChange={(e) => update({ sort: e.target.value })}
-          >
-            <option value="latest">最新在前</option>
-            <option value="oldest">最早在前</option>
-          </select>
-          <Icon
-            className="pointer-events-none absolute right-3"
-            icon="lucide:chevron-down"
-            size={16}
-          />
-        </label>
-      </div>
+            <button className={primary} type="submit">
+              应用筛选
+            </button>
+          </div>
+        </form>
+      </dialog>
     </>
   );
 }
@@ -228,14 +281,181 @@ function shortDate(value) {
   }).format(d);
 }
 
-function PostCard({ post, detail = false, onMarks, remember }) {
-  const [busy, setBusy] = useState(false);
+function PostText({ text, detail }) {
+  const [expanded, setExpanded] = useState(false);
+  const summary = detail ? text : previewText(text);
+  const shown = expanded ? text : summary;
+  return (
+    <>
+      <p
+        dir="auto"
+        className={
+          "whitespace-pre-wrap wrap-anywhere " +
+          (detail ? "text-[17px] leading-6" : "text-[15px] leading-5")
+        }
+      >
+        {textParts(shown).map(({ value, href }, i) =>
+          href ? (
+            <Link
+              key={i}
+              prefetch={false}
+              className="text-link hover:underline"
+              href={href}
+            >
+              {value}
+            </Link>
+          ) : (
+            value
+          ),
+        )}
+        {shown.length < text.length && "…"}
+      </p>
+      {summary.length < text.length && (
+        <button
+          className="block text-[15px] leading-5 text-link hover:underline"
+          aria-expanded={expanded}
+          onClick={() => setExpanded(!expanded)}
+        >
+          {expanded ? "收起" : "显示更多"}
+        </button>
+      )}
+    </>
+  );
+}
+
+function Quote({ id, known }) {
+  const ref = useRef(null);
+  const [visible, setVisible] = useState(false);
+  useEffect(() => {
+    if (known !== undefined) return;
+    const observer = new IntersectionObserver(
+      ([entry]) => {
+        if (!entry.isIntersecting) return;
+        observer.disconnect();
+        setVisible(true);
+      },
+      { rootMargin: "240px" },
+    );
+    observer.observe(ref.current);
+    return () => observer.disconnect();
+  }, [known]);
+  const { data, error } = useResource(
+    visible && known === undefined ? postUrl(id) : null,
+  );
+  const quoted = known ?? data?.post;
+  return (
+    <Link
+      href={postUrl(id)}
+      prefetch={false}
+      ref={ref}
+      aria-label="查看引用的帖子"
+      className="mt-3 block overflow-hidden rounded-2xl border border-outline px-3 py-2.5 text-[15px] leading-5 transition-colors hover:bg-hover"
+    >
+      {quoted ? (
+        <>
+          <div className="mb-1 flex items-center gap-1 text-secondary">
+            <span className="shrink-0 [&>span]:size-5! [&>span]:text-[11px]!">
+              <Avatar author={quoted.author} small />
+            </span>
+            <b className="min-w-0 truncate text-content">
+              {quoted.author.name}
+            </b>
+            {quoted.author.handle && (
+              <span className="min-w-0 truncate">@{quoted.author.handle}</span>
+            )}
+            <span className="shrink-0">· {shortDate(quoted.createdAt)}</span>
+          </div>
+          <p
+            dir="auto"
+            className="line-clamp-5 whitespace-pre-wrap wrap-anywhere"
+          >
+            {previewText(quoted.text || quoted.article || "")}
+          </p>
+          {!!quoted.media?.length && (
+            <span className={related}>
+              <Icon icon="lucide:images" size={16} />
+              查看媒体
+            </span>
+          )}
+        </>
+      ) : (
+        <span className="flex items-center gap-2 text-secondary">
+          <Icon icon="lucide:quote" size={16} />
+          {error || known === null
+            ? "暂时无法读取引用的帖子"
+            : "查看引用的帖子"}
+        </span>
+      )}
+    </Link>
+  );
+}
+
+function MarkButton({ type, active, busy, toggle, size }) {
+  const like = type === "liked";
+  const label = like
+    ? active
+      ? "取消喜欢"
+      : "喜欢这条帖子"
+    : active
+      ? "移除书签"
+      : "加入书签";
+  return (
+    <button
+      className={
+        "inline-flex size-9 shrink-0 items-center justify-center rounded-full transition-colors duration-200 aria-pressed:[&_svg_path]:fill-current motion-safe:active:scale-90 disabled:opacity-100 " +
+        (like
+          ? "hover:bg-liked/10 hover:text-liked focus-visible:text-liked aria-pressed:text-liked"
+          : "hover:bg-accent/10 hover:text-accent focus-visible:text-accent aria-pressed:text-accent")
+      }
+      type="button"
+      aria-label={label}
+      title={label}
+      aria-pressed={active}
+      disabled={busy}
+      onClick={(event) => {
+        if (
+          !active &&
+          event.detail &&
+          !matchMedia("(prefers-reduced-motion: reduce)").matches
+        ) {
+          event.currentTarget
+            .querySelector("svg")
+            ?.animate(
+              [
+                { transform: "scale(.72)" },
+                { transform: "scale(1.25)", offset: 0.45 },
+                { transform: "scale(1)" },
+              ],
+              { duration: 260, easing: "ease-out" },
+            );
+        }
+        toggle(type);
+      }}
+    >
+      <Icon icon={like ? "lucide:heart" : "lucide:bookmark"} size={size} />
+    </button>
+  );
+}
+
+function PostCard({
+  post,
+  detail = false,
+  onMarks,
+  remember,
+  quote,
+  tile,
+  connected,
+  parent,
+  replyCount,
+}) {
+  const [pending, setPending] = useState(null);
   const [error, setError] = useState("");
+  const busy = !!pending;
   const toggle = async (key) => {
     if (busy) return;
-    setBusy(true);
     setError("");
     const values = { [key]: !post[key] };
+    setPending(values);
     try {
       await mutate(postUrl(post.id) + "/marks", "PUT", values);
       onMarks(post.id, values);
@@ -243,16 +463,179 @@ function PostCard({ post, detail = false, onMarks, remember }) {
     } catch (e) {
       setError(e.message);
     } finally {
-      setBusy(false);
+      setPending(null);
     }
   };
+  const current = pending ? { ...post, ...pending } : post;
   const router = useRouter();
   const author = post.author;
+  const size = detail ? 21 : 18;
+  const share = (
+    <Share
+      post={current}
+      busy={busy}
+      toggle={toggle}
+      size={size}
+      error={error}
+    />
+  );
+  const bookmark = (
+    <MarkButton
+      type="bookmarked"
+      size={size}
+      active={!!current.bookmarked}
+      busy={busy}
+      toggle={toggle}
+    />
+  );
+  const href = postUrl(post.id);
+  const avatar = author.id ? (
+    <Link
+      href={authorUrl(author.id)}
+      className="shrink-0 rounded-full transition-[filter] duration-200 hover:brightness-90"
+      aria-label="查看作者主页"
+    >
+      <Avatar author={author} />
+    </Link>
+  ) : (
+    <Avatar author={author} />
+  );
+  const byline = (
+    <header
+      className={"flex min-w-0 items-start gap-2 " + (detail ? "mb-3" : "")}
+    >
+      {detail && avatar}
+      <div
+        className={
+          "flex min-w-0 flex-1 gap-x-1 text-[15px] leading-5 " +
+          (detail
+            ? "flex-col items-start [&>span]:max-w-full [&>button]:max-w-full"
+            : "items-baseline")
+        }
+      >
+        <AuthorCard author={author} />
+        {author.handle && (
+          <span className="min-w-0 truncate text-secondary">
+            @{author.handle}
+          </span>
+        )}
+        {!detail && (
+          <>
+            <span className="text-secondary">·</span>
+            <Link
+              className="shrink-0 text-secondary hover:underline"
+              href={href}
+              title={dateLabel(post.createdAt, true)}
+            >
+              <time dateTime={post.createdAt || undefined}>
+                {shortDate(post.createdAt)}
+              </time>
+            </Link>
+          </>
+        )}
+      </div>
+      <PostMenu id={post.id} detail={detail} />
+    </header>
+  );
+  const body = (
+    <>
+      {byline}
+      {post.replyTo && !(detail && parent) && (
+        <Link
+          className="mb-1 block truncate text-[15px] leading-5 text-link hover:underline"
+          href={postUrl(post.replyTo)}
+        >
+          {parent?.handle ? (
+            <>
+              <span className="text-secondary">回复 </span>@{parent.handle}
+            </>
+          ) : (
+            "回复的帖子"
+          )}
+        </Link>
+      )}
+      {post.text && <PostText text={post.text} detail={detail} />}
+      {post.article &&
+        (detail ? (
+          <section className="mt-4 border-t border-line pt-3">
+            <h2 className="text-xl font-bold">文章正文</h2>
+            <p
+              className="mt-2 text-[17px] leading-7 whitespace-pre-wrap wrap-anywhere"
+              dir="auto"
+            >
+              {post.article}
+            </p>
+          </section>
+        ) : (
+          <Link className={related + " font-bold"} href={href}>
+            阅读文章
+            <Icon icon="lucide:arrow-up-right" size={15} />
+          </Link>
+        ))}
+      <MediaGrid items={post.media} canBlock={Boolean(author.id)} />
+      {post.quoteId && <Quote id={post.quoteId} known={quote} />}
+      {detail && (
+        <Link
+          className="mt-4 block w-fit text-[15px] leading-5 text-secondary hover:underline"
+          href={href}
+        >
+          <time dateTime={post.createdAt || undefined}>
+            {dateLabel(post.createdAt, true)}
+          </time>
+        </Link>
+      )}
+      <footer
+        className={
+          "flex items-center justify-between text-secondary " +
+          (detail ? "mt-4 h-12 border-t border-line" : "mt-3 h-5")
+        }
+      >
+        <Link
+          className={actionIcon + " -ml-2 relative"}
+          aria-label="查看已归档回复"
+          title="查看已归档回复"
+          href={href + "#replies"}
+        >
+          <Icon icon="lucide:message-circle" size={size} />
+          {!!replyCount && (
+            <span className="absolute left-full text-[13px] tabular-nums">
+              {replyCount}
+            </span>
+          )}
+        </Link>
+        <Link
+          className={actionIcon}
+          title="查看历史版本"
+          aria-label="查看帖子历史"
+          href={href + "#versions"}
+          onClick={() => {
+            if (detail) document.getElementById("versions").open = true;
+          }}
+        >
+          <Icon icon="lucide:history" size={size} />
+        </Link>
+        <MarkButton
+          type="liked"
+          size={size}
+          active={!!current.liked}
+          busy={busy}
+          toggle={toggle}
+        />
+        {bookmark}
+        {share}
+      </footer>
+      {error && <ErrorBox text={error} />}
+    </>
+  );
   return (
     <article
       className={
-        "relative min-w-0 bg-canvas px-4 py-3 max-[640px]:px-[9px] " +
-        (detail ? "border-b border-line" : "cursor-pointer hover:bg-hover")
+        tile
+          ? "group/tile relative min-w-0 bg-surface"
+          : "relative min-w-0 bg-canvas px-4 pt-3 " +
+            (detail
+              ? "border-b border-line"
+              : "cursor-pointer pb-3 transition-colors duration-200 hover:bg-hover")
       }
       onClickCapture={(e) => {
         if (
@@ -264,9 +647,9 @@ function PostCard({ post, detail = false, onMarks, remember }) {
           e.altKey
         )
           return;
-        const href = e.target.closest("a[href]")?.getAttribute("href");
-        if (href?.startsWith("/posts/"))
-          remember(decodeURIComponent(href.slice(7).split("#")[0]));
+        const url = e.target.closest("a[href]")?.getAttribute("href");
+        if (url?.startsWith("/posts/"))
+          remember(decodeURIComponent(url.slice(7).split("#")[0]));
       }}
       onClick={(e) => {
         if (
@@ -276,141 +659,71 @@ function PostCard({ post, detail = false, onMarks, remember }) {
         )
           return;
         remember?.(post.id);
-        router.push(postUrl(post.id));
+        router.push(href);
       }}
     >
-      {post.kind === "repost" && (
-        <div className="mb-3 flex items-center gap-1.5 text-xs text-secondary [&_time]:ml-auto">
-          <Icon icon="lucide:repeat-2" size={14} />
-          {post.owner?.id ? (
-            <Link href={authorUrl(post.owner.id)}>{post.owner.name} 转帖</Link>
-          ) : (
-            "转帖"
-          )}
-          {post.eventAt && (
-            <time dateTime={post.eventAt}>{dateLabel(post.eventAt)}</time>
-          )}
-        </div>
-      )}
-      <div className="grid grid-cols-[40px_minmax(0,1fr)] max-[640px]:grid-cols-[48px_minmax(0,1fr)] max-[640px]:[&>a>span]:size-12 max-[640px]:[&>span]:size-12 items-start gap-2">
-        {author.id ? (
-          <Link href={authorUrl(author.id)} aria-label="查看作者主页">
-            <Avatar author={author} />
-          </Link>
-        ) : (
-          <Avatar author={author} />
-        )}
-        <div className="min-w-0 max-[640px]:-mt-[3.5px]">
-          <header className="flex items-start justify-between gap-1 max-[640px]:mb-[1.5px]">
-            <div className="flex min-w-0 items-baseline gap-1 text-[15px] leading-5">
-              <AuthorCard author={author} />
-              {author.handle && (
-                <span className="min-w-0 truncate text-secondary">
-                  @{author.handle}
-                </span>
-              )}
-              <span className="text-secondary">·</span>
-              <Link
-                className="shrink-0 text-secondary hover:underline"
-                href={postUrl(post.id)}
-                title={dateLabel(post.createdAt, true)}
-              >
-                <time dateTime={post.createdAt || undefined}>
-                  {shortDate(post.createdAt)}
-                </time>
-              </Link>
-            </div>
-            <PostMenu id={post.id} detail={detail} />
-          </header>
-          {post.replyTo && (
-            <Link className={related} href={postUrl(post.replyTo)}>
-              <Icon icon="lucide:message-square" size={14} />
-              回复的帖子
-            </Link>
-          )}
-          {post.text &&
-            (detail ? (
-              <p className="my-1 text-lg leading-relaxed whitespace-pre-wrap wrap-anywhere">
-                {post.text}
-              </p>
-            ) : (
-              <Link
-                href={postUrl(post.id)}
-                className="block leading-5 max-[640px]:text-[15.5px] max-[640px]:leading-[20.67px] whitespace-pre-wrap wrap-anywhere hover:text-content"
-              >
-                {post.text}
-              </Link>
-            ))}
-          {post.article &&
-            (detail ? (
-              <section className="mt-4 border-t border-line pt-3 [&_h2]:text-base [&_h2]:font-semibold [&_p]:mt-2 [&_p]:leading-loose [&_p]:whitespace-pre-wrap [&_p]:wrap-anywhere">
-                <h2>文章正文</h2>
-                <p>{post.article}</p>
-              </section>
-            ) : (
-              <Link
-                className={related + " font-semibold"}
-                href={postUrl(post.id)}
-              >
-                阅读文章 <Icon icon="lucide:arrow-up-right" size={14} />
-              </Link>
-            ))}
-          {post.quoteId && (
-            <Link className={related} href={postUrl(post.quoteId)}>
-              查看引用的帖子 <Icon icon="lucide:arrow-up-right" size={14} />
-            </Link>
-          )}
-          <MediaGrid items={post.media} canBlock={Boolean(author.id)} />
-          <footer className="mt-2 flex items-center justify-between text-secondary">
+      {tile ? (
+        <>
+          <MediaGrid items={post.media} canBlock={Boolean(author.id)} tile />
+          <div className="absolute inset-x-0 bottom-0 flex h-9 items-center justify-between bg-gradient-to-t from-black/75 to-transparent px-1 text-white transition-opacity group-focus-within/tile:opacity-100 group-hover/tile:opacity-100 pointer-fine:opacity-0">
             <Link
-              className={iconButton + " -ml-2 size-8"}
-              aria-label="查看已归档回复"
-              href={postUrl(post.id) + "#replies"}
+              className={actionIcon}
+              aria-label="打开帖子"
+              title={post.text}
+              href={href}
             >
-              <Icon icon="lucide:message-circle" size={17} />
+              <Icon icon="lucide:arrow-up-right" size={18} />
             </Link>
-            <button
-              className={
-                iconButton +
-                " size-8 aria-pressed:text-liked aria-pressed:[&_svg]:fill-current"
-              }
-              type="button"
-              aria-label={post.liked ? "取消喜欢" : "喜欢这条帖子"}
-              aria-pressed={Boolean(post.liked)}
-              disabled={busy}
-              onClick={() => toggle("liked")}
-            >
-              <Icon icon="lucide:heart" size={17} />
-            </button>
-            <button
-              className={
-                iconButton +
-                " size-8 aria-pressed:text-accent aria-pressed:[&_svg]:fill-current"
-              }
-              type="button"
-              aria-label={post.bookmarked ? "移除书签" : "加入书签"}
-              aria-pressed={Boolean(post.bookmarked)}
-              disabled={busy}
-              onClick={() => toggle("bookmarked")}
-            >
-              <Icon icon="lucide:bookmark" size={17} />
-            </button>
-            <Share post={post} busy={busy} toggle={toggle} />
-          </footer>
+            {bookmark}
+            <div className="mr-2 flex">{share}</div>
+          </div>
           {error && <ErrorBox text={error} />}
-        </div>
-      </div>
+        </>
+      ) : (
+        <>
+          {post.kind === "repost" && (
+            <div
+              className="mb-1 flex min-w-0 items-center gap-2 pl-6 text-[13px] leading-4 font-bold text-secondary"
+              title={dateLabel(post.eventAt, true)}
+            >
+              <Icon icon="lucide:repeat-2" size={16} />
+              {post.owner?.id ? (
+                <Link
+                  className="truncate hover:underline"
+                  href={authorUrl(post.owner.id)}
+                >
+                  {post.owner.name} 转帖
+                </Link>
+              ) : (
+                "转帖"
+              )}
+            </div>
+          )}
+          {detail ? (
+            body
+          ) : (
+            <div className="grid grid-cols-[40px_minmax(0,1fr)] gap-2">
+              <div className="flex flex-col items-center">
+                {avatar}
+                {connected && (
+                  <div className="mt-1 -mb-5 w-0.5 grow rounded-full bg-outline" />
+                )}
+              </div>
+              <div className="min-w-0">{body}</div>
+            </div>
+          )}
+        </>
+      )}
     </article>
   );
 }
-
 function FeedResults({
+  grid,
   updateCount,
   endpoint,
   section,
   filters,
   path,
-  revision,
   retry,
   first,
 }) {
@@ -464,7 +777,7 @@ function FeedResults({
       setBusy(false);
     }
   };
-  const filtered = Object.values(filters).some(Boolean);
+  const filtered = hasFilters(section, filters);
   const [title, info] = filtered
     ? ["没有匹配的帖子", "试试其他关键词，或放宽日期和内容类型。"]
     : emptyLabels[section] || [
@@ -477,13 +790,31 @@ function FeedResults({
         <Empty
           title={title}
           info={info}
-          clear={filtered ? path : null}
+          clear={filtered ? (section ? path : "/?kind=all") : null}
           manage={!filtered && (section === "" || section === "media")}
         />
       )}
-      <div className="divide-y divide-line border-b border-line bg-canvas empty:hidden">
+      {!posts.length &&
+        !section &&
+        filters.kind === "original" &&
+        !filtered && (
+          <Link
+            href="/?kind=all"
+            className="mx-auto mb-6 block w-fit text-link hover:underline"
+          >
+            查看全部内容，包括回复和转帖
+          </Link>
+        )}
+      <div
+        className={
+          grid
+            ? "grid grid-cols-3 gap-0.5 p-0.5"
+            : "divide-y divide-line border-b border-line bg-canvas empty:hidden"
+        }
+      >
         {posts.map((p) => (
           <PostCard
+            tile={grid}
             key={p.eventId || p.id}
             remember={(postId) => rememberFeed(endpoint, postId, extra)}
             post={p}
@@ -517,11 +848,19 @@ export function Feed({ section, id, filters, revision, retry }) {
     ...filters,
     owner: section === "authors" ? id : undefined,
     author: filters.author?.replace(/^@/, ""),
-    kind: section === "media" ? "media" : filters.kind,
+    kind:
+      section === "media"
+        ? "media"
+        : filters.kind === "all"
+          ? undefined
+          : filters.kind,
     collection: { likes: "liked", bookmarks: "bookmarked" }[section],
   });
   const first = useResource(endpoint, revision);
   const [count, setCount] = useState(null);
+  const media =
+    section === "media" || (section === "authors" && filters.kind === "media");
+  const [grid, setGrid] = useState(true);
   async function updateCount() {
     try {
       const data = await api(endpoint);
@@ -537,6 +876,8 @@ export function Feed({ section, id, filters, revision, retry }) {
   return (
     <>
       <Filters
+        grid={grid}
+        setGrid={media ? setGrid : undefined}
         section={section}
         id={id}
         filters={filters}
@@ -553,6 +894,7 @@ export function Feed({ section, id, filters, revision, retry }) {
         loading={!first.data && !first.error}
       />
       <FeedResults
+        grid={media && grid}
         updateCount={updateCount}
         first={first}
         key={endpoint + ":" + revision}
@@ -560,7 +902,6 @@ export function Feed({ section, id, filters, revision, retry }) {
         section={section}
         filters={filters}
         path={path}
-        revision={revision}
         retry={retry}
       />
     </>
@@ -581,10 +922,20 @@ export function PostDetail({ id, revision, retry }) {
   const [marks, setMarks] = useState({});
   const onMarks = (id, value) =>
     setMarks((old) => ({ ...old, [id]: { ...old[id], ...value } }));
+  const parentId = data?.post.replyTo;
+  const fallback = useResource(
+    parentId && data.parent === undefined ? postUrl(parentId) : null,
+    revision,
+  );
+  const parent = data?.parent ?? fallback.data?.post;
+  const authors = new Map(data?.replies.map((p) => [p.id, p.author]));
+  if (data) authors.set(id, data.post.author);
   const [confirm, setConfirm] = useState(false);
   const [busy, setBusy] = useState(false);
   const [removeError, setRemoveError] = useState("");
-  const preview = useResource(confirm ? postUrl(id) + "/deletion-preview" : null);
+  const preview = useResource(
+    confirm ? postUrl(id) + "/deletion-preview" : null,
+  );
   const router = useRouter();
   async function remove() {
     setBusy(true);
@@ -605,51 +956,101 @@ export function PostDetail({ id, revision, retry }) {
         <Loading />
       ) : (
         <>
+          {parent && (
+            <PostCard
+              post={{ ...parent, ...marks[parent.id] }}
+              connected
+              onMarks={onMarks}
+            />
+          )}
           <PostCard
             detail
             post={{ ...data.post, ...marks[id] }}
             onMarks={onMarks}
+            parent={parent?.author}
+            quote={data.quote}
+            replyCount={data.replies.length}
           />
-          <section
-            id="replies"
-            className="mt-5 scroll-mt-16 space-y-3 [&>article]:bg-canvas"
-          >
-            <h2 className={smallHeading + " px-4"}>
-              <Icon icon="lucide:message-square" size={17} />
+          <section id="replies" className="scroll-mt-16 border-b border-line">
+            <h2 className="border-b border-line px-4 py-3 text-[15px] font-bold">
               已归档的回复
             </h2>
             {data.replies.length ? (
-              data.replies.map((p) => (
-                <PostCard
-                  key={p.id}
-                  post={{ ...p, ...marks[p.id] }}
-                  onMarks={onMarks}
-                />
-              ))
+              data.replies.map((p, index) => {
+                const nested = p.depth > 1;
+                const next = data.replies[index + 1];
+                return (
+                  <div
+                    key={p.eventId || p.id}
+                    className={
+                      nested ? "" : "border-line not-first-of-type:border-t"
+                    }
+                  >
+                    <PostCard
+                      post={{ ...p, ...marks[p.id] }}
+                      onMarks={onMarks}
+                      connected={next?.replyTo === p.id}
+                      parent={authors.get(p.replyTo)}
+                    />
+                  </div>
+                );
+              })
             ) : (
-              <p className={muted + " px-4"}>尚未归档回复。</p>
+              <p className={muted + " px-4 py-5"}>尚未归档回复。</p>
+            )}
+            {data.repliesTruncated && (
+              <p className={muted + " px-4 py-3"}>
+                回复超过 500 条，当前仅显示前 500
+                条。打开单条回复可查看后续对话。
+              </p>
             )}
           </section>
           <details
             id="versions"
-            className={
-              panel +
-              " mt-6 px-4 py-3 [&_summary]:text-sm [&_summary]:font-semibold [&_summary_svg]:mx-1 [&_summary_svg]:inline [&_summary_span]:ml-1 [&_summary_span]:text-secondary [&>div]:mt-3 [&>div]:border-t [&>div]:border-line [&>div]:pt-3 [&_time]:text-xs [&_time]:text-secondary [&_p]:text-sm [&_p]:whitespace-pre-wrap [&_p]:wrap-anywhere"
-            }
+            className="group/history scroll-mt-16 border-b border-line"
           >
-            <summary>
-              <Icon icon="lucide:clock" size={16} />
-              历史版本 <span>{data.versions.length}</span>
+            <summary className="flex list-none items-center gap-3 px-4 py-3 font-bold transition-colors hover:bg-hover">
+              <Icon icon="lucide:history" size={18} />
+              历史版本{" "}
+              <span className="font-normal text-secondary">
+                {data.versions.length}
+              </span>
+              <Icon
+                icon="lucide:chevron-down"
+                size={18}
+                className="ml-auto text-secondary motion-safe:transition-transform group-open/history:rotate-180"
+              />
             </summary>
             {data.versions.length ? (
               data.versions.map((v, i) => (
-                <div key={v.observedAt + ":" + i}>
-                  <time>{dateLabel(v.observedAt, true)}</time>
-                  <p>{v.text}</p>
+                <div
+                  key={v.id ?? v.observedAt + ":" + i}
+                  className="border-t border-line px-4 py-3"
+                >
+                  <div className="mb-2 flex items-center gap-2 text-[13px] text-secondary">
+                    <time dateTime={v.observedAt}>
+                      {dateLabel(v.observedAt, true)}
+                    </time>
+                    {v.selected && <b className="text-link">当前版本</b>}
+                  </div>
+                  {v.text && (
+                    <p className="whitespace-pre-wrap wrap-anywhere" dir="auto">
+                      {v.text}
+                    </p>
+                  )}
+                  {v.article && (
+                    <p
+                      className="mt-2 leading-6 whitespace-pre-wrap wrap-anywhere"
+                      dir="auto"
+                    >
+                      {v.article}
+                    </p>
+                  )}
+                  <MediaGrid items={v.media} canBlock={!!data.post.author.id} />
                 </div>
               ))
             ) : (
-              <p className={muted}>尚无历史版本。</p>
+              <p className={muted + " px-4 pb-4"}>尚无历史版本。</p>
             )}
           </details>
           <div className="mx-4 my-6">
@@ -658,7 +1059,9 @@ export function PostDetail({ id, revision, retry }) {
                 <p>确定从本地归档删除这条帖子？</p>
                 {preview.data?.sharedObjects !== undefined && (
                   <p className={muted}>
-                    保留 {preview.data.sharedObjects} 份共享文件，预计回收 {preview.data.reclaimableObjects} 份文件（{preview.data.reclaimableBytes.toLocaleString()} 字节）。
+                    保留 {preview.data.sharedObjects} 份共享文件，预计回收{" "}
+                    {preview.data.reclaimableObjects} 份文件（
+                    {preview.data.reclaimableBytes.toLocaleString()} 字节）。
                   </p>
                 )}
                 {preview.error && <ErrorBox text={preview.error} />}
@@ -670,7 +1073,7 @@ export function PostDetail({ id, revision, retry }) {
                   取消
                 </button>
                 <button
-                  className={button + " text-danger"}
+                  className={button + " text-danger!"}
                   disabled={busy}
                   onClick={remove}
                 >
@@ -678,7 +1081,10 @@ export function PostDetail({ id, revision, retry }) {
                 </button>
               </div>
             ) : (
-              <button className={textButton} onClick={() => setConfirm(true)}>
+              <button
+                className={textButton + " text-danger!"}
+                onClick={() => setConfirm(true)}
+              >
                 <Icon icon="lucide:trash-2" size={14} />
                 从归档删除
               </button>

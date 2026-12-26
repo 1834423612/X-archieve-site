@@ -1,0 +1,124 @@
+import { expect, test } from "@playwright/test";
+
+const author = { id: "7", name: "读书人", handle: "reader", bio: "周末读书" };
+const original = {
+  id: "100",
+  author,
+  text: "第一章，开始阅读",
+  media: [],
+  createdAt: "2024-04-01T13:05:00Z",
+  kind: "original",
+};
+const note = {
+  ...original,
+  id: "200",
+  text: "@reader #reading\n" + "正文".repeat(180) + "末尾",
+  quoteId: original.id,
+};
+test.beforeEach(async ({ page }) => {
+  await page.route("**/api/**", async (route) => {
+    const { pathname } = new URL(route.request().url());
+    if (pathname === "/api/status")
+      return route.fulfill({
+        json: {
+          posts: 2,
+          accounts: 1,
+          targets: [],
+          jobs: [],
+          discoveredMedia: 0,
+          verifiedMedia: 0,
+        },
+      });
+    if (pathname === "/api/accounts")
+      return route.fulfill({ json: { accounts: [author] } });
+    if (pathname === "/api/feed")
+      return route.fulfill({
+        json: { posts: [note], nextCursor: null, total: 1 },
+      });
+    if (pathname === "/api/posts/100")
+      return route.fulfill({
+        json: { post: original, replies: [], versions: [] },
+      });
+    if (pathname === "/api/posts/200")
+      return route.fulfill({
+        json: {
+          post: { ...note, quoteId: null, replyTo: "100" },
+          replies: [],
+          versions: [],
+        },
+      });
+    return route.fulfill({ status: 404, json: { message: "本地无记录" } });
+  });
+});
+
+test("时间线能原地展开长文，提及、话题与引用均指向本地", async ({ page }) => {
+  await page.goto("/");
+  const article = page.getByRole("article");
+  await expect(
+    article.getByRole("link", { name: "@reader", exact: true }).first(),
+  ).toHaveAttribute("href", "/search?author=reader");
+  await expect(article.getByRole("link", { name: "#reading" })).toHaveAttribute(
+    "href",
+    "/search?q=%23reading",
+  );
+  await expect(article).not.toContainText("末尾");
+  await article.getByRole("button", { name: "显示更多" }).click();
+  await expect(article).toContainText("末尾");
+  await expect(page).toHaveURL(/\/$/);
+  await article.getByText(original.text).click();
+  await expect(page).toHaveURL(/\/posts\/100$/);
+});
+
+test("帖子详情呈现上一条消息和未折叠的回复正文", async ({ page }) => {
+  await page.goto("/posts/200");
+  await expect(page.getByText(original.text)).toBeVisible();
+  await expect(page.getByText(/正文.*末尾/)).toBeVisible();
+  await expect(page.getByRole("button", { name: "显示更多" })).toHaveCount(0);
+});
+
+test("作者悬停、操作菜单和 Escape 都留在原帖，标记写入失败恢复原状态", async ({
+  page,
+}) => {
+  await page.goto("/");
+  const post = page.getByRole("article");
+  const authorButton = post.getByRole("button", { name: "读书人的作者资料" });
+  await authorButton.hover();
+  await expect(page.getByRole("dialog", { name: "作者资料" })).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("dialog", { name: "作者资料" })).toBeHidden();
+  const menu = post.getByRole("button", { name: "更多帖子操作" });
+  await menu.click();
+  await expect(page.getByRole("dialog", { name: "帖子操作" })).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(menu).toBeFocused();
+  const like = post.getByRole("button", { name: "喜欢这条帖子" });
+  await like.click();
+  await expect(post.getByRole("alert")).toContainText("本地无记录");
+  await expect(like).toHaveAttribute("aria-pressed", "false");
+  await expect(page).toHaveURL(/\/$/);
+});
+
+test("首页原帖筛选可清除，最近归档排序保留全部内容", async ({ page }) => {
+  await page.goto("/?kind=original");
+  await page.getByRole("button", { name: "筛选条件" }).click();
+  await page
+    .getByRole("dialog", { name: "筛选条件" })
+    .getByRole("button", { name: "清除筛选" })
+    .click();
+  await expect(page).toHaveURL(/[?&]kind=all(&|$)/);
+  const archived = page.waitForRequest((request) => {
+    const url = new URL(request.url());
+    return (
+      url.pathname === "/api/feed" &&
+      url.searchParams.get("sort") === "archived"
+    );
+  });
+  await page.getByRole("button", { name: "筛选条件" }).click();
+  const dialog = page.getByRole("dialog", { name: "筛选条件" });
+  await dialog
+    .getByRole("combobox", { name: "排列顺序" })
+    .selectOption("archived");
+  await dialog.getByRole("button", { name: "应用筛选" }).click();
+  expect(new URL((await archived).url()).searchParams.get("kind")).toBeNull();
+  await expect(page).toHaveURL(/[?&]kind=all(&|$)/);
+});
