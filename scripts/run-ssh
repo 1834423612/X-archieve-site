@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# Interactive workstation startup. Never fall back to the direct database connection.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+umask 077
+if [[ $# != 1 || ! $1 =~ ^[a-zA-Z_][a-zA-Z0-9_-]*$ ]]; then
+  echo "Usage: scripts/run-ssh SSH_USER" >&2
+  exit 2
+fi
+[[ -r .state/postgres.known_hosts ]] || { echo "Missing pinned .state/postgres.known_hosts" >&2; exit 1; }
+[[ -x .venv/bin/python ]] || { echo "Install the project Python environment first" >&2; exit 1; }
+read -r host port < <(
+  set -a
+  source ./.env
+  .venv/bin/python - <<'PY'
+import os, re
+from psycopg.conninfo import conninfo_to_dict
+d = conninfo_to_dict(os.environ["DATABASE_URL"])
+host, port = d["host"], int(d.get("port", 5432))
+if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]*", host) or not 1 <= port <= 65535:
+    raise SystemExit("Invalid single database host or port")
+print(host, port)
+PY
+)
+socket_dir=$(mktemp -d /tmp/xarchive-pg.XXXXXXXX)
+control="$socket_dir/control"
+tunnel="$socket_dir/.s.PGSQL.$port"
+close_tunnel() {
+  if [[ -S $control ]]; then
+    ssh -S "$control" -O exit "$1@$host" >/dev/null 2>&1 || true
+  fi
+  if [[ -S $tunnel ]]; then unlink "$tunnel"; fi
+  rmdir "$socket_dir" 2>/dev/null || true
+}
+ssh_user=$1
+trap 'close_tunnel "$ssh_user"' EXIT
+trap 'exit 130' INT TERM
+ssh -M -S "$control" -fNT -o ControlPersist=no -o ForwardAgent=no \
+  -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=3 \
+  -o "UserKnownHostsFile=$PWD/.state/postgres.known_hosts" -o GlobalKnownHostsFile=/dev/null \
+  -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 \
+  -L "$tunnel:127.0.0.1:$port" "$ssh_user@$host"
+[[ -S $tunnel ]] || exit 1
+ARCHIVE_SSH_SOCKET_DIR="$socket_dir" ./scripts/run

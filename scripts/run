@@ -20,6 +20,23 @@ if [[ ! -x .venv/bin/python ]]; then
   python3 -m venv .venv
 fi
 .venv/bin/python -m pip --disable-pip-version-check install -q -r requirements.txt
+if [[ -n "${ARCHIVE_SSH_SOCKET_DIR:-}" ]]; then
+  DATABASE_URL=$(.venv/bin/python - <<'PY'
+import os
+from pathlib import Path
+from psycopg.conninfo import conninfo_to_dict, make_conninfo
+d = conninfo_to_dict(os.environ["DATABASE_URL"])
+folder = Path(os.environ["ARCHIVE_SSH_SOCKET_DIR"])
+port = d.get("port", "5432")
+if not folder.is_absolute() or not (folder / (".s.PGSQL." + port)).is_socket():
+    raise SystemExit("PostgreSQL tunnel unavailable")
+d.pop("hostaddr", None)
+d["host"] = str(folder)
+print(make_conninfo(**d))
+PY
+)
+  export DATABASE_URL ARCHIVE_API_PORT="${ARCHIVE_SSH_API_PORT:-8811}" ARCHIVE_WEB_PORT="${ARCHIVE_SSH_WEB_PORT:-38813}"
+fi
 .venv/bin/python -m worker.database
 export ARCHIVE_API_PORT="${ARCHIVE_API_PORT:-8810}"
 export ARCHIVE_API_ORIGIN="http://127.0.0.1:$ARCHIVE_API_PORT"
@@ -45,7 +62,13 @@ trap 'exit 130' INT TERM
 .venv/bin/python -m worker.api & pids+=("$!")
 .venv/bin/python -m worker.jobs & pids+=("$!")
 if [[ "$start_web" == 1 ]]; then
-  (cd web && exec node node_modules/next/dist/bin/next dev --hostname 127.0.0.1 --port "$port") & pids+=("$!")
+  (
+    unset DATABASE_URL R2_SIGNING_SECRET R2_ACCESS_KEY_ID R2_SECRET_ACCESS_KEY TWITTERAPI_IO_KEY ARCHIVE_PASSWORD
+    cd web
+    mode=dev
+    if [[ -n "${ARCHIVE_SSH_SOCKET_DIR:-}" ]]; then npm run build; mode=start; fi
+    exec node node_modules/next/dist/bin/next "$mode" --hostname 127.0.0.1 --port "$port"
+  ) & pids+=("$!")
   echo "Archive reader: http://localhost:$port"
 else
   echo "Archive API: $ARCHIVE_API_ORIGIN"

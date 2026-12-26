@@ -16,6 +16,8 @@ cp -n .env.example .env
 
 若已经单独运行了本项目的 Next.js 开发服务器，在另一个 WSL 终端运行 `./scripts/run --backend-only` 即可启动 API 和抓取进程。两者默认使用本机 8810 端口通信。后端首次启动时自动应用数据库迁移，已有归档建议先保留数据库与对象存储的一致备份。
 
+如果 PostgreSQL 与 SSH 位于同一主机且没有开启数据库 TLS，可用 `./scripts/run-ssh SSH用户名`。此模式使用本机已安装的 Python 环境和 `.state/postgres.known_hosts` 中预先核验的 Ed25519 主机公钥，登录时在终端认证。它通过私有 Unix 套接字连接远端回环地址，在 8811 启动 API，生产构建完成后访问 [本机抓取管理](http://127.0.0.1:38813/crawl)。可通过 `ARCHIVE_SSH_API_PORT` 和 `ARCHIVE_SSH_WEB_PORT` 调整端口。Ctrl-C 关闭本次服务和隧道。该模式不会让普通 `./scripts/run` 自动改用隧道。
+
 ## 浏览和更新快照
 
 - 首页「为你推荐」默认按发帖时间展示本站原帖。「正在关注」只显示本站同步列表中的账号。点顶栏的加号可按日期、内容类型、作者、发帖时间或归档时间筛选。账号的「关注」会开启定期同步，暂停时保留已存的内容。
@@ -25,6 +27,16 @@ cp -n .env.example .env
 - [抓取管理](http://localhost:3000/crawl) 支持按行批量提交最多 50 条帖子链接或账号，查看队列和错误原因，暂停、恢复、重试任务或立即同步账号。[管理归档](http://localhost:3000/manage) 保留本地导入、历史搜索和重复内容整理。
 
 ## 保存内容
+
+在「抓取管理」粘贴公开主页、账号的媒体/回复/转帖页或单帖链接即可入队。支持 x.com、twitter.com 及其 www 和 mobile 子域，识别图片和视频分享链接。后台只解析账号名或十进制帖子 ID，丢弃分享参数，不从浏览器取登录信息，也不会请求用户输入的任意地址。私信、列表和搜索链接不属于账号或单帖归档。
+
+账号会先按 [FxEmbed 账号资料](https://docs.fxembed.com/api/twitter/operations/2profilehandle/) 查找数字 ID。配置 `FXEMBED_PROFILE_ORIGIN` 后，仅在资料查询遇到 404、5xx 或连接失败时才会向指定的自建实例提交用户名。两边都不可用时，可以用该作者的一条公开帖子验证身份。限流和明确的重试时间优先，不用切换来源绕过冷却。
+
+账号优先抓取含本人回复的时间线。每个接口独立使用自己的游标，父帖只作上下文，转帖按转帖人归属。时间线不可用时可退到普通帖子和[媒体列表](https://docs.fxembed.com/api/twitter/operations/2profilehandlemedia/)。仅抓到媒体的任务显示“部分完成”，下次同步会重试时间线。主页计数是抓取当时的参考值，无法证明已取回未公开或已删除的内容。单帖任务另按[会话接口](https://docs.fxembed.com/api/twitter/operations/2conversationid/)收集可见回复，账号同步不会对所有帖子递归抓取第三方评论。
+
+当带回复接口首次退回普通帖子或媒体列表时，后台会在 5 分钟内再同步一次。若仍无法读取，恢复正常同步间隔。上游的冷却时间始终优先，需要保持后台运行。
+
+设置 `ARCHIVE_MEDIA_WORKERS=2` 可以让两条下载任务并行处理，独立于单个时间线调度器。设为 0 恢复串行。载入环境变量后，运行 `.venv/bin/python -m worker.audit_account 用户名1 用户名2` 可只读检查账号计数、下载延迟、校验结果和待处理任务。
 
 | 手头的内容 | 操作 | 得到的结果 |
 | --- | --- | --- |
@@ -59,6 +71,16 @@ set -a; source .env; set +a
 “采集进度”显示来源、目标、任务类型、请求区间、成功读取页数以及实际观察到的主帖时间。区间内主帖引用的旧帖可作为上下文保留。待解析、达到页数上限、游标重复和读至来源末尾分别显示。空页也可推进有效游标。旧备份缺失的时间保持未知。
 
 ## 存储与恢复
+
+业务表使用 PostgreSQL 的 `xarchive` schema，与数据库名独立。迁移记录保存在 `public.xarchive_migrations`。新库应使用独立的 `ARCHIVE_JOURNAL_DIR` 和 `ARCHIVE_EXPORT_DIR`，防止与旧库混用。跨公网连接 PostgreSQL 时请使用校验证书的 TLS 或经核实的 SSH 隧道。
+
+### 私有媒体域名
+
+使用自定义域名时，将 [媒体 Worker](cloudflare/media.mjs) 的 `ARCHIVE` 绑定到私有 R2 桶，`ORIGIN` 配置为 HTTPS 域名，`SIGNING_SECRET` 作为 Worker 密钥保存。将相同的域名和密钥分别写入后端环境的 `R2_SIGNED_ORIGIN` 和 `R2_SIGNING_SECRET`。使用独立的高强度随机密钥，不要复用 R2 写入凭据。仅给 Worker 绑定域名，不公开桶或 r2.dev 端点。原生 S3 预签名链接仅适用于 [R2 S3 API 域名](https://developers.cloudflare.com/r2/api/s3/presigned-urls/)。
+
+通过 `./scripts/run` 启动可同时载入服务端配置。单独构建前端时只需提供 `ARCHIVE_API_ORIGIN` 与 `R2_SIGNED_ORIGIN`。读取已验证的附件时，站内接口会签发 15 分钟有效的链接，持有链接的人可在有效期内读取单个文件。域名支持 GET、HEAD 和单区间 Range，不支持上传和列目录。下载按钮通过站内代理提供文件。去掉签名配置并重启后可恢复全量代理。
+
+### 写入与校验
 
 本机试用默认把媒体写入 `.state/media`。正式使用 R2 时，将 `ARCHIVE_STORAGE` 设为 `r2`，填写 `.env.example` 列出的账户、私有桶和访问密钥。后端通过 S3 API 写入独立对象键、读回核对 SHA-256，再发布站内媒体地址。视频支持单区间 Range。已有本地副本仍需保留原目录。R2 接口与本地磁盘的设置见同一份环境文件。[Cloudflare R2 S3 API](https://developers.cloudflare.com/r2/api/s3/api/)
 
