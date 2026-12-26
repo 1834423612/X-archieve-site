@@ -13,7 +13,9 @@ function clock(seconds) {
   const s = Math.floor(seconds || 0);
   const mm = Math.floor(s / 60) % 60;
   const two = (n) => String(n).padStart(2, "0");
-  return (s >= 3600 ? Math.floor(s / 3600) + ":" + two(mm) : mm) + ":" + two(s % 60);
+  return (
+    (s >= 3600 ? Math.floor(s / 3600) + ":" + two(mm) : mm) + ":" + two(s % 60)
+  );
 }
 
 // A single observer arbitrates playback for the feed and the open viewer.
@@ -54,7 +56,11 @@ function choosePlayer() {
     return play(next, true);
   }
   if (item?.paused) return play(null);
-  if (next && matchMedia(motion).matches) {
+  if (
+    next &&
+    (document.documentElement.dataset.autoplay !== "1" ||
+      matchMedia(motion).matches)
+  ) {
     if (!modal && players.get(active)?.ratio >= 0.5) return;
     next = null;
   }
@@ -76,9 +82,23 @@ function observe(video, full, preference, resume = false) {
       { threshold: [0, 0.5, 0.75, 1] },
     );
     // A photo viewer covers the feed without changing its intersection ratios.
-    dialogs = new MutationObserver(choosePlayer);
+    // Escape may unmount a dialog before the browser clears its open attribute.
+    dialogs = new MutationObserver((changes) => {
+      if (
+        changes.some(
+          (change) =>
+            change.type === "attributes" ||
+            Array.from(change.removedNodes).some(
+              (node) => node.nodeName === "DIALOG",
+            ),
+        )
+      ) {
+        choosePlayer();
+      }
+    });
     dialogs.observe(document.body, {
       subtree: true,
+      childList: true,
       attributes: true,
       attributeFilter: ["open"],
     });
@@ -110,7 +130,11 @@ function Control({ label, icon, filled, ...props }) {
       title={label}
       {...props}
     >
-      <Icon icon={"lucide:" + icon} size={18} fill={filled ? "currentColor" : "none"} />
+      <Icon
+        icon={"lucide:" + icon}
+        size={18}
+        fill={filled ? "currentColor" : "none"}
+      />
     </button>
   );
 }
@@ -134,15 +158,25 @@ function Progress({ time, duration, buffered, seek }) {
         </span>
       )}
       <div className="relative h-1 w-full rounded-full bg-white/30 group-hover/seek:h-1.5">
-        {duration > 0 && buffered.map(([start, end]) => (
-          <span
-            key={start}
-            className="absolute h-full rounded-full bg-white/40"
-            style={{ left: percent(start / duration), width: percent((end - start) / duration) }}
-          />
-        ))}
-        <div className="absolute h-full rounded-full bg-white" style={{ width: played }} />
-        <span className="absolute top-1/2 size-3 -translate-x-1/2 -translate-y-1/2 rounded-full bg-white shadow-sm" style={{ left: played }} />
+        {duration > 0 &&
+          buffered.map(([start, end]) => (
+            <span
+              key={start}
+              className="absolute h-full rounded-full bg-white/40"
+              style={{
+                left: percent(start / duration),
+                width: percent((end - start) / duration),
+              }}
+            />
+          ))}
+        <div
+          className="absolute h-full rounded-full bg-white"
+          style={{ width: played }}
+        />
+        <span
+          className="absolute top-1/2 size-3 -translate-x-1/2 -translate-y-1/2 rounded-full bg-white shadow-sm"
+          style={{ left: played }}
+        />
       </div>
       <input
         type="range"
@@ -157,7 +191,9 @@ function Progress({ time, duration, buffered, seek }) {
         onChange={(e) => seek(e.target.valueAsNumber)}
         onPointerMove={point}
         onPointerDown={point}
-        onPointerUp={(e) => { if (e.pointerType !== "mouse") setPreview(null); }}
+        onPointerUp={(e) => {
+          if (e.pointerType !== "mouse") setPreview(null);
+        }}
         onPointerLeave={() => setPreview(null)}
         onPointerCancel={() => setPreview(null)}
       />
@@ -174,7 +210,9 @@ export default function ArchiveVideo({
 }) {
   const src = localMedia(item.url);
   if (!src) return <span>媒体尚未保存</span>;
-  return <Player key={src} {...{ src, item, full, onExpand, suspended, playback }} />;
+  return (
+    <Player key={src} {...{ src, item, full, onExpand, suspended, playback }} />
+  );
 }
 
 function Player({ src, item, full, onExpand, suspended, playback }) {
@@ -213,7 +251,8 @@ function Player({ src, item, full, onExpand, suspended, playback }) {
     if (suspended) return;
     const v = video.current;
     const previous = playback?.current;
-    const saved = previous?.src === src && previous.full !== full ? previous : null;
+    const saved =
+      previous?.src === src && previous.full !== full ? previous : null;
     if (playback) playback.current = null;
     function restorePosition() {
       v.currentTime = saved.time;
@@ -229,20 +268,25 @@ function Player({ src, item, full, onExpand, suspended, playback }) {
       setTime(saved.time);
       setRate(saved.rate);
       if (v.readyState) restorePosition();
-      else v.addEventListener("loadedmetadata", restorePosition, { once: true });
+      else
+        v.addEventListener("loadedmetadata", restorePosition, { once: true });
     }
     const stop = observe(v, full, pausedByUser, saved && !saved.paused);
     return () => {
       v.removeEventListener("loadedmetadata", restorePosition);
       if (playback) {
-        playback.current = saved && !v.readyState ? { ...saved, full } : {
-          src, full,
-          time: v.currentTime,
-          paused: v.paused && !players.get(v).resume,
-          rate: v.playbackRate,
-          muted: v.muted,
-          volume: v.volume,
-        };
+        playback.current =
+          saved && !v.readyState
+            ? { ...saved, full }
+            : {
+                src,
+                full,
+                time: v.currentTime,
+                paused: v.paused && !players.get(v).resume,
+                rate: v.playbackRate,
+                muted: v.muted,
+                volume: v.volume,
+              };
       }
       stop();
     };
@@ -250,7 +294,8 @@ function Player({ src, item, full, onExpand, suspended, playback }) {
 
   useEffect(() => {
     const v = video.current;
-    const updateFull = () => setFullscreen(document.fullscreenElement === box.current);
+    const updateFull = () =>
+      setFullscreen(document.fullscreenElement === box.current);
     const updatePip = () => {
       setPip(document.pictureInPictureElement === v);
       choosePlayer();
@@ -305,7 +350,8 @@ function Player({ src, item, full, onExpand, suspended, playback }) {
         if (pip) await document.exitPictureInPicture();
         else await v.requestPictureInPicture();
       } else if (fullscreen) await document.exitFullscreen();
-      else if (document.fullscreenEnabled) await box.current.requestFullscreen();
+      else if (document.fullscreenEnabled)
+        await box.current.requestFullscreen();
       else if (v.webkitEnterFullscreen) v.webkitEnterFullscreen();
       else onExpand?.();
     } catch {
@@ -321,7 +367,8 @@ function Player({ src, item, full, onExpand, suspended, playback }) {
       return;
     }
     const key = e.key.toLowerCase();
-    if ((key === " " || key === "enter") && e.target.tagName === "BUTTON") return;
+    if ((key === " " || key === "enter") && e.target.tagName === "BUTTON")
+      return;
     const shortcuts = {
       " ": toggle,
       k: toggle,
@@ -350,10 +397,14 @@ function Player({ src, item, full, onExpand, suspended, playback }) {
         "@container relative isolate min-h-0 w-full cursor-default overflow-hidden bg-black text-white select-none focus-visible:-outline-offset-2 " +
         (expanded ? "h-full" : "max-h-[508px] justify-self-start rounded-2xl")
       }
-      style={expanded ? undefined : {
-        aspectRatio: ratio,
-        width: "min(100%, " + Math.max(232, ratio * 508) + "px)",
-      }}
+      style={
+        expanded
+          ? undefined
+          : {
+              aspectRatio: ratio,
+              width: "min(100%, " + Math.max(232, ratio * 508) + "px)",
+            }
+      }
       onClick={(e) => e.stopPropagation()}
       onKeyDown={keys}
       onPointerMove={reveal}
@@ -374,7 +425,7 @@ function Player({ src, item, full, onExpand, suspended, playback }) {
         preload={full ? "metadata" : "none"}
         aria-label={item.alt || "归档视频"}
         className="absolute inset-0 size-full cursor-pointer object-contain"
-        onClick={() => settings ? setSettings(false) : toggle()}
+        onClick={() => (settings ? setSettings(false) : toggle())}
         onLoadedMetadata={({ currentTarget: v }) => {
           if (v.videoHeight) setRatio(v.videoWidth / v.videoHeight);
           if (Number.isFinite(v.duration)) setDuration(v.duration);
@@ -437,7 +488,9 @@ function Player({ src, item, full, onExpand, suspended, playback }) {
               "absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/80 to-transparent px-1 pt-4 pb-1 transition-opacity duration-150 motion-reduce:transition-none has-focus-visible:pointer-events-auto has-focus-visible:opacity-100 " +
               (controls ? "opacity-100" : "pointer-events-none opacity-0")
             }
-            onClick={(e) => { if (e.target === e.currentTarget) toggle(); }}
+            onClick={(e) => {
+              if (e.target === e.currentTarget) toggle();
+            }}
             onTouchStart={(e) => e.stopPropagation()}
             onTouchEnd={(e) => e.stopPropagation()}
           >
@@ -450,12 +503,15 @@ function Player({ src, item, full, onExpand, suspended, playback }) {
                 onClick={toggle}
               />
               <span className="mr-auto text-[12px] font-medium whitespace-nowrap tabular-nums">
-                <span className="@max-[265px]:hidden">{clock(time)} / </span>{clock(duration)}
+                <span className="@max-[265px]:hidden">{clock(time)} / </span>
+                {clock(duration)}
               </span>
               <div className="group/volume relative">
                 <Control
                   label={silent ? "取消静音" : "静音"}
-                  icon={silent ? "volume-x" : volume < 0.5 ? "volume-1" : "volume-2"}
+                  icon={
+                    silent ? "volume-x" : volume < 0.5 ? "volume-1" : "volume-2"
+                  }
                   onClick={mute}
                 />
                 <div className="absolute bottom-full left-1/2 hidden -translate-x-1/2 rounded-xl bg-black/80 p-2 group-hover/volume:flex group-focus-within/volume:flex">
@@ -485,7 +541,11 @@ function Player({ src, item, full, onExpand, suspended, playback }) {
                 />
               )}
               {onExpand && !fullscreen && (
-                <Control label="展开视频" icon="expand" onClick={() => onExpand()} />
+                <Control
+                  label="展开视频"
+                  icon="expand"
+                  onClick={() => onExpand()}
+                />
               )}
               <Control
                 label={fullscreen ? "退出全屏" : "全屏"}
@@ -499,7 +559,9 @@ function Player({ src, item, full, onExpand, suspended, playback }) {
                 aria-label="播放速度"
                 className="absolute right-2 bottom-10 grid w-52 max-w-[95%] grid-cols-4 gap-1 rounded-xl bg-black/90 p-2 text-[13px] shadow-xl"
               >
-                <span className="grid place-items-center font-semibold">倍速</span>
+                <span className="grid place-items-center font-semibold">
+                  倍速
+                </span>
                 {speeds.map((speed) => (
                   <button
                     type="button"

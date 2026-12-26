@@ -262,14 +262,70 @@ test("媒体只读取本地文件，方向键翻页，Esc 关闭并还原焦点"
   await expect(viewer.getByRole("link", { name: "下载当前媒体" })).toHaveCount(
     0,
   );
-  await viewer.getByRole("button", { name: "下一个媒体" }).click();
-  await expect(viewer.getByText("图片　1 / 3")).toBeVisible();
+  await expect(viewer.getByRole("button", { name: "下一个媒体" })).toHaveCount(
+    0,
+  );
+  await page.keyboard.press("ArrowRight");
+  await expect(viewer.getByText("图片　3 / 3")).toBeVisible();
+  await viewer.getByRole("button", { name: "上一个媒体" }).click();
   await page.keyboard.press("ArrowLeft");
+  await expect(viewer.getByText("图片　1 / 3")).toBeVisible();
+  await expect(viewer.getByRole("button", { name: "上一个媒体" })).toHaveCount(
+    0,
+  );
+  await page.keyboard.press("ArrowRight");
+  await page.keyboard.press("ArrowRight");
   await expect(viewer.getByText("图片　3 / 3")).toBeVisible();
   await page.keyboard.press("Escape");
   await expect(viewer).not.toBeVisible();
   await expect(thumbnail).toBeFocused();
   expect(outside).toEqual([]);
+});
+
+test("多图与正文对齐，横向翻图，桌面预览有可收起的回复栏", async ({ page }) => {
+  const { outside, calls } = await archive(page);
+  await page.goto("/");
+  const rail = page.getByRole("group", { name: "帖子媒体" });
+  const firstPhoto = rail.getByRole("button", { name: "查看图片 1" });
+  const body = page.getByText("夏日阅读笔记", { exact: true }).first();
+  await expect(firstPhoto).toBeVisible();
+  const box = await firstPhoto.boundingBox();
+  expect(box.x).toBeCloseTo((await body.boundingBox()).x, 0);
+  expect(box.width).toBeCloseTo(518, 0);
+  expect((await rail.boundingBox()).width).toBeCloseTo(598, 0);
+  await rail.hover();
+  await page.getByRole("button", { name: "向右滚动媒体" }).click();
+  await expect
+    .poll(() => rail.evaluate((el) => el.scrollLeft))
+    .toBeGreaterThan(500);
+  await page.getByRole("button", { name: "向左滚动媒体" }).click();
+  await expect.poll(() => rail.evaluate((el) => el.scrollLeft)).toBe(0);
+  await firstPhoto.click();
+  const modal = page.getByRole("dialog", { name: "媒体查看器" });
+  const aside = modal.getByRole("complementary", { name: "帖子和回复" });
+  await expect(aside.getByText("第二篇记录")).toBeVisible();
+  await expect.poll(async () => (await aside.boundingBox()).width).toBe(350);
+  const photo = modal.getByRole("img", { name: "横线笔记" });
+  await expect
+    .poll(async () => Math.round((await photo.boundingBox()).width))
+    .toBe(1090);
+  expect((await photo.boundingBox()).height).toBeCloseTo(912, 0);
+  await modal.getByRole("button", { name: "隐藏帖子" }).click();
+  await expect(aside).not.toBeVisible();
+  expect((await photo.boundingBox()).width).toBe(1440);
+  await modal.getByRole("button", { name: "显示帖子" }).click();
+  await expect(aside).toBeVisible();
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(aside).not.toBeVisible();
+  await expect(
+    modal.getByRole("button", { name: "显示帖子" }),
+  ).not.toBeVisible();
+  await page.keyboard.press("Escape");
+  expect(
+    await page.evaluate(() => document.documentElement.scrollWidth),
+  ).toBeLessThanOrEqual(390);
+  expect(outside).toEqual([]);
+  expect(calls.filter((c) => c.method !== "GET")).toEqual([]);
 });
 
 test("详情显示回复、版本、删除确认", async ({ page }) => {

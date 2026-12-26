@@ -256,7 +256,7 @@ export default function Reader({ section, id, filters }) {
           gesture.current =
             !section &&
             e.touches.length === 1 &&
-            !e.target.closest("dialog,button,input,video,textarea")
+              !e.target.closest("dialog,button,input,video,textarea,[data-count]")
               ? e.touches[0]
               : null;
         }}

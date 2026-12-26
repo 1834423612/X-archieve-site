@@ -8,6 +8,7 @@ POST_FROM = """  FROM timeline_events e JOIN posts p ON p.post_id=e.displayed_po
   LEFT JOIN current_authors a ON a.id=p.author_user_id LEFT JOIN current_authors o ON o.id=e.owner_user_id LEFT JOIN marks m ON m.post_id=p.post_id"""
 
 LOCAL_ATTACHMENTS = """  coalesce((SELECT jsonb_agg(jsonb_build_object('id',mv.variant_id::text,'kind',CASE WHEN s.media_kind='animated_gif' THEN 'video' ELSE s.media_kind END,
+    'width',mv.width,'height',mv.height,'duration',mv.duration_seconds,
     'alt',s.alt_text,'url',CASE WHEN mv.state='verified' AND EXISTS(SELECT 1 FROM object_replicas r WHERE r.object_sha256=mv.object_sha256 AND r.state='verified' AND NOT retired)
     THEN '/api/media/'||mv.variant_id END) ORDER BY s.slot_index) FROM media_slots s JOIN media_variants mv USING(slot_id)
     WHERE s.post_version_id=v.version_id AND mv.state<>'not_selected'),'[]') media

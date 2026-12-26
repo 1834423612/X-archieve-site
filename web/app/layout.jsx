@@ -8,9 +8,15 @@ export const metadata = {
 };
 
 export default async function Layout({ children }) {
-  const dark = (await cookies()).get("archive_theme")?.value === "dark";
+  const preferences = await cookies();
+  const dark = preferences.get("archive_theme")?.value === "dark";
+  const autoplay = preferences.get("archive_autoplay")?.value === "1";
   return (
-    <html lang="zh-CN" data-theme={dark ? "dark" : "light"}>
+    <html
+      lang="zh-CN"
+      data-theme={dark ? "dark" : "light"}
+      data-autoplay={autoplay ? "1" : "0"}
+    >
       <body>{children}</body>
     </html>
   );

@@ -51,6 +51,9 @@ export function ArchiveDialog({ name, close, children }) {
 }
 
 export function Settings({ close }) {
+  const [autoplay, setAutoplay] = useState(
+    () => document.documentElement.dataset.autoplay === "1",
+  );
   const [theme, setTheme] = useState(
     () => document.documentElement.dataset.theme || "light",
   );
@@ -83,6 +86,31 @@ export function Settings({ close }) {
           ))}
         </div>
       </fieldset>
+      <label className="flex min-h-12 cursor-pointer items-center justify-between gap-3">
+        <span>
+          <b>静音自动播放视频</b>
+          <span className="block text-sm text-secondary">
+            开启后只播放视野内的一个视频。系统开启减少动态效果时仍需手动播放。
+          </span>
+        </span>
+        <input
+          type="checkbox"
+          role="switch"
+          aria-label="静音自动播放视频"
+          checked={autoplay}
+          className="relative h-5 w-9 shrink-0 cursor-pointer appearance-none rounded-full bg-secondary transition-colors after:absolute after:top-0.5 after:left-0.5 after:size-4 after:rounded-full after:bg-white after:transition-transform checked:bg-accent checked:after:translate-x-4"
+          onChange={(e) => {
+            const enabled = e.target.checked;
+            const value = enabled ? "1" : "0";
+            setAutoplay(enabled);
+            document.documentElement.dataset.autoplay = value;
+            document.cookie =
+              "archive_autoplay=" +
+              value +
+              "; Path=/; Max-Age=31536000; SameSite=Strict";
+          }}
+        />
+      </label>
       <nav
         aria-label="归档工具"
         className="mt-4 divide-y divide-line border-y border-line"

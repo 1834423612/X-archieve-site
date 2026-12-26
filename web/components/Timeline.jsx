@@ -18,7 +18,8 @@ import {
   textButton,
 } from "./styles";
 import { api, dateLabel, mutate, queryPath, useResource } from "./client";
-import { Avatar, Empty, ErrorBox, Loading, MediaGrid } from "./Shared";
+import { Avatar, Empty, ErrorBox, Loading } from "./Shared";
+import MediaGrid from "./MediaGrid";
 
 const related =
   "inline-flex items-center gap-1.5 py-1 text-[13px] text-link hover:underline";
@@ -390,6 +391,7 @@ function Quote({ id, known }) {
       {!!quoted?.media?.length && (
         <div className="[&>div]:mt-0! [&>div]:rounded-none! [&>div]:border-0!">
           <MediaGrid
+            post={quoted}
             items={quoted.media}
             canBlock={Boolean(quoted.author.id)}
           />
@@ -568,6 +570,59 @@ function PostCard({
       <PostMenu id={post.id} detail={detail} />
     </header>
   );
+  const actions = (
+    <>
+      <Link
+        className={actionIcon + " -ml-2 relative !w-auto min-w-9 pl-1"}
+        aria-label="查看已归档回复"
+        title="查看已归档回复"
+        href={href + "#replies"}
+      >
+        <Icon icon="lucide:message-circle" size={size} />
+        <SnapshotCount value={metrics.replies ?? replyCount} label="回复" />
+      </Link>
+      {metrics.reposts != null && (
+        <span className="inline-flex h-9 items-center" title="抓取时的转帖数">
+          <Icon icon="lucide:repeat-2" size={size} />
+          <SnapshotCount value={metrics.reposts} label="转帖" />
+        </span>
+      )}
+      {metrics.reposts == null && (
+        <Link
+          className={actionIcon}
+          title="查看历史版本"
+          aria-label="查看帖子历史"
+          href={href + "#versions"}
+          onClick={() => {
+            if (detail) document.getElementById("versions").open = true;
+          }}
+        >
+          <Icon icon="lucide:history" size={size} />
+        </Link>
+      )}
+      <MarkButton
+        type="liked"
+        count={metrics.likes}
+        size={size}
+        active={!!current.liked}
+        busy={busy}
+        toggle={toggle}
+      />
+      {!detail && metrics.views != null && (
+        <span
+          className="inline-flex h-9 items-center max-[375px]:hidden"
+          title="抓取时的浏览量"
+        >
+          <Icon icon="lucide:chart-no-axes-column" size={size} />
+          <SnapshotCount value={metrics.views} label="浏览" />
+        </span>
+      )}
+      <div className="flex items-center">
+        {bookmark}
+        {share}
+      </div>
+    </>
+  );
   const body = (
     <>
       {byline}
@@ -603,7 +658,13 @@ function PostCard({
             <Icon icon="lucide:arrow-up-right" size={15} />
           </Link>
         ))}
-      <MediaGrid items={post.media} canBlock={Boolean(author.id)} />
+      <MediaGrid
+        items={post.media}
+        post={post}
+        actions={actions}
+        canBlock={Boolean(author.id)}
+        inset={detail ? "detail" : "feed"}
+      />
       {post.quoteId && <Quote id={post.quoteId} known={quote} />}
       {detail && (
         <Link
@@ -628,55 +689,7 @@ function PostCard({
           (detail ? "mt-4 h-12 border-t border-line" : "mt-3 h-5")
         }
       >
-        <Link
-          className={actionIcon + " -ml-2 relative !w-auto min-w-9 pl-1"}
-          aria-label="查看已归档回复"
-          title="查看已归档回复"
-          href={href + "#replies"}
-        >
-          <Icon icon="lucide:message-circle" size={size} />
-          <SnapshotCount value={metrics.replies ?? replyCount} label="回复" />
-        </Link>
-        {metrics.reposts != null && (
-          <span className="inline-flex h-9 items-center" title="抓取时的转帖数">
-            <Icon icon="lucide:repeat-2" size={size} />
-            <SnapshotCount value={metrics.reposts} label="转帖" />
-          </span>
-        )}
-        {metrics.reposts == null && (
-          <Link
-            className={actionIcon}
-            title="查看历史版本"
-            aria-label="查看帖子历史"
-            href={href + "#versions"}
-            onClick={() => {
-              if (detail) document.getElementById("versions").open = true;
-            }}
-          >
-            <Icon icon="lucide:history" size={size} />
-          </Link>
-        )}
-        <MarkButton
-          type="liked"
-          count={metrics.likes}
-          size={size}
-          active={!!current.liked}
-          busy={busy}
-          toggle={toggle}
-        />
-        {!detail && metrics.views != null && (
-          <span
-            className="inline-flex h-9 items-center max-[375px]:hidden"
-            title="抓取时的浏览量"
-          >
-            <Icon icon="lucide:chart-no-axes-column" size={size} />
-            <SnapshotCount value={metrics.views} label="浏览" />
-          </span>
-        )}
-        <div className="flex items-center">
-          {bookmark}
-          {share}
-        </div>
+        {actions}
       </footer>
       {error && <ErrorBox text={error} />}
     </>
@@ -718,7 +731,13 @@ function PostCard({
     >
       {tile ? (
         <>
-          <MediaGrid items={post.media} canBlock={Boolean(author.id)} tile />
+          <MediaGrid
+            items={post.media}
+            post={post}
+            actions={actions}
+            canBlock={Boolean(author.id)}
+            tile
+          />
           <div className="absolute inset-x-0 bottom-0 flex h-9 items-center justify-between bg-gradient-to-t from-black/75 to-transparent px-1 text-white transition-opacity group-focus-within/tile:opacity-100 group-hover/tile:opacity-100 pointer-fine:opacity-0">
             <Link
               className={actionIcon}
