@@ -110,8 +110,13 @@ def feed():
 
 @app.get("/api/accounts")
 def all_accounts():
+    limit = request.args.get("limit")
+    if limit is not None:
+        if not re.fullmatch(r"[1-9][0-9]?", limit) or int(limit) > 20:
+            raise ValueError("作者数量应为 1 至 20。")
+        limit = int(limit)
     with connect() as db:
-        return {"accounts": reader.accounts(db)}
+        return {"accounts": reader.accounts(db, limit=limit)}
 
 
 @app.get("/api/accounts/<uid>")
