@@ -334,7 +334,7 @@ def collect_page(db, j):
         if uid:
             target = "id:" + uid
     conversation = (
-        Conversation(p.get("ranking", "likes"))
+        Conversation(p.get("ranking", "likes"), previous=set(progress.get("reply_ids") or []))
         if mode == "status" and p["source"] == "fxembed"
         else None
     )
@@ -361,23 +361,28 @@ def collect_page(db, j):
     ):
         release(db, j, "succeeded")
         return
-    if verify_owner:
-        owners = [item.get("owner") or item["author"] for item in items if not item.get("_context")]
-        if len({o["id"] for o in owners}) != 1 or any(
-            (o.get("handle") or "").lower() != target.lower() for o in owners
-        ):
-            raise SourceError("Timeline owner could not be verified")
-        uid = owners[0]["id"]
+    if mode == "timeline":
+        # Old checkpoint jobs can use a numeric ID without an anchor. Apply
+        # the same identity check before both normal and partial-page writes.
+        if not uid:
+            owners = [item.get("owner") or item["author"] for item in items if not item.get("_context")]
+            matching = {o["id"] for o in owners if (o.get("handle") or "").lower() == target.lower()}
+            if verify_owner or any(o.get("handle") for o in owners):
+                if len(matching) != 1:
+                    raise SourceError("Timeline owner could not be verified")
+                uid = matching.pop()
+            elif len({o["id"] for o in owners}) > 1:
+                raise SourceError("Unexpected timeline owner")
+        if uid:
+            if route in (None, "replies"):
+                mark_reply_context(items, uid)
+            for item in items:
+                if not item.get("_context") and (item.get("owner") or item["author"])["id"] != uid:
+                    raise SourceError("Unexpected timeline owner")
     if conversation:
         # Exclusions may have changed while the network request was in flight.
         progress = db.execute("SELECT * FROM source_progress WHERE scope=%s", (scope,)).fetchone() or {}
     if anchored:
-        if route == "replies":
-            mark_reply_context(items, uid)
-        # Do not permit unrelated rows to establish a new timeline identity.
-        for item in items:
-            if not item.get("_context") and (item.get("owner") or item["author"])["id"] != uid:
-                raise SourceError("Unexpected timeline owner")
         if (
             anchor_items
             and db.execute("SELECT 1 FROM exclusions WHERE post_id=%s", (p["anchorPostId"],)).fetchone()

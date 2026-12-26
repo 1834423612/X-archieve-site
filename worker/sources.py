@@ -12,7 +12,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit
 
 import urllib3
 
-from .evidence import sanitize
+from .evidence import is_recommendation, sanitize
 from .ingest import digest, handle, identifier, normalize
 from .media import UpstreamError
 
@@ -37,6 +37,7 @@ class Conversation:
     reported: int | None = None
     replies: dict[str, str] = field(default_factory=dict)
     has_replies: bool = False
+    previous: set[str] = field(default_factory=set)
 
 
 PARSE_ERRORS = (ValueError, TypeError, KeyError, AttributeError, OverflowError, OSError)
@@ -148,12 +149,27 @@ def attachments(row, paid):
     return result
 
 
+def reply_parent(row):
+    parent = row.get("inReplyToId") or row.get("replying_to_status")
+    if not parent and isinstance(row.get("replying_to"), dict):
+        parent = row["replying_to"].get("status")
+    return parent
+
+
 def convert(row, paid, depth=0):
     if not isinstance(row, dict):
         raise SourceError("Invalid post record")
-    if row.get("type") == "tombstone":
+    if row.get("type") in (
+        "tombstone",
+        "user",
+        "user_card",
+        "profile",
+        "module",
+    ) or is_recommendation(row):
         return []
     author = row.get("author") or {}
+    if is_recommendation(author) or is_recommendation(row.get("reposted_by")):
+        return []
     a = {
         "id": identifier(author.get("id")),
         "handle": author.get("userName") or author.get("screen_name"),
@@ -177,9 +193,9 @@ def convert(row, paid, depth=0):
         return items
     note = row.get("note_tweet") or {}
     quote = row.get("quoted_tweet") or row.get("quote") or {}
-    reply = row.get("inReplyToId") or row.get("replying_to_status")
-    if isinstance(row.get("replying_to"), dict):
-        reply = reply or row["replying_to"].get("status")
+    if is_recommendation(quote) or is_recommendation(quote.get("author")):
+        quote = {}
+    reply = reply_parent(row)
     item = {
         "id": identifier(row.get("id")),
         "author": a,
@@ -259,6 +275,7 @@ def public_profile(name):
         profile = body.get("profile") or body.get("user") or {}
         if (
             not isinstance(profile, dict)
+            or is_recommendation(profile)
             or profile.get("protected")
             or str(profile.get("screen_name", "")).lower() != name.lower()
         ):
@@ -337,23 +354,32 @@ def public_status(target, cursor, conversation):
         return data, items
 
 
-def thread_replies(target, thread):
-    """The author thread also includes ancestors. Keep only descendants of this post."""
+def conversation_rows(target, replies, thread, previous):
+    """Order only descendants of the focal post or a reply saved in this job.
+
+    The two provider lists can be out of order, overlap, or contain other
+    conversations. Keep each row with its own quote until the parent is known.
+    """
     children = {}
-    for row in thread if isinstance(thread, list) else []:
-        if not isinstance(row, dict) or not isinstance(row.get("id"), str):
+    for row in [*replies, *(thread if isinstance(thread, list) else [])]:
+        if not isinstance(row, dict) or is_recommendation(row):
             continue
-        reply = row.get("replying_to")
-        if isinstance(reply, dict) and isinstance(reply.get("status"), str):
-            children.setdefault(reply["status"], []).append(row)
-    seen = {target}
-    pending = [target]
+        parent = reply_parent(row)
+        if isinstance(parent, str):
+            children.setdefault(parent, []).append(row)
+    seen = {target, *previous}
+    pending = list(seen)
+    ordered = []
     while pending:
         for child in children.get(pending.pop(), ()):
-            if child["id"] not in seen:
-                pending.append(child["id"])
-                seen.add(child["id"])
-                yield child
+            pid = child.get("id")
+            if isinstance(pid, str):
+                if pid in seen:
+                    continue
+                pending.append(pid)
+                seen.add(pid)
+            ordered.append(child)
+    return ordered
 
 
 def resolve_anchor(name, pid, pinned_id=None):
@@ -413,7 +439,7 @@ def fetch_page(source, mode, target, cursor, window=None, *, conversation=None, 
                 raise SourceError("Missing replies on continuation")
             return items, None
         conversation.has_replies = True
-        rows = [*data["replies"], *thread_replies(target, data.get("thread"))]
+        rows = conversation_rows(target, data["replies"], data.get("thread"), conversation.previous)
         tokens = data.get("cursor") or {}
         next_cursor = tokens.get("bottom") if isinstance(tokens, dict) else tokens
     elif source == "fxembed":
@@ -473,6 +499,26 @@ def fetch_page(source, mode, target, cursor, window=None, *, conversation=None, 
         failures.append((digest("invalid_cursor"), None, None, "invalid_cursor"))
         next_cursor = None
     for row in rows:
+        if is_recommendation(row):
+            continue
+        if (
+            mode == "status"
+            and not conversation
+            and isinstance(row, dict)
+            and row.get("id") != target
+        ):
+            continue
+        if conversation:
+            # Ignore descendants of a rejected or unparseable row on this page.
+            parent = reply_parent(row)
+            if (
+                parent != target
+                and parent not in conversation.previous
+                and parent not in conversation.replies
+            ):
+                continue
+            if row.get("reposted_by") or row.get("reposted_status") or row.get("retweeted_tweet"):
+                continue
         try:
             # Search sometimes returns records just outside the requested window.
             # Filter the top-level event before expanding its quoted context.
@@ -483,6 +529,11 @@ def fetch_page(source, mode, target, cursor, window=None, *, conversation=None, 
                 if stamp.tzinfo is None:
                     raise SourceError("Unknown search event timezone")
                 if not window[0] <= stamp.timestamp() < window[1]:
+                    continue
+                owner = row.get("reposted_by") or row.get("author") or {}
+                if (
+                    owner.get("userName") or owner.get("screen_name") or ""
+                ).lower() != target.lower():
                     continue
             parsed = convert(row, source == "twitterapi")
             for post in parsed:

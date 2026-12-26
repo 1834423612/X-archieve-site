@@ -7,7 +7,7 @@ EVIDENCE_SOURCES = {"fxembed", "twitterapi", "muse-xkit-fxembed", "muse-xkit-rss
 
 SENSITIVE = re.compile(
     r"cookie|authorization|password|api.?key|access.?token|auth.?token|secret|signature|x-amz-|credential|refresh.?token|bearer|^ct0$",
-    re.I,
+    re.IGNORECASE,
 )
 RELATED = {
     "quote",
@@ -21,6 +21,58 @@ RELATED = {
 }
 
 
+# Match structured provider metadata, never a display name, handle or post text.
+RECOMMENDATIONS = re.compile(
+    r"(?:whotofollow|(?:users?|accounts?)?you(?:might|may)like|peopleyoumayknow|"
+    r"(?:user|account|follow)?(?:recommend(?:ed|ations?)?|suggest(?:ed|ions?)?)|"
+    r"relatedusers?|promoted|advertisement)"
+    r"(?:users?|accounts?|posts?|tweets?|module|card|metadata)?\d*",
+    re.IGNORECASE,
+)
+
+
+def recommendation_tag(value):
+    return isinstance(value, str) and RECOMMENDATIONS.fullmatch(
+        value.replace("_", "").replace("-", "")
+    )
+
+
+def is_recommendation(row):
+    if not isinstance(row, dict):
+        return False
+    for key in (
+        "type",
+        "__typename",
+        "entry_id",
+        "entryId",
+        "itemType",
+        "moduleType",
+        "displayType",
+    ):
+        if recommendation_tag(row.get(key)):
+            return True
+    context = row.get("socialContext") or row.get("social_context")
+    if isinstance(context, dict) and recommendation_tag(context.get("type")):
+        return True
+    return any(
+        row.get(key) is True
+        for key in (
+            "recommendation",
+            "recommended",
+            "is_recommendation",
+            "isRecommendation",
+            "is_recommended",
+            "isRecommended",
+            "suggested",
+            "is_suggested",
+            "isSuggested",
+            "promoted",
+            "isPromoted",
+            "is_promoted",
+        )
+    ) or bool(row.get("promotedMetadata") or row.get("promoted_metadata"))
+
+
 def sanitize(value, nested=False):
     if isinstance(value, dict):
         if (
@@ -31,7 +83,7 @@ def sanitize(value, nested=False):
             return {"id": str(value["id"])}
         result = {}
         for k, v in value.items():
-            if SENSITIVE.search(k):
+            if SENSITIVE.search(k) or recommendation_tag(k) or is_recommendation(v):
                 continue
             if k in RELATED:
                 if isinstance(v, dict) and v.get("id"):
@@ -40,7 +92,7 @@ def sanitize(value, nested=False):
                 result[k] = sanitize(v, True)
         return result
     if isinstance(value, list):
-        return [sanitize(v, True) for v in value]
+        return [sanitize(v, True) for v in value if not is_recommendation(v)]
     if isinstance(value, str) and value.startswith(("https://", "http://")):
         url = urlsplit(value)
         if url.username or url.password:
