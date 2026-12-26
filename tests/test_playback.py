@@ -4,6 +4,7 @@ from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import patch
 
+from PIL import Image
 from test_video import make_video
 
 from worker.api import app
@@ -14,6 +15,44 @@ from worker.media import publish_file
 
 
 class PlaybackTest(unittest.TestCase):
+    def test_media_dimensions_and_duration_in_feed_details_and_history(self):
+        with (
+            connect() as db,
+            tempfile.TemporaryDirectory() as tmp,
+            patch.dict("os.environ", {"ARCHIVE_STORAGE": "local", "ARCHIVE_MEDIA_ROOT": tmp}),
+            patch("worker.api.connect", return_value=nullcontext(db)),
+        ):
+            def metadata(item):
+                return [(m["kind"], m["width"], m["height"], m["duration"]) for m in item["media"]]
+
+            client = app.test_client()
+            post = {"id": "31416", "author": {"id": "31"}, "media": [{"kind": "video"}]}
+            ingest_page(db, {"posts": [post]})
+            clip = Path(tmp) / "clip.mp4"
+            clip.write_bytes(make_video())
+            video = client.get("/api/posts/31416").json["post"]["media"][0]
+            publish_file(db, int(video["id"]), clip)
+            video_metadata = [("video", 32, 24, 2)]
+            self.assertEqual(metadata(client.get("/api/feed").json["posts"][0]), video_metadata)
+            self.assertEqual(metadata(client.get("/api/posts/31416").json["post"]), video_metadata)
+
+            edited = dict(post, media=[{"kind": "image"}, {"kind": "video"}])
+            ingest_page(db, {"posts": [edited]})
+            picture = Path(tmp) / "picture.png"
+            Image.new("RGB", (17, 29)).save(picture)
+            image = client.get("/api/posts/31416").json["post"]["media"][0]
+            publish_file(db, int(image["id"]), picture)
+
+            expected = [("image", 17, 29, None), ("video", None, None, None)]
+            feed = client.get("/api/feed?kind=media").json["posts"]
+            detail = client.get("/api/posts/31416").json
+            self.assertEqual(metadata(feed[0]), expected)
+            self.assertEqual(metadata(detail["post"]), expected)
+            current, previous = detail["versions"]
+            self.assertEqual(metadata(current), expected)
+            self.assertEqual(metadata(previous), video_metadata)
+            db.rollback()
+
     def test_partial_playback_and_unsatisfiable_range(self):
         data = make_video()
         with (
