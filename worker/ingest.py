@@ -3,8 +3,10 @@
 import hashlib
 import json
 import re
+from contextlib import nullcontext
 from datetime import datetime
 
+from psycopg import Pipeline
 from psycopg.types.json import Jsonb
 
 from .evidence import EVIDENCE_SOURCES
@@ -171,11 +173,18 @@ def queue(db, job, key, payload, variant=None):
     )
 
 
-def save_post(db, p, rid):
+def observe_author(db, author, rid, authors):
+    # Only consecutive identical observations for this user are redundant.
+    # A -> B -> A must still produce three entries in handle history.
+    if author and authors.get(author["id"]) != author:
+        upsert_author(db, author, rid)
+        authors[author["id"]] = author
+
+
+def save_post(db, p, rid, authors, selected):
     pid = p["id"]
     author = p["author"]
-    if author:
-        upsert_author(db, author, rid)
+    observe_author(db, author, rid, authors)
     date = p["createdAt"]
     db.execute(
         """INSERT INTO posts(post_id,author_user_id,source_created_at,source_created_at_provenance,is_stub,availability)
@@ -186,23 +195,49 @@ def save_post(db, p, rid):
         (pid, author["id"] if author else None, date, "reported" if date else "unknown"),
     )
     content = {k: p[k] for k in ("text", "article", "media", "complete")}
-    current = db.execute(
-        """SELECT v.raw_post FROM posts p JOIN post_versions v ON v.version_id=p.selected_version_id
-                          WHERE p.post_id=%s""",
-        (pid,),
-    ).fetchone()
+    current = selected.get(pid)
     if current:
-        old = current["raw_post"]
         if not content["media"]:
-            content["media"] = old.get("media", [])
+            content["media"] = current.get("media", [])
         if not content["article"]:
-            content["article"] = old.get("article")
+            content["article"] = current.get("article")
         if not (content["text"] or "").strip():
-            content["text"] = old.get("text")
-    version = db.execute(
-        """INSERT INTO post_versions(post_id,response_id,observed_at,content_sha256,normalizer_version,full_text,is_text_complete,rich_text,raw_post)
-                          VALUES (%s,%s,now(),%s,'1',%s,%s,%s,%s) ON CONFLICT(post_id,content_sha256)
-                          DO UPDATE SET post_id=excluded.post_id RETURNING version_id""",
+            content["text"] = current.get("text")
+    # Apply sparse refreshes in input order, including repeated IDs in a batch.
+    fewer_media = current and sum(bool(m.get("url")) for m in content["media"]) < sum(
+        bool(m.get("url")) for m in current.get("media", [])
+    )
+    select = not current or not current["complete"] or (p["complete"] and not fewer_media)
+    if select:
+        selected[pid] = content
+    # Feed generated IDs directly into dependent writes without a network
+    # round trip per version, slot and variant. Only new variants need jobs.
+    db.execute(
+        """WITH saved AS (
+               INSERT INTO post_versions(post_id,response_id,observed_at,content_sha256,normalizer_version,
+                                         full_text,is_text_complete,rich_text,raw_post)
+               VALUES (%s,%s,now(),%s,'1',%s,%s,%s,%s)
+               ON CONFLICT(post_id,content_sha256) DO UPDATE SET post_id=excluded.post_id
+               RETURNING post_id,version_id,raw_post
+           ), chosen AS (
+               UPDATE posts p SET selected_version_id=s.version_id
+               FROM saved s WHERE p.post_id=s.post_id AND %s
+           ), slots AS (
+               INSERT INTO media_slots(post_version_id,slot_index,role,media_kind,alt_text)
+               SELECT version_id,idx-1,'attachment',item->>'kind',item->>'alt'
+               FROM saved, jsonb_array_elements(raw_post->'media') WITH ORDINALITY AS m(item,idx)
+               ON CONFLICT(post_version_id,role,slot_index) WHERE post_version_id IS NOT NULL
+               DO UPDATE SET slot_index=excluded.slot_index RETURNING slot_id,slot_index
+           ), variants AS (
+               INSERT INTO media_variants(slot_id,variant_key,response_id,source_url,source_url_observed_at,state)
+               SELECT slot_id,'playback',%s,url,now(),
+                      CASE WHEN coalesce(url,'')='' THEN 'unavailable' ELSE 'queued' END
+               FROM (SELECT slot_id,raw_post->'media'->slot_index->>'url' AS url FROM slots,saved) media
+               ON CONFLICT(slot_id,variant_key) DO NOTHING RETURNING variant_id,state
+           )
+           INSERT INTO jobs(job_type,dedupe_key,payload,media_variant_id)
+           SELECT 'download',variant_id::text,%s,variant_id FROM variants WHERE state='queued'
+           ON CONFLICT(job_type,dedupe_key) DO NOTHING""",
         (
             pid,
             rid,
@@ -211,45 +246,31 @@ def save_post(db, p, rid):
             p["complete"],
             Jsonb({"article": content["article"]}),
             Jsonb(content),
+            select,
+            rid,
+            Jsonb({"post": pid}),
         ),
-    ).fetchone()["version_id"]
-    # Retain new versions for inspection, but a sparse refresh must not hide
-    # existing attachments when the public endpoint omits media variants.
-    fewer_media = current and sum(bool(m.get("url")) for m in content["media"]) < sum(
-        bool(m.get("url")) for m in current["raw_post"].get("media", [])
     )
-    if not current or not current["raw_post"]["complete"] or (p["complete"] and not fewer_media):
-        db.execute("UPDATE posts SET selected_version_id=%s WHERE post_id=%s", (version, pid))
-    for i, m in enumerate(content["media"]):
-        slot = db.execute(
-            """INSERT INTO media_slots(post_version_id,slot_index,role,media_kind,alt_text) VALUES (%s,%s,'attachment',%s,%s)
-                           ON CONFLICT(post_version_id,role,slot_index) WHERE post_version_id IS NOT NULL DO UPDATE SET slot_index=excluded.slot_index RETURNING slot_id""",
-            (version, i, m["kind"], m["alt"]),
-        ).fetchone()["slot_id"]
-        v = db.execute(
-            """INSERT INTO media_variants(slot_id,variant_key,response_id,source_url,source_url_observed_at,state)
-                        VALUES (%s,'playback',%s,%s,now(),%s) ON CONFLICT(slot_id,variant_key) DO NOTHING RETURNING variant_id""",
-            (slot, rid, m["url"], "queued" if m["url"] else "unavailable"),
-        ).fetchone()
-        if v and m["url"]:
-            queue(db, "download", str(v["variant_id"]), {"post": pid}, v["variant_id"])
     for key, relation in [("replyTo", "reply_to"), ("quoteId", "quote_of")]:
         if p.get(key) and p[key] != pid:
-            db.execute("INSERT INTO posts(post_id) VALUES (%s) ON CONFLICT DO NOTHING", (p[key],))
+            db.execute(
+                "INSERT INTO posts(post_id) VALUES (%s) ON CONFLICT DO NOTHING",
+                (p[key],),
+            )
             db.execute(
                 """INSERT INTO post_relations VALUES (%s,%s,%s,%s,now()) ON CONFLICT DO NOTHING""",
                 (pid, p[key], relation, rid),
             )
     owner = p.get("owner", author)
-    if owner and owner != author:
-        upsert_author(db, owner, rid)
+    observe_author(db, owner, rid, authors)
     repost = p["kind"] == "repost"
     event_time = p["eventAt"] if repost else (p["eventAt"] or date)
     event_id = p.get("eventId") or (None if repost else pid)
     key = f"repost:{event_id or pid + ':' + str(event_time)}" if repost else "post:" + pid
     if owner:
         db.execute(
-            "DELETE FROM timeline_events WHERE displayed_post_id=%s AND owner_user_id IS NULL", (pid,)
+            "DELETE FROM timeline_events WHERE displayed_post_id=%s AND owner_user_id IS NULL",
+            (pid,),
         )
     elif db.execute("SELECT 1 FROM timeline_events WHERE displayed_post_id=%s", (pid,)).fetchone():
         return
@@ -293,24 +314,50 @@ def ingest_page(db, page, source="import", *, endpoint=None):
                       VALUES (%s,%s,'normalized-record-v1',true,'parsed',now()) RETURNING response_id""",
         (run, endpoint or source),
     ).fetchone()["response_id"]
-    skipped = 0
-    for ordinal, item in enumerate(page["posts"]):
+    ids = []
+    for item in page["posts"]:
         if not isinstance(item, dict):
             raise ValueError("Expected a post object")
-        pid = identifier(item.get("id"))
-        if db.execute("SELECT 1 FROM exclusions WHERE post_id=%s", (pid,)).fetchone():
-            skipped += 1
-            continue
-        p = normalize(item)
-        save_post(db, p, rid)
-        db.execute("INSERT INTO captured_items VALUES (%s,%s,%s,%s)", (rid, ordinal, pid, Jsonb(p)))
-        if source in EVIDENCE_SOURCES and isinstance(item.get("_evidence"), dict):
-            raw = item["_evidence"]
-            db.execute(
-                "INSERT INTO source_records VALUES (%s,%s,%s,%s,%s,%s)",
-                (rid, ordinal, pid, source, Jsonb(raw), digest(raw)),
+        ids.append(identifier(item.get("id")))
+    excluded = {
+        row["post_id"]
+        for row in db.execute("SELECT post_id FROM exclusions WHERE post_id=ANY(%s)", (ids,))
+    }
+    saved = 0
+    authors = {}
+    # The transaction guard remains held across all batches. Pipeline exits
+    # surface any deferred SQL errors before the caller advances a checkpoint.
+    batch_size = 64
+    for start in range(0, len(ids), batch_size):
+        batch = ids[start : start + batch_size]
+        selected = {
+            row["post_id"]: row["raw_post"]
+            for row in db.execute(
+                """SELECT p.post_id,v.raw_post FROM posts p
+                   JOIN post_versions v ON v.version_id=p.selected_version_id
+                   WHERE p.post_id=ANY(%s)""",
+                (batch,),
             )
-    return {"saved": len(page["posts"]) - skipped, "excluded": skipped}
+        }
+        with db.pipeline() if Pipeline.is_supported() else nullcontext():
+            for ordinal, pid in enumerate(batch, start):
+                if pid in excluded:
+                    continue
+                item = page["posts"][ordinal]
+                p = normalize(item)
+                save_post(db, p, rid, authors, selected)
+                db.execute(
+                    "INSERT INTO captured_items VALUES (%s,%s,%s,%s)",
+                    (rid, ordinal, pid, Jsonb(p)),
+                )
+                if source in EVIDENCE_SOURCES and isinstance(item.get("_evidence"), dict):
+                    raw = item["_evidence"]
+                    db.execute(
+                        "INSERT INTO source_records VALUES (%s,%s,%s,%s,%s,%s)",
+                        (rid, ordinal, pid, source, Jsonb(raw), digest(raw)),
+                    )
+                saved += 1
+    return {"saved": saved, "excluded": len(ids) - saved}
 
 
 def exclude(db, pid):
