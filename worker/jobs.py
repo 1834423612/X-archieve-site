@@ -20,7 +20,7 @@ from .media import (
     reap_uploads,
     variant_info,
 )
-from .sources import PartialPage, fetch_page, resolve_account
+from .sources import Conversation, PartialPage, SourceError, fetch_page, resolve_account
 
 
 class LostLease(Exception):
@@ -47,6 +47,8 @@ def claim(db):
         """WITH candidate AS (
         SELECT job_id FROM jobs WHERE attempts<max_attempts AND
           ((state='ready' AND run_after<=now()) OR (state='leased' AND lease_until<now()))
+          AND NOT EXISTS (SELECT FROM provider_cooldowns WHERE provider=jobs.payload->>'source'
+                          AND retry_at>now())
         ORDER BY CASE WHEN job_type IN ('download','gc') THEN 0 ELSE 1 END,priority,run_after,job_id
         FOR UPDATE SKIP LOCKED LIMIT 1)
         UPDATE jobs j SET state='leased',lease_token=lease_token+1,lease_until=now()+interval '15 minutes',
@@ -170,6 +172,56 @@ def record_progress(db, scope, payload, mode, items, cursor, seen, state, pages)
     )
 
 
+def capture_replies(db, scope, target, conversation, progress, items, cursor, *, incomplete=False):
+    """Keep distinct reply IDs across pages and count only records retained locally."""
+    previous = set(progress.get("reply_ids") or [])
+    direct = set(progress.get("direct_reply_ids") or [])
+    excluded = {
+        r["post_id"]
+        for r in db.execute(
+            "SELECT post_id FROM exclusions WHERE post_id=ANY(%s)",
+            (list(conversation.replies),),
+        )
+    }
+    new = conversation.replies.keys() - previous - excluded
+    direct.update(pid for pid in new if conversation.replies[pid] == target)
+    archived = previous | new
+    # FxEmbed can return empty pages with an endless series of fresh cursors.
+    if progress.get("cursor") and not new and not incomplete:
+        cursor = None
+    # Keep the first observation of each reply and the original focal post.
+    seen = previous | ({target} if progress.get("endpoint") else set())
+    unique = []
+    for item in items:
+        if item["id"] not in seen:
+            unique.append(item)
+            seen.add(item["id"])
+    ingest_page(db, {"posts": unique}, "fxembed", endpoint=conversation.endpoint)
+    reported = progress.get("reported_replies")
+    if reported is None:
+        reported = conversation.reported
+    if not conversation.has_replies:
+        state = "status_only"
+    elif cursor or incomplete or (reported is not None and len(direct) < reported):
+        state = "partial"
+    else:
+        state = "endpoint_exhausted"
+    db.execute(
+        """UPDATE source_progress SET endpoint=%s,reply_state=%s,reported_replies=%s,
+           reply_ids=%s,direct_reply_ids=%s WHERE scope=%s""",
+        (conversation.endpoint, state, reported, sorted(archived), sorted(direct), scope),
+    )
+    supplement = bool(
+        conversation.has_replies
+        and conversation.ranking == "likes"
+        and not cursor
+        and not incomplete
+        and reported is not None
+        and len(direct) < reported
+    )
+    return cursor, supplement
+
+
 def collect_page(db, j):
     p = j["payload"]
     scope = p.get("scope", str(j["job_id"])) + ":" + p.get("source", "fxembed")
@@ -183,19 +235,56 @@ def collect_page(db, j):
         return
     target = p["id"] if mode == "status" else p["handle"]
     uid = p.get("userId")
+    verify_owner = False
     if mode == "timeline":
         tracked = db.execute("SELECT user_id FROM targets WHERE handle=%s", (target,)).fetchone()
         if tracked:
-            uid = tracked["user_id"] or resolve_account(p["source"], target)
+            try:
+                uid = tracked["user_id"] or resolve_account(p["source"], target)
+            except UpstreamError as exc:
+                if p["source"] != "fxembed" or exc.status != 404 or exc.retry_after:
+                    raise
+                verify_owner = True
         if uid:
             target = "id:" + uid
+    conversation = (
+        Conversation(p.get("ranking", "likes"))
+        if mode == "status" and p["source"] == "fxembed"
+        else None
+    )
+    failed = []
     try:
-        items, cursor = fetch_page(p["source"], mode, target, progress.get("cursor"), p.get("window"))
+        items, cursor = fetch_page(
+            p["source"],
+            mode,
+            target,
+            progress.get("cursor"),
+            p.get("window"),
+            conversation=conversation,
+        )
     except PartialPage as exc:
-        guard(db)
-        fence(db, j)
+        items, cursor, failed = exc.items, exc.cursor, exc.failures
+    guard(db)
+    fence(db, j)
+    if (
+        mode == "status"
+        and db.execute("SELECT 1 FROM exclusions WHERE post_id=%s", (target,)).fetchone()
+    ):
+        release(db, j, "succeeded")
+        return
+    if verify_owner:
+        owners = [item.get("owner") or item["author"] for item in items if not item.get("_context")]
+        if len({o["id"] for o in owners}) != 1 or any(
+            (o.get("handle") or "").lower() != target.lower() for o in owners
+        ):
+            raise SourceError("Timeline owner could not be verified")
+        uid = owners[0]["id"]
+    if conversation:
+        # Exclusions may have changed while the network request was in flight.
+        progress = db.execute("SELECT * FROM source_progress WHERE scope=%s", (scope,)).fetchone() or {}
+    if failed:
         failures = 0
-        for sha, pid, record, reason in exc.failures:
+        for sha, pid, record, reason in failed:
             if pid and db.execute("SELECT 1 FROM exclusions WHERE post_id=%s", (pid,)).fetchone():
                 continue
             failures += 1
@@ -205,23 +294,32 @@ def collect_page(db, j):
                 (scope, p["source"], sha, pid, Jsonb(record) if record is not None else None, reason),
             )
         if failures:
-            ingest_page(db, {"posts": exc.items}, p["source"])
             record_progress(
                 db,
                 scope,
                 p,
                 mode,
-                exc.items,
+                items,
                 progress.get("cursor"),
                 progress.get("seen", []),
                 "unparsed_records",
                 progress.get("pages", 0),
             )
+            if conversation:
+                capture_replies(
+                    db,
+                    scope,
+                    target,
+                    conversation,
+                    progress,
+                    items,
+                    progress.get("cursor"),
+                    incomplete=True,
+                )
+            else:
+                ingest_page(db, {"posts": items}, p["source"])
             release(db, j, "paused", error="unparsed_records")
             return
-        items, cursor = exc.items, exc.cursor
-    guard(db)
-    fence(db, j)
     if mode == "timeline" and uid:
         db.execute(
             "UPDATE targets SET user_id=%s WHERE handle=%s AND user_id IS NULL", (uid, p["handle"])
@@ -230,14 +328,26 @@ def collect_page(db, j):
         for item in items:
             if item["id"] == p["id"]:
                 item[p["mark"]] = True
-    ingest_page(db, {"posts": items}, p["source"])
-    seen = list(progress.get("seen", []))
+    supplement = False
+    if conversation:
+        db.execute(
+            "INSERT INTO source_progress(scope,state) VALUES (%s,'in_progress') ON CONFLICT DO NOTHING",
+            (scope,),
+        )
+        cursor, supplement = capture_replies(db, scope, target, conversation, progress, items, cursor)
+        if supplement:
+            p = {**p, "ranking": "recency"}
+            db.execute("UPDATE jobs SET payload=%s WHERE job_id=%s", (Jsonb(p), j["job_id"]))
+    else:
+        ingest_page(db, {"posts": items}, p["source"])
+    seen = [] if supplement else list(progress.get("seen", []))
     pages = progress.get("pages", 0) + 1
     cycle = bool(cursor and cursor in seen)
     if cursor and not cycle:
         seen.append(cursor)
     budget = max(1, int(os.getenv("ARCHIVE_PAGES_PER_RUN", "25")))
-    at_limit = bool(cursor and pages % budget == 0)
+    more = bool(cursor or supplement)
+    at_limit = more and pages % budget == 0
     events = [i.get("eventId") or i["id"] for i in items if not i.get("_context")]
     if mode == "timeline" and pages == 1 and events and not p.get("backlog"):
         db.execute("UPDATE targets SET head_ids=%s WHERE handle=%s", (events[:6], p["handle"]))
@@ -261,7 +371,7 @@ def collect_page(db, j):
         else (
             "page_budget"
             if at_limit
-            else ("recent_scan" if recent_end else ("in_progress" if cursor else "endpoint_exhausted"))
+            else ("recent_scan" if recent_end else ("in_progress" if more else "endpoint_exhausted"))
         )
     )
     record_progress(db, scope, p, mode, items, cursor, seen, state, pages)
@@ -276,7 +386,7 @@ def collect_page(db, j):
                 "UPDATE targets SET state='waiting',next_sync=now()+make_interval(secs=>%s) WHERE handle=%s",
                 (max(60, int(os.getenv("ARCHIVE_SYNC_SECONDS", "3600"))), p["handle"]),
             )
-    elif not cursor or recent_end:
+    elif not more or recent_end:
         release(db, j, "succeeded")
     else:
         release(db, j, "ready", delay=max(1, int(os.getenv("ARCHIVE_PAGE_INTERVAL", "6"))), reset=True)
@@ -318,12 +428,32 @@ def handle_failure(db, j, exc):
     fence(db, j)
     status = exc.status if isinstance(exc, UpstreamError) else None
     error = f"http_{status}" if status else type(exc).__name__
+    saved_status = False
+    if j["job_type"] == "status" and j["payload"].get("source") == "fxembed":
+        p = j["payload"]
+        scope = p.get("scope", str(j["job_id"])) + ":fxembed"
+        saved_status = db.execute(
+            """INSERT INTO source_progress(scope,provider,target,mode,state,reply_state)
+               VALUES (%s,'fxembed',%s,'status',%s,'unavailable')
+               ON CONFLICT (scope) DO UPDATE SET state=excluded.state,updated_at=now(),
+               reply_state=CASE WHEN source_progress.endpoint IS NULL THEN 'unavailable' ELSE 'partial' END
+               RETURNING endpoint IS NOT NULL AS saved""",
+            (scope, p["id"], error),
+        ).fetchone()["saved"]
     delay = max(min(3600, 15 * 2 ** min(j["attempts"], 8)), getattr(exc, "retry_after", 0))
+    if (status == 429 or getattr(exc, "retry_after", 0)) and j["payload"].get("source"):
+        db.execute(
+            """INSERT INTO provider_cooldowns VALUES (%s,now()+make_interval(secs=>%s))
+               ON CONFLICT(provider) DO UPDATE SET retry_at=greatest(provider_cooldowns.retry_at,excluded.retry_at)""",
+            (j["payload"]["source"], delay),
+        )
     if status in (401, 402, 403, 404, 410, 429) or isinstance(exc, (ValueError, KeyError)):
         release(db, j, "paused", delay, error)
     elif (
         status
         and status >= 500
+        and not saved_status
+        and not getattr(exc, "retry_after", 0)
         and j["attempts"] >= 2
         and j["job_type"] in ("timeline", "status")
         and j["payload"].get("source") == "fxembed"

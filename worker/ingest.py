@@ -197,7 +197,7 @@ def save_post(db, p, rid):
             content["media"] = old.get("media", [])
         if not content["article"]:
             content["article"] = old.get("article")
-        if content["text"] is None:
+        if not (content["text"] or "").strip():
             content["text"] = old.get("text")
     version = db.execute(
         """INSERT INTO post_versions(post_id,response_id,observed_at,content_sha256,normalizer_version,full_text,is_text_complete,rich_text,raw_post)
@@ -213,7 +213,12 @@ def save_post(db, p, rid):
             Jsonb(content),
         ),
     ).fetchone()["version_id"]
-    if not current or p["complete"] or not current["raw_post"]["complete"]:
+    # Retain new versions for inspection, but a sparse refresh must not hide
+    # existing attachments when the public endpoint omits media variants.
+    fewer_media = current and sum(bool(m.get("url")) for m in content["media"]) < sum(
+        bool(m.get("url")) for m in current["raw_post"].get("media", [])
+    )
+    if not current or not current["raw_post"]["complete"] or (p["complete"] and not fewer_media):
         db.execute("UPDATE posts SET selected_version_id=%s WHERE post_id=%s", (version, pid))
     for i, m in enumerate(content["media"]):
         slot = db.execute(
@@ -270,7 +275,7 @@ def save_post(db, p, rid):
     )
 
 
-def ingest_page(db, page, source="import"):
+def ingest_page(db, page, source="import", *, endpoint=None):
     if (
         not isinstance(page, dict)
         or not isinstance(page.get("posts"), list)
@@ -286,7 +291,7 @@ def ingest_page(db, page, source="import"):
     rid = db.execute(
         """INSERT INTO raw_responses(run_id,endpoint_name,body_sanitization_version,record_scoped,last_parse_state,last_parsed_at)
                       VALUES (%s,%s,'normalized-record-v1',true,'parsed',now()) RETURNING response_id""",
-        (run, source),
+        (run, endpoint or source),
     ).fetchone()["response_id"]
     skipped = 0
     for ordinal, item in enumerate(page["posts"]):
@@ -312,6 +317,12 @@ def exclude(db, pid):
     guard(db)
     identifier(pid)
     db.execute("INSERT INTO exclusions(post_id) VALUES (%s) ON CONFLICT DO NOTHING", (pid,))
+    db.execute(
+        """UPDATE source_progress SET reply_ids=array_remove(reply_ids,%s),
+           direct_reply_ids=array_remove(direct_reply_ids,%s),reply_state='partial'
+           WHERE %s=ANY(reply_ids)""",
+        (pid, pid, pid),
+    )
     db.execute("DELETE FROM parse_failures WHERE post_id=%s", (pid,))
     db.execute("DELETE FROM captured_items WHERE post_id=%s", (pid,))
     db.execute("DELETE FROM marks WHERE post_id=%s", (pid,))

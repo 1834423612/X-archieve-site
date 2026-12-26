@@ -2,7 +2,9 @@
 
 import json
 import os
+import threading
 import time
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from urllib.parse import parse_qsl, urlencode, urlsplit
@@ -26,8 +28,33 @@ class PartialPage(SourceError):
         self.cursor = cursor
 
 
+@dataclass
+class Conversation:
+    ranking: str = "likes"
+    endpoint: str | None = None
+    reported: int | None = None
+    replies: dict[str, str] = field(default_factory=dict)
+    has_replies: bool = False
+
+
+PARSE_ERRORS = (ValueError, TypeError, KeyError, AttributeError, OverflowError, OSError)
+_next_request = {}
+_pace_lock = threading.Lock()
+
+
+def pace(endpoint):
+    # One worker handles many jobs, including immediate fallbacks and profile lookups.
+    host = urlsplit(endpoint).hostname
+    with _pace_lock:
+        delay = _next_request.get(host, 0) - time.monotonic()
+        if delay > 0:
+            time.sleep(delay)
+        _next_request[host] = time.monotonic() + max(1, int(os.getenv("ARCHIVE_PAGE_INTERVAL", "6")))
+
+
 def request_json(endpoint, params, headers):
     url = endpoint + "?" + urlencode({k: v for k, v in params.items() if v is not None})
+    pace(endpoint)
     with urllib3.PoolManager(timeout=urllib3.Timeout(connect=10, read=35)) as pool:
         with pool.request(
             "GET", url, headers=headers, preload_content=False, redirect=False, retries=False
@@ -212,26 +239,112 @@ def resolve_account(source, name):
     return identifier(profile.get("id"))
 
 
-def fetch_page(source, mode, target, cursor, window=None):
+def public_status(target, cursor, conversation):
+    """A cursor belongs only to the conversation which issued it."""
+    routes = (
+        ("fxembed-v2-conversation", "2/conversation/", "status"),
+        ("fxembed-v2-status", "2/status/", "status"),
+        ("fxembed-v1-status", "status/", "tweet"),
+    )
+    for name, path, key in routes:
+        params = (
+            {"ranking_mode": conversation.ranking, "cursor": cursor} if name == routes[0][0] else {}
+        )
+        last = bool(cursor) or conversation.ranking == "recency" or name == routes[-1][0]
+        try:
+            data = request_json("https://api.fxtwitter.com/" + path + target, params, {})
+            code = int(data.get("code", 200))
+            if code == 204:
+                raise SourceError("Empty provider page")
+            if code != 200:
+                raise UpstreamError(code)
+            row = data.get(key)
+            if cursor and row is None and isinstance(data.get("replies"), list):
+                # Subsequent pages can omit the already archived focal post.
+                conversation.endpoint = name
+                return data, []
+            if not isinstance(row, dict) or row.get("id") != target:
+                raise SourceError("Requested post unavailable")
+            items = convert(row, False)
+            if not items:
+                raise SourceError("Requested post unavailable")
+            for item in items:
+                normalize(item)
+            root = items[0]
+            if not ((root.get("text") or "").strip() or root.get("media") or root.get("article")):
+                if not root.get("createdAt"):
+                    raise SourceError("Empty provider record")
+                root["complete"] = False
+        except UpstreamError as exc:
+            if last or exc.retry_after or (exc.status != 404 and not 500 <= exc.status < 600):
+                raise
+            continue
+        except (*PARSE_ERRORS, urllib3.exceptions.HTTPError) as exc:
+            if last:
+                if isinstance(exc, (OSError, urllib3.exceptions.HTTPError)):
+                    raise
+                raise SourceError("Requested post unavailable") from exc
+            continue
+        conversation.endpoint = name
+        count = row.get("replies")
+        if type(count) is int and 0 <= count < 2**63:
+            conversation.reported = count
+        return data, items
+
+
+def thread_replies(target, thread):
+    """The author thread also includes ancestors. Keep only descendants of this post."""
+    children = {}
+    for row in thread if isinstance(thread, list) else []:
+        if not isinstance(row, dict) or not isinstance(row.get("id"), str):
+            continue
+        reply = row.get("replying_to")
+        if isinstance(reply, dict) and isinstance(reply.get("status"), str):
+            children.setdefault(reply["status"], []).append(row)
+    seen = {target}
+    pending = [target]
+    while pending:
+        for child in children.get(pending.pop(), ()):
+            if child["id"] not in seen:
+                pending.append(child["id"])
+                seen.add(child["id"])
+                yield child
+
+
+def fetch_page(source, mode, target, cursor, window=None, *, conversation=None):
     if mode == "status":
         identifier(target)
     elif mode == "timeline" and target.startswith("id:"):
         identifier(target[3:])
     else:
         handle(target)
-    if source == "fxembed":
+    items = []
+    if source == "fxembed" and mode == "status":
+        conversation = conversation or Conversation()
+        data, items = public_status(target, cursor, conversation)
+        if conversation.endpoint != "fxembed-v2-conversation" or not isinstance(
+            data.get("replies"), list
+        ):
+            if cursor:
+                raise SourceError("Missing replies on continuation")
+            return items, None
+        conversation.has_replies = True
+        rows = [*data["replies"], *thread_replies(target, data.get("thread"))]
+        tokens = data.get("cursor") or {}
+        next_cursor = tokens.get("bottom") if isinstance(tokens, dict) else tokens
+    elif source == "fxembed":
         if mode == "window":
             raise SourceError("Date search needs the configured search provider")
-        path = f"status/{target}" if mode == "status" else f"profile/{target}/statuses"
+        path = f"profile/{target}/statuses"
         data = request_json(
             "https://api.fxtwitter.com/2/" + path,
-            {"count": 20, "with_replies": "true", "cursor": cursor} if mode != "status" else {},
+            {"count": 20, "with_replies": "true", "cursor": cursor},
             {},
         )
         if data.get("code", 200) not in (200, 204):
             raise UpstreamError(int(data["code"]))
-        rows = [data.get("status")] if mode == "status" else data.get("results")
-        next_cursor = (data.get("cursor") or {}).get("bottom") if mode != "status" else None
+        rows = data.get("results")
+        next_cursor = (data.get("cursor") or {}).get("bottom")
     elif source == "twitterapi":
         key = os.getenv("TWITTERAPI_IO_KEY")
         if not key:
@@ -266,12 +379,16 @@ def fetch_page(source, mode, target, cursor, window=None):
             raise SourceError("Provider omitted next cursor")
     else:
         raise SourceError("Unknown provider")
-    if not isinstance(rows, list) or (mode == "status" and not rows):
+    if not isinstance(rows, list) or (mode == "status" and not conversation and not rows):
         raise SourceError("Missing provider result array")
-    if next_cursor is not None and (not isinstance(next_cursor, str) or len(next_cursor) > 8192):
-        raise SourceError("Invalid provider cursor")
-    items = []
     failures = []
+    if next_cursor is not None and (
+        not isinstance(next_cursor, str) or len(next_cursor) > 8192 or "\x00" in next_cursor
+    ):
+        if not conversation:
+            raise SourceError("Invalid provider cursor")
+        failures.append((digest("invalid_cursor"), None, None, "invalid_cursor"))
+        next_cursor = None
     for row in rows:
         try:
             # Search sometimes returns records just outside the requested window.
@@ -287,8 +404,15 @@ def fetch_page(source, mode, target, cursor, window=None):
             parsed = convert(row, source == "twitterapi")
             for post in parsed:
                 normalize(post)
+            if conversation and parsed:
+                reply = parsed[0]
+                if reply["id"] == target or reply["id"] in conversation.replies:
+                    continue
+                if not reply.get("replyTo") or reply["replyTo"] == reply["id"]:
+                    raise SourceError("Missing reply parent")
+                conversation.replies[reply["id"]] = reply["replyTo"]
             items.extend(parsed)
-        except (ValueError, TypeError, KeyError, AttributeError, OverflowError) as exc:
+        except PARSE_ERRORS as exc:
             pid = row.get("id") if isinstance(row, dict) else None
             try:
                 pid = identifier(pid)
@@ -296,12 +420,22 @@ def fetch_page(source, mode, target, cursor, window=None):
                 pid = None
             body = sanitize(row) if pid else None
             failures.append(
-                (digest(body if pid else (str(type(row)), len(failures))), pid, body, type(exc).__name__)
+                (
+                    digest(body if pid else (str(type(row)), len(failures))),
+                    pid,
+                    body,
+                    type(exc).__name__,
+                )
             )
     if failures:
         raise PartialPage(items, failures, next_cursor or None)
-    if mode == "status" and not any(
-        item["id"] == target or item.get("eventId") == target for item in items
+    if (
+        mode == "status"
+        and not conversation
+        and not any(
+            not item.get("_context") and (item["id"] == target or item.get("eventId") == target)
+            for item in items
+        )
     ):
         raise SourceError("Requested post unavailable")
     return items, next_cursor or None

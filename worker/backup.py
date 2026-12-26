@@ -71,7 +71,8 @@ def export_bundle(db, path, database_dump=False):
                 (
                     r["body"]
                     for r in db.execute("""SELECT CASE WHEN s.post_id IS NULL THEN c.body ELSE
-                c.body || jsonb_build_object('_evidence',s.body,'_provider',s.provider) END AS body FROM captured_items c
+                c.body || jsonb_build_object('_evidence',s.body,'_provider',s.provider,'_endpoint',r.endpoint_name)
+                END AS body FROM captured_items c JOIN raw_responses r USING(response_id)
                 LEFT JOIN source_records s USING(response_id,ordinal) ORDER BY c.response_id,c.ordinal""")
                 ),
             )
@@ -127,7 +128,9 @@ def export_bundle(db, path, database_dump=False):
             lines(
                 archive,
                 "tasks.jsonl",
-                db.execute("""SELECT job_type,dedupe_key,payload,state,run_after,attempts,max_attempts,last_error_code
+                db.execute("""SELECT job_type,dedupe_key,
+                CASE WHEN payload ? 'scope' THEN payload ELSE payload || jsonb_build_object('scope',job_id::text) END payload,
+                state,run_after,attempts,max_attempts,last_error_code
                 FROM jobs WHERE job_type IN ('timeline','status','window') AND state<>'succeeded' ORDER BY job_id"""),
             )
             lines(
@@ -220,13 +223,22 @@ def restore_bundle(db, path, latest_journal):
         count = 0
         for row in records("posts"):
             source = row.pop("_provider", "restore")
+            endpoint = row.pop("_endpoint", None)
+            if endpoint not in (
+                None,
+                source,
+                "fxembed-v2-conversation",
+                "fxembed-v2-status",
+                "fxembed-v1-status",
+            ):
+                raise ValueError("Invalid endpoint in archive")
             if source != "restore" and source not in EVIDENCE_SOURCES:
                 raise ValueError("Invalid provider in archive")
             if "_evidence" in row:
                 from .evidence import sanitize
 
                 row["_evidence"] = sanitize(row["_evidence"])
-            count += ingest_page(db, {"posts": [row]}, source)["saved"]
+            count += ingest_page(db, {"posts": [row]}, source, endpoint=endpoint)["saved"]
         for row in records("versionTimes"):
             db.execute(
                 "UPDATE post_versions SET observed_at=%s WHERE post_id=%s AND content_sha256=%s",
@@ -325,10 +337,24 @@ def restore_bundle(db, path, latest_journal):
                 ),
             )
         for r in records("progress"):
+            if r.get("reply_ids"):
+                # The independent deletion journal may be newer than this snapshot.
+                retained = {
+                    row["post_id"]
+                    for row in db.execute(
+                        "SELECT post_id FROM posts WHERE post_id=ANY(%s) AND NOT is_stub",
+                        (r["reply_ids"],),
+                    )
+                }
+                if len(retained) != len(r["reply_ids"]):
+                    r["reply_state"] = "partial"
+                r["reply_ids"] = sorted(retained)
+                r["direct_reply_ids"] = sorted(retained.intersection(r.get("direct_reply_ids") or []))
             db.execute(
                 """INSERT INTO source_progress(scope,cursor,seen,state,pages,updated_at,provider,target,mode,
-                    requested_from,requested_until,observed_from,observed_until)
-                    VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                    requested_from,requested_until,observed_from,observed_until,
+                    endpoint,reported_replies,reply_state,reply_ids,direct_reply_ids)
+                    VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
                         ON CONFLICT(scope) DO NOTHING""",
                 tuple(r[k] for k in ("scope", "cursor", "seen", "state", "pages", "updated_at"))
                 + tuple(
@@ -341,6 +367,11 @@ def restore_bundle(db, path, latest_journal):
                         "requested_until",
                         "observed_from",
                         "observed_until",
+                        "endpoint",
+                        "reported_replies",
+                        "reply_state",
+                        "reply_ids",
+                        "direct_reply_ids",
                     )
                 ),
             )
