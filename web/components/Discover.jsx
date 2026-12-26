@@ -17,9 +17,12 @@ export function SearchBox({ filters, accounts, scoped = false }) {
   const [open, setOpen] = useState(false);
   const input = useRef(null);
   const query = value.trim();
-  const matches = (accounts.data?.accounts || [])
-    .filter((a) => matchesAuthor(a, query))
-    .slice(0, 3);
+  const matches =
+    query && query !== "@"
+      ? (accounts.data?.accounts || [])
+          .filter((a) => matchesAuthor(a, query))
+          .slice(0, 3)
+      : [];
   const destination = queryPath("/search", {
     ...(scoped ? filters : {}),
     q: query,
@@ -75,19 +78,24 @@ export function SearchBox({ filters, accounts, scoped = false }) {
           {query ? (
             <Link
               href={destination}
+              prefetch={false}
               onClick={() => setOpen(false)}
               className="block truncate p-4 hover:bg-surface"
             >
               搜索「{query}」
             </Link>
           ) : (
-            <div className="p-4 font-bold">
-              {matches.length ? "归档作者" : "输入关键词搜索已备份的帖子"}
+            <div className="p-4 text-secondary">
+              输入关键词搜索已备份的帖子
             </div>
+          )}
+          {matches.length > 0 && (
+            <p className="px-4 pt-2 text-sm font-bold">已归档的作者</p>
           )}
           {matches.map((a) => (
             <Link
               key={a.id}
+              prefetch={false}
               className="flex items-center gap-3 p-3 hover:bg-surface"
               onClick={() => setOpen(false)}
               href={authorPath(a)}
@@ -152,17 +160,26 @@ function matchesAuthor(a, q) {
   );
 }
 
-function Follow({ author: a, status, refresh, notify }) {
+function SyncControl({ author: a, status, refresh, notify }) {
   const [pending, setPending] = useState(false);
-  const target = status.data?.targets?.find(
-    (t) => t.handle.toLowerCase() === a.handle?.toLowerCase(),
+  const targets = status.data?.targets;
+  if (!a.handle || !Array.isArray(targets)) return null;
+  const target = targets.find(
+    (t) => t.handle.toLowerCase() === a.handle.toLowerCase(),
   );
-  const active = target && target.state !== "disabled";
-  if (!a.handle) return null;
+  const active = ["ready", "waiting", "syncing"].includes(target?.state);
+  if (target && !active && target.state !== "disabled")
+    return (
+      <Link className={button} href="/crawl" prefetch={false}>
+        管理同步
+      </Link>
+    );
+  const label = active ? "暂停同步" : target ? "恢复同步" : "加入同步";
   async function toggle() {
+    if (pending) return;
     setPending(true);
     try {
-      if (target)
+      if (target) {
         await mutate(
           "/targets/" +
             encodeURIComponent(target.handle) +
@@ -170,12 +187,19 @@ function Follow({ author: a, status, refresh, notify }) {
           "POST",
           {},
         );
-      else await mutate("/crawl", "POST", { text: "@" + a.handle });
-      notify(
-        active
-          ? "已暂停 @" + a.handle + " 的同步，保留历史归档"
-          : "已在本站关注 @" + a.handle,
-      );
+        notify(
+          active
+            ? "已暂停 @" + a.handle + " 的同步，保留历史归档"
+            : "已恢复 @" + a.handle + " 的定期同步",
+        );
+      } else {
+        const result = await mutate("/crawl", "POST", { text: "@" + a.handle });
+        notify(
+          "@" +
+            a.handle +
+            (result.added ? " 已加入定期同步" : " 已在同步列表中"),
+        );
+      }
       refresh();
     } catch (e) {
       notify(e.message);
@@ -189,39 +213,34 @@ function Follow({ author: a, status, refresh, notify }) {
       className={
         (active ? button : primary) + " shrink-0 whitespace-nowrap text-sm"
       }
-      disabled={pending || !status.data}
+      disabled={pending}
       onClick={toggle}
-      aria-pressed={!!active}
       title={
         active ? "暂停此账号的定期抓取，保留历史归档" : "仅在本站定期抓取此账号"
       }
-      aria-label={(active ? "暂停同步 @" : "在本站关注 @") + a.handle}
+      aria-label={label + " @" + a.handle}
     >
-      {pending ? "处理中" : active ? "正在关注" : "关注"}
+      {pending ? "处理中" : label}
     </button>
   );
 }
 
-function AuthorRow({ a, compact, actions }) {
+function AuthorRow({ a }) {
   return (
     <li className="relative flex gap-3 px-4 py-3 transition-colors duration-200 hover:bg-hover">
       <Avatar author={a} />
       <div className="min-w-0 flex-1">
-        <div className="flex items-center gap-1">
-          <Link
-            href={authorPath(a)}
-            className="min-w-0 flex-1 leading-5 after:absolute after:inset-0 hover:[&>b]:underline"
-          >
-            <b className="block truncate">{a.name}</b>
-            {a.handle && (
-              <span className="block truncate text-secondary">@{a.handle}</span>
-            )}
-          </Link>
-          <div className="relative">
-            <Follow author={a} {...actions} />
-          </div>
-        </div>
-        {!compact && a.bio && (
+        <Link
+          href={authorPath(a)}
+          prefetch={false}
+          className="block leading-5 after:absolute after:inset-0 hover:[&>b]:underline"
+        >
+          <b className="block truncate">{a.name}</b>
+          {a.handle && (
+            <span className="block truncate text-secondary">@{a.handle}</span>
+          )}
+        </Link>
+        {a.bio && (
           <p className="mt-1 whitespace-pre-wrap wrap-anywhere">{a.bio}</p>
         )}
       </div>
@@ -253,11 +272,14 @@ export function Authors({ accounts, actions }) {
           value={value}
           onChange={(e) => setValue(e.target.value)}
         />
+        <p className="mt-2 text-sm text-secondary">
+          这里也包括转帖和回复中的作者。只有手动添加的账号会定期同步。
+        </p>
       </div>
       {list.length ? (
         <ul>
           {list.map((a) => (
-            <AuthorRow key={a.id} a={a} actions={actions} />
+            <AuthorRow key={a.id} a={a} />
           ))}
         </ul>
       ) : (
@@ -311,7 +333,7 @@ export function Profile({ profile, filters, revision, actions }) {
               >
                 <Icon icon="lucide:search" size={18} />
               </button>
-              <Follow author={a} {...actions} />
+              <SyncControl author={a} {...actions} />
             </div>
           </div>
           <h1 className="mt-3 text-xl leading-6 font-extrabold wrap-anywhere">
@@ -340,11 +362,19 @@ export function Profile({ profile, filters, revision, actions }) {
   );
 }
 
-export function Sidebar({ section, id, filters, actions, accounts, open }) {
+const syncLabels = {
+  ready: "排队中",
+  syncing: "同步中",
+  waiting: "等待同步",
+  disabled: "已暂停",
+  paused: "已暂停",
+  dead_letter: "重试已用尽",
+};
+
+export function Sidebar({ section, filters, actions, accounts, open }) {
   const data = actions.status.data;
-  const people =
-    accounts.data?.accounts.filter((a) => a.id !== id).slice(0, 3) || [];
-  const latest = data?.targets
+  const targets = data?.targets;
+  const latest = targets
     ?.map((t) => t.lastSuccess)
     .filter(Boolean)
     .sort()
@@ -370,19 +400,50 @@ export function Sidebar({ section, id, filters, actions, accounts, open }) {
       ) : (
         <div />
       )}
-      {people.length > 0 && (section !== "authors" || id) ? (
-        <section className={container}>
-          <h2 className={heading}>你可能会喜欢</h2>
-          <ul>
-            {people.map((a) => (
-              <AuthorRow key={a.id} a={a} actions={actions} compact />
-            ))}
-          </ul>
-          <Link href="/authors" className="block p-4 text-link hover:bg-hover">
-            显示更多
+      {Array.isArray(targets) && section !== "crawl" && (
+        <section className={container} aria-label="同步账号">
+          <h2 className={heading}>同步账号</h2>
+          {targets.length ? (
+            <ul>
+              {targets.slice(0, 3).map((target) => (
+                <li key={target.handle}>
+                  <Link
+                    href={queryPath("/search", {
+                      author: target.handle,
+                      kind: "all",
+                    })}
+                    prefetch={false}
+                    title={"查看 @" + target.handle + " 的本地帖子"}
+                    className="flex items-center gap-3 px-4 py-3 transition-colors hover:bg-hover"
+                  >
+                    <Avatar author={{ id: target.handle, handle: target.handle }} />
+                    <span className="min-w-0 flex-1 leading-5">
+                      <b className="block truncate">@{target.handle}</b>
+                      <span className="block truncate text-[13px] text-secondary">
+                        {target.lastSuccess
+                          ? "上次同步 " + dateLabel(target.lastSuccess)
+                          : "暂无成功同步记录"}
+                      </span>
+                    </span>
+                    <span className="shrink-0 text-sm text-secondary">
+                      {syncLabels[target.state] || "状态未知"}
+                    </span>
+                  </Link>
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <p className="px-4 py-2 text-secondary">尚未添加同步账号</p>
+          )}
+          <Link
+            href="/crawl"
+            prefetch={false}
+            className="block p-4 text-link hover:bg-hover"
+          >
+            管理同步账号{targets.length > 3 && "（" + targets.length + "）"}
           </Link>
         </section>
-      ) : null}
+      )}
       {data && (
         <section className={container}>
           <h2 className={heading}>归档动态</h2>
@@ -390,7 +451,7 @@ export function Sidebar({ section, id, filters, actions, accounts, open }) {
             [
               "本地归档",
               data.posts.toLocaleString() + " 条帖子",
-              data.accounts + " 位作者",
+              "已归档 " + data.accounts + " 位作者",
               "/?collection=all&kind=all",
             ],
             [
@@ -412,6 +473,7 @@ export function Sidebar({ section, id, filters, actions, accounts, open }) {
             <Link
               key={label}
               href={url}
+              prefetch={false}
               className="block px-4 py-3 leading-5 transition-colors hover:bg-hover"
             >
               <span className="block text-[13px] leading-4 text-secondary">
@@ -432,10 +494,10 @@ export function Sidebar({ section, id, filters, actions, accounts, open }) {
         </section>
       )}
       <footer className="flex flex-wrap gap-x-3 gap-y-1 px-4 text-[13px] leading-4 text-secondary">
-        <Link className="hover:underline" href="/manage">
+        <Link className="hover:underline" href="/manage" prefetch={false}>
           导入与整理
         </Link>
-        <Link className="hover:underline" href="/crawl">
+        <Link className="hover:underline" href="/crawl" prefetch={false}>
           抓取队列
         </Link>
         <button className="hover:underline" onClick={() => open("settings")}>

@@ -291,7 +291,7 @@ export function Composer({ modal = false, done }) {
         {(text || modal) && (
           <p className="flex gap-1.5 border-b border-line py-2 text-[13px] text-secondary">
             <Icon icon="lucide:lock-keyhole" size={16} />
-            每行一项，保存到本地归档
+            每行一项。提交账号或主页链接会加入定期同步，提交帖子链接不会。
           </p>
         )}
         {error && (
@@ -314,7 +314,7 @@ export function Composer({ modal = false, done }) {
                 children: <Icon icon={"lucide:" + icon} size={19} />,
               };
               return href ? (
-                <Link key={icon} href={href} {...attr} />
+                <Link key={icon} href={href} prefetch={false} {...attr} />
               ) : (
                 <button
                   key={icon}
