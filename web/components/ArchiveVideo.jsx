@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { localMedia } from "./client";
 import Icon from "./Icon";
 
@@ -18,7 +18,7 @@ function clock(seconds) {
 
 // A single observer arbitrates playback for the feed and the open viewer.
 const players = new Map();
-let observer, active;
+let observer, dialogs, active;
 
 function play(video, manual = false) {
   if (active !== video) active?.pause();
@@ -33,10 +33,12 @@ function choosePlayer() {
   if (document.pictureInPictureElement) return;
   let next;
   let best = 0;
+  const modal = document.querySelector("dialog:modal");
   if (!document.hidden) {
     for (const [video, item] of players) {
+      if (modal && !modal.contains(video)) continue;
       if (item.ratio < 0.5 || video.error) continue;
-      const score = item.ratio + (item.full ? 2 : 0);
+      const score = item.ratio + (item.full ? 2 : 0) + (item.resume ? 1 : 0);
       if (score > best || (score === best && video === active)) {
         next = video;
         best = score;
@@ -44,15 +46,22 @@ function choosePlayer() {
     }
   }
   if (next === active) return;
-  if (next && (matchMedia(motion).matches || players.get(next).paused)) {
-    // Reduced motion and explicit pauses always take precedence over autoplay.
-    if (active && players.get(active)?.ratio >= 0.5) return;
+  const item = players.get(next);
+  if (item?.resume) {
+    // This is the same playback session. Never apply its audio to a fresh autoplay.
+    if (!next.readyState) return play(null);
+    item.resume = false;
+    return play(next, true);
+  }
+  if (item?.paused) return play(null);
+  if (next && matchMedia(motion).matches) {
+    if (!modal && players.get(active)?.ratio >= 0.5) return;
     next = null;
   }
   play(next);
 }
 
-function observe(video, full, preference) {
+function observe(video, full, preference, resume = false) {
   if (!observer) {
     observer = new IntersectionObserver(
       (changes) => {
@@ -66,9 +75,16 @@ function observe(video, full, preference) {
       },
       { threshold: [0, 0.5, 0.75, 1] },
     );
+    // A photo viewer covers the feed without changing its intersection ratios.
+    dialogs = new MutationObserver(choosePlayer);
+    dialogs.observe(document.body, {
+      subtree: true,
+      attributes: true,
+      attributeFilter: ["open"],
+    });
     document.addEventListener("visibilitychange", choosePlayer);
   }
-  players.set(video, { ratio: 0, full, paused: preference.current });
+  players.set(video, { ratio: 0, full, paused: preference.current, resume });
   observer.observe(video);
   return () => {
     observer.unobserve(video);
@@ -78,7 +94,8 @@ function observe(video, full, preference) {
     if (players.size) choosePlayer();
     else {
       observer.disconnect();
-      observer = null;
+      dialogs.disconnect();
+      observer = dialogs = null;
       document.removeEventListener("visibilitychange", choosePlayer);
     }
   };
@@ -148,13 +165,19 @@ function Progress({ time, duration, buffered, seek }) {
   );
 }
 
-export default function ArchiveVideo({ item, full = false, onExpand, suspended = false }) {
+export default function ArchiveVideo({
+  item,
+  full = false,
+  onExpand,
+  suspended = false,
+  playback,
+}) {
   const src = localMedia(item.url);
   if (!src) return <span>媒体尚未保存</span>;
-  return <Player key={src} {...{ src, item, full, onExpand, suspended }} />;
+  return <Player key={src} {...{ src, item, full, onExpand, suspended, playback }} />;
 }
 
-function Player({ src, item, full, onExpand, suspended }) {
+function Player({ src, item, full, onExpand, suspended, playback }) {
   const box = useRef(null);
   const video = useRef(null);
   const timer = useRef(null);
@@ -184,9 +207,46 @@ function Player({ src, item, full, onExpand, suspended }) {
     timer.current = setTimeout(() => setVisible(false), 2300);
   }
 
-  useEffect(() => {
-    if (!suspended) return observe(video.current, full, pausedByUser);
-  }, [suspended, full]);
+  // Layout cleanup runs before React removes the old video or pauses it for
+  // the viewer. Consume a handoff only in the opposite view of this exact URL.
+  useLayoutEffect(() => {
+    if (suspended) return;
+    const v = video.current;
+    const previous = playback?.current;
+    const saved = previous?.src === src && previous.full !== full ? previous : null;
+    if (playback) playback.current = null;
+    function restorePosition() {
+      v.currentTime = saved.time;
+      v.playbackRate = saved.rate;
+      choosePlayer();
+    }
+    if (saved) {
+      pausedByUser.current = saved.paused;
+      v.muted = saved.muted;
+      v.volume = saved.volume;
+      setMuted(saved.muted);
+      setVolume(saved.volume);
+      setTime(saved.time);
+      setRate(saved.rate);
+      if (v.readyState) restorePosition();
+      else v.addEventListener("loadedmetadata", restorePosition, { once: true });
+    }
+    const stop = observe(v, full, pausedByUser, saved && !saved.paused);
+    return () => {
+      v.removeEventListener("loadedmetadata", restorePosition);
+      if (playback) {
+        playback.current = saved && !v.readyState ? { ...saved, full } : {
+          src, full,
+          time: v.currentTime,
+          paused: v.paused && !players.get(v).resume,
+          rate: v.playbackRate,
+          muted: v.muted,
+          volume: v.volume,
+        };
+      }
+      stop();
+    };
+  }, [suspended, full, src, playback]);
 
   useEffect(() => {
     const v = video.current;
@@ -213,6 +273,7 @@ function Player({ src, item, full, onExpand, suspended }) {
     const v = video.current;
     const state = players.get(v);
     if (!state) return;
+    state.resume = false;
     state.paused = !v.paused;
     if (v.paused) play(v, true);
     else v.pause();
