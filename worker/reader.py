@@ -7,26 +7,49 @@ from .ingest import identifier, timestamp
 POST_FROM = """  FROM timeline_events e JOIN posts p ON p.post_id=e.displayed_post_id JOIN post_versions v ON v.version_id=p.selected_version_id
   LEFT JOIN current_authors a ON a.id=p.author_user_id LEFT JOIN current_authors o ON o.id=e.owner_user_id LEFT JOIN marks m ON m.post_id=p.post_id"""
 
-POST_SELECT = (
-    """SELECT p.post_id id,p.source_created_at AS "createdAt",v.full_text AS text,v.rich_text->>'article' article,
-  jsonb_build_object('id',a.id,'handle',a.handle,'name',coalesce(a.name,a.handle,a.id,'作者未知'),'bio',a.bio,'avatar',profile_media(a.id,'avatar')) author,
-  jsonb_build_object('id',o.id,'handle',o.handle,'name',coalesce(o.name,o.handle,o.id)) owner,
-  e.event_kind kind,e.event_at AS "eventAt",e.event_id::text AS "eventId",
-  coalesce(m.liked,false) liked,coalesce(m.bookmarked,false) bookmarked,
-  (SELECT target_post_id FROM post_relations WHERE source_post_id=p.post_id AND relation_type='quote_of' LIMIT 1) AS "quoteId",
-  (SELECT target_post_id FROM post_relations WHERE source_post_id=p.post_id AND relation_type='reply_to' LIMIT 1) AS "replyTo",
-  coalesce((SELECT jsonb_agg(jsonb_build_object('id',mv.variant_id::text,'kind',CASE WHEN s.media_kind='animated_gif' THEN 'video' ELSE s.media_kind END,
+LOCAL_ATTACHMENTS = """  coalesce((SELECT jsonb_agg(jsonb_build_object('id',mv.variant_id::text,'kind',CASE WHEN s.media_kind='animated_gif' THEN 'video' ELSE s.media_kind END,
     'alt',s.alt_text,'url',CASE WHEN mv.state='verified' AND EXISTS(SELECT 1 FROM object_replicas r WHERE r.object_sha256=mv.object_sha256 AND r.state='verified' AND NOT retired)
     THEN '/api/media/'||mv.variant_id END) ORDER BY s.slot_index) FROM media_slots s JOIN media_variants mv USING(slot_id)
     WHERE s.post_version_id=v.version_id AND mv.state<>'not_selected'),'[]') media
 """
+
+POST_SELECT = (
+    """SELECT p.post_id id,p.source_created_at AS "createdAt",v.full_text AS text,v.rich_text->>'article' article,
+  jsonb_build_object('id',a.id,'handle',a.handle,'name',coalesce(a.name,a.handle,a.id,'作者未知'),'bio',a.bio,'avatar',profile_media(a.id,'avatar')) author,
+  jsonb_build_object('id',o.id,'handle',o.handle,'name',coalesce(o.name,o.handle,o.id)) owner,
+  e.first_observed_at AS "archivedAt",e.event_kind kind,e.event_at AS "eventAt",e.event_id::text AS "eventId",
+  (SELECT jsonb_build_object(
+      'views',sr.body->'views','likes',sr.body->'likes',
+      'reposts',coalesce(sr.body->'reposts',sr.body->'retweets'),
+      'replies',sr.body->'replies','bookmarks',sr.body->'bookmarks')
+    FROM source_records sr WHERE sr.post_id=p.post_id
+    ORDER BY sr.response_id DESC,sr.ordinal LIMIT 1) metrics,
+  coalesce(m.liked,false) liked,coalesce(m.bookmarked,false) bookmarked,
+  (SELECT target_post_id FROM post_relations WHERE source_post_id=p.post_id AND relation_type='quote_of' LIMIT 1) AS "quoteId",
+  (SELECT target_post_id FROM post_relations WHERE source_post_id=p.post_id AND relation_type='reply_to' LIMIT 1) AS "replyTo",
+"""
+    + LOCAL_ATTACHMENTS
     + POST_FROM
 )
 ORDER = " ORDER BY e.event_at DESC NULLS LAST,e.event_id DESC"
 
 
 def iso(row):
-    for name in ("eventAt", "createdAt", "observedAt", "updatedAt", "lastSuccess"):
+    if "metrics" in row:
+        row["metrics"] = {
+            k: v
+            for k, v in (row["metrics"] or {}).items()
+            if type(v) is int and 0 <= v <= 9007199254740991
+        }
+
+    for name in (
+        "archivedAt",
+        "eventAt",
+        "createdAt",
+        "observedAt",
+        "updatedAt",
+        "lastSuccess",
+    ):
         if row.get(name) is not None:
             row[name] = row[name].isoformat()
     return row
@@ -49,6 +72,9 @@ def feed(db, args):
         clause("(a.id=%s OR lower(a.handle)=lower(%s))", author, author.lstrip("@"))
     if owner := args.get("owner"):
         clause("(o.id=%s OR lower(o.handle)=lower(%s))", owner, owner.lstrip("@"))
+    if args.get("following") == "1":
+        clause("""EXISTS(SELECT 1 FROM targets t WHERE t.state<>'disabled' AND
+          (t.user_id=e.owner_user_id OR (t.user_id IS NULL AND lower(t.handle)=lower(o.handle))))""")
     kind = args.get("kind")
     if kind in ("original", "reply", "repost"):
         clause("e.event_kind=%s", kind)
@@ -64,14 +90,20 @@ def feed(db, args):
         if value := args.get(key):
             day = date.fromisoformat(value)
             clause(
-                "e.event_at " + op + " %s::date" + (" + interval '1 day'" if key == "until" else ""), day
+                "e.event_at "
+                + op
+                + " %s::date"
+                + (" + interval '1 day'" if key == "until" else ""),
+                day,
             )
     sort = args.get("sort", "latest")
-    if sort not in ("oldest", "latest"):
+    if sort not in ("oldest", "latest", "archived"):
         raise ValueError("Unknown feed order")
     ascending = sort == "oldest"
     op = ">" if ascending else "<"
     order = " ORDER BY e.event_at ASC NULLS LAST,e.event_id ASC" if ascending else ORDER
+    if sort == "archived":
+        order = " ORDER BY e.first_observed_at DESC,e.event_id DESC"
     total = db.execute(
         "SELECT count(*) AS n " + POST_FROM + " WHERE " + " AND ".join(clauses), params
     ).fetchone()["n"]
@@ -81,11 +113,19 @@ def feed(db, args):
             if cursor_sort != sort:
                 raise ValueError("Cursor sort mismatch")
             identifier(uid)
-            if point is None:
+            if sort == "archived":
+                clause(
+                    "(e.first_observed_at,e.event_id)<(%s::timestamptz,%s)",
+                    timestamp(point),
+                    int(uid),
+                )
+            elif point is None:
                 clause("e.event_at IS NULL AND e.event_id" + op + "%s", int(uid))
             else:
                 clause(
-                    "((e.event_at,e.event_id)" + op + "(%s::timestamptz,%s) OR e.event_at IS NULL)",
+                    "((e.event_at,e.event_id)"
+                    + op
+                    + "(%s::timestamptz,%s) OR e.event_at IS NULL)",
                     timestamp(point),
                     int(uid),
                 )
@@ -94,46 +134,106 @@ def feed(db, args):
     rows = [
         iso(row)
         for row in db.execute(
-            POST_SELECT + " WHERE " + " AND ".join(clauses) + order + " LIMIT 41", params
+            POST_SELECT + " WHERE " + " AND ".join(clauses) + order + " LIMIT 41",
+            params,
         ).fetchall()
     ]
     cursor = None
     if len(rows) > 40:
         rows.pop()
         cursor = base64.urlsafe_b64encode(
-            json.dumps([rows[-1]["eventAt"], rows[-1]["eventId"], sort]).encode()
+            json.dumps(
+                [
+                    rows[-1]["archivedAt" if sort == "archived" else "eventAt"],
+                    rows[-1]["eventId"],
+                    sort,
+                ]
+            ).encode()
         ).decode()
     return {"posts": rows, "nextCursor": cursor, "total": total}
 
 
-def detail(db, pid):
-    post = db.execute(
-        POST_SELECT + " WHERE p.post_id=%s ORDER BY (e.event_kind='repost'),e.event_id LIMIT 1", (pid,)
+def _post(db, pid):
+    if not pid:
+        return None
+    row = db.execute(
+        POST_SELECT
+        + " WHERE p.post_id=%s ORDER BY (e.event_kind='repost'),e.event_id LIMIT 1",
+        (pid,),
     ).fetchone()
+    return iso(row) if row else None
+
+
+def _thread(db, pid):
+    # UNION by id terminates even for cyclic relation data from an import.
+    ids = db.execute(
+        """WITH RECURSIVE thread(id) AS (
+             SELECT post_id FROM posts WHERE post_id=%s
+             UNION
+             SELECT r.source_post_id FROM thread t JOIN post_relations r
+               ON r.target_post_id=t.id AND r.relation_type='reply_to'
+           )
+           SELECT id FROM thread WHERE id<>%s LIMIT 501""",
+        (pid, pid),
+    ).fetchall()
+    if not ids:
+        return [], False
+    rows = db.execute(
+        POST_SELECT
+        + """ WHERE p.post_id=ANY(%s) AND e.event_id=(
+            SELECT e2.event_id FROM timeline_events e2 WHERE e2.displayed_post_id=p.post_id
+            ORDER BY (e2.event_kind='repost'),e2.event_id LIMIT 1)"""
+        + ORDER,
+        ([r["id"] for r in ids[:500]],),
+    ).fetchall()
+    children = {}
+    for row in rows:
+        children.setdefault(row["replyTo"], []).append(iso(row))
+    replies = []
+    stack = [(p, 1) for p in reversed(children.get(pid, []))]
+    while stack:
+        child, depth = stack.pop()
+        replies.append(dict(child, depth=depth))
+        stack.extend((p, depth + 1) for p in reversed(children.get(child["id"], [])))
+    return replies, len(ids) > 500
+
+
+def detail(db, pid):
+    post = _post(db, pid)
     if not post:
         return None
-    replies = db.execute(
-        POST_SELECT
-        + """ WHERE EXISTS(SELECT 1 FROM post_relations r WHERE r.source_post_id=p.post_id
-        AND r.target_post_id=%s AND relation_type='reply_to')"""
-        + ORDER
-        + " LIMIT 100",
-        (pid,),
-    ).fetchall()
+    replies, truncated = _thread(db, pid)
     versions = db.execute(
-        'SELECT full_text AS text,observed_at AS "observedAt" FROM post_versions WHERE post_id=%s ORDER BY version_id DESC',
+        """SELECT v.version_id::text id, v.full_text AS text,v.rich_text->>'article' article,
+           v.observed_at AS "observedAt", v.version_id=p.selected_version_id AS selected,"""
+        + LOCAL_ATTACHMENTS
+        + """ FROM post_versions v JOIN posts p USING(post_id)
+             WHERE v.post_id=%s ORDER BY v.version_id DESC""",
         (pid,),
     ).fetchall()
-    return {"post": iso(post), "replies": list(map(iso, replies)), "versions": list(map(iso, versions))}
+    return {
+        "post": post,
+        "parent": _post(db, post["replyTo"]),
+        "quote": _post(db, post["quoteId"]),
+        "replies": replies,
+        "repliesTruncated": truncated,
+        "versions": list(map(iso, versions)),
+    }
 
 
 ACCOUNT_SELECT = """SELECT a.id,a.handle,coalesce(a.name,a.handle,a.id) name,a.bio,profile_media(a.id,'avatar') avatar,profile_media(a.id,'banner') banner,
     (SELECT count(DISTINCT displayed_post_id)::int FROM timeline_events WHERE owner_user_id=a.id) count FROM current_authors a"""
 
 
-def accounts(db, uid=None):
+def accounts(db, uid=None, *, limit=None):
+    if limit is not None:
+        return db.execute(
+            ACCOUNT_SELECT + " ORDER BY count DESC,a.id LIMIT %s", (limit,)
+        ).fetchall()
     if uid is None:
-        return db.execute(ACCOUNT_SELECT + " ORDER BY lower(a.handle) NULLS LAST,a.id").fetchall()
+        return db.execute(
+            ACCOUNT_SELECT + " ORDER BY lower(a.handle) NULLS LAST,a.id"
+        ).fetchall()
     return db.execute(
         ACCOUNT_SELECT
         + """ WHERE a.id=%s OR lower(a.handle)=lower(%s) OR a.id=(
