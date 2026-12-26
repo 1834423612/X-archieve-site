@@ -4,7 +4,6 @@ import contextlib
 import hmac
 import os
 import re
-import uuid
 from datetime import date, datetime, time, timezone
 from urllib.parse import urlsplit
 
@@ -14,7 +13,7 @@ from waitress import serve
 from werkzeug.exceptions import HTTPException
 from werkzeug.http import parse_range_header
 
-from . import reader
+from . import crawl, reader
 from .backup import recover_exclusions
 from .database import connect, migrate
 from .deletions import remove_posts
@@ -168,38 +167,52 @@ def collection_file():
 @app.post("/api/targets")
 def target():
     data = body()
-    name = handle(str(data.get("handle", "")).strip().lstrip("@")).lower()
+    name = handle(str(data.get("handle", "")).strip().removeprefix("@")).lower()
     with connect() as db:
-        db.execute(
-            "INSERT INTO targets(handle,source) VALUES (%s,'fxembed') ON CONFLICT DO NOTHING", (name,)
-        )
+        crawl.enqueue(db, [("handle", name)])
         return {"handle": name}, 201
-
-
-def status_id(url):
-    if not isinstance(url, str):
-        raise ValueError("Expected a post URL")
-    u = urlsplit(url)
-    m = re.fullmatch(r"/(?:[A-Za-z0-9_]{1,15}|i/web)/status/([0-9]{1,32})/?", u.path)
-    if (
-        u.scheme != "https"
-        or u.netloc.lower()
-        not in ("x.com", "twitter.com", "www.x.com", "www.twitter.com", "mobile.twitter.com")
-        or not m
-    ):
-        raise ValueError("Invalid X post URL")
-    return m[1]
 
 
 @app.post("/api/capture")
 def capture():
-    pid = status_id(body().get("url"))
+    kind, pid = crawl.parse_item(body().get("url"))
+    if kind != "status":
+        raise ValueError("请提供 X 帖子链接。")
     with connect() as db:
-        guard(db)
-        if db.execute("SELECT 1 FROM exclusions WHERE post_id=%s", (pid,)).fetchone():
+        result = crawl.enqueue(db, [(kind, pid)])
+        if result["excluded"]:
             abort(409)
-        queue(db, "status", uuid.uuid4().hex, {"id": pid, "source": "fxembed"})
-        return {"queued": pid}, 202
+        return {"queued": pid, "duplicate": bool(result["duplicates"])}, 202
+
+
+@app.get("/api/crawl")
+def crawl_status():
+    with connect() as db:
+        return crawl.dashboard(db, request.args)
+
+
+@app.post("/api/crawl")
+def crawl_batch():
+    items = crawl.parse_batch(body().get("text"))
+    with connect() as db:
+        return crawl.enqueue(db, items), 202
+
+
+@app.post("/api/targets/<name>/<action>")
+def target_control(name, action):
+    name = handle(name).lower()
+    with connect() as db:
+        if not crawl.control_target(db, name, action):
+            return jsonify(error="账号状态已变化，请刷新后再操作。"), 409
+        return {"handle": name}
+
+
+@app.post("/api/jobs/<int:jid>/pause")
+def pause(jid):
+    with connect() as db:
+        if not crawl.pause_job(db, jid):
+            return jsonify(error="只能暂停排队中或正在抓取的任务。"), 409
+        return {"paused": str(jid)}
 
 
 @app.get("/api/status")
@@ -277,12 +290,9 @@ def retry(jid):
         guard(db)
         if not prepare_export_retry(db, jid):
             abort(409)
-        row = db.execute(
-            """UPDATE jobs SET state='ready',attempts=0,run_after=CASE WHEN last_error_code='http_429' THEN greatest(run_after,now())
-                       ELSE now() END,updated_at=now() WHERE job_id=%s AND state IN ('paused','dead_letter') RETURNING job_id""",
-            (jid,),
-        ).fetchone()
-        return {"queued": str(jid)} if row else abort(409)
+        if not crawl.retry_job(db, jid):
+            return jsonify(error="无法重试，请检查任务状态和排除记录。"), 409
+        return {"queued": str(jid)}
 
 
 @app.get("/api/media/<int:vid>")

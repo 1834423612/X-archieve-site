@@ -1,0 +1,230 @@
+"""Private collection controls. Never fetch a URL supplied by the client."""
+
+import os
+import re
+import uuid
+from datetime import datetime
+from urllib.parse import urlsplit
+
+from .ingest import guard, handle, queue
+
+HOSTS = {"x.com", "www.x.com", "mobile.x.com", "twitter.com", "www.twitter.com", "mobile.twitter.com"}
+RESERVED = {
+    "i",
+    "home",
+    "notifications",
+    "settings",
+    "messages",
+    "search",
+    "explore",
+    "intent",
+    "compose",
+    "login",
+    "share",
+}
+STATES = {"active": ["ready", "leased"], "paused": ["paused", "dead_letter"], "done": ["succeeded"]}
+PAGE_SIZE = 30
+
+
+def parse_item(value):
+    if not isinstance(value, str) or len(value) > 2048:
+        raise ValueError("请提供帖子链接或用户名。")
+    value = value.strip()
+    if re.fullmatch(r"@?[A-Za-z0-9_]{1,15}", value):
+        return "handle", handle(value.removeprefix("@")).lower()
+    url = urlsplit(value)
+    if url.scheme == "https" and url.netloc.lower() in HOSTS:
+        match = re.fullmatch(
+            r"/(?:[A-Za-z0-9_]{1,15}|i/web)/status/([1-9][0-9]{0,31})(?:/(?:photo|video)/[1-4])?/?",
+            url.path,
+        )
+        if match:
+            return "status", match[1]
+        profile = re.fullmatch(r"/([A-Za-z0-9_]{1,15})/?", url.path)
+        if profile and profile[1].lower() not in RESERVED:
+            return "handle", profile[1].lower()
+    raise ValueError("请使用有效的 X 帖子链接、主页链接或 @用户名。")
+
+
+def parse_batch(text):
+    if not isinstance(text, str) or not text.strip() or len(text) > 102400:
+        raise ValueError("请输入帖子链接或账号，每行一项。")
+    items = []
+    for index, line in enumerate(text.splitlines(), 1):
+        if not line.strip():
+            continue
+        if len(items) >= 50:
+            raise ValueError("每批最多 50 项。")
+        try:
+            items.append(parse_item(line))
+        except ValueError:
+            raise ValueError(f"第 {index} 行格式有误，请检查链接或用户名。整批尚未提交。") from None
+    return items
+
+
+def interval():
+    return max(1, int(os.getenv("ARCHIVE_PAGE_INTERVAL", "6")))
+
+
+def enqueue(db, items):
+    guard(db)
+    summary = {"queued": 0, "added": 0, "duplicates": 0, "excluded": 0}
+    ids = [value for kind, value in items if kind == "status"]
+    blocked = {
+        r["post_id"] for r in db.execute("SELECT post_id FROM exclusions WHERE post_id=ANY(%s)", (ids,))
+    }
+    pending = {
+        r["id"]
+        for r in db.execute(
+            """SELECT payload->>'id' AS id FROM jobs WHERE job_type='status'
+        AND state<>'succeeded' AND payload->>'id'=ANY(%s)""",
+            (ids,),
+        )
+    }
+    for kind, value in items:
+        delay = (summary["queued"] + summary["added"]) * interval()
+        if kind == "handle":
+            inserted = db.execute(
+                """INSERT INTO targets(handle,source,next_sync)
+                VALUES (%s,'fxembed',now()+make_interval(secs=>%s))
+                ON CONFLICT DO NOTHING RETURNING handle""",
+                (value, delay),
+            ).fetchone()
+            summary["added" if inserted else "duplicates"] += 1
+        elif value in blocked:
+            summary["excluded"] += 1
+        elif value in pending:
+            summary["duplicates"] += 1
+        else:
+            scope = uuid.uuid4().hex
+            queue(db, "status", scope, {"id": value, "source": "fxembed", "scope": scope})
+            if delay:
+                db.execute(
+                    """UPDATE jobs SET run_after=now()+make_interval(secs=>%s)
+                              WHERE job_type='status' AND dedupe_key=%s""",
+                    (delay, scope),
+                )
+            pending.add(value)
+            summary["queued"] += 1
+    return summary
+
+
+def pause_job(db, jid):
+    guard(db)
+    # Removing the lease invalidates the worker's fence even if a request is in flight.
+    row = db.execute(
+        """UPDATE jobs SET state='paused',lease_owner=NULL,lease_until=NULL,
+          last_error_code='manual_pause',updated_at=now()
+          WHERE job_id=%s AND state IN ('ready','leased') AND job_type IN ('status','window','timeline')
+          RETURNING job_type,payload""",
+        (jid,),
+    ).fetchone()
+    if row and row["job_type"] == "timeline" and not row["payload"].get("backlog"):
+        db.execute("UPDATE targets SET state='disabled' WHERE handle=%s", (row["payload"]["handle"],))
+    return bool(row)
+
+
+def retry_job(db, jid):
+    guard(db)
+    row = db.execute(
+        """UPDATE jobs SET state='ready',attempts=0,updated_at=now(),
+             run_after=CASE WHEN last_error_code IN ('http_429','manual_pause') THEN greatest(run_after,now())
+                           ELSE now() END,
+             last_error_code=CASE WHEN last_error_code='manual_pause' THEN NULL ELSE last_error_code END
+          WHERE job_id=%s AND state IN ('paused','dead_letter')
+          AND NOT (job_type='status' AND EXISTS (SELECT FROM exclusions e WHERE e.post_id=jobs.payload->>'id'))
+          RETURNING job_type,payload""",
+        (jid,),
+    ).fetchone()
+    if row and row["job_type"] == "timeline" and not row["payload"].get("backlog"):
+        db.execute("UPDATE targets SET state='syncing' WHERE handle=%s", (row["payload"]["handle"],))
+    return bool(row)
+
+
+def control_target(db, name, action):
+    guard(db)
+    target = db.execute("SELECT state FROM targets WHERE handle=%s FOR UPDATE", (name,)).fetchone()
+    if not target:
+        return False
+    if action == "sync" and target["state"] in ("ready", "waiting"):
+        db.execute("UPDATE targets SET state='ready',next_sync=now() WHERE handle=%s", (name,))
+        return True
+    if action == "pause" and target["state"] in ("ready", "waiting", "syncing"):
+        db.execute("UPDATE targets SET state='disabled' WHERE handle=%s", (name,))
+        jobs = db.execute(
+            """SELECT job_id FROM jobs WHERE job_type='timeline' AND payload->>'handle'=%s
+                 AND (payload->>'backlog') IS DISTINCT FROM 'true' AND state IN ('ready','leased')""",
+            (name,),
+        )
+        for job in jobs:
+            pause_job(db, job["job_id"])
+        return True
+    if action == "resume" and target["state"] == "disabled":
+        job = db.execute(
+            """SELECT job_id FROM jobs WHERE job_type='timeline' AND payload->>'handle'=%s
+                 AND (payload->>'backlog') IS DISTINCT FROM 'true' AND state='paused'
+                 AND last_error_code='manual_pause' ORDER BY job_id DESC LIMIT 1""",
+            (name,),
+        ).fetchone()
+        if job:
+            return retry_job(db, job["job_id"])
+        db.execute("UPDATE targets SET state='ready',next_sync=now() WHERE handle=%s", (name,))
+        return True
+    return False
+
+
+def timestamps(rows):
+    return [{k: v.isoformat() if isinstance(v, datetime) else v for k, v in row.items()} for row in rows]
+
+
+def dashboard(db, args):
+    selected = args.get("filter", "all")
+    if selected != "all" and selected not in STATES:
+        raise ValueError("未知的任务筛选条件。")
+    page = args.get("page", "1")
+    if not re.fullmatch(r"[1-9][0-9]{0,6}", page):
+        raise ValueError("页码无效。")
+    counts = {key: 0 for key in STATES}
+    visible = """FROM collection_tasks t WHERE NOT (t.mode='status' AND EXISTS
+                       (SELECT FROM exclusions e WHERE e.post_id=t.target))"""
+    for row in db.execute("SELECT t.job_state,count(*) n " + visible + " GROUP BY t.job_state"):
+        for key, states in STATES.items():
+            if row["job_state"] in states:
+                counts[key] += row["n"]
+    counts["all"] = sum(counts.values())
+    pages = max(1, (counts[selected] + PAGE_SIZE - 1) // PAGE_SIZE)
+    page = min(int(page), pages)
+    jobs = db.execute(
+        """
+      WITH recent AS (SELECT t.* """
+        + visible
+        + """
+        AND (%s OR t.job_state=ANY(%s))
+        ORDER BY t.updated_at DESC,t.job_id DESC LIMIT %s OFFSET %s)
+      SELECT r.job_id::text id,r.mode,r.target,r.provider,r.job_state state,r.last_error_code error,
+             r.updated_at AS "updatedAt",greatest(j.run_after,c.retry_at) AS "runAfter",j.attempts,j.max_attempts AS "maxAttempts",
+             r.requested_from AS "requestedFrom",r.requested_until AS "requestedUntil",
+             p.state AS progress,coalesce(p.pages,0) pages,p.observed_from AS "observedFrom",p.observed_until AS "observedUntil",
+             p.endpoint,p.reply_count AS "replyCount",p.direct_reply_count AS "directReplyCount",
+             p.reported_replies AS "reportedReplies",p.reply_state AS "replyState",
+             EXISTS(SELECT FROM posts WHERE post_id=r.target AND NOT is_stub AND r.mode='status') AS saved
+      FROM recent r JOIN jobs j USING(job_id) LEFT JOIN source_progress p ON p.scope=r.scope
+      LEFT JOIN provider_cooldowns c ON c.provider=r.provider
+      ORDER BY r.updated_at DESC,r.job_id DESC""",
+        (selected == "all", STATES.get(selected, []), PAGE_SIZE, (page - 1) * PAGE_SIZE),
+    ).fetchall()
+    targets = db.execute("""SELECT handle,source,state,last_success AS "lastSuccess",next_sync AS "nextSync"
+                  FROM targets ORDER BY handle""").fetchall()
+    return {
+        "jobs": timestamps(jobs),
+        "targets": timestamps(targets),
+        "counts": counts,
+        "page": page,
+        "pages": pages,
+        "interval": interval(),
+        "syncSeconds": max(60, int(os.getenv("ARCHIVE_SYNC_SECONDS", "3600"))),
+        "pageBudget": max(1, int(os.getenv("ARCHIVE_PAGES_PER_RUN", "25"))),
+        "paidFallback": bool(
+            os.getenv("TWITTERAPI_IO_KEY") and os.getenv("ARCHIVE_ENABLE_PAID_FALLBACK") == "1"
+        ),
+    }
