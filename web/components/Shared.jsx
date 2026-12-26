@@ -222,7 +222,7 @@ function Lightbox({ items, initial, close, canBlock }) {
                 </button>
               )}
               <a
-                href={localMedia(item.url)}
+                href={localMedia(item.url) + "?proxy=1"}
                 download
                 className={viewerButton}
                 aria-label="下载当前媒体"

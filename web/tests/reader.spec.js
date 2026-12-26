@@ -252,7 +252,7 @@ test("媒体只读取本地文件，方向键翻页，Esc 关闭并还原焦点"
   await expect(viewer.getByText("图片　1 / 3")).toBeVisible();
   await expect(
     viewer.getByRole("link", { name: "下载当前媒体" }),
-  ).toHaveAttribute("href", "/api/media/im1");
+  ).toHaveAttribute("href", "/api/media/im1?proxy=1");
   await viewer.getByRole("button", { name: "放大图片" }).click();
   await viewer.getByRole("button", { name: "还原图片" }).click();
   await page.keyboard.press("ArrowRight");

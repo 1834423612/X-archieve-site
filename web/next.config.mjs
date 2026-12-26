@@ -12,11 +12,20 @@ if (
   throw new Error("ARCHIVE_API_ORIGIN must be an HTTP(S) origin");
 }
 
+const mediaOrigin = (process.env.R2_SIGNED_ORIGIN || "").replace(/\/+$/, "");
+if (mediaOrigin && !/^https:\/\/[a-z0-9-]+(?:\.[a-z0-9-]+)+$/.test(mediaOrigin)) {
+  throw new Error("R2_SIGNED_ORIGIN must be a lowercase HTTPS origin");
+}
+const mediaSources = mediaOrigin ? "'self' " + mediaOrigin : "'self'";
+
 export default {
   devIndicators: false,
   poweredByHeader: false,
   async rewrites() {
     return [
+      ...(mediaOrigin
+        ? [{ source: "/api/media/:variant", destination: origin.origin + "/api/media/:variant?signed=1" }]
+        : []),
       { source: "/api/:path*", destination: `${origin.origin}/api/:path*` },
     ];
   },
@@ -30,7 +39,8 @@ export default {
           {
             key: "Content-Security-Policy",
             value:
-              "base-uri 'self'; frame-ancestors 'none'; object-src 'none'; img-src 'self' data:; media-src 'self'; font-src 'self'; form-action 'self'",
+              "base-uri 'self'; frame-ancestors 'none'; object-src 'none'; img-src " +
+              mediaSources + " data:; media-src " + mediaSources + "; font-src 'self'; form-action 'self'",
           },
         ],
       },

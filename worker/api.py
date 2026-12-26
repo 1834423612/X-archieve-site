@@ -22,6 +22,7 @@ from .imports import import_collection_text
 from .ingest import guard, handle, identifier, queue
 from .media import open_object, readable
 from .organize import organize
+from .signed_media import signed_url
 from .xkit_import import import_document
 
 app = Flask(__name__)
@@ -135,7 +136,9 @@ def detail(pid):
 @app.put("/api/posts/<pid>/marks")
 def marks(pid):
     data = body()
-    if not data or any(k not in ("liked", "bookmarked") or type(v) is not bool for k, v in data.items()):
+    if not data or any(
+        k not in ("liked", "bookmarked") or type(v) is not bool for k, v in data.items()
+    ):
         raise ValueError("Invalid collection selection")
     with connect() as db:
         guard(db)
@@ -248,7 +251,13 @@ def status():
                        ORDER BY "updatedAt" DESC,scope LIMIT 100)
             ORDER BY "updatedAt" DESC,scope""").fetchall()
         for entry in windows:
-            for key in ("requestedFrom", "requestedUntil", "observedFrom", "observedUntil", "updatedAt"):
+            for key in (
+                "requestedFrom",
+                "requestedUntil",
+                "observedFrom",
+                "observedUntil",
+                "updatedAt",
+            ):
                 if entry[key] is not None:
                     entry[key] = entry[key].isoformat()
         return {
@@ -284,10 +293,16 @@ def request_backfill():
             db,
             "window",
             key,
-            {"handle": name, "source": "twitterapi", "window": window, "scope": "window:" + key},
+            {
+                "handle": name,
+                "source": "twitterapi",
+                "window": window,
+                "scope": "window:" + key,
+            },
         )
         job = db.execute(
-            "SELECT job_id::text id,state FROM jobs WHERE job_type='window' AND dedupe_key=%s", (key,)
+            "SELECT job_id::text id,state FROM jobs WHERE job_type='window' AND dedupe_key=%s",
+            (key,),
         ).fetchone()
     return job, 202
 
@@ -309,6 +324,12 @@ def media(vid):
         r = readable(db, vid)
     if not r:
         abort(404)
+    if (
+        request.args.get("signed") == "1"
+        and request.args.get("proxy") != "1"
+        and (url := signed_url(r))
+    ):
+        return Response(status=307, headers={"Location": url})
     size = r["size_bytes"]
     start, end = 0, size
     status = 200
