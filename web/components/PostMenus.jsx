@@ -1,39 +1,131 @@
 "use client";
 
 import Link from "next/link";
-import { useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import Icon from "./Icon";
 import { Avatar } from "./Shared";
-import { button, dialogStyle, iconButton, primary } from "./styles";
+import { button, iconButton, primary } from "./styles";
 
-export function AuthorCard({ author }) {
-  const ref = useRef(null);
-  const [origin, setOrigin] = useState(null);
-  if (!author.id) return <b className="truncate">{author.name}</b>;
+export const actionIcon =
+  "inline-flex size-9 shrink-0 items-center justify-center rounded-full transition-colors duration-150 hover:bg-accent/10 hover:text-accent focus-visible:bg-accent/10 focus-visible:text-accent motion-safe:active:scale-90";
+export const menuItem =
+  "flex min-h-12 w-full items-center gap-3 px-4 py-3 text-left text-[15px] leading-5 font-bold transition-colors hover:bg-hover focus-visible:-outline-offset-2";
+
+// Keep desktop menus inside the viewport. Phones use a bottom sheet instead.
+export function PostPopover({
+  name,
+  label,
+  trigger,
+  triggerClass,
+  children,
+  preview = false,
+  onOpen,
+}) {
+  const target = useRef(null);
+  const panel = useRef(null);
+  const timer = useRef(null);
+  const [mode, setMode] = useState(null);
+  const close = () => {
+    clearTimeout(timer.current);
+    panel.current?.close();
+    setMode(null);
+  };
+  useEffect(() => () => clearTimeout(timer.current), []);
+  useEffect(() => {
+    if (!mode) return;
+    const dismiss = (event) => {
+      if (event.key === "Escape" && mode === "preview") close();
+    };
+    const outside = (event) => {
+      if (
+        !panel.current?.contains(event.target) &&
+        !target.current?.contains(event.target)
+      )
+        close();
+    };
+    window.addEventListener("resize", close);
+    window.addEventListener("scroll", close);
+    document.addEventListener("keydown", dismiss);
+    document.addEventListener("pointerdown", outside);
+    return () => {
+      window.removeEventListener("resize", close);
+      window.removeEventListener("scroll", close);
+      document.removeEventListener("keydown", dismiss);
+      document.removeEventListener("pointerdown", outside);
+    };
+  }, [mode]);
+
+  function open(next) {
+    clearTimeout(timer.current);
+    onOpen?.();
+    setMode(next);
+  }
+  useLayoutEffect(() => {
+    if (!mode) return;
+    const el = panel.current;
+    const anchor = target.current.getBoundingClientRect();
+    if (el.open) el.close();
+    if (mode === "pinned") el.showModal();
+    else {
+      // A pointer preview must not steal focus from a search field.
+      el.inert = true;
+      el.show();
+      el.inert = false;
+    }
+    const { offsetHeight: height, offsetWidth: width } = el;
+    const x = preview ? anchor.left - 16 : anchor.right - width;
+    const y = preview ? anchor.bottom + 6 : anchor.top;
+    const above = preview ? anchor.top - height - 6 : anchor.bottom - height;
+    const top = y + height + 8 > innerHeight && above >= 8 ? above : y;
+    el.style.setProperty(
+      "--menu-x",
+      Math.max(8, Math.min(innerWidth - width - 8, x)) + "px",
+    );
+    el.style.setProperty(
+      "--menu-y",
+      Math.max(8, Math.min(innerHeight - height - 8, top)) + "px",
+    );
+  }, [mode, preview]);
+  function leave() {
+    clearTimeout(timer.current);
+    if (mode === "preview") timer.current = setTimeout(close, 200);
+  }
   return (
     <>
       <button
+        ref={target}
+        className={triggerClass}
+        aria-label={label}
+        aria-haspopup="dialog"
+        aria-expanded={!!mode}
+        title={preview ? undefined : label}
         type="button"
-        className="min-w-0 truncate text-left font-bold hover:underline"
-        aria-label={author.name + "的作者资料"}
-        onClick={(e) => {
-          const r = e.currentTarget.getBoundingClientRect();
-          setOrigin({
-            left: Math.max(8, Math.min(innerWidth - 308, r.left)),
-            top: Math.max(8, Math.min(innerHeight - 250, r.bottom + 4)),
-          });
-          ref.current.showModal();
+        onPointerEnter={(event) => {
+          clearTimeout(timer.current);
+          if (
+            preview &&
+            !mode &&
+            event.pointerType === "mouse" &&
+            matchMedia("(min-width: 640px) and (hover: hover)").matches
+          )
+            timer.current = setTimeout(() => open("preview"), 350);
         }}
+        onPointerLeave={leave}
+        onClick={() => open("pinned")}
       >
-        {author.name}
+        {trigger}
       </button>
-      <dialog
-        ref={ref}
-        aria-label="作者资料"
-        className="fixed m-0 w-[min(300px,95vw)] rounded-2xl border border-line bg-canvas p-4 text-content shadow-xl"
-        style={origin || {}}
-        onClick={(e) => {
-          if (e.target === ref.current) {
+      {mode && (
+        <dialog
+          ref={panel}
+          aria-label={name}
+          onClose={(event) => {
+            if (!event.currentTarget.open) setMode(null);
+          }}
+          onPointerEnter={() => clearTimeout(timer.current)}
+          onPointerLeave={leave}
+          onClick={(e) => {
+            if (e.target !== panel.current) return;
             const b = e.currentTarget.getBoundingClientRect();
             if (
               e.clientX < b.left ||
@@ -41,81 +133,93 @@ export function AuthorCard({ author }) {
               e.clientY < b.top ||
               e.clientY > b.bottom
             )
-              ref.current.close();
-          }
-        }}
-      >
-        <div className="flex items-start justify-between">
-          <Avatar author={author} large />
-          <button
-            className={iconButton}
-            aria-label="关闭作者资料"
-            onClick={() => ref.current.close()}
-          >
-            <Icon icon="lucide:x" size={16} />
-          </button>
-        </div>
-        <h2 className="mt-3 text-[17px] font-bold">{author.name}</h2>
-        {author.handle && <p className="text-secondary">@{author.handle}</p>}
-        {author.bio && (
-          <p className="mt-2 text-sm whitespace-pre-wrap wrap-anywhere">
-            {author.bio}
-          </p>
-        )}
-        <div className="mt-4 flex gap-2">
-          <Link
-            className={primary}
-            href={"/search?author=" + encodeURIComponent(author.id)}
-          >
-            搜索此作者
-          </Link>
-          <Link
-            className={button}
-            href={"/authors/" + encodeURIComponent(author.id)}
-          >
-            作者主页
-          </Link>
-        </div>
-      </dialog>
+              close();
+          }}
+          className="fixed inset-x-0 top-auto bottom-0 z-40 m-0 max-h-[85dvh] w-full max-w-full cursor-auto overflow-y-auto overscroll-contain rounded-t-2xl bg-canvas pb-[env(safe-area-inset-bottom)] text-left text-[15px] leading-5 font-normal text-content shadow-[0_0_15px_rgb(101_119_134/0.2),0_0_3px_rgb(101_119_134/0.25)] motion-safe:transition-[opacity,scale,translate] motion-safe:duration-150 motion-safe:ease-out sm:inset-auto sm:top-(--menu-y) sm:left-(--menu-x) sm:w-[300px] sm:origin-top-right sm:rounded-2xl sm:pb-0 sm:backdrop:bg-transparent motion-safe:starting:open:translate-y-2 motion-safe:starting:open:opacity-0 sm:motion-safe:starting:open:translate-y-0 sm:motion-safe:starting:open:scale-95"
+        >
+          <div className="flex items-center justify-between gap-3 px-4 py-2 sm:hidden">
+            <h2 className="font-bold">{name}</h2>
+            <button
+              type="button"
+              className={iconButton}
+              aria-label={"关闭" + (name === "分享帖子" ? "分享" : name)}
+              onClick={close}
+            >
+              <Icon icon="lucide:x" size={18} />
+            </button>
+          </div>
+          {children(close)}
+        </dialog>
+      )}
     </>
   );
 }
 
+export function AuthorCard({ author }) {
+  if (!author.id) return <b className="min-w-0 truncate">{author.name}</b>;
+  return (
+    <PostPopover
+      preview
+      name="作者资料"
+      label={author.name + "的作者资料"}
+      trigger={author.name}
+      triggerClass="min-w-0 truncate text-left font-bold hover:underline"
+    >
+      {(close) => (
+        <div className="p-4 pt-2 sm:pt-4">
+          <Avatar author={author} large />
+          <h3 className="mt-3 text-[17px] font-bold wrap-anywhere">
+            {author.name}
+          </h3>
+          {author.handle && (
+            <p className="text-secondary wrap-anywhere">@{author.handle}</p>
+          )}
+          {author.bio && (
+            <p className="mt-3 whitespace-pre-wrap wrap-anywhere">
+              {author.bio}
+            </p>
+          )}
+          <div className="mt-4 flex flex-wrap gap-2">
+            <Link
+              className={primary}
+              onClick={close}
+              href={"/authors/" + encodeURIComponent(author.id)}
+            >
+              作者主页
+            </Link>
+            <Link
+              className={button}
+              onClick={close}
+              href={"/search?author=" + encodeURIComponent(author.id)}
+            >
+              搜索此作者
+            </Link>
+          </div>
+        </div>
+      )}
+    </PostPopover>
+  );
+}
+
 export function PostMenu({ id, detail }) {
-  const ref = useRef(null);
-  function close() {
-    ref.current.close();
-  }
   const target = "/posts/" + encodeURIComponent(id);
   return (
-    <>
-      <button
-        className={iconButton + " -my-1 size-7"}
-        onClick={() => ref.current.showModal()}
-        aria-label="更多帖子操作"
-        title="更多操作"
-      >
-        <Icon icon="lucide:ellipsis" size={18} />
-      </button>
-      <dialog ref={ref} aria-label="帖子操作" className={dialogStyle}>
-        <div className="mb-3 flex items-center justify-between">
-          <h2 className="font-bold">帖子操作</h2>
-          <button
-            className={iconButton}
-            aria-label="关闭帖子操作"
-            onClick={close}
-          >
-            <Icon icon="lucide:x" size={16} />
-          </button>
-        </div>
-        <div className="grid gap-2">
+    <PostPopover
+      name="帖子操作"
+      label="更多帖子操作"
+      triggerClass={actionIcon + " -my-2 -mr-2"}
+      trigger={<Icon icon="lucide:ellipsis" size={19} />}
+    >
+      {(close) => (
+        <>
           {!detail && (
-            <Link className={button} href={target} onClick={close}>
+            <Link className={menuItem} href={target} onClick={close}>
+              <Icon icon="lucide:arrow-up-right" />
               打开帖子
             </Link>
           )}
           <Link
-            className={button}
+            className={menuItem}
             onClick={() => {
               close();
               if (detail) {
@@ -125,10 +229,11 @@ export function PostMenu({ id, detail }) {
             }}
             href={target + "#versions"}
           >
+            <Icon icon="lucide:history" />
             查看历史版本
           </Link>
-        </div>
-      </dialog>
-    </>
+        </>
+      )}
+    </PostPopover>
   );
 }
