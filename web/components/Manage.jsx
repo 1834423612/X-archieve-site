@@ -1,23 +1,17 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
+import Link from "next/link";
 import Icon from "./Icon";
+import { providerName } from "./CrawlRows";
 import Organize from "./Organize";
-import {
-  button,
-  field,
-  muted,
-  panel,
-  primary,
-  smallHeading,
-  textButton,
-} from "./styles";
+import { button, field, muted, panel, primary, textButton } from "./styles";
 import { dateLabel, mutate } from "./client";
 import { ErrorBox, Loading } from "./Shared";
 
 const records =
   panel +
-  " divide-y divide-line [&>li]:flex [&>li]:items-center [&>li]:gap-2.5 [&>li]:px-4 [&>li]:py-3 [&_li>div]:min-w-0 [&_li>div]:flex-1 [&_b]:text-sm [&_small]:block [&_small]:text-xs [&_small]:wrap-anywhere [&_small]:text-secondary";
+  " border-t divide-y divide-line [&>li]:flex [&>li]:items-center [&>li]:gap-2.5 [&>li]:px-4 [&>li]:py-3 [&_li>div]:min-w-0 [&_li>div]:flex-1 [&_b]:text-sm [&_small]:block [&_small]:text-xs [&_small]:wrap-anywhere [&_small]:text-secondary";
 const methods = [
   { id: "json", name: "导入文件", icon: "lucide:file-json" },
   { id: "collection", name: "官方收藏文件", icon: "lucide:bookmark" },
@@ -53,7 +47,9 @@ const stateNames = {
   active: "启用",
   manual: "手动",
   blocked: "受阻",
-  disabled: "停用",
+  disabled: "已暂停",
+  syncing: "同步中",
+  manual_pause: "手动暂停",
   needs_input: "需要处理",
   unavailable: "不可用",
 };
@@ -94,6 +90,7 @@ function Intake({ refresh, paidSearchConfigured }) {
     setMessage("");
     setValue("");
     setFile(null);
+    setEnrich(false);
     setConsent(false);
   };
   async function submit(event) {
@@ -134,9 +131,13 @@ function Intake({ refresh, paidSearchConfigured }) {
         setFile(null);
         if (picker.current) picker.current.value = "";
       } else if (mode === "url") {
-        await mutate("/capture", "POST", { url: value.trim() });
+        const result = await mutate("/capture", "POST", { url: value.trim() });
         setValue("");
-        setMessage("已提交帖子链接。请查看下方任务状态。");
+        setMessage(
+          result.duplicate
+            ? "此链接已有任务，可在抓取管理中查看。"
+            : "已提交帖子链接，可在抓取管理中查看进度。",
+        );
       } else if (mode === "window") {
         const result = await mutate("/backfill", "POST", {
           handle: value.trim(),
@@ -161,29 +162,45 @@ function Intake({ refresh, paidSearchConfigured }) {
     }
   }
   return (
-    <section className={panel + " p-4 sm:p-5"}>
-      <h2 className={smallHeading}>
-        <Icon icon="lucide:folder-input" size={19} />
-        添加归档
-      </h2>
+    <section className={panel} aria-label="添加归档">
       <div
-        className="mt-3 flex flex-wrap gap-1 border-b border-line [&>button]:inline-flex [&>button]:min-h-10 [&>button]:items-center [&>button]:gap-1.5 [&>button]:border-b-2 [&>button]:border-transparent [&>button]:px-2 [&>button]:text-[13px] [&>button]:text-secondary [&>button[aria-pressed=true]]:border-accent [&>button[aria-pressed=true]]:font-semibold [&>button[aria-pressed=true]]:text-link"
+        className="grid grid-cols-5 border-b border-line"
+        role="group"
         aria-label="归档方式"
       >
         {methods.map(({ id, name, icon }) => (
           <button
             key={id}
             type="button"
+            className="flex min-h-16 min-w-0 items-stretch justify-center text-[13px] text-secondary hover:bg-surface aria-pressed:font-bold aria-pressed:text-content sm:text-sm"
+            aria-label={name}
             aria-pressed={mode === id}
             disabled={busy}
             onClick={() => switchMode(id)}
           >
-            <Icon icon={icon} size={16} />
-            {name}
+            <span className="relative flex flex-col items-center justify-center gap-1 px-1">
+              <Icon icon={icon} size={18} />
+              {id === "collection" ? (
+                <>
+                  <span className="sm:hidden">官方收藏</span>
+                  <span className="hidden sm:block">{name}</span>
+                </>
+              ) : id === "window" ? (
+                <>
+                  <span className="sm:hidden">历史搜索</span>
+                  <span className="hidden sm:block">{name}</span>
+                </>
+              ) : (
+                name
+              )}
+              {mode === id && (
+                <span className="absolute inset-x-0 bottom-0 h-1 rounded-full bg-accent" />
+              )}
+            </span>
           </button>
         ))}
       </div>
-      <form onSubmit={submit}>
+      <form className="px-4 pb-4" onSubmit={submit}>
         {fromFile ? (
           <>
             <p className="my-3 text-[13px] text-secondary">
@@ -191,7 +208,7 @@ function Intake({ refresh, paidSearchConfigured }) {
                 ? "选择归档 JSON 或 muse-xkit 的时间线导出文件。"
                 : "从 X 官方数据导出包中选择 like.js 或 bookmark.js。原始文件会按文本解析。"}{" "}
             </p>
-            <label className="relative flex min-h-[85px] items-center justify-center gap-3 rounded-lg border border-dashed border-outline bg-surface p-4 text-center wrap-anywhere text-secondary focus-within:outline-2 focus-within:outline-accent [&>input]:absolute [&>input]:inset-0 [&>input]:size-full [&>input]:cursor-pointer [&>input]:opacity-0">
+            <label className="relative flex min-h-20 items-center justify-center gap-3 rounded-xl border border-dashed border-outline p-4 hover:bg-surface text-center wrap-anywhere text-secondary focus-within:outline-2 focus-within:outline-accent [&>input]:absolute [&>input]:inset-0 [&>input]:size-full [&>input]:cursor-pointer [&>input]:opacity-0">
               <Icon icon="lucide:upload" size={24} />
               <span>
                 {file
@@ -202,6 +219,7 @@ function Intake({ refresh, paidSearchConfigured }) {
               </span>
               <input
                 type="file"
+                disabled={busy}
                 ref={picker}
                 accept={
                   mode === "json"
@@ -213,7 +231,7 @@ function Intake({ refresh, paidSearchConfigured }) {
               />
             </label>
             {mode === "collection" && (
-              <label className="mt-3 flex items-center gap-2 text-sm">
+              <label className="mt-3 flex min-h-10 items-center gap-2 text-sm">
                 <input
                   type="checkbox"
                   checked={enrich}
@@ -342,7 +360,12 @@ function TaskList({ jobs, refresh }) {
       setRetrying((s) => ({ ...s, [id]: false }));
     }
   }
-  if (!jobs.length) return <p className={muted}>还没有归档任务。</p>;
+  if (!jobs.length)
+    return (
+      <p className={muted + " border-b border-line px-4 pb-4"}>
+        还没有归档任务。
+      </p>
+    );
   return (
     <>
       <ul className={records}>
@@ -353,7 +376,7 @@ function TaskList({ jobs, refresh }) {
               <small title={j.id}>{j.id}</small>
               {j.error && (
                 <p className="mt-1 text-[13px] whitespace-pre-wrap wrap-anywhere text-danger">
-                  {j.error}
+                  {textState(j.error)}
                 </p>
               )}
             </div>
@@ -371,7 +394,11 @@ function TaskList({ jobs, refresh }) {
                 disabled={retrying[j.id]}
                 onClick={() => retry(j.id)}
               >
-                重试
+                {j.error === "manual_pause"
+                  ? "恢复"
+                  : j.error === "page_budget"
+                    ? "继续"
+                    : "重试"}
               </button>
             )}
           </li>
@@ -394,20 +421,45 @@ export function Manage({ status, refresh }) {
   }, [active, refresh, status.data]);
   return (
     <>
-      {status.data && (
-        <p className="mb-3 text-sm text-secondary ">
-          已归档 {status.data.posts} 条帖子、{status.data.accounts}{" "}
-          位作者，媒体已校验 {status.data.verifiedMedia} /{" "}
-          {status.data.discoveredMedia}。
-        </p>
-      )}
+      <Link
+        href="/crawl"
+        className="flex items-center gap-3 border-b border-line px-4 py-3 hover:bg-hover"
+      >
+        <span className="grid size-10 shrink-0 place-items-center rounded-full bg-surface">
+          <Icon icon="lucide:download" />
+        </span>
+        <div className="min-w-0 flex-1">
+          <span className="font-bold">抓取管理</span>
+          <p className="mt-0.5 text-[13px] text-secondary">
+            批量添加帖子和账号，查看评论抓取进度或暂停同步。
+          </p>
+        </div>
+        <Icon
+          icon="lucide:chevron-right"
+          size={18}
+          className="shrink-0 text-secondary"
+        />
+      </Link>
       <Intake
         refresh={refresh}
         paidSearchConfigured={status.data?.paidSearchConfigured}
       />
-      <div className="mt-6 mb-3 flex items-center justify-between gap-2 [&_h2]:text-lg [&_h2]:font-semibold">
-        <h2>归档任务</h2>
-        <button type="button" className={textButton} onClick={refresh}>
+      <div className="flex items-center justify-between gap-2 px-4 pt-4 pb-3">
+        <div>
+          <h2 className="text-[17px] font-bold">归档任务</h2>
+          {status.data && (
+            <p className="mt-1 text-[13px] text-secondary">
+              {status.data.posts} 条帖子 · {status.data.accounts} 位作者 ·
+              已校验媒体 {status.data.verifiedMedia} /{" "}
+              {status.data.discoveredMedia}
+            </p>
+          )}
+        </div>
+        <button
+          type="button"
+          className={textButton + " min-h-9 shrink-0"}
+          onClick={refresh}
+        >
           <Icon icon="lucide:refresh-cw" size={14} />
           刷新
         </button>
@@ -419,16 +471,14 @@ export function Manage({ status, refresh }) {
       ) : (
         <>
           <TaskList jobs={status.data.jobs} refresh={refresh} />
-          <div className="mt-6 mb-3 flex items-center justify-between gap-2 [&_h2]:text-lg [&_h2]:font-semibold">
-            <h2>账号来源</h2>
-          </div>
+          <h2 className="px-4 pt-4 pb-3 text-[17px] font-bold">账号来源</h2>
           {status.data.targets.length ? (
             <ul className={records}>
               {status.data.targets.map((t) => (
                 <li key={t.handle + ":" + t.source}>
                   <div>
                     <b>@{t.handle}</b>
-                    <small>{t.source}</small>
+                    <small>{providerName(t.source)}</small>
                   </div>
                   <span className="shrink-0 text-xs text-secondary">
                     {textState(t.state)}
@@ -437,13 +487,13 @@ export function Manage({ status, refresh }) {
               ))}
             </ul>
           ) : (
-            <p className={muted}>还没有添加账号来源。</p>
+            <p className={muted + " border-b border-line px-4 pb-4"}>
+              还没有添加账号来源。
+            </p>
           )}
           {status.data.coverage?.length > 0 && (
             <>
-              <div className="mt-6 mb-3">
-                <h2 className="text-lg font-semibold">采集进度</h2>
-              </div>
+              <h2 className="px-4 pt-4 pb-3 text-[17px] font-bold">采集进度</h2>
               <ul className={records}>
                 {status.data.coverage.map((w) => (
                   <li key={w.scope}>
@@ -454,7 +504,7 @@ export function Manage({ status, refresh }) {
                           (w.mode === "status" ? w.target : "@" + w.target)}
                       </b>
                       <small>
-                        {w.provider || "来源未知"} · 成功读取 {w.pages} 页 ·{" "}
+                        {providerName(w.provider)} · 成功读取 {w.pages} 页 ·{" "}
                         {textState(w.state)}
                         {w.jobState && w.jobState !== w.state
                           ? " · " + textState(w.jobState)
@@ -490,7 +540,9 @@ export function Manage({ status, refresh }) {
           )}
         </>
       )}
-      <Organize refresh={refresh} />
+      <div className="px-4">
+        <Organize refresh={refresh} />
+      </div>
     </>
   );
 }
