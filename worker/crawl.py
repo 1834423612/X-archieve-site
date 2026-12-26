@@ -6,6 +6,8 @@ import uuid
 from datetime import datetime
 from urllib.parse import urlsplit
 
+from psycopg.types.json import Jsonb
+
 from .ingest import guard, handle, queue
 
 HOSTS = {"x.com", "www.x.com", "mobile.x.com", "twitter.com", "www.twitter.com", "mobile.twitter.com"}
@@ -107,6 +109,72 @@ def enqueue(db, items):
             pending.add(value)
             summary["queued"] += 1
     return summary
+
+
+def enqueue_anchor(db, items, pid):
+    """Use a public post ID only as a hint. The worker verifies the actual author."""
+    if (
+        len(items) != 1
+        or items[0][0] != "handle"
+        or not isinstance(pid, str)
+        or not re.fullmatch(r"[1-9][0-9]{0,31}", pid)
+    ):
+        raise ValueError("请提供单个作者和该作者的公开帖子 ID。")
+    _, name = items[0]
+    guard(db)
+    result = {"queued": 0, "added": 0, "duplicates": 0, "excluded": 0}
+    if db.execute("SELECT 1 FROM exclusions WHERE post_id=%s", (pid,)).fetchone():
+        result["excluded"] = 1
+        return result
+    new = db.execute(
+        "INSERT INTO targets(handle,source) VALUES (%s,'fxembed') ON CONFLICT DO NOTHING RETURNING handle",
+        (name,),
+    ).fetchone()
+    target = db.execute("SELECT state,source FROM targets WHERE handle=%s FOR UPDATE", (name,)).fetchone()
+    if target["source"] != "fxembed" or target["state"] in ("disabled", "syncing"):
+        result["duplicates"] = 1
+        return result
+    if target["state"] in ("paused", "dead_letter"):
+        # Reuse only a failed initial lookup. Never discard a checkpoint, manual
+        # pause or cooldown by scheduling another task for the same account.
+        old = db.execute(
+            """SELECT j.job_id FROM jobs j
+          LEFT JOIN source_progress p ON p.scope=coalesce(j.payload->>'scope',j.job_id::text)||':fxembed'
+          WHERE j.job_type='timeline' AND j.payload->>'handle'=%s AND j.payload->>'source'='fxembed'
+            AND j.state IN ('paused','dead_letter') AND coalesce(p.pages,0)=0
+            AND j.last_error_code IN ('http_404','http_500','http_502','http_503','http_504','SourceError')
+          ORDER BY j.job_id DESC LIMIT 1 FOR UPDATE OF j""",
+            (name,),
+        ).fetchone()
+        if not old:
+            result["duplicates"] = 1
+            return result
+        db.execute(
+            """UPDATE jobs SET payload=payload || %s,state='ready',run_after=now(),
+                last_error_code=NULL,attempts=0,updated_at=now() WHERE job_id=%s""",
+            (
+                Jsonb({"anchorPostId": pid, "recent": False, "anchors": []}),
+                old["job_id"],
+            ),
+        )
+    else:
+        scope = uuid.uuid4().hex
+        queue(
+            db,
+            "timeline",
+            scope,
+            {
+                "source": "fxembed",
+                "scope": scope,
+                "handle": name,
+                "recent": False,
+                "anchors": [],
+                "anchorPostId": pid,
+            },
+        )
+    db.execute("UPDATE targets SET state='syncing' WHERE handle=%s", (name,))
+    result["added" if new else "queued"] = 1
+    return result
 
 
 def pause_job(db, jid):

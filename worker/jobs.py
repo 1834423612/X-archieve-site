@@ -20,7 +20,15 @@ from .media import (
     reap_uploads,
     variant_info,
 )
-from .sources import Conversation, PartialPage, SourceError, fetch_page, resolve_account
+from .sources import (
+    Conversation,
+    PartialPage,
+    SourceError,
+    anchored_page,
+    fetch_page,
+    resolve_account,
+    resolve_anchor,
+)
 
 
 class LostLease(Exception):
@@ -128,6 +136,16 @@ def schedule(db):
             "anchors": target["head_ids"],
             "userId": target["user_id"],
         }
+        if (
+            target["source"] == "fxembed"
+            and target["user_id"]
+            and db.execute(
+                """SELECT 1 FROM jobs WHERE job_type='timeline' AND state='succeeded'
+               AND payload->>'handle'=%s AND payload->>'anchorUserId'=%s LIMIT 1""",
+                (target["handle"], target["user_id"]),
+            ).fetchone()
+        ):
+            p["anchorUserId"] = target["user_id"]
         queue(db, "timeline", run, p)
         db.execute("UPDATE targets SET state='syncing' WHERE handle=%s", (target["handle"],))
 
@@ -236,9 +254,29 @@ def collect_page(db, j):
     target = p["id"] if mode == "status" else p["handle"]
     uid = p.get("userId")
     verify_owner = False
+    anchored = (
+        mode == "timeline"
+        and p["source"] == "fxembed"
+        and bool(p.get("anchorPostId") or p.get("anchorUserId"))
+    )
+    anchor_items = []
+    route = None
     if mode == "timeline":
         tracked = db.execute("SELECT user_id FROM targets WHERE handle=%s", (target,)).fetchone()
-        if tracked:
+        if anchored:
+            if not tracked:
+                raise SourceError("Missing tracked account")
+            uid = tracked["user_id"]
+            if p.get("anchorUserId"):
+                if not uid or uid != p["anchorUserId"]:
+                    raise SourceError("Account identity changed")
+            else:
+                pid = p["anchorPostId"]
+                if db.execute("SELECT FROM exclusions WHERE post_id=%s", (pid,)).fetchone():
+                    raise SourceError("Excluded account anchor")
+                uid, anchor_items = resolve_anchor(target, pid, uid)
+                p = {**p, "anchorUserId": uid}
+        elif tracked:
             try:
                 uid = tracked["user_id"] or resolve_account(p["source"], target)
             except UpstreamError as exc:
@@ -254,14 +292,17 @@ def collect_page(db, j):
     )
     failed = []
     try:
-        items, cursor = fetch_page(
-            p["source"],
-            mode,
-            target,
-            progress.get("cursor"),
-            p.get("window"),
-            conversation=conversation,
-        )
+        if anchored:
+            items, cursor, route = anchored_page(uid, progress.get("cursor"), p.get("profileRoute"))
+        else:
+            items, cursor = fetch_page(
+                p["source"],
+                mode,
+                target,
+                progress.get("cursor"),
+                p.get("window"),
+                conversation=conversation,
+            )
     except PartialPage as exc:
         items, cursor, failed = exc.items, exc.cursor, exc.failures
     guard(db)
@@ -320,6 +361,17 @@ def collect_page(db, j):
                 ingest_page(db, {"posts": items}, p["source"])
             release(db, j, "paused", error="unparsed_records")
             return
+    if anchored:
+        # Do not permit unrelated rows to establish a new timeline identity.
+        for item in items:
+            if not item.get("_context") and (item.get("owner") or item["author"])["id"] != uid:
+                raise SourceError("Unexpected timeline owner")
+        p = {**p, "profileRoute": route}
+        if route != "media":
+            p["listedStatuses"] = True
+        if anchor_items and not any(x["id"] == p["anchorPostId"] for x in items):
+            # The seed is archived even when the media listing contains no text posts.
+            ingest_page(db, {"posts": anchor_items}, "fxembed", endpoint="fxembed-profile-anchor")
     if mode == "timeline" and uid:
         db.execute(
             "UPDATE targets SET user_id=%s WHERE handle=%s AND user_id IS NULL", (uid, p["handle"])
@@ -338,6 +390,17 @@ def collect_page(db, j):
         if supplement:
             p = {**p, "ranking": "recency"}
             db.execute("UPDATE jobs SET payload=%s WHERE job_id=%s", (Jsonb(p), j["job_id"]))
+    elif anchored:
+        endpoint = "fxembed-v2-profile-" + route
+        ingest_page(db, {"posts": items}, "fxembed", endpoint=endpoint)
+        # A cursor alone does not prove progress. Public feeds can keep issuing
+        # fresh cursors on empty tail pages. Allow one gap before stopping.
+        p["emptyPages"] = 0 if items else p.get("emptyPages", 0) + 1
+        if p["emptyPages"] >= 2:
+            cursor = None
+        if not cursor and route != "media" and not p.get("recent"):
+            supplement = True
+            p.update(profileRoute="media", emptyPages=0)
     else:
         ingest_page(db, {"posts": items}, p["source"])
     seen = [] if supplement else list(progress.get("seen", []))
@@ -374,10 +437,14 @@ def collect_page(db, j):
             else ("recent_scan" if recent_end else ("in_progress" if more else "endpoint_exhausted"))
         )
     )
+    if anchored and not p.get("listedStatuses") and state in ("endpoint_exhausted", "recent_scan"):
+        state = "media_only"
     record_progress(db, scope, p, mode, items, cursor, seen, state, pages)
+    if anchored:
+        db.execute("UPDATE source_progress SET endpoint=%s WHERE scope=%s", (endpoint, scope))
     if cycle or at_limit:
         release(db, j, "paused", error=state)
-        if mode == "timeline" and at_limit and not p.get("backlog"):
+        if mode == "timeline" and at_limit and p.get("recent") and not p.get("backlog"):
             db.execute(
                 "UPDATE jobs SET payload=%s WHERE job_id=%s",
                 (Jsonb({**p, "backlog": True}), j["job_id"]),
@@ -453,6 +520,8 @@ def handle_failure(db, j, exc):
         status
         and status >= 500
         and not saved_status
+        and not j["payload"].get("anchorPostId")
+        and not j["payload"].get("anchorUserId")
         and not getattr(exc, "retry_after", 0)
         and j["attempts"] >= 2
         and j["job_type"] in ("timeline", "status")

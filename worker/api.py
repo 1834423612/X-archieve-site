@@ -198,8 +198,11 @@ def crawl_status():
 
 @app.post("/api/crawl")
 def crawl_batch():
-    items = crawl.parse_batch(body().get("text"))
+    data = body()
+    items = crawl.parse_batch(data.get("text"))
     with connect() as db:
+        if "anchorPostId" in data:
+            return crawl.enqueue_anchor(db, items, data["anchorPostId"]), 202
         return crawl.enqueue(db, items), 202
 
 

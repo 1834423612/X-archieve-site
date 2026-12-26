@@ -1,0 +1,152 @@
+import unittest
+from contextlib import nullcontext
+from unittest.mock import patch
+
+from worker.api import app
+from worker.database import connect
+from worker.jobs import claim, process, schedule, handle_failure
+from worker.sources import SourceError, UpstreamError
+
+
+def row(pid, name="folio", uid="87"):
+    return {
+        "id": pid,
+        "type": "status",
+        "author": {"id": uid, "screen_name": name, "protected": False},
+        "text": "hello",
+        "created_timestamp": 1789010000,
+    }
+
+
+class TimelineArchiveTest(unittest.TestCase):
+    def setUp(self):
+        self.db = connect()
+        self.addCleanup(self.db.close)
+        self.addCleanup(self.db.rollback)
+        self.enterContext(patch("worker.api.connect", return_value=nullcontext(self.db)))
+        self.client = app.test_client()
+        self.anchor = {"text": "@folio", "anchorPostId": "100"}
+        self.http = self.enterContext(patch("worker.sources.request_json"))
+
+    def target(self):
+        return self.db.execute("SELECT * FROM targets WHERE handle='folio'").fetchone()
+
+    def job(self):
+        self.db.execute("UPDATE jobs SET run_after=now() WHERE job_type='timeline'")
+        return claim(self.db)
+
+    def enqueue(self):
+        r = self.client.post("/api/crawl", json=self.anchor)
+        self.assertEqual(r.status_code, 202)
+        schedule(self.db)
+        j = self.job()
+        self.assertIsNotNone(j)
+        self.assertEqual(j["payload"].get("anchorPostId"), "100")
+        return j
+
+    def test_anchor_validation(self):
+        for data in [
+            {"text": "@folio\n@also", "anchorPostId": "100"},
+            {"text": "@folio", "anchorPostId": "1/x"},
+            {"text": "https://x.com/i/status/100", "anchorPostId": "1"},
+        ]:
+            self.assertEqual(self.client.post("/api/crawl", json=data).status_code, 400)
+        self.assertIsNone(self.target())
+        j = self.enqueue()
+        self.http.return_value = {"status": row("100", "someone")}
+        with self.assertRaises(SourceError):
+            process(self.db, j)
+        self.assertIsNone(self.target()["user_id"])
+        self.assertEqual(self.http.call_count, 1)
+        self.assertIsNone(self.db.execute("SELECT post_id FROM posts").fetchone())
+
+    def test_failed_handle_is_recovered_by_public_author_and_media_cursor(self):
+        self.client.post("/api/targets", json={"handle": "folio"})
+        schedule(self.db)
+        old = self.job()
+        handle_failure(self.db, old, UpstreamError(404))
+        j = self.enqueue()
+        self.assertEqual(j["job_id"], old["job_id"])
+        self.http.side_effect = [
+            {"status": row("100")},
+            UpstreamError(500),
+            UpstreamError(500),
+            {"results": [row("102"), row("100")], "cursor": {"bottom": "older"}},
+            {"results": [row("99")], "cursor": {"bottom": "tail"}},
+            {"results": [], "cursor": {"bottom": "empty1"}},
+            {"results": [], "cursor": {"bottom": "empty2"}},
+        ]
+        process(self.db, j)
+        self.assertEqual(self.target()["user_id"], "87")
+        self.assertEqual(self.http.call_args_list[1].args[1].get("with_replies"), "true")
+        self.assertNotIn("with_replies", self.http.call_args_list[2].args[1])
+        self.assertTrue(self.http.call_args.args[0].endswith("/id:87/media"))
+        self.assertEqual(self.client.post("/api/crawl", json=self.anchor).json["duplicates"], 1)
+        process(self.db, self.job())
+        self.assertEqual(self.http.call_args.args[1]["cursor"], "older")
+        process(self.db, self.job())
+        process(self.db, self.job())
+        self.assertIsNone(self.job())
+        page = self.db.execute("SELECT * FROM source_progress").fetchone()
+        self.assertEqual(
+            (page["pages"], page["state"], page["endpoint"]),
+            (4, "media_only", "fxembed-v2-profile-media"),
+        )
+        self.assertIsNone(page["cursor"])
+        self.assertEqual(self.db.execute("SELECT count(*) n FROM posts").fetchone()["n"], 3)
+
+    def test_pinned_subject_and_backfill_do_not_advance_when_mismatch_or_limited(self):
+        self.db.execute("INSERT INTO targets(handle,user_id,source) VALUES ('folio','300','fxembed')")
+        j = self.enqueue()
+        self.http.return_value = {"status": row("100")}
+        with self.assertRaises(SourceError):
+            process(self.db, j)
+        self.assertEqual(self.target()["user_id"], "300")
+        self.assertEqual(self.http.call_count, 1)
+        self.http.side_effect = [
+            {"status": row("100", uid="300")},
+            UpstreamError(429, 90),
+        ]
+        with self.assertRaises(UpstreamError):
+            process(self.db, j)
+        self.assertEqual(self.http.call_count, 3)
+
+    def test_full_pass_supplements_media_and_preserves_initial_cursor_on_budget(self):
+        j = self.enqueue()
+        self.http.side_effect = [
+            {"status": row("100")},
+            {"results": [row("100")], "cursor": {"bottom": "older"}},
+            {"results": [row("90")]},
+            {"results": [row("80")]},
+        ]
+        with patch.dict("os.environ", {"ARCHIVE_PAGES_PER_RUN": "1"}):
+            process(self.db, j)
+        self.assertEqual(self.target()["state"], "paused")
+        self.db.execute("UPDATE targets SET next_sync=now()")
+        schedule(self.db)
+        self.assertIsNone(self.job())
+        self.assertEqual(self.client.post(f"/api/jobs/{j['job_id']}/retry", json={}).status_code, 200)
+        process(self.db, self.job())
+        self.assertEqual(self.http.call_args.args[1]["cursor"], "older")
+        process(self.db, self.job())
+        self.assertTrue(self.http.call_args.args[0].endswith("/id:87/media"))
+        self.assertIsNone(self.http.call_args.args[1]["cursor"])
+        self.assertEqual(self.target()["state"], "waiting")
+        self.assertEqual(self.db.execute("SELECT count(*) n FROM posts").fetchone()["n"], 3)
+        self.assertEqual(self.target()["head_ids"], ["100"])
+
+    def test_cursor_error_does_not_change_endpoint_or_restart(self):
+        j = self.enqueue()
+        self.http.side_effect = [
+            {"status": row("100")},
+            {"results": [row("100")], "cursor": {"bottom": "older"}},
+            UpstreamError(500),
+        ]
+        process(self.db, j)
+        with self.assertRaises(UpstreamError):
+            process(self.db, self.job())
+        self.assertEqual(self.http.call_count, 3)
+        self.assertEqual(
+            self.db.execute("SELECT cursor FROM source_progress").fetchone()["cursor"],
+            "older",
+        )

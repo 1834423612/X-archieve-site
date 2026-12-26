@@ -311,7 +311,46 @@ def thread_replies(target, thread):
                 yield child
 
 
-def fetch_page(source, mode, target, cursor, window=None, *, conversation=None):
+def resolve_anchor(name, pid, pinned_id=None):
+    """A numeric ID may be used only after the provider confirms the exact subject."""
+    identifier(pid)
+    data, items = public_status(pid, None, Conversation())
+    row = data.get("status") or data.get("tweet") or {}
+    author = row.get("author") or {}
+    uid = identifier(author.get("id"))
+    if (
+        not items
+        or items[0]["id"] != pid
+        or items[0].get("kind") == "repost"
+        or (author.get("screen_name") or "").lower() != name.lower()
+        or author.get("protected")
+        or (pinned_id and uid != pinned_id)
+    ):
+        raise SourceError("Anchor author mismatch")
+    return uid, items
+
+
+def anchored_page(uid, cursor, route):
+    """Each listing owns its cursor. Switch only on an unavailable first page."""
+    candidates = [route] if route else ["replies", "statuses", "media"]
+    for variant in candidates:
+        try:
+            items, next_cursor = fetch_page("fxembed", "timeline", "id:" + uid, cursor, profile=variant)
+        except UpstreamError as exc:
+            if (
+                route
+                or cursor
+                or variant == "media"
+                or exc.retry_after
+                or (exc.status != 404 and not 500 <= exc.status < 600)
+            ):
+                raise
+            continue
+        return items, next_cursor, variant
+    raise SourceError("No public timeline")
+
+
+def fetch_page(source, mode, target, cursor, window=None, *, conversation=None, profile="replies"):
     if mode == "status":
         identifier(target)
     elif mode == "timeline" and target.startswith("id:"):
@@ -335,12 +374,11 @@ def fetch_page(source, mode, target, cursor, window=None, *, conversation=None):
     elif source == "fxembed":
         if mode == "window":
             raise SourceError("Date search needs the configured search provider")
-        path = f"profile/{target}/statuses"
-        data = request_json(
-            "https://api.fxtwitter.com/2/" + path,
-            {"count": 20, "with_replies": "true", "cursor": cursor},
-            {},
-        )
+        path = f"profile/{target}/" + ("media" if profile == "media" else "statuses")
+        params = {"count": 20, "cursor": cursor}
+        if profile == "replies":
+            params["with_replies"] = "true"
+        data = request_json("https://api.fxtwitter.com/2/" + path, params, {})
         if data.get("code", 200) not in (200, 204):
             raise UpstreamError(int(data["code"]))
         rows = data.get("results")
