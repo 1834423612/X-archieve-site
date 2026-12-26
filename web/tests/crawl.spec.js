@@ -164,3 +164,83 @@ test("失败筛选与重试，提交错误时保留草稿", async ({ page }) => 
   expect(filters).toContain("paused");
   expect(retried).toBe(true);
 });
+
+test("从公开帖子验证账号，媒体列表读取结束时明确标示缺失范围", async ({ page }) => {
+  await page.setViewportSize({ width: 360, height: 780 });
+  const submitted = [];
+  const job = {
+    id: "61",
+    mode: "timeline",
+    provider: "fxembed",
+    target: "folio",
+    state: "paused",
+    error: "http_404",
+    pages: 0,
+    attempts: 1,
+    maxAttempts: 5,
+    updatedAt: "2026-01-10T16:00:00Z",
+  };
+  await page.route("**/api/**", (route) => {
+    const request = route.request();
+    if (new URL(request.url()).pathname !== "/api/crawl")
+      return route.fulfill({
+        json: { posts: 0, accounts: [], targets: [], jobs: [] },
+      });
+    if (request.method() === "POST") {
+      submitted.push(request.postDataJSON());
+      if (submitted.length === 1)
+        return route.fulfill({ json: { excluded: 1, queued: 0, added: 0 } });
+      Object.assign(job, {
+        state: "succeeded",
+        progress: "media_only",
+        endpoint: "fxembed-v2-profile-media",
+        error: null,
+        pages: 3,
+      });
+      return route.fulfill({ json: { queued: 1, added: 0, excluded: 0 } });
+    }
+    const done = Number(job.state === "succeeded");
+    return route.fulfill({
+      json: {
+        jobs: [job],
+        targets: [],
+        counts: { all: 1, active: 0, paused: 1 - done, done },
+        page: 1,
+        pages: 1,
+        interval: 6,
+        syncSeconds: 3600,
+        pageBudget: 25,
+        paidFallback: false,
+      },
+    });
+  });
+  await page.goto("/crawl");
+  const main = page.getByRole("main");
+  const row = main.getByRole("listitem").filter({ hasText: "@folio" });
+  await row.getByText("用公开帖子确认作者").click();
+  const input = row.getByRole("textbox", { name: "@folio 的公开帖子链接" });
+  const verify = row.getByRole("button", { name: "验证并归档" });
+  await input.fill("https://x.com/other/status/123");
+  await verify.click();
+  await expect(row.getByRole("alert")).toContainText("@folio");
+  expect(submitted).toHaveLength(0);
+  const excluded = "https://x.com/folio/status/123";
+  await input.fill(excluded);
+  await verify.click();
+  await expect(row.getByRole("alert")).toContainText("已排除");
+  await expect(input).toHaveValue(excluded);
+  await input.fill("https://x.com/Folio/status/2125830110867837229?s=19");
+  await verify.click();
+  await expect(main.getByRole("status")).toContainText("已重新排队");
+  await expect(row).toContainText("部分完成");
+  await expect(row).toContainText("FxEmbed · 媒体列表 · 已读 3 页");
+  await expect(row).toContainText("纯文字帖和回复可能缺失");
+  await expect(row).not.toContainText("已完成");
+  expect(submitted).toEqual([
+    { text: "@folio", anchorPostId: "123" },
+    { text: "@folio", anchorPostId: "2125830110867837229" },
+  ]);
+  expect(
+    await page.evaluate(() => document.documentElement.scrollWidth),
+  ).toBeLessThanOrEqual(360);
+});

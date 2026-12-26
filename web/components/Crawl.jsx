@@ -206,19 +206,27 @@ export function Crawl({ onChange }) {
     setPage(1);
     setNotice(null);
   }
-  async function act(path, message, body = {}) {
+  async function act(path, message, body = {}, reportError) {
     if (busy) return false;
     setBusy(true);
     setNotice(null);
     try {
       const result = await mutate(path, "POST", body);
-      if (path === "/crawl")
+      if (body.anchorPostId) {
+        if (result.excluded)
+          throw new Error("该帖子已排除，请换一条公开帖子。");
+        if (!result.queued && !result.added)
+          throw new Error("账号已有任务或状态已变更，请刷新后查看。");
+        switchTo("all");
+      } else if (path === "/crawl") {
         switchTo(result.added && !result.queued ? "targets" : "all");
+      }
       setNotice({ text: message || summary(result) });
       onChange?.();
       return true;
     } catch (e) {
-      setNotice({ error: e.message });
+      if (reportError) reportError(e.message);
+      else setNotice({ error: e.message });
       return false;
     } finally {
       setBusy(false);

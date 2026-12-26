@@ -27,6 +27,7 @@ const stateNames = {
   page_budget: "已达本轮页数上限",
   repeated_cursor: "来源重复返回游标",
   recent_scan: "已衔接上次同步",
+  media_only: "仅抓取媒体列表，纯文字帖和回复可能缺失",
   unparsed_records: "有记录待解析",
   observed: "已观察",
   in_progress: "进行中",
@@ -345,7 +346,10 @@ function Intake({ refresh, paidSearchConfigured }) {
   );
 }
 
-function TaskList({ jobs, refresh }) {
+function TaskList({ jobs, coverage = [], refresh }) {
+  const mediaOnly = new Set(
+    coverage.filter((w) => w.state === "media_only").map((w) => w.jobId),
+  );
   const [retrying, setRetrying] = useState({});
   const [error, setError] = useState("");
   async function retry(id) {
@@ -386,7 +390,9 @@ function TaskList({ jobs, refresh }) {
                 (j.error ? "text-danger" : "text-secondary")
               }
             >
-              {textState(j.state)}
+              {j.state === "succeeded" && mediaOnly.has(j.id)
+                ? stateNames.partial
+                : textState(j.state)}
             </span>
             {["paused", "dead_letter"].includes(j.state) && (
               <button
@@ -470,7 +476,11 @@ export function Manage({ status, refresh }) {
         <Loading />
       ) : (
         <>
-          <TaskList jobs={status.data.jobs} refresh={refresh} />
+          <TaskList
+            jobs={status.data.jobs}
+            coverage={status.data.coverage}
+            refresh={refresh}
+          />
           <h2 className="px-4 pt-4 pb-3 text-[17px] font-bold">账号来源</h2>
           {status.data.targets.length ? (
             <ul className={records}>
@@ -506,7 +516,9 @@ export function Manage({ status, refresh }) {
                       <small>
                         {providerName(w.provider)} · 成功读取 {w.pages} 页 ·{" "}
                         {textState(w.state)}
-                        {w.jobState && w.jobState !== w.state
+                        {w.jobState &&
+                        w.jobState !== w.state &&
+                        !(w.state === "media_only" && w.jobState === "succeeded")
                           ? " · " + textState(w.jobState)
                           : ""}
                       </small>

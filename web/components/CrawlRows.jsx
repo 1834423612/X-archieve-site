@@ -1,9 +1,11 @@
 "use client";
 
 import Link from "next/link";
+import { useState } from "react";
+import { anchorRequest, canVerifyAuthor } from "./crawl-anchor.mjs";
 import { dateLabel } from "./client";
 import Icon from "./Icon";
-import { button, textButton } from "./styles";
+import { button, field, primary, textButton } from "./styles";
 
 const states = {
   ready: "排队中",
@@ -16,6 +18,8 @@ const states = {
   disabled: "已暂停",
   endpoint_exhausted: "已读至来源末尾",
   recent_scan: "已衔接上次同步",
+  media_only:
+    "账号时间线不可用，本次仅从媒体列表补抓，纯文字帖和回复可能缺失。",
   page_budget: "已达本轮页数上限，继续时会从断点读取。",
   repeated_cursor: "来源重复返回相同页面，已停止翻页。",
   unparsed_records: "部分记录无法解析，已保留可读取的内容。",
@@ -48,6 +52,9 @@ const endpoints = {
   "fxembed-v2-conversation": "FxEmbed · 会话 v2",
   "fxembed-v2-status": "FxEmbed · 单帖 v2",
   "fxembed-v1-status": "FxEmbed · 单帖 v1",
+  "fxembed-v2-profile-replies": "FxEmbed · 账号帖子和回复",
+  "fxembed-v2-profile-statuses": "FxEmbed · 账号帖子",
+  "fxembed-v2-profile-media": "FxEmbed · 媒体列表",
 };
 export const providerName = (p) =>
   ({ fxembed: "FxEmbed", twitterapi: "TwitterAPI.io" })[p] || p || "未知来源";
@@ -83,6 +90,65 @@ function Replies({ job }) {
           .join(" · ")}
       </p>
     </>
+  );
+}
+
+function VerifyAuthor({ handle, busy, act }) {
+  const [error, setError] = useState("");
+  async function submit(event) {
+    event.preventDefault();
+    if (busy) return;
+    setError("");
+    try {
+      const body = anchorRequest(handle, event.currentTarget.elements.post.value);
+      await act(
+        "/crawl",
+        "已重新排队，将先核对帖子作者是否为 @" + handle + "。",
+        body,
+        setError,
+      );
+    } catch (e) {
+      setError(e.message);
+    }
+  }
+  return (
+    <details className="mt-1">
+      <summary className="w-fit py-2 text-sm text-link hover:underline">
+        用公开帖子确认作者
+      </summary>
+      <form onSubmit={submit} className="pb-2">
+        <label>
+          @{handle} 的公开帖子链接
+          <input
+            name="post"
+            type="url"
+            className={field}
+            placeholder={"https://x.com/" + handle + "/status/…"}
+            autoComplete="off"
+            spellCheck={false}
+            autoCapitalize="none"
+            required
+            maxLength={2048}
+            disabled={busy}
+            aria-invalid={!!error}
+            onChange={() => setError("")}
+          />
+        </label>
+        {error && (
+          <p role="alert" className="mt-1 text-danger">
+            {error}
+          </p>
+        )}
+        <p className="mt-1">
+          仅向 FxEmbed 提交账号和帖子 ID。确认作者后会重试时间线，必要时改查媒体列表。
+        </p>
+        <div className="mt-2 flex justify-end">
+          <button type="submit" disabled={busy} className={primary}>
+            验证并归档
+          </button>
+        </div>
+      </form>
+    </details>
   );
 }
 
@@ -124,6 +190,9 @@ const title = "text-[15px] font-bold text-content";
 
 export function JobRow({ job, busy, act }) {
   const active = ["ready", "leased"].includes(job.state);
+  const partial =
+    job.progress === "media_only" ||
+    ["partial", "status_only"].includes(job.replyState);
   const manual = job.error === "manual_pause";
   const canContinue = job.error === "page_budget";
   const label = active
@@ -162,8 +231,7 @@ export function JobRow({ job, busy, act }) {
               (active ? "text-link" : "text-secondary")
             }
           >
-            {job.state === "succeeded" &&
-            ["partial", "status_only"].includes(job.replyState)
+            {job.state === "succeeded" && partial
               ? "部分完成"
               : states[job.state] || job.state}
           </span>
@@ -172,7 +240,7 @@ export function JobRow({ job, busy, act }) {
           {endpoints[job.endpoint] || providerName(job.provider)}
           {job.mode === "window"
             ? " · 历史搜索"
-            : job.mode === "timeline"
+            : job.mode === "timeline" && !endpoints[job.endpoint]
               ? " · 账号时间线"
               : ""}{" "}
           · 已读 {job.pages} 页
@@ -190,6 +258,9 @@ export function JobRow({ job, busy, act }) {
           >
             {errorText(job.error)}
           </p>
+        )}
+        {canVerifyAuthor(job) && (
+          <VerifyAuthor handle={job.target} busy={busy} act={act} />
         )}
         {(job.state === "ready" || job.error === "http_429") &&
           Date.parse(job.runAfter) > Date.now() && (
@@ -234,8 +305,8 @@ export function TargetRow({ target, busy, act, onFailures }) {
         <p>
           {providerName(target.source)} ·{" "}
           {target.lastSuccess
-            ? "上次成功 " + dateLabel(target.lastSuccess, true)
-            : "尚未同步成功"}
+            ? "上次同步 " + dateLabel(target.lastSuccess, true)
+            : "尚无同步记录"}
         </p>
         {["waiting", "ready"].includes(target.state) && target.nextSync && (
           <p>下次同步 {dateLabel(target.nextSync, true)}</p>
