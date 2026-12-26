@@ -102,6 +102,39 @@ class TimelineArchiveTest(unittest.TestCase):
         self.assertEqual(j["payload"].get("anchorPostId"), "100")
         return j
 
+    def test_empty_self_cursor_starts_media_with_a_fresh_cursor(self):
+        j = self.enqueue()
+        self.http.side_effect = [
+            {"status": row("100")},
+            {"results": [row("100")], "cursor": {"bottom": "tail"}},
+            {"results": [], "cursor": {"bottom": "tail"}},
+            {"results": [row("99")], "cursor": {"bottom": "last"}},
+            {"results": [], "cursor": {"bottom": "last"}},
+        ]
+        process(self.db, j)
+        process(self.db, self.job())
+        process(self.db, self.job())
+        self.assertTrue(self.http.call_args.args[0].endswith("/id:87/media"))
+        self.assertIsNone(self.http.call_args.args[1]["cursor"])
+        process(self.db, self.job())
+        self.assertEqual(self.target()["state"], "waiting")
+        self.assertIsNone(self.job())
+        self.assertEqual(self.db.execute("SELECT count(*) n FROM posts").fetchone()["n"], 2)
+
+    def test_nonempty_self_cursor_still_pauses(self):
+        j = self.enqueue()
+        self.http.side_effect = [
+            {"status": row("100")},
+            {"results": [row("100")], "cursor": {"bottom": "tail"}},
+            {"results": [row("99")], "cursor": {"bottom": "tail"}},
+        ]
+        process(self.db, j)
+        process(self.db, self.job())
+        self.assertEqual(self.target()["state"], "paused")
+        self.assertEqual(
+            self.db.execute("SELECT state FROM source_progress").fetchone()["state"], "repeated_cursor"
+        )
+
     def test_anchor_validation(self):
         for data in [
             {"text": "@folio\n@also", "anchorPostId": "100"},

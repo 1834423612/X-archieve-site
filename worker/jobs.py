@@ -484,7 +484,10 @@ def collect_page(db, j):
         # A cursor alone does not prove progress. Public feeds can keep issuing
         # fresh cursors on empty tail pages. Allow one gap before stopping.
         p["emptyPages"] = 0 if items else p.get("emptyPages", 0) + 1
-        if p["emptyPages"] >= 2:
+        # Some profile endpoints return an empty tail with the *same* cursor.
+        # There is nowhere to advance. A non-empty repeated page or a cycle
+        # to an earlier cursor still needs review, never claim it as the end.
+        if p["emptyPages"] >= 2 or (not items and cursor and cursor == progress.get("cursor")):
             cursor = None
         if not cursor and route != "media" and not p.get("recent"):
             supplement = True
