@@ -23,6 +23,25 @@ RESERVED = {
     "compose",
     "login",
     "share",
+    "logout",
+    "signup",
+    "lists",
+    "bookmarks",
+    "communities",
+    "hashtag",
+    "privacy",
+    "tos",
+    "account",
+    "sessions",
+    "direct_messages",
+    "chat",
+    "jobs",
+    "premium",
+    "subscriptions",
+    "download",
+    "widgets",
+    "status",
+    "statuses",
 }
 STATES = {"active": ["ready", "leased"], "paused": ["paused", "dead_letter"], "done": ["succeeded"]}
 PAGE_SIZE = 30
@@ -34,15 +53,24 @@ def parse_item(value):
     value = value.strip()
     if re.fullmatch(r"@?[A-Za-z0-9_]{1,15}", value):
         return "handle", handle(value.removeprefix("@")).lower()
+    # urlsplit silently removes some control characters. Reject ambiguous input
+    # first, then inspect only the authority and path, never the share parameters.
+    if re.search(r"[\s\x00-\x1f\x7f\\]", value):
+        raise ValueError("链接中不能包含空格、反斜杠或控制字符。")
+    if re.match(r"[A-Za-z0-9.]+/", value):
+        value = "https://" + value
     url = urlsplit(value)
     if url.scheme == "https" and url.netloc.lower() in HOSTS:
-        match = re.fullmatch(
-            r"/(?:[A-Za-z0-9_]{1,15}|i/web)/status/([1-9][0-9]{0,31})(?:/(?:photo|video)/[1-4])?/?",
+        post = re.fullmatch(
+            r"/([A-Za-z0-9_]{1,15}|i/web)/status(?:es)?/([1-9][0-9]{0,31})(?:/(?:photo|video)/[1-4])?/?",
             url.path,
         )
-        if match:
-            return "status", match[1]
-        profile = re.fullmatch(r"/([A-Za-z0-9_]{1,15})/?", url.path)
+        if post and (post[1].lower() not in RESERVED or post[1] == "i"):
+            return "status", post[2]
+        profile = re.fullmatch(
+            r"/@?([A-Za-z0-9_]{1,15})(?:/(?:with_replies|media|articles|highlights|photo|header_photo))?/?",
+            url.path,
+        )
         if profile and profile[1].lower() not in RESERVED:
             return "handle", profile[1].lower()
     raise ValueError("请使用有效的 X 帖子链接、主页链接或 @用户名。")
