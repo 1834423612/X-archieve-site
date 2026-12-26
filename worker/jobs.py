@@ -136,16 +136,16 @@ def schedule(db):
             "anchors": target["head_ids"],
             "userId": target["user_id"],
         }
-        if (
-            target["source"] == "fxembed"
-            and target["user_id"]
-            and db.execute(
-                """SELECT 1 FROM jobs WHERE job_type='timeline' AND state='succeeded'
-               AND payload->>'handle'=%s AND payload->>'anchorUserId'=%s LIMIT 1""",
+        if target["source"] == "fxembed" and target["user_id"]:
+            previous = db.execute(
+                """SELECT payload->>'headRoute' AS route FROM jobs
+                   WHERE job_type='timeline' AND state='succeeded'
+                   AND payload->>'handle'=%s AND payload->>'anchorUserId'=%s
+                   ORDER BY job_id DESC LIMIT 1""",
                 (target["handle"], target["user_id"]),
             ).fetchone()
-        ):
-            p["anchorUserId"] = target["user_id"]
+            if previous:
+                p.update(anchorUserId=target["user_id"], headRoute=previous["route"])
         queue(db, "timeline", run, p)
         db.execute("UPDATE targets SET state='syncing' WHERE handle=%s", (target["handle"],))
 
@@ -304,7 +304,7 @@ def collect_page(db, j):
                 conversation=conversation,
             )
     except PartialPage as exc:
-        items, cursor, failed = exc.items, exc.cursor, exc.failures
+        items, cursor, failed, route = exc.items, exc.cursor, exc.failures, exc.profile
     guard(db)
     fence(db, j)
     if (
@@ -323,6 +323,20 @@ def collect_page(db, j):
     if conversation:
         # Exclusions may have changed while the network request was in flight.
         progress = db.execute("SELECT * FROM source_progress WHERE scope=%s", (scope,)).fetchone() or {}
+    if anchored:
+        # Do not permit unrelated rows to establish a new timeline identity.
+        for item in items:
+            if not item.get("_context") and (item.get("owner") or item["author"])["id"] != uid:
+                raise SourceError("Unexpected timeline owner")
+        if anchor_items and db.execute(
+            "SELECT 1 FROM exclusions WHERE post_id=%s", (p["anchorPostId"],)
+        ).fetchone():
+            raise SourceError("Excluded account anchor")
+        subject = db.execute(
+            "SELECT user_id FROM targets WHERE handle=%s FOR UPDATE", (p["handle"],)
+        ).fetchone()
+        if not subject or subject["user_id"] not in (None, uid):
+            raise SourceError("Account identity changed")
     if failed:
         failures = 0
         for sha, pid, record, reason in failed:
@@ -362,10 +376,11 @@ def collect_page(db, j):
             release(db, j, "paused", error="unparsed_records")
             return
     if anchored:
-        # Do not permit unrelated rows to establish a new timeline identity.
-        for item in items:
-            if not item.get("_context") and (item.get("owner") or item["author"])["id"] != uid:
-                raise SourceError("Unexpected timeline owner")
+        if not p.get("profileRoute"):
+            # A media head cannot bound a newly recovered status history (or vice versa).
+            if route != p.get("headRoute"):
+                p.update(recent=False, anchors=[])
+            p["headRoute"] = route
         p = {**p, "profileRoute": route}
         if route != "media":
             p["listedStatuses"] = True

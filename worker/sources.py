@@ -21,11 +21,12 @@ class SourceError(ValueError):
 
 
 class PartialPage(SourceError):
-    def __init__(self, items, failures, cursor=None):
+    def __init__(self, items, failures, cursor=None, profile=None):
         super().__init__("Unparsed provider records")
         self.items = items
         self.failures = failures
         self.cursor = cursor
+        self.profile = profile
 
 
 @dataclass
@@ -466,7 +467,7 @@ def fetch_page(source, mode, target, cursor, window=None, *, conversation=None, 
                 )
             )
     if failures:
-        raise PartialPage(items, failures, next_cursor or None)
+        raise PartialPage(items, failures, next_cursor or None, profile)
     if (
         mode == "status"
         and not conversation

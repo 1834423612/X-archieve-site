@@ -150,3 +150,67 @@ class TimelineArchiveTest(unittest.TestCase):
             self.db.execute("SELECT cursor FROM source_progress").fetchone()["cursor"],
             "older",
         )
+
+    def test_recovered_status_listing_must_cross_old_media_head(self):
+        j = self.enqueue()
+        self.http.side_effect = [
+            {"status": row("100")},
+            UpstreamError(500),
+            UpstreamError(500),
+            {"results": [row("100")]},
+            {"results": [row("105"), row("100")], "cursor": {"bottom": "second"}},
+            {"results": [row("98")], "cursor": {"bottom": "old"}},
+            {"results": [row("1")]},
+            {"results": [row("100")]},
+        ]
+        process(self.db, j)
+        self.db.execute("UPDATE targets SET next_sync=now()")
+        schedule(self.db)
+        process(self.db, self.job())
+        process(self.db, self.job())
+        self.assertEqual(self.target()["state"], "syncing")
+        process(self.db, self.job())
+        self.assertEqual(self.http.call_args.args[1]["cursor"], "old")
+        process(self.db, self.job())
+        self.assertTrue(self.http.call_args.args[0].endswith("/id:87/media"))
+        self.assertEqual(self.target()["state"], "waiting")
+        self.assertIsNotNone(self.db.execute("SELECT 1 FROM posts WHERE post_id='1'").fetchone())
+
+    def test_excluded_bad_row_keeps_variant_on_a_partial_media_page(self):
+        self.db.execute("INSERT INTO exclusions(post_id) VALUES ('99')")
+        j = self.enqueue()
+        self.http.side_effect = [
+            {"status": row("100")},
+            UpstreamError(500),
+            UpstreamError(500),
+            {"results": [row("100"), {"id": "99"}], "cursor": {"bottom": "older"}},
+            {"results": [row("98")]},
+        ]
+        process(self.db, j)
+        process(self.db, self.job())
+        self.assertTrue(self.http.call_args.args[0].endswith("/id:87/media"))
+        self.assertEqual(self.http.call_args.args[1]["cursor"], "older")
+
+    def test_wrong_owner_never_ingested_on_partial_page(self):
+        j = self.enqueue()
+        self.http.side_effect = [
+            {"status": row("100")},
+            {"results": [row("101", "other", "91"), {"id": "99"}]},
+        ]
+        with self.assertRaisesRegex(SourceError, "owner"):
+            process(self.db, j)
+        self.assertIsNone(self.db.execute("SELECT post_id FROM posts").fetchone())
+
+    def test_excluded_or_private_seed_cannot_establish_identity(self):
+        self.db.execute("INSERT INTO exclusions(post_id) VALUES ('99')")
+        response = self.client.post("/api/crawl", json={**self.anchor, "anchorPostId": "99"})
+        self.assertEqual(response.json["excluded"], 1)
+        self.assertIsNone(self.target())
+        j = self.enqueue()
+        private = row("100")
+        private["author"]["protected"] = True
+        self.http.return_value = {"status": private}
+        with self.assertRaises(SourceError):
+            process(self.db, j)
+        self.assertIsNone(self.target()["user_id"])
+        self.assertEqual(self.http.call_count, 1)
