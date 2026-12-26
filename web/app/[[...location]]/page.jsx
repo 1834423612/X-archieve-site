@@ -10,6 +10,7 @@ const titles = {
   likes: "喜欢",
   bookmarks: "书签",
   manage: "管理归档",
+  crawl: "抓取管理",
   posts: "帖子详情",
 };
 
@@ -37,19 +38,32 @@ export default async function Page({ params, searchParams }) {
   const filters = Object.fromEntries(
     Object.entries(raw).filter(
       ([key, value]) =>
-        ["q", "kind", "since", "until", "author", "sort"].includes(key) &&
-        typeof value === "string",
+        ["q", "kind", "since", "until", "author", "sort", "following"].includes(
+          key,
+        ) && typeof value === "string",
     ),
   );
-  if (section === "" && !Object.keys(raw).length) {
+  if (section === "" && !filters.kind) {
     const prefs = await cookies();
     const collection = prefs.get("archive_collection")?.value;
-    if (["likes", "bookmarks", "media"].includes(collection))
+    if (
+      !Object.keys(raw).length &&
+      ["likes", "bookmarks", "media"].includes(collection)
+    )
       redirect("/" + collection);
     const remembered = prefs.get("archive_timeline_kind")?.value;
-    if (["original", "reply", "repost", "article"].includes(remembered))
-      filters.kind = remembered;
+    filters.kind = [
+      "original",
+      "reply",
+      "repost",
+      "article",
+      "media",
+      "all",
+    ].includes(remembered)
+      ? remembered
+      : "original";
   }
+  if (section === "authors" && id && !filters.kind) filters.kind = "original";
   if (filters.kind === "all") delete filters.kind;
   return (
     <Reader

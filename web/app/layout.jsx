@@ -2,7 +2,8 @@ import "./reader.css";
 import { cookies } from "next/headers";
 
 export const metadata = {
-  title: { default: "我的归档", template: "%s · 我的归档" },
+  title: { default: "备份站", template: "%s · 备份站" },
+  robots: { index: false, follow: false },
   description: "在本机检索与阅读已保存的帖子、文章和媒体。",
 };
 

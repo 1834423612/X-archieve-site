@@ -1,416 +1,320 @@
 "use client";
 
-// Archive shell adapted from TweetNook v1.6.0 index.html and fragments/header.html.
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useCallback, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import Icon from "./Icon";
-import { Avatar, Empty, ErrorBox, Loading } from "./Shared";
 import { Feed, PostDetail } from "./Timeline";
+import { Crawl } from "./Crawl";
 import { Manage } from "./Manage";
-import AuthorExport from "./AuthorExport";
-import { dateLabel, localMedia, queryPath, useResource } from "./client";
+import { useResource, queryPath } from "./client";
 import { cameFromFeed } from "./reading-position";
-import { button, dialogStyle, iconButton, muted } from "./styles";
+import { iconButton } from "./styles";
+import { Settings, Summary, ArchiveDialog } from "./ArchiveDialog";
+import { Navigation, Drawer, Composer, Logo, home } from "./Navigation";
+import { Authors, Profile, SearchBox, Sidebar, Tabs } from "./Discover";
 
-const tabs = [
-  ["", "全部帖子"],
-  ["likes", "喜欢"],
-  ["bookmarks", "书签"],
-  ["media", "媒体"],
-];
-const titles = { authors: "归档作者", manage: "归档管理", posts: "帖子详情" };
-
-function ArchiveTabs({ section, filters }) {
-  const active = section === "search" ? "" : section;
-  return (
-    <nav
-      className="grid h-[54px] grid-cols-4 border-b border-line"
-      aria-label="归档集合"
-    >
-      {tabs.map(([path, label], i) => (
-        <Link
-          key={path}
-          prefetch={false}
-          href={queryPath("/" + path, {
-            ...filters,
-            ...(path === "" ? { collection: "all" } : {}),
-          })}
-          onClick={() => {
-            document.cookie =
-              "archive_collection=" +
-              (path || "all") +
-              "; Path=/; Max-Age=31536000; SameSite=Strict";
-          }}
-          onKeyDown={(e) => {
-            if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(e.key))
-              return;
-            e.preventDefault();
-            const n =
-              e.key === "Home"
-                ? 0
-                : e.key === "End"
-                  ? tabs.length - 1
-                  : (i + (e.key === "ArrowRight" ? 1 : -1) + tabs.length) %
-                    tabs.length;
-            e.currentTarget.parentElement.children[n].focus();
-          }}
-          aria-current={active === path ? "page" : undefined}
-          className="group flex items-center justify-center font-medium text-secondary hover:bg-surface aria-[current=page]:font-bold aria-[current=page]:text-content"
-        >
-          <span className="relative flex h-full items-center group-aria-[current=page]:after:absolute group-aria-[current=page]:after:inset-x-0 group-aria-[current=page]:after:bottom-0 group-aria-[current=page]:after:h-1 group-aria-[current=page]:after:min-w-8 group-aria-[current=page]:after:rounded-full group-aria-[current=page]:after:bg-accent">
-            {label}
-          </span>
-        </Link>
-      ))}
-    </nav>
-  );
-}
-
-function ArchiveDialog({ name, close, children }) {
-  const ref = useRef(null);
-  return (
-    <dialog
-      ref={(el) => {
-        ref.current = el;
-        if (el && !el.open) el.showModal();
-      }}
-      aria-label={name}
-      onCancel={close}
-      onClose={close}
+const titles = {
+  authors: "归档作者",
+  posts: "帖子",
+  crawl: "抓取管理",
+  manage: "管理归档",
+  likes: "喜欢",
+  bookmarks: "书签",
+  media: "媒体库",
+  search: "探索",
+};
+function TopBar({ section, id, filters, profile, accounts, open }) {
+  const router = useRouter();
+  const author = profile.data?.account;
+  const mobileButton = iconButton + " text-content min-[680px]:hidden";
+  const search = section === "search";
+  const back = (
+    <Link
+      className={iconButton + " mr-3 text-content"}
+      aria-label="返回时间线"
+      href={home}
       onClick={(e) => {
-        if (e.target === ref.current) {
-          const box = ref.current.getBoundingClientRect();
-          if (
-            e.clientX < box.left ||
-            e.clientX > box.right ||
-            e.clientY < box.top ||
-            e.clientY > box.bottom
-          )
-            ref.current.close();
+        if (
+          !e.metaKey &&
+          !e.ctrlKey &&
+          ((section === "posts" && cameFromFeed(id)) ||
+            (document.referrer.startsWith(location.origin + "/") &&
+              history.length > 1))
+        ) {
+          e.preventDefault();
+          router.back();
         }
       }}
-      className={dialogStyle}
     >
-      <div className="mb-4 flex items-center gap-2">
-        <button
-          className={iconButton}
-          aria-label={"关闭" + name}
-          onClick={() => ref.current.close()}
-        >
-          <Icon icon="lucide:x" />
-        </button>
-        <h2 className="text-xl font-extrabold">{name}</h2>
-      </div>
-      {children}
-    </dialog>
+      <Icon icon="lucide:arrow-left" />
+    </Link>
   );
-}
-
-function Settings({ close }) {
-  const [theme, setTheme] = useState(
-    () => document.documentElement.dataset.theme || "light",
+  const drawer = (
+    <button
+      aria-label="打开导航"
+      className={mobileButton}
+      onClick={() => open("drawer")}
+    >
+      <span className="grid size-8 place-items-center rounded-full bg-accent text-white">
+        <Icon icon="lucide:layers" size={19} />
+      </span>
+    </button>
   );
-  function change(value) {
-    setTheme(value);
-    document.documentElement.dataset.theme = value;
-    document.cookie =
-      "archive_theme=" + value + "; Path=/; Max-Age=31536000; SameSite=Strict";
-  }
+  const settings = (
+    <button
+      className={mobileButton}
+      aria-label="设置"
+      onClick={() => open("settings")}
+    >
+      <Icon icon="lucide:settings" />
+    </button>
+  );
+  const following = filters.following === "1";
   return (
-    <ArchiveDialog name="设置" close={close}>
-      <fieldset>
-        <legend className="font-bold">外观</legend>
-        <div className="my-3 flex gap-2">
-          {[
-            ["light", "经典浅色", "lucide:sun"],
-            ["dark", "经典深色", "lucide:moon"],
-          ].map(([v, label, icon]) => (
+    <header className="sticky top-0 z-30 bg-canvas/85 backdrop-blur-md">
+      {!section ? (
+        <>
+          <div className="flex h-[53px] items-center justify-between px-3 min-[680px]:hidden">
+            {drawer}
+            <Logo small />
+            {settings}
+          </div>
+          <div className="flex items-center border-b border-line">
+            <Tabs
+              label="归档集合"
+              active={following ? "following" : "all"}
+              tabs={[
+                ["all", "为你推荐", home],
+                ["following", "正在关注", "/?following=1"],
+              ]}
+            />
             <button
-              key={v}
-              onClick={() => change(v)}
-              aria-pressed={theme === v}
-              className={
-                button + " aria-pressed:border-accent aria-pressed:bg-accent/10"
+              className="grid size-[53px] place-items-center text-secondary transition-colors hover:bg-content/10"
+              aria-label="筛选条件"
+              aria-haspopup="dialog"
+              title="筛选和排列顺序"
+              onClick={() =>
+                document.getElementById("feed-filters")?.showModal()
               }
             >
-              <Icon icon={icon} size={16} />
-              {label}
+              <Icon icon="lucide:plus" size={18} strokeWidth={1.6} />
             </button>
-          ))}
-        </div>
-      </fieldset>
-      <nav
-        aria-label="归档工具"
-        className="mt-4 divide-y divide-line border-y border-line"
-      >
-        {[
-          ["/authors", "归档作者", "lucide:users"],
-          ["/manage", "管理归档", "lucide:database"],
-          ["/", "返回首页", "lucide:archive"],
-        ].map(([url, label, icon]) => (
-          <Link
-            key={url}
-            className="flex min-h-12 items-center gap-3 px-2 hover:bg-surface"
-            onClick={close}
-            href={url}
-          >
-            <Icon icon={icon} size={18} />
-            {label}
-            <Icon className="ml-auto" icon="lucide:chevron-right" size={15} />
-          </Link>
-        ))}
-      </nav>
-      <p className="mt-5 text-[13px] text-secondary">
-        归档界面改编自 TweetNook v1.6.0。{" "}
-        <a
-          className="text-link hover:underline"
-          href="/licenses/TweetNook-2.0.txt"
-        >
-          Apache 2.0 许可证
-        </a>
-      </p>
-    </ArchiveDialog>
-  );
-}
-
-function Summary({ status, retry, close }) {
-  return (
-    <ArchiveDialog name="归档统计" close={close}>
-      {status.error ? (
-        <ErrorBox text={status.error} retry={retry} />
-      ) : !status.data ? (
-        <Loading />
+          </div>
+        </>
       ) : (
-        <dl className="divide-y divide-line">
-          {[
-            ["归档帖子", status.data.posts],
-            ["归档作者", status.data.accounts],
-            [
-              "已校验媒体",
-              status.data.verifiedMedia + " / " + status.data.discoveredMedia,
-            ],
-          ].map(([label, value]) => (
-            <div key={label} className="flex justify-between gap-3 py-3">
-              <dt className="text-secondary">{label}</dt>
-              <dd className="font-bold tabular-nums">{value}</dd>
+        <div
+          className={
+            "flex h-[53px] items-center gap-1 px-2 " +
+            (id && section === "authors" ? "" : "border-b border-line")
+          }
+        >
+          {back}
+          {search ? (
+            <SearchBox
+              key={JSON.stringify(filters)}
+              filters={filters}
+              scoped
+              accounts={accounts}
+            />
+          ) : (
+            <div className="min-w-0 flex-1">
+              <div
+                role={author ? undefined : "heading"}
+                aria-level={author ? undefined : 1}
+                className="truncate text-xl leading-6 font-extrabold"
+              >
+                {author?.name || titles[section]}
+              </div>
+              {typeof author?.count === "number" && (
+                <div className="text-[13px] leading-4 text-secondary">
+                  {author.count.toLocaleString()} 帖子
+                </div>
+              )}
             </div>
-          ))}
-        </dl>
-      )}
-    </ArchiveDialog>
-  );
-}
-
-function Authors({ accounts, retry }) {
-  if (accounts.error) return <ErrorBox text={accounts.error} retry={retry} />;
-  if (!accounts.data) return <Loading />;
-  if (!accounts.data.accounts.length)
-    return (
-      <Empty
-        title="还没有归档作者"
-        info="导入帖子后，作者会出现在这里。"
-        manage
-      />
-    );
-  return (
-    <ul className="divide-y divide-line">
-      {accounts.data.accounts.map((a) => (
-        <li key={a.id}>
-          <Link
-            href={"/authors/" + encodeURIComponent(a.id)}
-            className="flex gap-3 px-4 py-3 hover:bg-surface"
-          >
-            <Avatar author={a} />
-            <span className="min-w-0">
-              <b>{a.name}</b>
-              {a.handle && (
-                <span className="ml-1 text-secondary">@{a.handle}</span>
-              )}
-              {a.bio && (
-                <span className="mt-1 block whitespace-pre-wrap wrap-anywhere">
-                  {a.bio}
-                </span>
-              )}
-            </span>
-          </Link>
-        </li>
-      ))}
-    </ul>
-  );
-}
-
-function Profile({ id, filters, revision, retry }) {
-  const { data, error } = useResource(
-    "/accounts/" + encodeURIComponent(id),
-    revision,
-  );
-  if (error) return <ErrorBox text={error} retry={retry} />;
-  if (!data) return <Loading />;
-  const a = data.account;
-  return (
-    <>
-      <section className="border-b border-line">
-        {localMedia(a.banner) && (
-          <img
-            src={localMedia(a.banner)}
-            alt=""
-            className="aspect-[3/1] w-full object-cover"
-          />
-        )}
-        <div className="p-4">
-          <Avatar author={a} large />
-          <h2 className="mt-2 text-xl font-extrabold">{a.name}</h2>
-          {a.handle && <p className={muted}>@{a.handle}</p>}
-          {a.bio && (
-            <p className="mt-3 whitespace-pre-wrap wrap-anywhere">{a.bio}</p>
           )}
-          <AuthorExport key={a.id} accountId={a.id} />
+          {search ? (
+            settings
+          ) : (
+            <>
+              {section !== "manage" && section !== "crawl" && (
+                <Link
+                  aria-label="搜索归档"
+                  className={iconButton + " text-content"}
+                  href={queryPath("/search", { author: author?.handle })}
+                >
+                  <Icon icon="lucide:search" size={19} />
+                </Link>
+              )}
+              {drawer}
+            </>
+          )}
         </div>
-      </section>
-      <Feed
-        section="authors"
-        id={id}
-        filters={filters}
-        revision={revision}
-        retry={retry}
-      />
-    </>
+      )}
+    </header>
   );
 }
 
 export default function Reader({ section, id, filters }) {
   const router = useRouter();
-  const [revision, setRevision] = useState(0),
-    [dialog, setDialog] = useState(null);
-  const refresh = useCallback(() => setRevision((n) => n + 1), []);
-  const status = useResource("/status", revision),
-    accounts = useResource(
-      section === "authors" && !id ? "/accounts" : null,
-      revision,
-    );
-  const list = !Object.hasOwn(titles, section);
-  const last = status.data?.targets
-    .map((t) => t.lastSuccess)
-    .filter(Boolean)
-    .sort()
-    .at(-1);
-  const jobs = status.data?.jobs.filter((j) =>
-    ["ready", "leased"].includes(j.state),
-  ).length;
-  const sub = last
-    ? "上次同步 " + dateLabel(last)
-    : jobs
-      ? jobs + " 个归档任务待处理"
-      : "本地归档";
-  const util = iconButton + " size-11 text-content";
+  const [revision, setRevision] = useState(0);
+  const [statusRevision, setStatusRevision] = useState(0);
+  const [dialog, open] = useState(null);
+  const [message, notify] = useState("");
+  const close = () => open(null);
+  const refresh = useCallback(() => setRevision((x) => x + 1), []);
+  const status = useResource("/status", revision + statusRevision);
+  const accounts = useResource(
+    section === "authors" && !id ? "/accounts" : "/accounts?limit=5",
+    revision,
+  );
+  const profile = useResource(
+    section === "authors" && id ? "/accounts/" + encodeURIComponent(id) : null,
+    revision,
+  );
+  const actions = { refresh, status, notify };
+  const gesture = useRef(null);
+  useEffect(() => {
+    if (!message) return;
+    const t = setTimeout(() => notify(""), 4000);
+    return () => clearTimeout(t);
+  }, [message]);
+  useEffect(() => {
+    const collection = ["likes", "bookmarks", "media"].includes(section)
+      ? section
+      : !section
+        ? "all"
+        : null;
+    if (collection)
+      document.cookie =
+        "archive_collection=" +
+        collection +
+        "; Path=/; Max-Age=31536000; SameSite=Strict";
+    function shortcut(e) {
+      if (
+        e.defaultPrevented ||
+        e.isComposing ||
+        e.metaKey ||
+        e.ctrlKey ||
+        e.altKey ||
+        e.repeat ||
+        document.querySelector("dialog[open]") ||
+        e.target.closest("input,textarea,select,[contenteditable=true]")
+      )
+        return;
+      if (e.key === "/") {
+        e.preventDefault();
+        const box = [...document.querySelectorAll("input[type=search]")].find(
+          (el) => el.offsetWidth,
+        );
+        if (box) box.focus();
+        else router.push("/search");
+      }
+      if (e.key === "n") {
+        e.preventDefault();
+        open("capture");
+      }
+      if (e.key === "?") {
+        e.preventDefault();
+        open("settings");
+      }
+    }
+    window.addEventListener("keydown", shortcut);
+    return () => window.removeEventListener("keydown", shortcut);
+  }, [section, router]);
+  function done(text) {
+    close();
+    notify(text);
+    setStatusRevision((r) => r + 1);
+  }
+  function swipe(e) {
+    const start = gesture.current;
+    gesture.current = null;
+    if (!start || !e.changedTouches.length) return;
+    const end = e.changedTouches[0],
+      dx = end.clientX - start.clientX;
+    if (
+      Math.abs(dx) > 70 &&
+      Math.abs(dx) > 2 * Math.abs(end.clientY - start.clientY)
+    ) {
+      if (dx < 0 && filters.following !== "1") router.push("/?following=1");
+      if (dx > 0 && filters.following === "1") router.push(home);
+    }
+  }
   return (
-    <div className="mx-auto min-h-dvh w-full max-w-[600px] border-line min-[641px]:border-x bg-canvas">
+    <div className="mx-auto flex min-h-dvh w-full justify-center min-[1070px]:pr-2.5">
       <a
         className="fixed -top-16 z-50 rounded bg-content px-3 py-2 text-canvas focus:top-2"
         href="#reading"
       >
         跳到正文
       </a>
-      <header className="sticky top-0 z-30 bg-canvas/95 backdrop-blur-md">
-        <div className="flex min-h-14 items-center gap-2 py-1.5 pr-2 pl-4">
-          {!list && (
-            <Link
-              className={util + " -ml-2"}
-              aria-label="返回时间线"
-              href="/"
-              onClick={(e) => {
-                if (section === "posts" && cameFromFeed(id)) {
-                  e.preventDefault();
-                  router.back();
-                }
-              }}
-            >
-              <Icon icon="lucide:arrow-left" size={20} />
-            </Link>
-          )}
-          <div className="min-w-0 flex-1">
-            <h1 className="truncate text-xl leading-6 font-extrabold">
-              {list
-                ? "我的归档"
-                : section === "authors" && id
-                  ? "作者主页"
-                  : titles[section]}
-            </h1>
-            {list && (
-              <p className="mt-px truncate text-[13px] leading-4 text-secondary">
-                {sub}
-              </p>
-            )}
-          </div>
-          <div className="flex shrink-0">
-            <Link
-              href="/manage"
-              className={util}
-              title="归档任务"
-              aria-label="归档任务"
-            >
-              <Icon icon="lucide:database-backup" size={20} />
-            </Link>
-            <button
-              className={util}
-              title="归档统计"
-              aria-label="归档统计"
-              onClick={() => setDialog("stats")}
-            >
-              <Icon icon="lucide:chart-no-axes-column" size={20} />
-            </button>
-            <button
-              className={util}
-              title="设置"
-              aria-label="设置"
-              onClick={() => setDialog("settings")}
-            >
-              <Icon icon="lucide:settings" size={20} />
-            </button>
-          </div>
-        </div>
-        {list ? (
-          <ArchiveTabs section={section} filters={filters} />
-        ) : (
-          <div className="border-b border-line" />
-        )}
-      </header>
-      <main id="reading" className="min-w-0 focus:outline-none" tabIndex={-1}>
-        {section === "manage" ? (
-          <div className="px-4 pb-8">
+      <Navigation section={section} open={open} />
+      <div
+        className="min-h-dvh w-full min-w-0 max-w-[600px] border-line pb-[calc(80px+env(safe-area-inset-bottom))] min-[600px]:border-x min-[680px]:pb-16"
+        onTouchStart={(e) => {
+          gesture.current =
+            !section &&
+            e.touches.length === 1 &&
+            !e.target.closest("dialog,button,input,video,textarea")
+              ? e.touches[0]
+              : null;
+        }}
+        onTouchEnd={swipe}
+        onTouchCancel={() => {
+          gesture.current = null;
+        }}
+      >
+        <TopBar {...{ section, id, filters, profile, accounts, open }} />
+        <main id="reading" className="min-w-0 focus:outline-none" tabIndex={-1}>
+          {!section && <Composer done={done} />}
+          {section === "crawl" ? (
+            <Crawl onChange={() => setStatusRevision((r) => r + 1)} />
+          ) : section === "manage" ? (
             <Manage status={status} refresh={refresh} />
-          </div>
-        ) : section === "authors" ? (
-          id ? (
-            <Profile
-              id={id}
+          ) : section === "authors" ? (
+            id ? (
+              <Profile {...{ profile, filters, revision, actions }} />
+            ) : (
+              <Authors {...{ accounts, actions }} />
+            )
+          ) : section === "posts" ? (
+            <PostDetail id={id} revision={revision} retry={refresh} />
+          ) : (
+            <Feed
+              section={section}
               filters={filters}
               revision={revision}
               retry={refresh}
             />
-          ) : (
-            <Authors accounts={accounts} retry={refresh} />
-          )
-        ) : section === "posts" ? (
-          <PostDetail id={id} revision={revision} retry={refresh} />
-        ) : (
-          <Feed
-            key={section}
-            section={section}
-            filters={filters}
-            revision={revision}
-            retry={refresh}
-          />
-        )}
-      </main>
-      {dialog === "settings" && <Settings close={() => setDialog(null)} />}
+          )}
+        </main>
+      </div>
+      <Sidebar {...{ section, id, filters, actions, accounts, open }} />
+      {dialog === "drawer" && <Drawer {...{ section, open, close }} />}
+      {dialog === "capture" && (
+        <ArchiveDialog name="备份帖子" close={close}>
+          <Composer modal done={done} />
+        </ArchiveDialog>
+      )}
+      {dialog === "settings" && <Settings close={close} />}
       {dialog === "stats" && (
-        <Summary
-          status={status}
-          retry={refresh}
-          close={() => setDialog(null)}
-        />
+        <Summary status={status} retry={refresh} close={close} />
+      )}
+      {message && (
+        <div
+          role="status"
+          className="archive-toast fixed bottom-24 left-1/2 z-50 flex w-max max-w-[94vw] -translate-x-1/2 items-center gap-4 rounded-lg bg-[#0076bc] px-4 py-3 text-white shadow-lg min-[680px]:bottom-10"
+        >
+          <span className="wrap-anywhere">{message}</span>
+          <Link
+            className="shrink-0 font-bold hover:underline"
+            onClick={() => notify("")}
+            href="/crawl"
+          >
+            查看队列
+          </Link>
+        </div>
       )}
     </div>
   );

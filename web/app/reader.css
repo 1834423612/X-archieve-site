@@ -62,3 +62,68 @@
     background: rgb(91 112 131 / 0.4);
   }
 }
+
+@layer base {
+  body:has(dialog:modal) {
+    overflow: hidden;
+  }
+  button,
+  a {
+    transition:
+      color 0.2s,
+      background-color 0.2s,
+      opacity 0.2s,
+      transform 0.16s ease-out;
+  }
+  button:active:not(:disabled) {
+    transform: scale(0.96);
+  }
+  dialog[open] {
+    animation: archive-open 0.2s cubic-bezier(0.16, 1, 0.3, 1);
+  }
+  dialog[open]::backdrop {
+    animation: archive-dim 0.18s ease-out;
+  }
+  dialog.archive-drawer[open] {
+    animation-name: archive-slide;
+  }
+  .archive-toast {
+    animation: archive-open 0.24s cubic-bezier(0.16, 1, 0.3, 1);
+  }
+  .tab-line {
+    animation: archive-tab 0.2s cubic-bezier(0.16, 1, 0.3, 1);
+  }
+  @keyframes archive-tab {
+    from {
+      transform: scaleX(0.35);
+      opacity: 0.4;
+    }
+  }
+  @keyframes archive-slide {
+    from {
+      transform: translateX(-100%);
+    }
+  }
+  @keyframes archive-dim {
+    from {
+      opacity: 0;
+    }
+  }
+  @keyframes archive-open {
+    from {
+      transform: translateY(8px) scale(0.98);
+      opacity: 0;
+    }
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::after,
+  *::before,
+  *::backdrop {
+    scroll-behavior: auto !important;
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+  }
+}

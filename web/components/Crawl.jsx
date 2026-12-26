@@ -194,7 +194,7 @@ function useDashboard(filter, page) {
   };
 }
 
-export function Crawl() {
+export function Crawl({ onChange }) {
   const [filter, setFilter] = useState("all");
   const [page, setPage] = useState(1);
   const { data, error, updated, refresh } = useDashboard(filter, page);
@@ -215,6 +215,7 @@ export function Crawl() {
       if (path === "/crawl")
         switchTo(result.added && !result.queued ? "targets" : "all");
       setNotice({ text: message || summary(result) });
+      onChange?.();
       return true;
     } catch (e) {
       setNotice({ error: e.message });

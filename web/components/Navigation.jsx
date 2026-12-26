@@ -1,0 +1,339 @@
+"use client";
+
+import Link from "next/link";
+import { useRef, useState } from "react";
+import Icon from "./Icon";
+import { mutate } from "./client";
+import { iconButton, primary } from "./styles";
+
+const destinations = [
+  ["", "主页", "house"],
+  ["search", "探索", "search"],
+  ["authors", "归档作者", "users-round"],
+  ["bookmarks", "书签", "bookmark"],
+  ["likes", "喜欢", "heart"],
+  ["media", "媒体库", "images"],
+  ["crawl", "抓取管理", "cloud-download"],
+  ["manage", "管理归档", "database"],
+];
+
+export const home = "/?collection=all";
+export function Logo({ small = false }) {
+  return (
+    <span className="inline-flex items-center gap-2 font-extrabold">
+      <Icon icon="archive:box" size={small ? 26 : 31} />
+      <span className={small ? "text-lg" : "hidden text-[22px] xl:inline"}>
+        备份站
+      </span>
+    </span>
+  );
+}
+
+export function SiteAvatar() {
+  return (
+    <span
+      aria-hidden
+      className="grid size-10 shrink-0 place-items-center rounded-full bg-accent text-white"
+    >
+      <Icon icon="lucide:layers" size={23} />
+    </span>
+  );
+}
+
+function Links({ section, open, close, drawer = false, bottom = false }) {
+  const classes = bottom
+    ? "flex h-[52px] flex-1 items-center justify-center"
+    : "group flex w-full items-center py-px " +
+      (drawer ? "" : "justify-center xl:justify-start");
+  const nameStyle = drawer ? "" : "hidden xl:block";
+  function item(label, icon, active) {
+    return (
+      <span
+        className={
+          bottom
+            ? "relative"
+            : "inline-flex items-center gap-5 rounded-full p-3 text-xl leading-6 transition-colors duration-200 group-hover:bg-content/10 " +
+              (drawer ? "" : "xl:pr-6")
+        }
+      >
+        <Icon
+          icon={active && icon === "house" ? "archive:home" : "lucide:" + icon}
+          size={bottom ? 25 : 26}
+          strokeWidth={active ? 2.5 : 1.8}
+          fill={
+            active && ["bookmark", "heart"].includes(icon)
+              ? "currentColor"
+              : undefined
+          }
+        />
+        {!bottom && (
+          <span className={nameStyle + (active ? " font-bold" : "")}>
+            {label}
+          </span>
+        )}
+        {bottom && active && (
+          <span className="absolute -top-1 -right-1 size-2 rounded-full bg-accent ring-2 ring-canvas" />
+        )}
+      </span>
+    );
+  }
+  return (
+    <nav
+      aria-label={bottom ? "底部导航" : drawer ? "所有页面" : "主导航"}
+      className={bottom ? "flex w-full" : "w-full"}
+    >
+      {destinations
+        .filter(
+          ([path]) =>
+            !bottom ||
+            ["", "search", "bookmarks", "crawl", "authors"].includes(path),
+        )
+        .map(([path, label, icon]) => (
+          <Link
+            key={path}
+            href={path ? "/" + path : home}
+            prefetch={false}
+            aria-current={path === section ? "page" : undefined}
+            aria-label={label}
+            title={label}
+            onClick={(e) => {
+              if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+              close?.();
+              if (
+                path === section &&
+                location.pathname + location.search ===
+                  (path ? "/" + path : home)
+              ) {
+                e.preventDefault();
+                window.scrollTo({
+                  top: 0,
+                  behavior: matchMedia("(prefers-reduced-motion: reduce)")
+                    .matches
+                    ? "instant"
+                    : "smooth",
+                });
+              }
+            }}
+            className={classes}
+          >
+            {item(label, icon, path === section)}
+          </Link>
+        ))}
+      {!bottom && (
+        <button
+          className={classes}
+          aria-label="归档统计"
+          title="归档统计"
+          onClick={() => open("stats")}
+        >
+          {item("归档统计", "chart-no-axes-column", false)}
+        </button>
+      )}
+    </nav>
+  );
+}
+
+export function Navigation({ section, open }) {
+  return (
+    <>
+      <aside
+        aria-label="站点导航"
+        className="sticky top-0 hidden h-dvh w-20 shrink-0 flex-col items-center overflow-y-auto px-2 [scrollbar-width:none] min-[680px]:flex xl:w-[275px] xl:items-start"
+      >
+        <Link
+          href={home}
+          aria-label="备份站首页"
+          className="my-1 inline-flex min-h-[50px] items-center rounded-full px-3 transition-colors hover:bg-content/10"
+        >
+          <Logo />
+        </Link>
+        <Links section={section} open={open} />
+        <button
+          onClick={() => open("capture")}
+          className="my-3 grid min-h-12 w-12 shrink-0 place-items-center rounded-full bg-content text-[17px] font-bold text-canvas hover:opacity-90 xl:min-h-[52px] xl:w-[90%]"
+          aria-label="备份帖子"
+          title="备份帖子 (N)"
+        >
+          <span className="hidden xl:inline">备份帖子</span>
+          <span className="xl:hidden">
+            <Icon icon="lucide:plus" size={25} />
+          </span>
+        </button>
+        <div className="mt-auto w-full py-3">
+          <button
+            className="flex w-full items-center justify-center gap-3 rounded-full p-2 text-left hover:bg-content/10 xl:justify-start xl:p-3"
+            aria-label="设置"
+            title="设置"
+            onClick={() => open("settings")}
+          >
+            <SiteAvatar />
+            <span className="hidden flex-1 xl:block">
+              <b>我的归档</b>
+              <span className="block text-secondary">本地备份站</span>
+            </span>
+            <span className="hidden xl:block">
+              <Icon icon="lucide:ellipsis" />
+            </span>
+          </button>
+        </div>
+      </aside>
+      <div className="fixed inset-x-0 bottom-0 z-30 border-t border-line bg-canvas/95 pb-[env(safe-area-inset-bottom)] backdrop-blur-md min-[680px]:hidden">
+        <Links section={section} bottom />
+        {!["crawl", "manage", "posts"].includes(section) && (
+          <button
+            aria-label="备份帖子"
+            className="absolute right-4 bottom-[calc(100%+16px)] grid size-14 place-items-center rounded-full bg-accent text-white shadow-lg"
+            onClick={() => open("capture")}
+          >
+            <Icon icon="lucide:plus" size={29} />
+          </button>
+        )}
+      </div>
+    </>
+  );
+}
+
+export function Drawer({ section, open, close }) {
+  return (
+    <dialog
+      aria-label="备份站导航"
+      ref={(el) => {
+        if (el && !el.open) el.showModal();
+      }}
+      onCancel={close}
+      onClick={(e) => {
+        if (
+          e.target === e.currentTarget &&
+          e.clientX > e.currentTarget.offsetWidth
+        )
+          close();
+      }}
+      className="archive-drawer m-0 h-dvh max-h-dvh w-[min(86vw,320px)] bg-canvas px-4 pb-6 text-content shadow-xl"
+    >
+      <div className="mb-4 flex h-14 items-center justify-between">
+        <Logo small />
+        <button className={iconButton} aria-label="关闭导航" onClick={close}>
+          <Icon icon="lucide:x" />
+        </button>
+      </div>
+      <Links section={section} open={open} close={close} drawer />
+      <button
+        className="mt-3 flex w-full items-center gap-5 border-t border-line px-3 py-4 text-xl"
+        onClick={() => open("settings")}
+      >
+        <Icon icon="lucide:settings" size={25} />
+        设置
+      </button>
+    </dialog>
+  );
+}
+
+export function Composer({ modal = false, done }) {
+  const [text, setText] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const box = useRef(null);
+  async function submit(e) {
+    e.preventDefault();
+    if (busy || !text.trim()) return;
+    setBusy(true);
+    setError("");
+    try {
+      const data = await mutate("/crawl", "POST", { text: text.trim() });
+      const result = [
+        data.queued && "已加入 " + data.queued + " 个抓取任务",
+        data.added && "已添加 " + data.added + " 个账号",
+        data.duplicates && data.duplicates + " 项已在队列中",
+        data.excluded && data.excluded + " 项已排除",
+      ]
+        .filter(Boolean)
+        .join("，");
+      setText("");
+      done(result || "已处理");
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <form
+      onSubmit={submit}
+      className={
+        "flex gap-3 " +
+        (modal
+          ? "pt-3"
+          : "border-b border-line px-4 pt-4 pb-2 max-[679px]:hidden")
+      }
+    >
+      <SiteAvatar />
+      <div className="min-w-0 flex-1">
+        <textarea
+          ref={box}
+          rows={modal ? 4 : 1}
+          disabled={busy}
+          maxLength={12000}
+          autoFocus={modal}
+          value={text}
+          onChange={(e) => setText(e.target.value)}
+          onKeyDown={(e) => {
+            if (
+              e.key === "Enter" &&
+              (e.ctrlKey || e.metaKey) &&
+              !e.nativeEvent.isComposing
+            )
+              e.currentTarget.form.requestSubmit();
+          }}
+          className="block max-h-52 min-h-11 w-full resize-none bg-transparent py-2 text-xl leading-6 wrap-anywhere caret-accent outline-none placeholder:text-secondary [field-sizing:content] focus-visible:outline-none"
+          aria-label="帖子链接或作者账号"
+          placeholder="粘贴帖子链接或 @用户名"
+        />
+        {(text || modal) && (
+          <p className="flex gap-1.5 border-b border-line py-2 text-[13px] text-secondary">
+            <Icon icon="lucide:lock-keyhole" size={16} />
+            每行一项，保存到本地归档
+          </p>
+        )}
+        {error && (
+          <p role="alert" className="py-2 text-sm text-danger">
+            {error}
+          </p>
+        )}
+        <div className="mt-4 flex items-center justify-between">
+          <div className="-ml-2 flex text-accent">
+            {[
+              [null, "link", "输入帖子链接"],
+              ["/manage", "file-up", "从文件导入"],
+              ["/crawl", "list-checks", "查看抓取队列"],
+            ].map(([href, icon, title]) => {
+              const attr = {
+                className:
+                  "grid size-9 place-items-center rounded-full hover:bg-accent/10",
+                title,
+                "aria-label": title,
+                children: <Icon icon={"lucide:" + icon} size={19} />,
+              };
+              return href ? (
+                <Link key={icon} href={href} {...attr} />
+              ) : (
+                <button
+                  key={icon}
+                  type="button"
+                  {...attr}
+                  onClick={() => box.current?.focus()}
+                />
+              );
+            })}
+          </div>
+          <button
+            className={primary}
+            disabled={busy || !text.trim()}
+            aria-label="加入队列"
+          >
+            {busy ? "提交中…" : modal ? "加入队列" : "备份"}
+          </button>
+        </div>
+      </div>
+    </form>
+  );
+}

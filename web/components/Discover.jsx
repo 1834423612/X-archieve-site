@@ -1,0 +1,448 @@
+"use client";
+
+import Link from "next/link";
+import { useRouter } from "next/navigation";
+import { useRef, useState } from "react";
+import { Avatar, ErrorBox, Loading, Empty } from "./Shared";
+import { queryPath, mutate, localMedia, dateLabel } from "./client";
+import Icon from "./Icon";
+import { primary, button, iconButton } from "./styles";
+import AuthorExport from "./AuthorExport";
+import { Feed } from "./Timeline";
+
+const authorPath = (a) => "/authors/" + encodeURIComponent(a.id);
+export function SearchBox({ filters, accounts, scoped = false }) {
+  const router = useRouter();
+  const [value, setValue] = useState(filters.q || "");
+  const [open, setOpen] = useState(false);
+  const input = useRef(null);
+  const query = value.trim();
+  const matches = (accounts.data?.accounts || [])
+    .filter((a) => matchesAuthor(a, query))
+    .slice(0, 3);
+  const destination = queryPath("/search", {
+    ...(scoped ? filters : {}),
+    q: query,
+  });
+  return (
+    <form
+      role="search"
+      onSubmit={(e) => {
+        e.preventDefault();
+        setOpen(false);
+        input.current.blur();
+        router.push(destination);
+      }}
+      onKeyDown={(e) => {
+        if (e.key === "Escape") {
+          setOpen(false);
+          input.current.blur();
+        }
+      }}
+      onBlur={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget)) setOpen(false);
+      }}
+      className="relative z-10 flex h-11 min-w-0 flex-1 items-center rounded-full border border-outline bg-canvas text-sm focus-within:border-accent focus-within:ring-1 focus-within:ring-accent"
+    >
+      <button
+        type="submit"
+        aria-label="提交搜索"
+        className="grid h-10 w-9 shrink-0 place-items-center pl-1 text-secondary"
+      >
+        <Icon icon="lucide:search" size={16} />
+      </button>
+      <input
+        type="search"
+        ref={input}
+        value={value}
+        autoComplete="off"
+        onFocus={() => setOpen(true)}
+        onClick={() => setOpen(true)}
+        onChange={(e) => {
+          setValue(e.target.value);
+          setOpen(true);
+        }}
+        placeholder={
+          scoped && filters.author
+            ? "搜索 @" + filters.author.replace(/^@/, "") + " 的帖子"
+            : "搜索"
+        }
+        aria-label="搜索备份站"
+        className="h-full min-w-0 flex-1 rounded-r-full pr-3 outline-none placeholder:text-secondary focus-visible:outline-none"
+      />
+      {open && (
+        <div className="absolute inset-x-0 top-[calc(100%+4px)] overflow-hidden rounded-xl bg-canvas text-[15px] shadow-[0_2px_14px_#53647140]">
+          {query ? (
+            <Link
+              href={destination}
+              onClick={() => setOpen(false)}
+              className="block truncate p-4 hover:bg-surface"
+            >
+              搜索「{query}」
+            </Link>
+          ) : (
+            <div className="p-4 font-bold">
+              {matches.length ? "归档作者" : "输入关键词搜索已备份的帖子"}
+            </div>
+          )}
+          {matches.map((a) => (
+            <Link
+              key={a.id}
+              className="flex items-center gap-3 p-3 hover:bg-surface"
+              onClick={() => setOpen(false)}
+              href={authorPath(a)}
+            >
+              <Avatar author={a} />
+              <span className="truncate">
+                <b>{a.name}</b>
+                {a.handle && (
+                  <span className="block text-secondary">@{a.handle}</span>
+                )}
+              </span>
+            </Link>
+          ))}
+        </div>
+      )}
+    </form>
+  );
+}
+
+export function Tabs({ label, tabs, active }) {
+  return (
+    <nav aria-label={label} className="flex h-[53px] min-w-0 flex-1">
+      {tabs.map(([id, name, url], i) => (
+        <Link
+          key={id}
+          prefetch={false}
+          href={url}
+          aria-current={active === id ? "page" : undefined}
+          onKeyDown={(e) => {
+            if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(e.key))
+              return;
+            e.preventDefault();
+            const n =
+              e.key === "Home"
+                ? 0
+                : e.key === "End"
+                  ? tabs.length - 1
+                  : (i + (e.key === "ArrowRight" ? 1 : -1) + tabs.length) %
+                    tabs.length;
+            e.currentTarget.parentElement.children[n].focus();
+          }}
+          className="group flex min-w-0 flex-1 items-center justify-center font-medium text-secondary transition-colors duration-200 hover:bg-content/10 aria-[current=page]:font-bold aria-[current=page]:text-content"
+        >
+          <span className="relative flex h-full items-center whitespace-nowrap">
+            {name}
+            {active === id && (
+              <span className="tab-line absolute inset-x-0 bottom-0 h-1 min-w-8 rounded-full bg-accent" />
+            )}
+          </span>
+        </Link>
+      ))}
+    </nav>
+  );
+}
+
+function matchesAuthor(a, q) {
+  return (
+    !q ||
+    [a.name, a.handle, a.bio].some((x) =>
+      x?.toLowerCase().includes(q.trim().replace(/^@/, "").toLowerCase()),
+    )
+  );
+}
+
+function Follow({ author: a, status, refresh, notify }) {
+  const [pending, setPending] = useState(false);
+  const target = status.data?.targets?.find(
+    (t) => t.handle.toLowerCase() === a.handle?.toLowerCase(),
+  );
+  const active = target && target.state !== "disabled";
+  if (!a.handle) return null;
+  async function toggle() {
+    setPending(true);
+    try {
+      if (target)
+        await mutate(
+          "/targets/" +
+            encodeURIComponent(target.handle) +
+            (active ? "/pause" : "/resume"),
+          "POST",
+          {},
+        );
+      else await mutate("/crawl", "POST", { text: "@" + a.handle });
+      notify(
+        active
+          ? "已暂停 @" + a.handle + " 的同步，保留历史归档"
+          : "已在本站关注 @" + a.handle,
+      );
+      refresh();
+    } catch (e) {
+      notify(e.message);
+    } finally {
+      setPending(false);
+    }
+  }
+  return (
+    <button
+      type="button"
+      className={
+        (active ? button : primary) + " shrink-0 whitespace-nowrap text-sm"
+      }
+      disabled={pending || !status.data}
+      onClick={toggle}
+      aria-pressed={!!active}
+      title={
+        active ? "暂停此账号的定期抓取，保留历史归档" : "仅在本站定期抓取此账号"
+      }
+      aria-label={(active ? "暂停同步 @" : "在本站关注 @") + a.handle}
+    >
+      {pending ? "处理中" : active ? "正在关注" : "关注"}
+    </button>
+  );
+}
+
+function AuthorRow({ a, compact, actions }) {
+  return (
+    <li className="relative flex gap-3 px-4 py-3 transition-colors duration-200 hover:bg-hover">
+      <Avatar author={a} />
+      <div className="min-w-0 flex-1">
+        <div className="flex items-center gap-1">
+          <Link
+            href={authorPath(a)}
+            className="min-w-0 flex-1 leading-5 after:absolute after:inset-0 hover:[&>b]:underline"
+          >
+            <b className="block truncate">{a.name}</b>
+            {a.handle && (
+              <span className="block truncate text-secondary">@{a.handle}</span>
+            )}
+          </Link>
+          <div className="relative">
+            <Follow author={a} {...actions} />
+          </div>
+        </div>
+        {!compact && a.bio && (
+          <p className="mt-1 whitespace-pre-wrap wrap-anywhere">{a.bio}</p>
+        )}
+      </div>
+    </li>
+  );
+}
+
+export function Authors({ accounts, actions }) {
+  const [value, setValue] = useState("");
+  if (accounts.error)
+    return <ErrorBox text={accounts.error} retry={actions.refresh} />;
+  if (!accounts.data) return <Loading />;
+  if (!accounts.data.accounts.length)
+    return (
+      <Empty
+        title="还没有归档作者"
+        info="导入帖子后，作者会出现在这里。"
+        manage
+      />
+    );
+  const list = accounts.data.accounts.filter((a) => matchesAuthor(a, value));
+  return (
+    <>
+      <div className="px-4 py-3">
+        <input
+          className="h-11 w-full rounded-full bg-surface px-5 placeholder:text-secondary"
+          placeholder="查找作者"
+          aria-label="查找作者"
+          value={value}
+          onChange={(e) => setValue(e.target.value)}
+        />
+      </div>
+      {list.length ? (
+        <ul>
+          {list.map((a) => (
+            <AuthorRow key={a.id} a={a} actions={actions} />
+          ))}
+        </ul>
+      ) : (
+        <Empty title="没有找到作者" info="试试其他名称或用户名。" />
+      )}
+    </>
+  );
+}
+
+export function Profile({ profile, filters, revision, actions }) {
+  const router = useRouter();
+  if (profile.error)
+    return <ErrorBox text={profile.error} retry={actions.refresh} />;
+  if (!profile.data) return <Loading />;
+  const a = profile.data.account;
+  const banner = localMedia(a.banner);
+  const links = [
+    ["original", "帖子"],
+    ["reply", "回复"],
+    ["repost", "转帖"],
+    ["article", "文章"],
+    ["media", "媒体"],
+  ].map(([kind, label]) => [
+    kind,
+    label,
+    queryPath(authorPath(a), { ...filters, kind }),
+  ]);
+  return (
+    <>
+      <section aria-label="作者资料" className="border-b border-line">
+        <div className="aspect-[5/2] w-full bg-outline">
+          {banner && (
+            <img src={banner} alt="" className="size-full object-cover" />
+          )}
+        </div>
+        <div className="px-4 pb-3">
+          <div className="flex items-start justify-between gap-2">
+            <div className="relative -mt-[12.5%] aspect-square w-1/4 overflow-hidden rounded-full border-4 border-canvas bg-canvas">
+              <Avatar author={a} large />
+            </div>
+            <div className="flex items-center gap-2 pt-3">
+              <button
+                className={iconButton + " border border-outline text-content"}
+                title="搜索作者帖子"
+                aria-label="搜索作者帖子"
+                onClick={() =>
+                  router.push(
+                    queryPath("/search", { author: a.handle || a.id }),
+                  )
+                }
+              >
+                <Icon icon="lucide:search" size={18} />
+              </button>
+              <Follow author={a} {...actions} />
+            </div>
+          </div>
+          <h1 className="mt-3 text-xl leading-6 font-extrabold wrap-anywhere">
+            {a.name}
+          </h1>
+          {a.handle && <p className="text-secondary">@{a.handle}</p>}
+          {a.bio && (
+            <p className="mt-3 whitespace-pre-wrap wrap-anywhere">{a.bio}</p>
+          )}
+          <AuthorExport key={a.id} accountId={a.id} />
+        </div>
+        <Tabs
+          label="作者时间线"
+          tabs={links}
+          active={filters.kind || "original"}
+        />
+      </section>
+      <Feed
+        section="authors"
+        id={a.id}
+        filters={filters}
+        revision={revision}
+        retry={actions.refresh}
+      />
+    </>
+  );
+}
+
+export function Sidebar({ section, id, filters, actions, accounts, open }) {
+  const data = actions.status.data;
+  const people =
+    accounts.data?.accounts.filter((a) => a.id !== id).slice(0, 3) || [];
+  const latest = data?.targets
+    ?.map((t) => t.lastSuccess)
+    .filter(Boolean)
+    .sort()
+    .at(-1);
+  const pending =
+    data?.jobs?.filter((j) => ["leased", "ready"].includes(j.state)).length ||
+    0;
+  const container = "overflow-hidden rounded-2xl border border-line";
+  const heading = "px-4 py-3 text-xl leading-6 font-extrabold";
+  return (
+    <aside
+      aria-label="发现更多"
+      className="sticky top-0 ml-[30px] hidden max-h-dvh w-[350px] shrink-0 flex-col gap-4 overflow-y-auto pb-8 [scrollbar-width:none] min-[1070px]:flex [&>*]:shrink-0"
+    >
+      {section !== "search" ? (
+        <div className="sticky top-0 z-20 -mb-2 flex h-[57px] items-center bg-canvas">
+          <SearchBox
+            key={JSON.stringify(filters)}
+            filters={filters}
+            accounts={accounts}
+          />
+        </div>
+      ) : (
+        <div />
+      )}
+      {people.length > 0 && (section !== "authors" || id) ? (
+        <section className={container}>
+          <h2 className={heading}>你可能会喜欢</h2>
+          <ul>
+            {people.map((a) => (
+              <AuthorRow key={a.id} a={a} actions={actions} compact />
+            ))}
+          </ul>
+          <Link href="/authors" className="block p-4 text-link hover:bg-hover">
+            显示更多
+          </Link>
+        </section>
+      ) : null}
+      {data && (
+        <section className={container}>
+          <h2 className={heading}>归档动态</h2>
+          {[
+            [
+              "本地归档",
+              data.posts.toLocaleString() + " 条帖子",
+              data.accounts + " 位作者",
+              "/?collection=all&kind=all",
+            ],
+            [
+              "媒体库",
+              data.verifiedMedia + " 个文件已校验",
+              Math.max(0, data.discoveredMedia - data.verifiedMedia) +
+                " 个文件尚未校验",
+              "/media",
+            ],
+            [
+              "抓取队列",
+              pending ? pending + " 个近期任务待处理" : "查看抓取任务",
+              latest
+                ? "上次同步 " + dateLabel(latest)
+                : "查看来源和评论覆盖情况",
+              "/crawl",
+            ],
+          ].map(([label, name, info, url]) => (
+            <Link
+              key={label}
+              href={url}
+              className="block px-4 py-3 leading-5 transition-colors hover:bg-hover"
+            >
+              <span className="block text-[13px] leading-4 text-secondary">
+                {label}
+              </span>
+              <b className="my-0.5 block">{name}</b>
+              <span className="block text-[13px] leading-4 text-secondary">
+                {info}
+              </span>
+            </Link>
+          ))}
+          <button
+            onClick={() => open("stats")}
+            className="w-full p-4 text-left text-link hover:bg-hover"
+          >
+            查看统计
+          </button>
+        </section>
+      )}
+      <footer className="flex flex-wrap gap-x-3 gap-y-1 px-4 text-[13px] leading-4 text-secondary">
+        <Link className="hover:underline" href="/manage">
+          导入与整理
+        </Link>
+        <Link className="hover:underline" href="/crawl">
+          抓取队列
+        </Link>
+        <button className="hover:underline" onClick={() => open("settings")}>
+          外观与快捷键
+        </button>
+        <span>备份站 · 独立本地归档</span>
+      </footer>
+    </aside>
+  );
+}
