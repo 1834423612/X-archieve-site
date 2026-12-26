@@ -8,6 +8,17 @@ from worker.media import UpstreamError
 
 
 class JobTests(unittest.TestCase):
+    def test_parallel_downloads_never_pick_a_source_job_or_delay_a_timeline(self):
+        with connect() as db:
+            queue(db, "timeline", "test:account", {"handle": "folio", "source": "fxembed"})
+            self.assertIsNone(claim(db, lane="download"))
+            queue(db, "download", "test:media", {"profile": "8"})
+            self.assertEqual(claim(db, lane="source")["job_type"], "timeline")
+            self.assertIsNone(claim(db, lane="source"))
+            self.assertEqual(claim(db, lane="download")["job_type"], "download")
+            self.assertIsNone(claim(db, lane="download"))
+            db.rollback()
+
     def test_claim_pagination_cycle_pause_and_rollback(self):
         with connect() as db:
             queue(

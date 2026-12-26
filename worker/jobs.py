@@ -1,7 +1,6 @@
 import os
 import tempfile
 import threading
-import time
 import uuid
 from contextlib import contextmanager
 from datetime import datetime
@@ -26,6 +25,7 @@ from .sources import (
     SourceError,
     anchored_page,
     fetch_page,
+    public_profile,
     resolve_account,
     resolve_anchor,
 )
@@ -48,13 +48,14 @@ def fence(db, j, *, lock=True):
         raise LostLease()
 
 
-def claim(db):
+def claim(db, *, lane="all"):
     db.execute("""UPDATE jobs SET state='dead_letter',lease_owner=NULL,lease_until=NULL,last_error_code='lease_expired'
                   WHERE state='leased' AND lease_until<now() AND attempts>=max_attempts""")
     return db.execute(
         """WITH candidate AS (
         SELECT job_id FROM jobs WHERE attempts<max_attempts AND
           ((state='ready' AND run_after<=now()) OR (state='leased' AND lease_until<now()))
+          AND (%s::text='all' OR (job_type='download')=(%s::text='download'))
           AND NOT EXISTS (SELECT FROM provider_cooldowns WHERE provider=jobs.payload->>'source'
                           AND retry_at>now())
         ORDER BY CASE WHEN job_type IN ('download','gc') THEN 0 ELSE 1 END,priority,run_after,job_id
@@ -62,7 +63,7 @@ def claim(db):
         UPDATE jobs j SET state='leased',lease_token=lease_token+1,lease_until=now()+interval '15 minutes',
           lease_owner=%s,attempts=attempts+1,updated_at=now()
         FROM candidate c WHERE j.job_id=c.job_id RETURNING j.*""",
-        (uuid.uuid4().hex,),
+        (lane, lane, uuid.uuid4().hex),
     ).fetchone()
 
 
@@ -156,7 +157,8 @@ def record_progress(db, scope, payload, mode, items, cursor, seen, state, pages)
     excluded = {
         r["post_id"]
         for r in db.execute(
-            "SELECT post_id FROM exclusions WHERE post_id=ANY(%s)", ([item["id"] for item in main],)
+            "SELECT post_id FROM exclusions WHERE post_id=ANY(%s)",
+            ([item["id"] for item in main],),
         )
     }
     for item in main:
@@ -227,7 +229,14 @@ def capture_replies(db, scope, target, conversation, progress, items, cursor, *,
     db.execute(
         """UPDATE source_progress SET endpoint=%s,reply_state=%s,reported_replies=%s,
            reply_ids=%s,direct_reply_ids=%s WHERE scope=%s""",
-        (conversation.endpoint, state, reported, sorted(archived), sorted(direct), scope),
+        (
+            conversation.endpoint,
+            state,
+            reported,
+            sorted(archived),
+            sorted(direct),
+            scope,
+        ),
     )
     supplement = bool(
         conversation.has_replies
@@ -238,6 +247,28 @@ def capture_replies(db, scope, target, conversation, progress, items, cursor, *,
         and len(direct) < reported
     )
     return cursor, supplement
+
+
+def mark_reply_context(items, uid):
+    """The flat with_replies feed can include ancestors by other authors."""
+    rows = [item for item in items if not item.get("_context")]
+    by_id = {item["id"]: item for item in rows}
+    parents = [
+        item["replyTo"]
+        for item in rows
+        if (item.get("owner") or item["author"])["id"] == uid and item.get("replyTo")
+    ]
+    related = set()
+    while parents:
+        pid = parents.pop()
+        if pid in related or pid not in by_id:
+            continue
+        related.add(pid)
+        if parent := by_id[pid].get("replyTo"):
+            parents.append(parent)
+    for item in rows:
+        if item["id"] in related and not item.get("owner") and item["author"]["id"] != uid:
+            item["_context"] = True
 
 
 def collect_page(db, j):
@@ -278,7 +309,24 @@ def collect_page(db, j):
                 p = {**p, "anchorUserId": uid}
         elif tracked:
             try:
-                uid = tracked["user_id"] or resolve_account(p["source"], target)
+                uid = tracked["user_id"]
+                if p["source"] == "fxembed":
+                    if not uid:
+                        profile = public_profile(target)
+                        uid = profile["id"]
+                        for field, key in (
+                            ("statuses", "reportedStatuses"),
+                            ("media_count", "reportedMedia"),
+                        ):
+                            count = profile.get(field)
+                            if type(count) is int and 0 <= count < 2**63:
+                                p[key] = count
+                    # Do not switch the endpoint that issued a continuation cursor.
+                    if not progress.get("pages"):
+                        anchored = True
+                        p = {**p, "anchorUserId": uid}
+                else:
+                    uid = uid or resolve_account(p["source"], target)
             except UpstreamError as exc:
                 if p["source"] != "fxembed" or exc.status != 404 or exc.retry_after:
                     raise
@@ -324,13 +372,16 @@ def collect_page(db, j):
         # Exclusions may have changed while the network request was in flight.
         progress = db.execute("SELECT * FROM source_progress WHERE scope=%s", (scope,)).fetchone() or {}
     if anchored:
+        if route == "replies":
+            mark_reply_context(items, uid)
         # Do not permit unrelated rows to establish a new timeline identity.
         for item in items:
             if not item.get("_context") and (item.get("owner") or item["author"])["id"] != uid:
                 raise SourceError("Unexpected timeline owner")
-        if anchor_items and db.execute(
-            "SELECT 1 FROM exclusions WHERE post_id=%s", (p["anchorPostId"],)
-        ).fetchone():
+        if (
+            anchor_items
+            and db.execute("SELECT 1 FROM exclusions WHERE post_id=%s", (p["anchorPostId"],)).fetchone()
+        ):
             raise SourceError("Excluded account anchor")
         subject = db.execute(
             "SELECT user_id FROM targets WHERE handle=%s FOR UPDATE", (p["handle"],)
@@ -346,7 +397,14 @@ def collect_page(db, j):
             db.execute(
                 """INSERT INTO parse_failures(scope,provider,record_hash,post_id,body,error_code)
                           VALUES (%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING""",
-                (scope, p["source"], sha, pid, Jsonb(record) if record is not None else None, reason),
+                (
+                    scope,
+                    p["source"],
+                    sha,
+                    pid,
+                    Jsonb(record) if record is not None else None,
+                    reason,
+                ),
             )
         if failures:
             record_progress(
@@ -378,6 +436,10 @@ def collect_page(db, j):
     if anchored:
         if not p.get("profileRoute"):
             # A media head cannot bound a newly recovered status history (or vice versa).
+            p["recheckPartial"] = route in ("statuses", "media") and p.get("headRoute") not in (
+                "statuses",
+                "media",
+            )
             if route != p.get("headRoute"):
                 p.update(recent=False, anchors=[])
             p["headRoute"] = route
@@ -386,10 +448,16 @@ def collect_page(db, j):
             p["listedStatuses"] = True
         if anchor_items and not any(x["id"] == p["anchorPostId"] for x in items):
             # The seed is archived even when the media listing contains no text posts.
-            ingest_page(db, {"posts": anchor_items}, "fxembed", endpoint="fxembed-profile-anchor")
+            ingest_page(
+                db,
+                {"posts": anchor_items},
+                "fxembed",
+                endpoint="fxembed-profile-anchor",
+            )
     if mode == "timeline" and uid:
         db.execute(
-            "UPDATE targets SET user_id=%s WHERE handle=%s AND user_id IS NULL", (uid, p["handle"])
+            "UPDATE targets SET user_id=%s WHERE handle=%s AND user_id IS NULL",
+            (uid, p["handle"]),
         )
     if mode == "status" and p.get("mark"):
         for item in items:
@@ -452,8 +520,11 @@ def collect_page(db, j):
             else ("recent_scan" if recent_end else ("in_progress" if more else "endpoint_exhausted"))
         )
     )
-    if anchored and not p.get("listedStatuses") and state in ("endpoint_exhausted", "recent_scan"):
-        state = "media_only"
+    if anchored and state in ("endpoint_exhausted", "recent_scan"):
+        if not p.get("listedStatuses"):
+            state = "media_only"
+        elif p.get("headRoute") == "statuses":
+            state = "posts_only"
     record_progress(db, scope, p, mode, items, cursor, seen, state, pages)
     if anchored:
         db.execute("UPDATE source_progress SET endpoint=%s WHERE scope=%s", (endpoint, scope))
@@ -470,8 +541,22 @@ def collect_page(db, j):
             )
     elif not more or recent_end:
         release(db, j, "succeeded")
+        if anchored and p.get("recheckPartial") and not p.get("backlog"):
+            # One early retry per degraded period. Schedule relative to completion,
+            # preserving shorter custom intervals and all provider cooldowns.
+            db.execute(
+                """UPDATE targets SET next_sync=least(next_sync,clock_timestamp()+interval '5 minutes')
+                   WHERE handle=%s AND state='waiting'""",
+                (p["handle"],),
+            )
     else:
-        release(db, j, "ready", delay=max(1, int(os.getenv("ARCHIVE_PAGE_INTERVAL", "6"))), reset=True)
+        release(
+            db,
+            j,
+            "ready",
+            delay=max(1, int(os.getenv("ARCHIVE_PAGE_INTERVAL", "6"))),
+            reset=True,
+        )
 
 
 def process(db, j):
@@ -495,7 +580,10 @@ def process(db, j):
             db.commit()
             spool = ROOT / ".state" / "spool"
             spool.mkdir(mode=0o700, parents=True, exist_ok=True)
-            with heartbeat(j), tempfile.NamedTemporaryFile(dir=spool, suffix=".part") as temp:
+            with (
+                heartbeat(j),
+                tempfile.NamedTemporaryFile(dir=spool, suffix=".part") as temp,
+            ):
                 path = Path(temp.name)
                 download(v["source_url"], path)
                 publish_file(db, vid, path, durable=True, validate_lease=lambda c: fence(c, j))
@@ -548,7 +636,13 @@ def handle_failure(db, j, exc):
         db.execute("UPDATE jobs SET payload=%s WHERE job_id=%s", (Jsonb(p), j["job_id"]))
         release(db, j, "ready", delay, "provider_fallback", True)
     else:
-        release(db, j, "dead_letter" if j["attempts"] >= j["max_attempts"] else "ready", delay, error)
+        release(
+            db,
+            j,
+            "dead_letter" if j["attempts"] >= j["max_attempts"] else "ready",
+            delay,
+            error,
+        )
     if j["media_variant_id"]:
         db.execute(
             "UPDATE media_variants SET state='failed',last_error_code=%s WHERE variant_id=%s AND state<>'verified'",
@@ -556,12 +650,13 @@ def handle_failure(db, j, exc):
         )
 
 
-def tick():
+def tick(*, lane="all"):
     with connect() as db:
-        schedule(db)
-        reap_uploads(db)
-        reap_exports(db)
-        j = claim(db)
+        if lane != "download":
+            schedule(db)
+            reap_uploads(db)
+            reap_exports(db)
+        j = claim(db, lane=lane)
     if not j:
         return False
     try:
@@ -578,14 +673,33 @@ def tick():
     return True
 
 
+def run_queue(lane, stopped):
+    # Only one scheduler talks to timeline providers. Independent download
+    # workers use their own DB connections and never consume provider jobs.
+    try:
+        while not stopped.is_set():
+            if not tick(lane=lane):
+                stopped.wait(3)
+    finally:
+        stopped.set()
+
+
 def main():
     from .backup import recover_exclusions
 
     migrate()
     recover_exclusions()
-    while True:
-        if not tick():
-            time.sleep(3)
+    count = max(0, min(4, int(os.getenv("ARCHIVE_MEDIA_WORKERS", "0"))))
+    stopped = threading.Event()
+    pool = [
+        threading.Thread(target=run_queue, args=("download", stopped), daemon=True)
+        for _ in range(count)
+    ]
+    for thread in pool:
+        thread.start()
+    run_queue("source" if pool else "all", stopped)
+    if pool:
+        raise RuntimeError("Media worker stopped unexpectedly")
 
 
 if __name__ == "__main__":

@@ -20,6 +20,7 @@ const states = {
   recent_scan: "已衔接上次同步",
   media_only:
     "账号时间线不可用，本次仅从媒体列表补抓，纯文字帖和回复可能缺失。",
+  posts_only: "已读取普通帖子列表，带回复的时间线不可用，可能缺少本人回复。",
   page_budget: "已达本轮页数上限，继续时会从断点读取。",
   repeated_cursor: "来源重复返回相同页面，已停止翻页。",
   unparsed_records: "部分记录无法解析，已保留可读取的内容。",
@@ -191,7 +192,7 @@ const title = "text-[15px] font-bold text-content";
 export function JobRow({ job, busy, act }) {
   const active = ["ready", "leased"].includes(job.state);
   const partial =
-    job.progress === "media_only" ||
+    ["media_only", "posts_only"].includes(job.progress) ||
     ["partial", "status_only"].includes(job.replyState);
   const manual = job.error === "manual_pause";
   const canContinue = job.error === "page_budget";
@@ -246,6 +247,13 @@ export function JobRow({ job, busy, act }) {
           · 已读 {job.pages} 页
         </p>
         {job.mode === "status" && <Replies job={job} />}
+        {job.mode === "timeline" && job.archivedPosts != null && (
+          <p>
+            本站已存 {job.archivedPosts} 条
+            {job.reportedStatuses != null && <> · 抓取时主页显示 {job.reportedStatuses} 条</>}
+            {job.reportedMedia != null && <> · 媒体帖 {job.reportedMedia} 条</>}
+          </p>
+        )}
         {job.state === "succeeded" &&
           !job.replyState &&
           states[job.progress] && <p>{states[job.progress]}</p>}

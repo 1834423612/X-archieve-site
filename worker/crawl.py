@@ -68,7 +68,7 @@ def parse_item(value):
         if post and (post[1].lower() not in RESERVED or post[1] == "i"):
             return "status", post[2]
         profile = re.fullmatch(
-            r"/@?([A-Za-z0-9_]{1,15})(?:/(?:with_replies|media|articles|highlights|photo|header_photo))?/?",
+            r"/@?([A-Za-z0-9_]{1,15})(?:/(?:with_replies|reposts|media|articles|highlights|photo|header_photo))?/?",
             url.path,
         )
         if profile and profile[1].lower() not in RESERVED:
@@ -303,6 +303,11 @@ def dashboard(db, args):
              p.state AS progress,coalesce(p.pages,0) pages,p.observed_from AS "observedFrom",p.observed_until AS "observedUntil",
              p.endpoint,p.reply_count AS "replyCount",p.direct_reply_count AS "directReplyCount",
              p.reported_replies AS "reportedReplies",p.reply_state AS "replyState",
+             j.payload->'reportedStatuses' AS "reportedStatuses",
+             j.payload->'reportedMedia' AS "reportedMedia",
+             CASE WHEN r.mode='timeline' AND j.payload ? 'anchorUserId' THEN
+               (SELECT count(DISTINCT displayed_post_id) FROM timeline_events
+                 WHERE owner_user_id=(j.payload->>'anchorUserId')) END AS "archivedPosts",
              EXISTS(SELECT FROM posts WHERE post_id=r.target AND NOT is_stub AND r.mode='status') AS saved
       FROM recent r JOIN jobs j USING(job_id) LEFT JOIN source_progress p ON p.scope=r.scope
       LEFT JOIN provider_cooldowns c ON c.provider=r.provider

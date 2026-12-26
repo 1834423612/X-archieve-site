@@ -193,6 +193,9 @@ test("从公开帖子验证账号，媒体列表读取结束时明确标示缺�
       Object.assign(job, {
         state: "succeeded",
         progress: "media_only",
+        reportedStatuses: 19,
+        reportedMedia: 14,
+        archivedPosts: 16,
         endpoint: "fxembed-v2-profile-media",
         error: null,
         pages: 3,
@@ -235,6 +238,7 @@ test("从公开帖子验证账号，媒体列表读取结束时明确标示缺�
   await expect(row).toContainText("部分完成");
   await expect(row).toContainText("FxEmbed · 媒体列表 · 已读 3 页");
   await expect(row).toContainText("纯文字帖和回复可能缺失");
+  await expect(row).toContainText("本站已存 16 条 · 抓取时主页显示 19 条 · 媒体帖 14 条");
   await expect(row).not.toContainText("已完成");
   expect(submitted).toEqual([
     { text: "@folio", anchorPostId: "123" },

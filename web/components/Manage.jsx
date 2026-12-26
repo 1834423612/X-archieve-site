@@ -28,6 +28,7 @@ const stateNames = {
   repeated_cursor: "来源重复返回游标",
   recent_scan: "已衔接上次同步",
   media_only: "仅抓取媒体列表，纯文字帖和回复可能缺失",
+  posts_only: "已读取普通帖子列表，可能缺少本人回复",
   unparsed_records: "有记录待解析",
   observed: "已观察",
   in_progress: "进行中",
@@ -348,7 +349,7 @@ function Intake({ refresh, paidSearchConfigured }) {
 
 function TaskList({ jobs, coverage = [], refresh }) {
   const mediaOnly = new Set(
-    coverage.filter((w) => w.state === "media_only").map((w) => w.jobId),
+    coverage.filter((w) => ["media_only", "posts_only"].includes(w.state)).map((w) => w.jobId),
   );
   const [retrying, setRetrying] = useState({});
   const [error, setError] = useState("");
@@ -518,7 +519,7 @@ export function Manage({ status, refresh }) {
                         {textState(w.state)}
                         {w.jobState &&
                         w.jobState !== w.state &&
-                        !(w.state === "media_only" && w.jobState === "succeeded")
+                        !(["media_only", "posts_only"].includes(w.state) && w.jobState === "succeeded")
                           ? " · " + textState(w.jobState)
                           : ""}
                       </small>

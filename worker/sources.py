@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import threading
 import time
 from dataclasses import dataclass, field
@@ -58,7 +59,12 @@ def request_json(endpoint, params, headers):
     pace(endpoint)
     with urllib3.PoolManager(timeout=urllib3.Timeout(connect=10, read=35)) as pool:
         with pool.request(
-            "GET", url, headers=headers, preload_content=False, redirect=False, retries=False
+            "GET",
+            url,
+            headers=headers,
+            preload_content=False,
+            redirect=False,
+            retries=False,
         ) as response:
             if response.status == 204:
                 return {"code": 204, "results": []}
@@ -222,19 +228,57 @@ def convert(row, paid, depth=0):
     return [item, *children]
 
 
+def public_profile(name):
+    """A mirror is operator-configured, never supplied by a crawl request."""
+    handle(name)
+    primary = "https://api.fxtwitter.com"
+    mirror = os.getenv("FXEMBED_PROFILE_ORIGIN", "").rstrip("/")
+    origins = [primary]
+    if mirror and mirror != primary:
+        if not re.fullmatch(r"https://[a-z0-9-]+(?:\.[a-z0-9-]+)+", mirror):
+            raise SourceError("Invalid configured profile origin")
+        origins.append(mirror)
+    for origin in origins:
+        try:
+            body = request_json(origin + "/2/profile/" + name, {}, {})
+            code = int(body.get("code", 200))
+            if code != 200:
+                raise UpstreamError(code)
+        except UpstreamError as exc:
+            if (
+                origin == origins[-1]
+                or exc.retry_after
+                or not (exc.status == 404 or 500 <= exc.status < 600)
+            ):
+                raise
+            continue
+        except (OSError, urllib3.exceptions.HTTPError):
+            if origin == origins[-1]:
+                raise
+            continue
+        profile = body.get("profile") or body.get("user") or {}
+        if (
+            not isinstance(profile, dict)
+            or profile.get("protected")
+            or str(profile.get("screen_name", "")).lower() != name.lower()
+        ):
+            raise SourceError("Profile owner unavailable or mismatched")
+        identifier(profile.get("id"))
+        return profile
+
+
 def resolve_account(source, name):
     handle(name)
     if source == "fxembed":
-        body = request_json("https://api.fxtwitter.com/2/profile/" + name, {}, {})
-        if body.get("code", 200) != 200:
-            raise UpstreamError(int(body["code"]))
-        profile = body.get("profile") or body.get("user") or {}
+        profile = public_profile(name)
     else:
         key = os.getenv("TWITTERAPI_IO_KEY")
         if not key:
             raise SourceError("TwitterAPI.io key missing")
         body = request_json(
-            "https://api.twitterapi.io/twitter/user/info", {"userName": name}, {"X-API-Key": key}
+            "https://api.twitterapi.io/twitter/user/info",
+            {"userName": name},
+            {"X-API-Key": key},
         )
         profile = body.get("data") or {}
     return identifier(profile.get("id"))

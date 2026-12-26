@@ -4,7 +4,7 @@ from unittest.mock import patch
 
 from worker.api import app
 from worker.database import connect
-from worker.jobs import claim, process, schedule, handle_failure
+from worker.jobs import claim, handle_failure, process, schedule
 from worker.sources import SourceError, UpstreamError
 
 
@@ -30,6 +30,64 @@ class TimelineArchiveTest(unittest.TestCase):
 
     def target(self):
         return self.db.execute("SELECT * FROM targets WHERE handle='folio'").fetchone()
+
+    def test_plain_profile_url_resolves_via_configured_mirror_then_uses_numeric_feed(
+        self,
+    ):
+        self.client.post("/api/crawl", json={"text": "https://x.com/folio"})
+        schedule(self.db)
+        self.http.side_effect = [
+            UpstreamError(404),
+            {
+                "user": {
+                    "id": "87",
+                    "screen_name": "Folio",
+                    "statuses": 5,
+                    "media_count": 1,
+                }
+            },
+            UpstreamError(500),
+            UpstreamError(500),
+            {"results": [row("102")]},
+        ]
+        with patch.dict("os.environ", {"FXEMBED_PROFILE_ORIGIN": "https://fx.example.org"}):
+            process(self.db, self.job())
+        self.assertEqual(self.target()["user_id"], "87")
+        self.assertEqual(
+            self.http.call_args_list[1].args,
+            ("https://fx.example.org/2/profile/folio", {}, {}),
+        )
+        self.assertEqual(
+            self.http.call_args.args[0],
+            "https://api.fxtwitter.com/2/profile/id:87/media",
+        )
+        progress = self.db.execute("SELECT state FROM source_progress").fetchone()
+        self.assertEqual(progress["state"], "media_only")
+        payload = self.db.execute("SELECT payload FROM jobs WHERE job_type='timeline'").fetchone()[
+            "payload"
+        ]
+        self.assertEqual(payload["reportedStatuses"], 5)
+        self.assertEqual(payload["reportedMedia"], 1)
+        task = self.client.get("/api/crawl").json["jobs"][0]
+        self.assertEqual(
+            (task["reportedStatuses"], task["reportedMedia"], task["archivedPosts"]),
+            (5, 1, 1),
+        )
+
+    def test_profile_mirror_does_not_override_rate_limits_or_accept_other_authors(self):
+        from worker.sources import resolve_account
+
+        with patch.dict("os.environ", {"FXEMBED_PROFILE_ORIGIN": "https://fx.example.org"}):
+            self.http.side_effect = [UpstreamError(429, 120)]
+            with self.assertRaises(UpstreamError):
+                resolve_account("fxembed", "folio")
+            self.assertEqual(self.http.call_count, 1)
+            self.http.side_effect = [
+                UpstreamError(404),
+                {"user": {"id": "87", "screen_name": "other"}},
+            ]
+            with self.assertRaises(SourceError):
+                resolve_account("fxembed", "folio")
 
     def job(self):
         self.db.execute("UPDATE jobs SET run_after=now() WHERE job_type='timeline'")
@@ -151,6 +209,34 @@ class TimelineArchiveTest(unittest.TestCase):
             "older",
         )
 
+    def test_regular_status_fallback_marks_missing_replies_and_only_expedites_first_recheck(self):
+        job = self.enqueue()
+        self.http.side_effect = [
+            {"status": row("100")},
+            UpstreamError(500),
+            {"results": [row("100")]},
+            {"results": []},
+            UpstreamError(500),
+            {"results": [row("100")]},
+        ]
+        with patch.dict("os.environ", {"ARCHIVE_SYNC_SECONDS": "3600"}):
+            process(self.db, job)
+            process(self.db, self.job())
+            self.assertEqual(self.client.get("/api/crawl").json["jobs"][0]["progress"], "posts_only")
+            self.assertTrue(
+                self.db.execute(
+                    "SELECT next_sync-clock_timestamp() BETWEEN interval '4 minutes' AND interval '5 minutes' AS due FROM targets"
+                ).fetchone()["due"]
+            )
+            self.db.execute("UPDATE targets SET next_sync=now()")
+            schedule(self.db)
+            process(self.db, self.job())
+            self.assertTrue(
+                self.db.execute(
+                    "SELECT next_sync=now()+interval '1 hour' AS due FROM targets"
+                ).fetchone()["due"]
+            )
+
     def test_recovered_status_listing_must_cross_old_media_head(self):
         j = self.enqueue()
         self.http.side_effect = [
@@ -199,6 +285,33 @@ class TimelineArchiveTest(unittest.TestCase):
         ]
         with self.assertRaisesRegex(SourceError, "owner"):
             process(self.db, j)
+        self.assertIsNone(self.db.execute("SELECT post_id FROM posts").fetchone())
+
+    def test_replies_feed_contains_parent_context_and_reposts_but_counts_only_subject(self):
+        job = self.enqueue()
+        parent = row("92", "elsewhere", "91")
+        reply = {**row("100"), "replying_to": {"status": "92"}}
+        repost = {**row("73", "other", "65"), "reposted_by": {"id": "87", "screen_name": "folio"}}
+        self.http.side_effect = [
+            {"status": reply},
+            {"results": [parent, reply, repost]},
+            {"results": []},
+        ]
+        process(self.db, job)
+        self.assertEqual(self.target()["head_ids"], ["100", "73"])
+        process(self.db, self.job())
+        self.assertEqual(self.client.get("/api/crawl").json["jobs"][0]["archivedPosts"], 2)
+        self.assertEqual(self.client.get("/api/posts/100").json["parent"]["id"], "92")
+        self.assertEqual(self.target()["state"], "waiting")
+
+    def test_unrelated_row_in_a_mixed_feed_rejected_even_if_an_author_matches(self):
+        job = self.enqueue()
+        self.http.side_effect = [
+            {"status": row("100")},
+            {"results": [row("100"), row("99", "unrelated", "73")]},
+        ]
+        with self.assertRaisesRegex(SourceError, "owner"):
+            process(self.db, job)
         self.assertIsNone(self.db.execute("SELECT post_id FROM posts").fetchone())
 
     def test_excluded_or_private_seed_cannot_establish_identity(self):

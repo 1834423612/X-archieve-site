@@ -11,6 +11,7 @@ class CrawlLinksTests(TestCase):
             "x.com/Reader_1",
             "X.COM/@Reader_1/",
             "https://mobile.x.com/Reader_1/with_replies?s=21",
+            "https://x.com/Reader_1/reposts",
             "https://www.twitter.com/Reader_1/articles",
             "twitter.com/Reader_1/media/?lang=zh#images",
             "www.x.com/Reader_1/highlights",

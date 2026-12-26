@@ -192,7 +192,16 @@ def audit_account(db, name):
                ORDER BY observed_at DESC,snapshot_id DESC LIMIT 1""",
             (uid,),
         ).fetchone()
-        if count:
+        observation = db.execute(
+            """SELECT payload->'reportedStatuses' AS statuses, payload->'reportedMedia' AS media
+               FROM jobs WHERE job_type='timeline' AND payload->>'anchorUserId'=%s
+               AND payload ? 'reportedStatuses' ORDER BY job_id DESC LIMIT 1""",
+            (uid,),
+        ).fetchone()
+        if observation:
+            result["reportedPostCount"] = observation["statuses"]
+            result["reportedMediaCount"] = observation["media"]
+        elif count:
             result["reportedPostCount"] = count["source_post_count"]
         result.update(media_inventory(db, uid))
     for job in db.execute(JOBS, (name, uid, uid)):
