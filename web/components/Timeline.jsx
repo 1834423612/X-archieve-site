@@ -344,49 +344,57 @@ function Quote({ id, known }) {
   );
   const quoted = known ?? data?.post;
   return (
-    <Link
-      href={postUrl(id)}
-      prefetch={false}
+    <div
       ref={ref}
-      aria-label="查看引用的帖子"
-      className="mt-3 block overflow-hidden rounded-2xl border border-outline px-3 py-2.5 text-[15px] leading-5 transition-colors hover:bg-hover"
+      className="mt-3 overflow-hidden rounded-2xl border border-outline transition-colors hover:bg-hover"
     >
-      {quoted ? (
-        <>
-          <div className="mb-1 flex items-center gap-1 text-secondary">
-            <span className="shrink-0 [&>span]:size-5! [&>span]:text-[11px]!">
-              <Avatar author={quoted.author} small />
-            </span>
-            <b className="min-w-0 truncate text-content">
-              {quoted.author.name}
-            </b>
-            {quoted.author.handle && (
-              <span className="min-w-0 truncate">@{quoted.author.handle}</span>
-            )}
-            <span className="shrink-0">· {shortDate(quoted.createdAt)}</span>
-          </div>
-          <p
-            dir="auto"
-            className="line-clamp-5 whitespace-pre-wrap wrap-anywhere"
-          >
-            {previewText(quoted.text || quoted.article || "")}
-          </p>
-          {!!quoted.media?.length && (
-            <span className={related}>
-              <Icon icon="lucide:images" size={16} />
-              查看媒体
-            </span>
-          )}
-        </>
-      ) : (
-        <span className="flex items-center gap-2 text-secondary">
-          <Icon icon="lucide:quote" size={16} />
-          {error || known === null
-            ? "暂时无法读取引用的帖子"
-            : "查看引用的帖子"}
-        </span>
+      <Link
+        href={postUrl(id)}
+        prefetch={false}
+        aria-label="查看引用的帖子"
+        className="block px-3 py-2.5 text-[15px] leading-5 focus-visible:-outline-offset-4"
+      >
+        {quoted ? (
+          <>
+            <div className="mb-1 flex items-center gap-1 text-secondary">
+              <span className="shrink-0 [&>span]:size-5! [&>span]:text-[11px]!">
+                <Avatar author={quoted.author} small />
+              </span>
+              <b className="min-w-0 truncate text-content">
+                {quoted.author.name}
+              </b>
+              {quoted.author.handle && (
+                <span className="min-w-0 truncate">
+                  @{quoted.author.handle}
+                </span>
+              )}
+              <span className="shrink-0">· {shortDate(quoted.createdAt)}</span>
+            </div>
+            <p
+              dir="auto"
+              className="line-clamp-5 whitespace-pre-wrap wrap-anywhere"
+            >
+              {previewText(quoted.text || quoted.article || "")}
+            </p>
+          </>
+        ) : (
+          <span className="flex items-center gap-2 text-secondary">
+            <Icon icon="lucide:quote" size={16} />
+            {error || known === null
+              ? "暂时无法读取引用的帖子"
+              : "查看引用的帖子"}
+          </span>
+        )}
+      </Link>
+      {!!quoted?.media?.length && (
+        <div className="[&>div]:mt-0! [&>div]:rounded-none! [&>div]:border-0!">
+          <MediaGrid
+            items={quoted.media}
+            canBlock={Boolean(quoted.author.id)}
+          />
+        </div>
       )}
-    </Link>
+    </div>
   );
 }
 
@@ -756,6 +764,7 @@ function FeedResults({
         ? p.bookmarked
         : true,
   );
+  const byId = new Map(posts.map((post) => [post.id, post]));
   const cursor = extra ? extra.nextCursor : first.data.nextCursor;
   const loadMore = async () => {
     setBusy(true);
@@ -815,6 +824,7 @@ function FeedResults({
         {posts.map((p) => (
           <PostCard
             tile={grid}
+            quote={byId.get(p.quoteId)}
             key={p.eventId || p.id}
             remember={(postId) => rememberFeed(endpoint, postId, extra)}
             post={p}
@@ -928,8 +938,8 @@ export function PostDetail({ id, revision, retry }) {
     revision,
   );
   const parent = data?.parent ?? fallback.data?.post;
-  const authors = new Map(data?.replies.map((p) => [p.id, p.author]));
-  if (data) authors.set(id, data.post.author);
+  const thread = new Map(data?.replies.map((p) => [p.id, p]));
+  if (data) thread.set(id, data.post);
   const [confirm, setConfirm] = useState(false);
   const [busy, setBusy] = useState(false);
   const [removeError, setRemoveError] = useState("");
@@ -990,7 +1000,8 @@ export function PostDetail({ id, revision, retry }) {
                       post={{ ...p, ...marks[p.id] }}
                       onMarks={onMarks}
                       connected={next?.replyTo === p.id}
-                      parent={authors.get(p.replyTo)}
+                      parent={thread.get(p.replyTo)?.author}
+                      quote={thread.get(p.quoteId)}
                     />
                   </div>
                 );

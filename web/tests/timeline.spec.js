@@ -122,3 +122,63 @@ test("首页原帖筛选可清除，最近归档排序保留全部内容", async
   expect(new URL((await archived).url()).searchParams.get("kind")).toBeNull();
   await expect(page).toHaveURL(/[?&]kind=all(&|$)/);
 });
+test("多级回复保留父帖链接，历史版本展示文章与本地媒体", async ({ page }) => {
+  const reply = {
+    ...original,
+    id: "201",
+    replyTo: "100",
+    text: "第一条评论",
+    depth: 1,
+  };
+  const nested = {
+    ...reply,
+    id: "202",
+    replyTo: "201",
+    text: "嵌套回复内容",
+    depth: 2,
+  };
+  await page.route("**/api/posts/100", (route) =>
+    route.fulfill({
+      json: {
+        post: original,
+        parent: null,
+        quote: null,
+        replies: [reply, nested],
+        repliesTruncated: true,
+        versions: [
+          {
+            id: "v1",
+            text: "旧版本",
+            observedAt: "2024-03-28T12:00:00Z",
+            article: "旧版文章内容",
+            selected: false,
+            media: [
+              {
+                id: "local",
+                kind: "image",
+                url: "/api/media/local",
+                alt: "旧图",
+              },
+            ],
+          },
+        ],
+      },
+    }),
+  );
+  await page.goto("/posts/100");
+  const replies = page.locator("#replies");
+  await expect(replies.getByRole("article")).toHaveCount(2);
+  await expect(
+    replies
+      .getByRole("article")
+      .last()
+      .getByRole("link", { name: /回复.*@reader/ }),
+  ).toHaveAttribute("href", "/posts/201");
+  await expect(replies).toContainText("超过 500 条");
+  await page.getByRole("link", { name: "查看帖子历史" }).first().click();
+  const history = page.locator("#versions");
+  await expect(history.getByText("旧版文章内容")).toBeVisible();
+  await expect(
+    history.getByRole("button", { name: "查看图片 1" }),
+  ).toBeVisible();
+});
