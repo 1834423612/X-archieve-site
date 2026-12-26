@@ -175,24 +175,20 @@ test("真实空库显示入口，手机菜单可以打开作者目录", async ({
 
 test("分页、标记、作者主页、搜索和日期筛选", async ({ page }) => {
   const { calls } = await archive(page, { pagination: true });
-  await page.goto("/");
+  await page.goto("/?kind=all");
   await page.getByRole("button", { name: "加载更多" }).click();
   await expect(page.getByText("第二篇记录", { exact: true })).toBeVisible();
   expect(calls.some((c) => c.params.cursor === "page+2")).toBe(true);
   const post = page.getByRole("article").first();
   await post.getByRole("button", { name: "加入书签" }).click();
   await post.getByRole("button", { name: "喜欢这条帖子" }).click();
-  await page
-    .getByRole("navigation", { name: "归档集合" })
-    .getByRole("link", { name: "书签" })
-    .click();
+  await expect(post.getByRole("button", { name: "取消喜欢" })).toBeEnabled();
+  const nav = page.getByRole("navigation", { name: "主导航" });
+  await nav.getByRole("link", { name: "书签" }).click();
   await expect(page.getByRole("article")).toHaveCount(1);
   await page.getByRole("button", { name: "移除书签" }).click();
   await expect(page.getByRole("heading", { name: "还没有书签" })).toBeVisible();
-  await page
-    .getByRole("navigation")
-    .getByRole("link", { name: "喜欢" })
-    .click();
+  await nav.getByRole("link", { name: "喜欢" }).click();
   await page
     .getByRole("article")
     .getByRole("button", { name: "林清的作者资料" })
@@ -205,11 +201,30 @@ test("分页、标记、作者主页、搜索和日期筛选", async ({ page }) 
   await expect
     .poll(() => calls.some((c) => c.params.owner === "a1"))
     .toBe(true);
-  await page.getByRole("searchbox").fill("夏日");
+  const profileTabs = page.getByRole("navigation", { name: "作者时间线" });
+  await profileTabs.getByRole("link", { name: "回复", exact: true }).click();
+  await expect(page.getByRole("article")).toContainText(second.text);
+  await expect
+    .poll(() =>
+      calls.some((c) => c.params.kind === "reply" && c.params.owner === "a1"),
+    )
+    .toBe(true);
+  const search = page
+    .getByRole("complementary", { name: "发现更多" })
+    .getByRole("searchbox");
+  await search.fill("夏日");
   await page.getByRole("button", { name: "提交搜索" }).click();
+  await expect(page).toHaveURL(/\/search\?/);
+  await expect(page.getByRole("searchbox")).toHaveValue("夏日");
   await expect(page.getByRole("article")).toHaveCount(1);
   await page.getByRole("button", { name: "筛选条件" }).click();
   await page.getByLabel("起始日期").fill("2024-01-01");
+  await page.getByLabel("结束日期").fill("2023-12-31");
+  await page.getByRole("button", { name: "应用筛选" }).click();
+  await expect(page.getByLabel("结束日期")).toHaveJSProperty(
+    "validationMessage",
+    "结束日期不能早于起始日期",
+  );
   await page.getByLabel("结束日期").fill("2024-12-31");
   await page.getByRole("button", { name: "应用筛选" }).click();
   await expect
@@ -228,13 +243,25 @@ test("媒体只读取本地文件，方向键翻页，Esc 关闭并还原焦点"
   const { outside } = await archive(page);
   await page.goto("/media");
   const thumbnail = page.getByRole("button", { name: "查看图片 1" });
+  await expect(thumbnail).toBeVisible();
+  const tile = await thumbnail.boundingBox();
+  expect(tile.width).toBeGreaterThan(150);
+  expect(Math.abs(tile.width - tile.height)).toBeLessThan(1);
   await thumbnail.click();
   const viewer = page.getByRole("dialog", { name: "媒体查看器" });
   await expect(viewer.getByText("图片　1 / 3")).toBeVisible();
+  await expect(
+    viewer.getByRole("link", { name: "下载当前媒体" }),
+  ).toHaveAttribute("href", "/api/media/im1");
+  await viewer.getByRole("button", { name: "放大图片" }).click();
+  await viewer.getByRole("button", { name: "还原图片" }).click();
   await page.keyboard.press("ArrowRight");
   await expect(viewer.getByText("视频　2 / 3")).toBeVisible();
   await page.keyboard.press("ArrowRight");
   await expect(viewer.getByText("媒体尚未保存")).toBeVisible();
+  await expect(viewer.getByRole("link", { name: "下载当前媒体" })).toHaveCount(
+    0,
+  );
   await viewer.getByRole("button", { name: "下一个媒体" }).click();
   await expect(viewer.getByText("图片　1 / 3")).toBeVisible();
   await page.keyboard.press("ArrowLeft");
@@ -260,7 +287,17 @@ test("详情显示回复、版本、删除确认", async ({ page }) => {
   await page.getByRole("button", { name: "从归档删除" }).click();
   await page.getByRole("button", { name: "确认删除" }).click();
   await expect(page).toHaveURL(/\/$/);
+  await expect(
+    page.getByRole("link", { name: "查看全部内容，包括回复和转帖" }),
+  ).toBeVisible();
+  await page
+    .getByRole("link", { name: "查看全部内容，包括回复和转帖" })
+    .click();
   await expect(page.getByRole("article")).toHaveCount(1);
+  await expect(page.getByRole("article")).toContainText(second.text);
+  expect(calls.filter((c) => c.method === "DELETE").map((c) => c.path)).toEqual(
+    ["/posts/100"],
+  );
 });
 
 test("导入验证、账号来源、失败任务重试", async ({ page }) => {
@@ -309,7 +346,7 @@ test("导入验证、账号来源、失败任务重试", async ({ page }) => {
 test("服务不可用时显示错误，重试后恢复", async ({ page }) => {
   await archive(page);
   await page.route(
-    "**/api/feed",
+    "**/api/feed*",
     (route) => route.fulfill({ status: 502, body: "Bad Gateway" }),
     { times: 1 },
   );
@@ -318,7 +355,8 @@ test("服务不可用时显示错误，重试后恢复", async ({ page }) => {
     "归档服务暂时无法连接",
   );
   await page.getByRole("main").getByRole("button", { name: "重试" }).click();
-  await expect(page.getByRole("article")).toHaveCount(2);
+  await expect(page.getByRole("article")).toHaveCount(1);
+  await expect(page.getByRole("article")).toContainText(first.text);
 });
 
 test("官方收藏原文保留长 ID；重复组跨组选择并确认删除", async ({ page }) => {
@@ -396,18 +434,21 @@ test("图片过滤只提交媒体 ID，已有图片继续展示", async ({ page 
   ).toBeVisible();
 });
 
-test("首页记住标签，分享面板复制本地链接并切换书签", async ({
+test("首页记住媒体库，分享面板复制本地链接并切换书签", async ({
   page,
   context,
 }) => {
   await archive(page);
   await context.grantPermissions(["clipboard-read", "clipboard-write"]);
   await page.goto("/");
-  await page.getByRole("link", { name: "媒体", exact: true }).click();
+  const nav = page.getByRole("navigation", { name: "主导航" });
+  await nav.getByRole("link", { name: "媒体库", exact: true }).click();
+  await expect(page).toHaveURL(/\/media$/);
+  await expect(page.getByRole("button", { name: "切换到列表" })).toBeVisible();
   await expect(page.getByRole("article")).toHaveCount(1);
   await page.goto("/");
   await expect(
-    page.getByRole("link", { name: "媒体", exact: true }),
+    nav.getByRole("link", { name: "媒体库", exact: true }),
   ).toHaveAttribute("aria-current", "page");
   await expect(page.getByRole("heading", { name: "馆藏概览" })).toHaveCount(0);
   await page
@@ -425,9 +466,21 @@ test("首页记住标签，分享面板复制本地链接并切换书签", async
   await expect(
     page.getByRole("article").getByRole("button", { name: "移除书签" }),
   ).toHaveAttribute("aria-pressed", "true");
-  await page.getByRole("link", { name: "全部帖子", exact: true }).click();
+  await page.getByRole("button", { name: "切换到列表" }).click();
+  await expect(page.getByRole("article")).toContainText(first.text);
+  await expect(
+    page.getByRole("article").getByRole("button", { name: "移除书签" }),
+  ).toHaveAttribute("aria-pressed", "true");
+  await nav.getByRole("link", { name: "主页", exact: true }).click();
+  await expect(page.getByRole("link", { name: "为你推荐" })).toHaveAttribute(
+    "aria-current",
+    "page",
+  );
+  await expect(page.getByRole("article")).toContainText(first.text);
   await page.goto("/");
-  await expect(page.getByRole("article")).toHaveCount(2);
+  await expect(page).toHaveURL(/\/$/);
+  await expect(page.getByRole("article")).toHaveCount(1);
+  await expect(page.getByRole("article")).toContainText(first.text);
 });
 
 test("打开第二页帖子空白处再返回，恢复准确滚动位置及分页", async ({ page }) => {
@@ -539,13 +592,48 @@ test("桌面与手机时间线在有内容时维持正文对齐", async ({ page 
   await page.route("**/api/feed*", (r) =>
     r.fulfill({ json: { posts: rows, nextCursor: null } }),
   );
-  await page.route("**/api/accounts", (r) =>
+  await page.route("**/api/accounts*", (r) =>
     r.fulfill({ json: { accounts: [author, diary] } }),
   );
-  await page.goto("/");
+  await page.goto("/?kind=all");
   await expect(page.getByRole("article")).toHaveCount(5);
   const box = await page.locator("main").boundingBox();
   expect(box.width).toBe(598);
+  const assertAlignment = async (width) => {
+    const geometry = await page.getByRole("article").evaluateAll((cards) =>
+      cards.map((card) => {
+        const rect = card.getBoundingClientRect();
+        const avatar = card
+          .querySelector('a[aria-label="查看作者主页"]')
+          .getBoundingClientRect();
+        const body = card.querySelector("p[dir=auto]");
+        const line = body.getBoundingClientRect();
+        const css = getComputedStyle(body);
+        return [
+          rect.width,
+          avatar.left - rect.left,
+          avatar.width,
+          line.left - rect.left,
+          line.width,
+          css.fontSize,
+          css.lineHeight,
+          card.querySelector("footer").offsetHeight,
+        ];
+      }),
+    );
+    for (const dimensions of geometry)
+      expect(dimensions).toEqual([
+        width,
+        16,
+        40,
+        64,
+        width - 80,
+        "15px",
+        "20px",
+        20,
+      ]);
+  };
+  await assertAlignment(598);
   await page.screenshot({ path: info.outputPath("populated-desktop.png") });
   await page.setViewportSize({ width: 390, height: 844 });
   await expect(
@@ -556,10 +644,11 @@ test("桌面与手机时间线在有内容时维持正文对齐", async ({ page 
       () => document.documentElement.scrollWidth <= innerWidth,
     ),
   ).toBe(true);
+  await assertAlignment(390);
   await page.screenshot({ path: info.outputPath("populated-mobile.png") });
 });
 
-test("固定上游布局、主题持久化、统计、真实结果总数与排序", async ({
+test("三栏与移动布局、主题持久化、统计、真实结果总数与排序", async ({
   page,
 }, info) => {
   await archive(page);
@@ -579,30 +668,38 @@ test("固定上游布局、主题持久化、统计、真实结果总数与排�
       },
     });
   });
-  await page.goto("/");
-  await expect(
-    page.getByRole("status").filter({ hasText: "87 条结果" }),
-  ).toBeVisible();
-  await expect(
-    page.getByRole("article").first().getByText("2 分钟前"),
-  ).toBeVisible();
-  const geometry = async () =>
-    page.evaluate(() => {
-      const rect = (selector) => {
-        const r = document.querySelector(selector).getBoundingClientRect();
-        return [r.x, r.y, r.width, r.height];
-      };
-      return {
-        title: rect("header > div"),
-        search: rect("form[role=search]"),
-        first: rect("article"),
-      };
-    });
-  let positions = await geometry();
-  expect(positions.title).toEqual([421, 0, 598, 56]);
-  expect(positions.search).toEqual([437, 122, 566, 44]);
-  expect(positions.first.slice(0, 3)).toEqual([421, 215, 598]);
-  await page.getByRole("combobox", { name: "排列顺序" }).selectOption("oldest");
+  await page.goto("/?kind=all");
+  const tabs = page.getByRole("navigation", { name: "归档集合" });
+  const sidebar = page.getByRole("complementary", { name: "发现更多" });
+  const rail = page.getByRole("complementary", { name: "站点导航" });
+  const composer = page.getByRole("textbox", { name: "帖子链接或作者账号" });
+  const firstCard = page.getByRole("article").first();
+  await expect(firstCard.getByText("2 分钟前")).toBeVisible();
+  await expect(composer).toBeVisible();
+  const mainBox = await page.getByRole("main").boundingBox();
+  const railBox = await rail.boundingBox();
+  const sidebarBox = await sidebar.boundingBox();
+  expect(railBox.width).toBe(275);
+  expect(railBox.x + railBox.width + 1).toBe(mainBox.x);
+  expect(mainBox.width).toBe(598);
+  expect(mainBox.y).toBe(54);
+  expect((await tabs.boundingBox()).height).toBe(53);
+  expect(sidebarBox.x - mainBox.x - mainBox.width).toBe(31);
+  expect(sidebarBox.width).toBe(350);
+  expect((await sidebar.getByRole("search").boundingBox()).height).toBe(44);
+  const articleBox = await firstCard.boundingBox();
+  expect(articleBox.y).toBe(175);
+  expect(articleBox.y - mainBox.y).toBe(121);
+  expect(articleBox.x).toBe(mainBox.x);
+  expect(articleBox.width).toBe(mainBox.width);
+  await page.getByRole("button", { name: "筛选条件" }).click();
+  const filters = page.getByRole("dialog", { name: "筛选条件" });
+  await expect(filters.getByRole("status")).toContainText("87 条结果");
+  await filters
+    .getByRole("combobox", { name: "排列顺序" })
+    .selectOption("oldest");
+  await filters.getByRole("button", { name: "应用筛选" }).click();
+  await expect(filters).toBeHidden();
   await expect(page.getByRole("article").first()).toContainText(second.text);
   await page.getByRole("button", { name: "归档统计" }).click();
   const summary = page.getByRole("dialog", { name: "归档统计" });
@@ -616,10 +713,17 @@ test("固定上游布局、主题持久化、统计、真实结果总数与排�
   await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
   await expect(page.getByRole("article").first()).toBeVisible();
   await page.setViewportSize({ width: 390, height: 844 });
-  positions = await geometry();
-  expect(positions.title).toEqual([0, 0, 390, 56]);
-  expect(positions.search).toEqual([16, 122, 358, 44]);
-  expect(positions.first.slice(0, 3)).toEqual([0, 219, 390]);
+  await expect(rail).toBeHidden();
+  await expect(sidebar).toBeHidden();
+  await expect(page.getByRole("searchbox")).toHaveCount(0);
+  await expect(composer).toBeHidden();
+  await expect(
+    page.getByRole("navigation", { name: "底部导航" }),
+  ).toBeVisible();
+  const mobileTabs = await tabs.boundingBox();
+  expect([mobileTabs.x, mobileTabs.y, mobileTabs.height]).toEqual([0, 53, 53]);
+  const mobilePost = await firstCard.boundingBox();
+  expect([mobilePost.x, mobilePost.y, mobilePost.width]).toEqual([0, 107, 390]);
   await page.screenshot({ path: info.outputPath("archive-dark-mobile.png") });
 });
 
@@ -686,4 +790,85 @@ test("作者离线包排队、轮询、刷新恢复和撤销后的下载检查",
   );
   await expect(region.getByRole("link", { name: "下载 ZIP" })).toHaveCount(0);
   expect(downloads).toBe(1);
+});
+
+test("首页默认原帖，键盘切换关注流，手机可从探索页搜索", async ({ page }) => {
+  const { calls } = await archive(page);
+  await page.goto("/");
+  const tabs = page.getByRole("navigation", { name: "归档集合" });
+  const selected = tabs.getByRole("link", { name: "为你推荐" });
+  const following = tabs.getByRole("link", { name: "正在关注" });
+  await expect(selected).toHaveAttribute("aria-current", "page");
+  await expect(page.getByRole("article")).toHaveCount(1);
+  await expect(page.getByRole("article")).toContainText(first.text);
+  expect(calls.find((c) => c.path === "/feed").params.kind).toBe("original");
+  await selected.focus();
+  await page.keyboard.press("ArrowRight");
+  await expect(following).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(following).toHaveAttribute("aria-current", "page");
+  await expect
+    .poll(() =>
+      calls.some((c) => c.path === "/feed" && c.params.following === "1"),
+    )
+    .toBe(true);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page
+    .getByRole("navigation", { name: "底部导航" })
+    .getByRole("link", { name: "探索" })
+    .click();
+  const query = page.getByRole("searchbox");
+  await query.fill("第二篇");
+  await query.press("Enter");
+  await expect(page).toHaveURL(/\/search\?q=/);
+  await expect(page.getByRole("article")).toHaveCount(1);
+  await expect(page.getByRole("article")).toContainText(second.text);
+});
+
+test("快捷备份只加入本地队列，手机抽屉可进入抓取管理", async ({ page }) => {
+  await archive(page);
+  const submitted = [];
+  await page.route("**/api/crawl?*", (r) =>
+    r.fulfill({
+      json: {
+        jobs: [],
+        targets: [],
+        counts: { all: 0, paused: 0, active: 0, done: 0 },
+        page: 1,
+        pages: 1,
+        interval: 6,
+        syncSeconds: 3600,
+        pageBudget: 25,
+        paidFallback: false,
+      },
+    }),
+  );
+  await page.route("**/api/crawl", async (r) => {
+    submitted.push(r.request().postDataJSON());
+    await r.fulfill({
+      status: 202,
+      json: { queued: 1, added: 0, duplicates: 0, excluded: 0 },
+    });
+  });
+  await page.goto("/");
+  const nav = page.getByRole("navigation", { name: "主导航" });
+  await expect(
+    nav.getByRole("link", { name: "主页", exact: true }),
+  ).toBeVisible();
+  await expect(page.getByRole("article").first()).toBeVisible();
+  await page.keyboard.press("n");
+  const modal = page.getByRole("dialog", { name: "备份帖子" });
+  await modal.getByRole("textbox").fill("https://x.com/lin/status/100");
+  await modal.getByRole("button", { name: "加入队列" }).click();
+  await expect(modal).not.toBeVisible();
+  await expect(page.getByText("已加入 1 个抓取任务")).toBeVisible();
+  expect(submitted).toEqual([{ text: "https://x.com/lin/status/100" }]);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.getByRole("button", { name: "打开导航" }).click();
+  const drawer = page.getByRole("dialog", { name: "备份站导航" });
+  await drawer.getByRole("link", { name: "抓取管理" }).click();
+  await expect(page).toHaveURL(/\/crawl$/);
+  await expect(
+    page.getByRole("heading", { name: "抓取管理", exact: true }).first(),
+  ).toBeVisible();
 });
