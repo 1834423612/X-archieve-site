@@ -29,6 +29,7 @@ from .media import (
 from .remote_state import record_failure, record_success
 from .sources import (
     Conversation,
+    MirrorPage,
     PartialPage,
     SourceError,
     anchored_page,
@@ -69,15 +70,25 @@ _LANES = {
     "download": sql.SQL("job_type='download'"),
     "export": sql.SQL("job_type='reading_export'"),
     "mirror": sql.SQL("""job_type='timeline' AND payload->>'source'='fxembed'
-        AND state='ready' AND NOT payload ? 'anchorPostId'
+        AND state='ready' AND NOT payload ?| ARRAY['anchorPostId','privateUid']
         AND EXISTS (SELECT FROM targets t WHERE t.handle=jobs.payload->>'handle'
             AND t.state IN ('syncing','waiting','ready') AND t.source='fxembed'
+            AND NOT EXISTS (SELECT FROM protected_authors a WHERE a.user_id=t.user_id)
             AND ((t.user_id IS NULL AND NOT jobs.payload ? 'mirror') OR
                 t.user_id IS NOT NULL AND
                 (jobs.last_error_code ~ '^http_5[0-9]{2}$' OR jobs.last_error_code IN
                     ('ReadTimeoutError','TimeoutError','ConnectTimeoutError','http_408'))
-                AND NOT EXISTS (SELECT FROM public_supplements s WHERE s.user_id=t.user_id
-                     AND s.checked_at>now()-interval '24 hours')))"""),
+                AND (NOT EXISTS (SELECT FROM public_supplements s WHERE s.user_id=t.user_id
+                     AND s.checked_at>now()-interval '24 hours')
+                  OR (jobs.payload ? 'supplementPage'
+                    AND EXISTS (SELECT FROM public_supplements s WHERE s.user_id=t.user_id
+                              AND s.checked_at>now()-interval '15 minutes')
+                    AND EXISTS (SELECT FROM timeline_health h
+                              WHERE h.source='official' AND h.route=jobs.payload->>'profileRoute'
+                              AND h.retry_at>now() AND NOT h.probing
+                              AND h.pagination=EXISTS (SELECT FROM source_progress sp
+                                  WHERE sp.scope=coalesce(jobs.payload->>'scope',jobs.job_id::text)||':fxembed'
+                                  AND sp.cursor IS NOT NULL))))))"""),
 }
 
 
@@ -114,7 +125,8 @@ def claim(db, *, lane="all"):
         jobs += sql.SQL(" AND NOT EXISTS (SELECT FROM provider_cooldowns WHERE provider='fxembed')")
         jobs += sql.SQL(""" AND NOT EXISTS (
             SELECT FROM timeline_health h WHERE h.source='mirror' AND h.retry_at>now()
-            AND NOT h.pagination AND h.route=CASE WHEN jobs.payload->>'profileRoute' IN ('media','articles')
+            AND h.pagination=(jobs.payload ? 'supplementPage')
+            AND h.route=CASE WHEN jobs.payload->>'profileRoute' IN ('media','articles')
                  THEN jobs.payload->>'profileRoute' ELSE 'statuses' END
             AND EXISTS (SELECT FROM targets t WHERE t.handle=jobs.payload->>'handle' AND t.user_id IS NOT NULL))""")
     elif lane in ("source", "archive", "all"):
@@ -1026,6 +1038,8 @@ def collect_page(db, j, *, early_profile=False):
         recent_end = True
         at_limit = False
     if mode == "timeline":
+        # The primary advanced. Never resume a supplement from a past outage.
+        p.pop("supplementPage", None)
         db.execute("UPDATE jobs SET payload=%s WHERE job_id=%s", (Jsonb(p), j["job_id"]))
     if invalid_cursor:
         state = "invalid_cursor"
@@ -1077,31 +1091,66 @@ def collect_page(db, j, *, early_profile=False):
         )
 
 
+def _supplement_next(previous, uid, variant, items, token):
+    """At most two follow-ups. Never propagate a repeated page or cursor."""
+    ids = sorted({i["id"] for i in items if not i.get("_context")})
+    if not ids or not token or variant not in ("statuses", "media"):
+        return None
+    pages = previous.get("pages", [])
+    cursors = previous.get("cursors", [])
+    if len(pages) >= 2 or digest(ids) in pages or digest(token) in cursors:
+        return None
+    return {
+        "issuer": digest([secondary_origin(), "id:" + uid, variant]),
+        "token": token,
+        "pages": [*pages, digest(ids)],
+        "cursors": [*cursors, digest(token)],
+    }
+
+
 def process_mirror(db, j):
     """Prepare an independent account or fill gaps without changing its official cursor."""
     if checkpoint_stopped(db, j):
         return
     p = j["payload"]
     name = p["handle"]
-    target = db.execute("SELECT user_id FROM targets WHERE handle=%s", (name,)).fetchone()
+    target = db.execute(
+        """SELECT user_id, EXISTS(SELECT FROM protected_authors a WHERE a.user_id=t.user_id) AS protected
+           FROM targets t WHERE handle=%s""", (name,)
+    ).fetchone()
     if not target:
         raise SourceError("Tracked account was removed", "profile_mismatch")
     uid = target["user_id"]
     expected = p.get("anchorUserId") or p.get("userId")
     profile = items = cooldown = None
+    page = p.pop("supplementPage", {})
+    prior = p.get("mirror") or {}
+    continuation = False
+    next_token = None
     state, added = "unavailable", 0
     try:
+        if target["protected"]:
+            raise SourceError("Protected profile", "profile_protected")
         if expected and expected != uid:
             raise SourceError("Timeline owner changed", "profile_mismatch")
         if not uid:
             profile = public_profile(name, secondary_only=True)
         else:
-            # The anonymous service can return an unordered, non-paginated
-            # popular list. Never pass it a cursor or overwrite the head scan.
+            # Never reuse a primary cursor, even for the same numeric user ID.
             route = p.get("profileRoute")
             variant = route if route in ("media","articles") else "statuses"
-            rows, _ = fetch_page(
-                "fxembed", "timeline", "id:" + uid, None, profile=variant, secondary=True
+            token = None
+            if page and db.execute(
+                """SELECT 1 FROM public_supplements WHERE user_id=%s
+                   AND checked_at > now()-interval '15 minutes'""", (uid,)
+            ).fetchone():
+                continuation = True
+                added = prior.get("added", 0)
+                token = MirrorPage(page.get("issuer"), page.get("token"))
+            else:
+                page = {}
+            rows, next_token = fetch_page(
+                "fxembed", "timeline", "id:" + uid, token, profile=variant, secondary=True
             )
             items = owned_timeline(rows, uid, with_replies=False)
     except UpstreamError as exc:
@@ -1126,9 +1175,11 @@ def process_mirror(db, j):
     if checkpoint_stopped(db, j):
         return
     current = db.execute(
-        "SELECT user_id,state FROM targets WHERE handle=%s FOR UPDATE", (name,)
+        """SELECT user_id,state FROM targets t WHERE handle=%s AND source='fxembed'
+           AND NOT EXISTS(SELECT FROM protected_authors a WHERE a.user_id=t.user_id)
+           FOR UPDATE""", (name,)
     ).fetchone()
-    if current and current["state"] != "disabled" and current["user_id"] == uid:
+    if current and current["state"] in ("syncing", "waiting", "ready") and current["user_id"] == uid:
         if profile:
             save_public_profile(db, name, profile)
             state = "profile"
@@ -1139,12 +1190,16 @@ def process_mirror(db, j):
         elif uid:
             # Even a 429 consumes this account's daily mirror check. Once the
             # shared cooldown expires the primary must get the next attempt.
-            db.execute(
-                """INSERT INTO public_supplements(user_id) VALUES (%s)
-                          ON CONFLICT(user_id) DO UPDATE SET checked_at=clock_timestamp()""",
-                (uid,),
-            )
+            if not continuation:
+                db.execute(
+                    """INSERT INTO public_supplements(user_id) VALUES (%s)
+                              ON CONFLICT(user_id) DO UPDATE SET checked_at=clock_timestamp()""",
+                    (uid,),
+                )
             if items:
+                resume = _supplement_next(page, uid, variant, items, next_token)
+                if resume:
+                    p["supplementPage"] = resume
                 # Don't overwrite a better snapshot or revive an exclusion.
                 known = {
                     r["post_id"]
@@ -1179,6 +1234,8 @@ def process_mirror(db, j):
                      ON CONFLICT(provider) DO UPDATE SET retry_at=greatest(provider_cooldowns.retry_at,excluded.retry_at)""",
             (cooldown,),
         )
+    if continuation and state == "unavailable" and added:
+        state = "supplement"
     p["mirror"] = {"state": state, "added": added}
     # The primary still owns the retry budget, timestamps, error and cursor.
     db.execute(

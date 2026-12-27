@@ -217,6 +217,103 @@ class MirrorTests(TestCase):
             jobs.process_mirror(self.db, job)
         self.assertEqual(feed(self.db, {})["total"], 0)
 
+    def cool_primary(self):
+        self.db.execute("""INSERT INTO timeline_health(source,route,pagination,level,retry_at)
+                         VALUES ('official','statuses',true,1,now()+interval '60 seconds')""")
+
+    def test_mirror_can_advance_its_own_cursor_only_while_primary_is_cooling(self):
+        self.stalled()
+        self.transport.return_value = {"results": [row("101")], "cursor": {"bottom": "guest-1"}}
+        jobs.process_mirror(self.db, self.take())
+        self.assertIsNone(jobs.claim(self.db, lane="mirror"))
+        self.cool_primary()
+        for page in (2, 3):
+            self.transport.return_value = {
+                "results": [row(str(100 + page)), row("99", "88"), {**row("8"), "recommended": True}],
+                "cursor": {"bottom": f"guest-{page}"},
+            }
+            jobs.process_mirror(self.db, self.take())
+            self.transport.assert_called_with(
+                MIRROR + "/2/profile/id:9/statuses", {"count": 20, "cursor": f"guest-{page - 1}"}, {}
+            )
+        self.assertIsNone(jobs.claim(self.db, lane="mirror"))
+        self.assertEqual(feed(self.db, {})["total"], 3)
+        progress = self.db.execute("SELECT pages,cursor FROM source_progress").fetchone()
+        self.assertEqual(progress, {"pages": 4, "cursor": "private-cursor"})
+        self.assertEqual(
+            self.db.execute("SELECT attempts FROM jobs WHERE dedupe_key='abc'").fetchone()["attempts"], 3
+        )
+        record = dashboard(self.db, {})["jobs"][0]
+        self.assertEqual(record["mirror"]["added"], 3)
+        self.assertNotIn("guest-", str(record))
+
+    def test_mirror_never_continues_a_downgraded_response(self):
+        self.stalled()
+        self.cool_primary()
+        self.transport.return_value = {
+            "results": [row("111")],
+            "partial": True,
+            "cursor": {"bottom": "untrusted"},
+        }
+        jobs.process_mirror(self.db, self.take())
+        self.assertIsNone(jobs.claim(self.db, lane="mirror"))
+
+    def test_mirror_discards_repeated_page_even_with_different_token(self):
+        self.stalled()
+        self.cool_primary()
+        for token in ("a", "b"):
+            self.transport.return_value = {"results": [row("111")], "cursor": {"bottom": token}}
+            jobs.process_mirror(self.db, self.take())
+        self.assertIsNone(jobs.claim(self.db, lane="mirror"))
+        self.assertEqual(feed(self.db, {})["total"], 1)
+
+    def test_mirror_continuation_rechecks_host_and_honors_global_pause(self):
+        self.stalled()
+        self.cool_primary()
+        self.transport.return_value = {"results": [row("111")], "cursor": {"bottom": "guest-a"}}
+        jobs.process_mirror(self.db, self.take())
+        self.db.execute("INSERT INTO provider_cooldowns VALUES ('fxembed',now()+interval '5 minutes')")
+        self.assertIsNone(jobs.claim(self.db, lane="mirror"))
+        self.db.execute("DELETE FROM provider_cooldowns")
+        with patch.dict("os.environ", {"FXEMBED_SECONDARY_ORIGIN": "https://other.example.org"}):
+            jobs.process_mirror(self.db, self.take())
+        self.transport.assert_called_once()
+        self.assertIsNone(jobs.claim(self.db, lane="mirror"))
+
+    def test_mirror_denial_stops_without_discarding_already_saved_results(self):
+        self.stalled()
+        self.cool_primary()
+        self.transport.side_effect = [
+            {"results": [row("111")], "cursor": {"bottom": "guest-a"}},
+            UpstreamError(403),
+        ]
+        jobs.process_mirror(self.db, self.take())
+        jobs.process_mirror(self.db, self.take())
+        self.assertIsNone(jobs.claim(self.db, lane="mirror"))
+        self.assertEqual(dashboard(self.db, {})["jobs"][0]["mirror"]["added"], 1)
+        self.assertEqual(self.transport.call_count, 2)
+
+    def test_supplement_stops_if_author_becomes_protected(self):
+        self.stalled()
+        self.cool_primary()
+        self.transport.return_value = {"results": [row("111")], "cursor": {"bottom": "guest-a"}}
+        jobs.process_mirror(self.db, self.take())
+        self.db.execute("INSERT INTO protected_authors(user_id,handle) VALUES('9','folio')")
+        self.assertIsNone(jobs.claim(self.db, lane="mirror"))
+
+    def test_supplement_cannot_cross_uid_list_or_primary_origin(self):
+        cursor = sources.MirrorPage(sources.digest([MIRROR, "id:9", "statuses"]), "opaque")
+        for uid, kind, secondary in (
+            ("12", "statuses", True),
+            ("9", "media", True),
+            ("9", "statuses", False),
+        ):
+            with self.assertRaises(sources.SourceError):
+                sources.fetch_page(
+                    "fxembed", "timeline", "id:" + uid, cursor, profile=kind, secondary=secondary
+                )
+        self.transport.assert_not_called()
+
     def test_rate_limit_applies_to_both(self):
         self.stalled()
         self.transport.side_effect = UpstreamError(429, 700)

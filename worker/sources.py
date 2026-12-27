@@ -825,6 +825,23 @@ def anchored_page(uid, cursor, route, *, by_handle=None, expect_items=False):
     raise SourceError("No public timeline")
 
 
+@dataclass(frozen=True)
+class MirrorPage:
+    """A continuation issued by the same anonymous installation for this list."""
+    issuer: str
+    token: str
+
+    def resolve(self, origin, target, profile):
+        if (
+            self.issuer != digest([origin, target, profile])
+            or not isinstance(self.token, str)
+            or not 0 < len(self.token) <= 8192
+            or "\x00" in self.token
+        ):
+            raise SourceError("Invalid supplement origin", "profile_origin_invalid")
+        return self.token
+
+
 def fetch_page(
     source, mode, target, cursor, window=None, *, conversation=None, profile="replies", secondary=False
 ):
@@ -869,16 +886,20 @@ def fetch_page(
         if profile not in (*timeline_routes(), "articles"):
             raise SourceError("Invalid public listing", "profile_origin_invalid")
         path = f"profile/{target}/" + ("statuses" if profile == "replies" else profile)
+        origin = secondary_origin() if secondary else OFFICIAL
+        if not origin or (secondary and cursor and not isinstance(cursor, MirrorPage)):
+            raise SourceError("Incompatible timeline origin", "profile_origin_invalid")
+        if isinstance(cursor, MirrorPage):
+            if not secondary or profile not in ("media", "statuses"):
+                raise SourceError("Incompatible supplement route", "profile_origin_invalid")
+            cursor = cursor.resolve(origin, target, profile)
         params = {"count": 20, "cursor": cursor}
         if profile == "replies":
             params["with_replies"] = "true"
-        if secondary and profile in ("media", "statuses"):
+        if secondary and not cursor and profile in ("media", "statuses"):
             # Explicitly accept a filtered guest subset only as a first-page
             # supplement. Never ask the mirror to relay to the official API.
             params["partial"] = "1"
-        origin = secondary_origin() if secondary else OFFICIAL
-        if not origin or (secondary and cursor):
-            raise SourceError("Incompatible timeline origin", "profile_origin_invalid")
         with route_health.watch(secondary, profile, cursor, target):
             data = request_json(origin + "/2/" + path, params, {})
             if not cursor:
@@ -886,7 +907,7 @@ def fetch_page(
             code = response_code(data)
             if code not in (200, 204):
                 raise UpstreamError(code)
-            if data.get("partial") and not secondary:
+            if data.get("partial") and (not secondary or cursor):
                 raise SourceError("Incomplete primary timeline", "invalid_response", retryable=True)
             rows = data.get("results", [] if code == 204 else None)
             if not isinstance(rows, list):
