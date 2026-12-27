@@ -78,7 +78,12 @@ def pace(endpoint):
 
 def check_visibility(endpoint, data):
     """Interpret structured provider reasons only for the requested resource."""
-    if not isinstance(data, dict) or str(data.get("code", 200)) not in ("200", "403", "404", "410"):
+    if not isinstance(data, dict) or str(data.get("code", 200)) not in (
+        "200",
+        "403",
+        "404",
+        "410",
+    ):
         return
     path = urlsplit(endpoint).path
     if re.fullmatch(r"/2/profile/[^/]+(?:/statuses|/media)?", path):
@@ -100,8 +105,12 @@ def check_visibility(endpoint, data):
     reason = row.get("reason")
     if reason == "deleted":
         raise SourceError("Post deleted at source", "post_deleted")
-    if reason in ("protected", "restricted"):
+    if reason in ("protected", "restricted", "private", "blocked"):
         raise SourceError("Post restricted at source", "post_restricted")
+    if reason == "suspended":
+        raise SourceError("Post author suspended", "post_suspended")
+    if reason == "unavailable" and row.get("type") == "tombstone":
+        raise SourceError("Post unavailable at source", "post_unavailable")
 
 
 def request_json(endpoint, params, headers):
@@ -267,6 +276,14 @@ def convert(row, paid, depth=0):
         elif isinstance(content, str):
             item["article"] = content
     item["_evidence"] = sanitize(row)
+    if (
+        not paid
+        and quote.get("type") == "tombstone"
+        and quote.get("id")
+        and quote.get("provider", "twitter") == "twitter"
+        and isinstance(quote.get("reason"), str)
+    ):
+        item["_quoteReason"] = quote["reason"]
     children = (
         convert(quote, paid, depth + 1)
         if depth < 2 and quote.get("id") and quote.get("author") and quote.get("type") != "tombstone"
@@ -386,7 +403,7 @@ def public_status(target, cursor, conversation):
                 raise
             continue
         except (*PARSE_ERRORS, urllib3.exceptions.HTTPError) as exc:
-            if isinstance(exc, SourceError) and exc.code in ("post_deleted", "post_restricted"):
+            if isinstance(exc, SourceError) and exc.code.startswith("post_"):
                 raise
             if last:
                 if isinstance(exc, (SourceError, OSError, urllib3.exceptions.HTTPError)):

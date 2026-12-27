@@ -45,6 +45,8 @@ const states = {
   profile_mismatch: "资料中的账号和提交的账号不一致，请核对用户名。",
   profile_suspended: "来源已将此账号停用，本站保留已存内容。",
   post_deleted: "来源显示原帖已删除，本站保留已存内容。",
+  post_suspended: "来源显示原作者已被停用，本站仍保留备份。",
+  post_unavailable: "原帖暂时不可用，本站仍保留备份。",
   post_restricted: "来源限制了此帖的访问，本站保留已存内容。",
   profile_protected:
     "此账号已设置保护。公开来源无法读取，请使用有权限的本地只读工具。",

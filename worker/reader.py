@@ -317,7 +317,8 @@ WITH requested AS (
 
 ACCOUNT_SELECT = """SELECT a.id,a.handle,coalesce(a.name,a.handle,a.id) name,a.bio,profile_media(a.id,'avatar') avatar,profile_media(a.id,'banner') banner,
     (SELECT reason FROM remote_accounts ra WHERE ra.user_id=a.id AND ra.resolved_at IS NULL ORDER BY observed_at DESC LIMIT 1) AS "remoteState",
-    (SELECT count(*)::int FROM remote_posts rp JOIN posts p USING(post_id) WHERE p.author_user_id=a.id AND rp.resolved_at IS NULL) AS "unavailablePosts",
+    (SELECT count(*)::int FROM remote_posts rp JOIN timeline_events te ON te.displayed_post_id=rp.post_id
+       WHERE te.owner_user_id=a.id AND rp.resolved_at IS NULL) AS "unavailablePosts",
     (SELECT count(DISTINCT displayed_post_id)::int FROM timeline_events WHERE owner_user_id=a.id) count FROM current_authors a"""
 
 
@@ -330,7 +331,8 @@ def accounts(db, uid=None, *, limit=None):
                    (SELECT reason FROM remote_accounts ra WHERE ra.resolved_at IS NULL AND
                      (ra.user_id=a.id OR (ra.user_id IS NULL AND a.id IS NULL AND ra.handle=lower(s.handle)))
                      ORDER BY observed_at DESC LIMIT 1) AS "remoteState",
-                   (SELECT count(*)::int FROM remote_posts rp JOIN posts p USING(post_id) WHERE p.author_user_id=a.id AND rp.resolved_at IS NULL) AS "unavailablePosts",
+                   (SELECT count(*)::int FROM remote_posts rp JOIN timeline_events te ON te.displayed_post_id=rp.post_id
+                      WHERE te.owner_user_id=a.id AND rp.resolved_at IS NULL) AS "unavailablePosts",
                    (SELECT count(DISTINCT displayed_post_id)::int FROM timeline_events
                     WHERE owner_user_id=a.id) AS count,
                    s.tracked AS "isTarget",s.state

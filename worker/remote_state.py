@@ -1,11 +1,51 @@
 """Source observations never change archive visibility or trigger deletion."""
 
+POST_REASONS = {
+    "deleted": "deleted",
+    "private": "restricted",
+    "blocked": "restricted",
+    "protected": "restricted",
+    "restricted": "restricted",
+    "suspended": "restricted",
+    "unavailable": "unavailable",
+}
+
+
+def _note_post(db, pid, evidence, scope=None):
+    reason = POST_REASONS.get(evidence)
+    if not reason or not pid:
+        return
+    saved = db.execute(
+        """INSERT INTO remote_posts(post_id,reason)
+        SELECT post_id,%s FROM posts WHERE post_id=%s AND NOT is_stub
+          AND selected_version_id IS NOT NULL AND NOT EXISTS(
+            SELECT FROM source_progress WHERE scope=%s AND (endpoint IS NOT NULL OR pages>0 OR cursor IS NOT NULL))
+          AND NOT EXISTS(SELECT FROM exclusions WHERE post_id=%s)
+        ON CONFLICT(post_id) DO UPDATE SET
+          reason=CASE WHEN excluded.reason='unavailable' AND remote_posts.resolved_at IS NULL
+               THEN remote_posts.reason ELSE excluded.reason END,
+          observed_at=clock_timestamp(),resolved_at=NULL RETURNING post_id""",
+        (reason, pid, scope, pid),
+    ).fetchone()
+    if saved and evidence == "suspended":
+        # Associate only the archived original author, never the person quoting or reposting.
+        db.execute(
+            """INSERT INTO remote_accounts(handle,user_id,reason)
+               SELECT lower(a.handle),a.id,'suspended' FROM posts p
+               JOIN current_authors a ON a.id=p.author_user_id
+               WHERE p.post_id=%s AND a.handle IS NOT NULL
+               ON CONFLICT(handle) DO UPDATE SET reason='suspended',
+                 observed_at=clock_timestamp(),resolved_at=NULL
+               WHERE remote_accounts.user_id=excluded.user_id""",
+            (pid,),
+        )
+
 
 def record_failure(db, job, exc):
     p = job["payload"]
     if p.get("source") != "fxembed":
         return
-    code = getattr(exc, "code", "")
+    code = str(getattr(exc, "code", ""))
     status = getattr(exc, "status", None)
     if job["job_type"] == "timeline":
         reason = {
@@ -29,24 +69,13 @@ def record_failure(db, job, exc):
             (reason, handle, uid, uid),
         )
     elif job["job_type"] == "status":
-        reason = {"post_deleted": "deleted", "post_restricted": "restricted"}.get(code)
+        reason = code.removeprefix("post_") if code.startswith("post_") else None
         if not reason and status in (404, 410):
             reason = "unavailable"
         if not reason:
             return
         scope = p.get("scope", str(job["job_id"])) + ":fxembed"
-        db.execute(
-            """INSERT INTO remote_posts(post_id,reason)
-            SELECT post_id,%s FROM posts WHERE post_id=%s AND NOT is_stub
-              AND selected_version_id IS NOT NULL AND NOT EXISTS(
-                SELECT FROM source_progress WHERE scope=%s AND (endpoint IS NOT NULL OR pages>0 OR cursor IS NOT NULL))
-              AND NOT EXISTS(SELECT FROM exclusions WHERE post_id=%s)
-            ON CONFLICT(post_id) DO UPDATE SET
-              reason=CASE WHEN excluded.reason='unavailable' AND remote_posts.resolved_at IS NULL
-                   THEN remote_posts.reason ELSE excluded.reason END,
-              observed_at=clock_timestamp(),resolved_at=NULL""",
-            (reason, p["id"], scope, p["id"]),
-        )
+        _note_post(db, p["id"], reason, scope)
 
 
 def record_success(db, job, items, profile):
@@ -58,6 +87,9 @@ def record_success(db, job, items, profile):
         for item in items
         if not item.get("_context") and item.get("kind") != "repost"
     ]
+    for item in originals:
+        if item.get("_quoteReason"):
+            _note_post(db, item.get("quoteId"), item["_quoteReason"])
     ids = [
         item["id"]
         for item in originals

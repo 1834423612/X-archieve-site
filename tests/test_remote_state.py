@@ -88,4 +88,54 @@ class RemoteStateTests(TestCase):
         check_visibility("/2/profile/testfolio", {"code": 500, "reason": "suspended"})
         check_visibility("/2/status/912", {"code": 429, "reason": "deleted"})
         check_visibility("/2/status/912", {"id": "777", "reason": "deleted"})
-        check_visibility("/2/status/912", {"status": {"id": "912", "reason": "deleted"}})
+        check_visibility(
+            "/2/status/912", {"status": {"id": "912", "reason": "deleted"}}
+        )
+
+    def test_quote_tombstone_can_only_label_existing_archives(self):
+        from worker.remote_state import record_success
+        from worker.sources import convert
+
+        def observe(reason, pid="912"):
+            row = {
+                "id": "1200",
+                "text": "notice",
+                "author": {"id": "123"},
+                "quote": {"type": "tombstone", "id": pid, "reason": reason},
+            }
+            record_success(self.db, self.single, convert(row, False), None)
+
+        observe("suspended", "911")
+        self.assertIsNone(reader.accounts(self.db, "999")["remoteState"])
+        observe("private")
+        self.assertEqual(
+            reader.detail(self.db, "912")["post"]["remoteState"], "restricted"
+        )
+        observe("suspended")
+        self.assertEqual(reader.accounts(self.db, "999")["remoteState"], "suspended")
+        self.assertEqual(reader.accounts(self.db, "999")["unavailablePosts"], 1)
+        self.assertEqual(
+            reader.detail(self.db, "912")["post"]["text"], self.post["text"]
+        )
+
+    def test_status_disappearance_counts_for_repost_owner(self):
+        from worker.ingest import ingest_page
+        from worker.remote_state import record_failure
+
+        ingest_page(
+            self.db,
+            {
+                "posts": [
+                    {
+                        **self.post,
+                        "kind": "repost",
+                        "eventId": "1248",
+                        "owner": {"id": "812", "handle": "repeater"},
+                    }
+                ]
+            },
+        )
+        record_failure(self.db, self.single, UpstreamError(404))
+        result = reader.feed(self.db, {"owner": "812", "remote": "unavailable"})
+        self.assertEqual(result["total"], 1)
+        self.assertEqual(reader.accounts(self.db, "812")["unavailablePosts"], 1)
