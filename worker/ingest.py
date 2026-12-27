@@ -9,7 +9,7 @@ from datetime import datetime
 from psycopg import Pipeline
 from psycopg.types.json import Jsonb
 
-from .evidence import EVIDENCE_SOURCES
+from .evidence import EVIDENCE_SOURCES, is_recommendation
 
 LOCK = 735399401
 
@@ -105,6 +105,52 @@ def normalize(item):
     return p
 
 
+def profile_author(name, profile):
+    """Project a verified public profile onto the same fields as post authors."""
+    from .media import validated_url
+
+    if (
+        not isinstance(profile, dict)
+        or profile.get("protected")
+        or is_recommendation(profile)
+        or handle(profile.get("screen_name")).lower() != handle(name).lower()
+    ):
+        raise ValueError("Profile owner unavailable or mismatched")
+
+    def asset(url):
+        if not isinstance(url, str) or not url or len(url) > 4096:
+            return None
+        try:
+            validated_url(url)
+        except ValueError:
+            return None
+        return url
+
+    return clean_author(
+        {
+            "id": profile.get("id"),
+            "handle": profile["screen_name"],
+            "name": profile.get("name") or None,
+            "bio": profile.get("description"),
+            "avatar": asset(profile.get("avatar_url")),
+            "banner": asset(profile.get("banner_url")),
+        }
+    )
+
+
+def save_public_profile(db, name, profile):
+    """Bind the verified profile under the caller's archive guard and job fence."""
+    author = profile_author(name, profile)
+    if not db.execute(
+        """UPDATE targets SET user_id=%s WHERE handle=%s AND state<>'disabled'
+           AND (user_id IS NULL OR user_id=%s) RETURNING handle""",
+        (author["id"], name.lower(), author["id"]),
+    ).fetchone():
+        raise ValueError("Tracked account unavailable or identity changed")
+    rid = observation(db, "fxembed", "fxembed-v2-profile", "profile")
+    upsert_author(db, author, rid)
+
+
 def upsert_author(db, a, rid):
     uid = a["id"]
     db.execute(
@@ -142,7 +188,9 @@ def upsert_author(db, a, rid):
                          VALUES (%s,'playback',%s,%s,now()) RETURNING variant_id""",
             (slot, rid, url),
         ).fetchone()["variant_id"]
-        queue(db, "download", str(vid), {"profile": uid}, vid)
+        queue(
+            db, "download", str(vid), {"profile": uid}, vid, priority=5 if role == "avatar" else 10
+        )
     if a["handle"]:
         last = db.execute(
             "SELECT * FROM handle_history WHERE user_id=%s AND superseded_observed_at IS NULL ORDER BY history_id DESC LIMIT 1",
@@ -165,11 +213,11 @@ def upsert_author(db, a, rid):
             )
 
 
-def queue(db, job, key, payload, variant=None):
+def queue(db, job, key, payload, variant=None, *, priority=100):
     db.execute(
-        """INSERT INTO jobs(job_type,dedupe_key,payload,media_variant_id) VALUES (%s,%s,%s,%s)
+        """INSERT INTO jobs(job_type,dedupe_key,payload,media_variant_id,priority) VALUES (%s,%s,%s,%s,%s)
                   ON CONFLICT(job_type,dedupe_key) DO NOTHING""",
-        (job, key, Jsonb(payload), variant),
+        (job, key, Jsonb(payload), variant, priority),
     )
 
 
@@ -296,7 +344,20 @@ def save_post(db, p, rid, authors, selected):
     )
 
 
-def ingest_page(db, page, source="import", *, endpoint=None):
+def observation(db, source, endpoint, purpose):
+    run = db.execute(
+        """INSERT INTO fetch_runs(source_name,source_version,purpose,state,finished_at)
+                      VALUES (%s,'1',%s,'finished',now()) RETURNING run_id""",
+        (source, purpose),
+    ).fetchone()["run_id"]
+    return db.execute(
+        """INSERT INTO raw_responses(run_id,endpoint_name,body_sanitization_version,record_scoped,last_parse_state,last_parsed_at)
+                      VALUES (%s,%s,'normalized-record-v1',true,'parsed',now()) RETURNING response_id""",
+        (run, endpoint or source),
+    ).fetchone()["response_id"]
+
+
+def ingest_page(db, page, source="import", *, endpoint=None, profile_ids=None):
     if (
         not isinstance(page, dict)
         or not isinstance(page.get("posts"), list)
@@ -304,16 +365,7 @@ def ingest_page(db, page, source="import", *, endpoint=None):
     ):
         raise ValueError("Expected an object with up to 5000 posts")
     guard(db)
-    run = db.execute(
-        """INSERT INTO fetch_runs(source_name,source_version,purpose,state,finished_at)
-                      VALUES (%s,'1','import','finished',now()) RETURNING run_id""",
-        (source,),
-    ).fetchone()["run_id"]
-    rid = db.execute(
-        """INSERT INTO raw_responses(run_id,endpoint_name,body_sanitization_version,record_scoped,last_parse_state,last_parsed_at)
-                      VALUES (%s,%s,'normalized-record-v1',true,'parsed',now()) RETURNING response_id""",
-        (run, endpoint or source),
-    ).fetchone()["response_id"]
+    rid = observation(db, source, endpoint, "import")
     ids = []
     for item in page["posts"]:
         if not isinstance(item, dict):
@@ -345,6 +397,17 @@ def ingest_page(db, page, source="import", *, endpoint=None):
                     continue
                 item = page["posts"][ordinal]
                 p = normalize(item)
+                # Keep attribution for replies, quotes and reposts without scheduling
+                # their authors' profile images. Existing snapshots remain untouched.
+                for role in ("author", "owner"):
+                    author = p.get(role)
+                    if author and (
+                        item.get("_context")
+                        or (profile_ids is not None and author["id"] not in profile_ids)
+                    ):
+                        author.update(bio=None, avatar=None, banner=None)
+                if item.get("_context"):
+                    p["_context"] = True
                 save_post(db, p, rid, authors, selected)
                 db.execute(
                     "INSERT INTO captured_items VALUES (%s,%s,%s,%s)",

@@ -1,0 +1,210 @@
+import unittest
+from contextlib import nullcontext
+from unittest.mock import patch
+
+from worker import ingest, reader
+from worker.api import app
+from worker.database import connect
+
+PROFILE = {
+    "id": "500",
+    "screen_name": "Writer",
+    "name": "The writer",
+    "description": "Archive me",
+    "avatar_url": "https://pbs.twimg.com/profile_images/main.jpg",
+    "banner_url": "https://pbs.twimg.com/profile_banners/500/123",
+}
+
+
+class ProfileFieldsTest(unittest.TestCase):
+    def test_only_verified_public_fields_with_allowed_media(self):
+        author = ingest.profile_author("writer", {**PROFILE, "other": "discard"})
+        self.assertEqual(
+            author,
+            {
+                "id": "500",
+                "handle": "Writer",
+                "name": "The writer",
+                "bio": "Archive me",
+                "avatar": PROFILE["avatar_url"],
+                "banner": PROFILE["banner_url"],
+            },
+        )
+        for change in (
+            {"screen_name": "unrelated"},
+            {"protected": True},
+            {"is_recommended": True},
+            {"id": "not-a-number"},
+        ):
+            with self.assertRaises(ValueError):
+                ingest.profile_author("writer", {**PROFILE, **change})
+        invalid = {**PROFILE, "avatar_url": "https://example.org/untrusted.jpg"}
+        self.assertIsNone(ingest.profile_author("writer", invalid)["avatar"])
+
+
+class ArchiveAuthorsTest(unittest.TestCase):
+    def setUp(self):
+        self.db = connect()
+        self.addCleanup(self.db.close)
+        self.addCleanup(self.db.rollback)
+        self.enterContext(patch("worker.api.connect", return_value=nullcontext(self.db)))
+        self.client = app.test_client()
+
+    def test_queue_before_and_after_profile_without_any_posts(self):
+        self.client.post("/api/crawl", json={"text": "@writer"})
+        ingest.queue(self.db, "timeline", "initial", {"handle": "writer", "source": "fxembed"})
+        queued = self.client.get("/api/crawl").json
+        pending = {"id": None, "handle": "writer", "name": "@writer", "avatar": None}
+        self.assertEqual(queued["jobs"][0]["author"], pending)
+        self.assertEqual(queued["targets"][0]["author"], pending)
+        account = self.client.get("/api/accounts").json["accounts"][0]
+        self.assertIsNone(account["id"])
+        self.assertEqual(account["count"], 0)
+        self.assertTrue(account["isTarget"])
+        ingest.save_public_profile(self.db, "writer", PROFILE)
+        expected = {"id": "500", "handle": "Writer", "name": "The writer", "avatar": None}
+        resolved = self.client.get("/api/crawl").json
+        self.assertEqual(resolved["jobs"][0]["author"], expected)
+        self.assertEqual(resolved["targets"][0]["author"], expected)
+        self.assertEqual(self.client.get("/api/status").json["targets"][0]["author"], expected)
+        self.assertEqual(reader.accounts(self.db, "500")["bio"], "Archive me")
+        with self.assertRaises(ValueError):
+            ingest.save_public_profile(self.db, "writer", {**PROFILE, "id": "501"})
+        self.assertIsNone(reader.accounts(self.db, "501"))
+        tasks = self.db.execute(
+            """SELECT role,priority FROM jobs j JOIN media_variants v ON v.variant_id=j.media_variant_id
+               JOIN media_slots s USING(slot_id) ORDER BY priority"""
+        ).fetchall()
+        self.assertEqual([j["role"] for j in tasks], ["avatar", "banner"])
+        self.assertLess(tasks[0]["priority"], tasks[1]["priority"])
+        self.assertLess(tasks[1]["priority"], 100)
+
+    def test_historical_status_only_lists_its_root_and_exclusion_removes_it(self):
+        ingest.queue(self.db, "status", "manual", {"id": "100", "source": "fxembed"})
+        ingest.queue(
+            self.db, "status", "enrich:102", {"id": "102", "source": "fxembed", "mark": "liked"}
+        )
+        self.db.execute("UPDATE jobs SET state='succeeded' WHERE job_type='status'")
+        posts = []
+        for pid, uid in (("100", "500"), ("101", "501"), ("102", "502")):
+            author = {
+                "id": uid,
+                "name": "Author " + uid,
+                "handle": "user" + uid,
+                "bio": "Profile " + uid,
+                "avatar": f"https://pbs.twimg.com/profile_images/{uid}.jpg",
+                "banner": f"https://pbs.twimg.com/profile_banners/{uid}/123",
+            }
+            posts.append({"id": pid, "author": author, "text": "Post " + pid})
+        posts[0]["quoteId"] = "102"
+        posts[1].update(kind="reply", replyTo="100")
+        posts[2]["_context"] = True
+        ingest.ingest_page(
+            self.db,
+            {"posts": posts},
+            "fxembed",
+            endpoint="fxembed-v2-conversation",
+            profile_ids={"500"},
+        )
+        accounts = self.client.get("/api/accounts").json["accounts"]
+        self.assertEqual([r["id"] for r in accounts], ["500"])
+        self.assertFalse(accounts[0]["isTarget"])
+        self.assertEqual(self.client.get("/api/status").json["accounts"], 1)
+        self.assertEqual(
+            {r["user_id"] for r in self.db.execute("SELECT user_id FROM profile_assets")}, {"500"}
+        )
+        self.assertIsNone(reader.accounts(self.db, "501")["bio"])
+        self.assertEqual(
+            reader.detail(self.db, "100")["replies"][0]["author"]["name"], "Author 501"
+        )
+        self.assertEqual(reader.detail(self.db, "100")["quote"]["text"], "Post 102")
+        queue = self.client.get("/api/crawl").json["jobs"]
+        root = next(row for row in queue if row["target"] == "100")
+        self.assertEqual(root["author"]["id"], "500")
+        # If the comment itself is later submitted, its author becomes an explicit root.
+        self.client.post("/api/crawl", json={"text": "https://x.com/user501/status/101"})
+        self.assertEqual({r["id"] for r in reader.accounts(self.db)}, {"500", "501"})
+        ingest.exclude(self.db, "100")
+        self.assertEqual([r["id"] for r in reader.accounts(self.db)], ["501"])
+        self.assertEqual(self.client.get("/api/status").json["accounts"], 1)
+
+    def test_author_with_multiple_roles_keeps_profile_and_one_membership(self):
+        self.client.post("/api/crawl", json={"text": "@writer\nhttps://x.com/writer/status/200"})
+        ingest.save_public_profile(self.db, "writer", PROFILE)
+        author = {"id": "500", "handle": "Writer", "bio": "A comment bio"}
+        ingest.ingest_page(
+            self.db, {"posts": [{"id": "200", "author": author}]}, "fxembed", profile_ids=set()
+        )
+        accounts = reader.accounts(self.db)
+        self.assertEqual(len(accounts), 1)
+        self.assertEqual((accounts[0]["bio"], accounts[0]["isTarget"]), ("Archive me", True))
+        ingest.exclude(self.db, "200")
+        self.assertEqual([r["id"] for r in reader.accounts(self.db)], ["500"])
+
+    def test_context_handle_cannot_resolve_pending_target_or_replace_historical_owner(self):
+        ingest.ingest_page(
+            self.db,
+            {
+                "posts": [
+                    {"id": "900", "author": {"id": "90", "handle": "archived"}},
+                    {"id": "901", "author": {"id": "91", "handle": "writer"}, "_context": True},
+                ]
+            },
+            "fxembed",
+        )
+        ingest.queue(
+            self.db,
+            "window",
+            "old",
+            {"source": "twitterapi", "handle": "archived", "userId": "90"},
+        )
+        self.db.execute("UPDATE jobs SET state='succeeded' WHERE job_type='window'")
+        self.client.post("/api/crawl", json={"text": "@writer"})
+        rows = self.client.get("/api/accounts").json["accounts"]
+        self.assertEqual(
+            [(r["id"], r["handle"], r["isTarget"]) for r in rows],
+            [("90", "archived", False), (None, "writer", True)],
+        )
+        dashboard = self.client.get("/api/crawl").json
+        self.assertEqual(dashboard["jobs"][0]["author"]["id"], "90")
+        self.assertIsNone(dashboard["targets"][0]["author"]["id"])
+
+    def test_anchor_replaces_failed_lookup_without_reusing_backlog(self):
+        self.db.execute(
+            "INSERT INTO targets(handle,source,state) VALUES ('writer','fxembed','paused')"
+        )
+        payload = {"source": "fxembed", "handle": "writer", "anchorUserId": "444"}
+        ingest.queue(self.db, "timeline", "head", payload)
+        ingest.queue(
+            self.db, "timeline", "tail", {**payload, "backlog": True, "recoveryRoute": "media"}
+        )
+        self.db.execute("UPDATE jobs SET state='paused',last_error_code='timeline_owner_mismatch'")
+        result = self.client.post("/api/crawl", json={"text": "@writer", "anchorPostId": "201"})
+        self.assertEqual(result.json["queued"], 1)
+        head, tail = self.db.execute("SELECT payload,state FROM jobs ORDER BY job_id").fetchall()
+        self.assertEqual((head["state"], head["payload"]["anchorPostId"]), ("ready", "201"))
+        self.assertNotIn("anchorUserId", head["payload"])
+        self.assertEqual((tail["state"], tail["payload"]["anchorUserId"]), ("paused", "444"))
+        self.assertEqual(
+            self.client.get("/api/crawl?filter=paused").json["jobs"][0]["recoveryRoute"], "media"
+        )
+
+    def test_manual_pause_invalidates_both_head_and_backlog_leases(self):
+        self.db.execute(
+            "INSERT INTO targets(handle,source,state) VALUES ('writer','fxembed','syncing')"
+        )
+        for key in ("head", "tail"):
+            ingest.queue(
+                self.db,
+                "timeline",
+                key,
+                {"source": "fxembed", "handle": "writer", "backlog": key == "tail"},
+            )
+        self.db.execute(
+            "UPDATE jobs SET state='leased',lease_owner='test',lease_until=now()+interval '5 minutes'"
+        )
+        self.assertEqual(self.client.post("/api/targets/writer/pause", json={}).status_code, 200)
+        self.assertEqual(
+            self.db.execute("SELECT state,lease_owner FROM jobs ORDER BY job_id").fetchall(),
+            [{"state": "paused", "lease_owner": None}] * 2,
+        )

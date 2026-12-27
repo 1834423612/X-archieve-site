@@ -169,8 +169,11 @@ def enqueue_anchor(db, items, pid):
             """SELECT j.job_id FROM jobs j
           LEFT JOIN source_progress p ON p.scope=coalesce(j.payload->>'scope',j.job_id::text)||':fxembed'
           WHERE j.job_type='timeline' AND j.payload->>'handle'=%s AND j.payload->>'source'='fxembed'
+            AND (j.payload->>'backlog') IS DISTINCT FROM 'true'
             AND j.state IN ('paused','dead_letter') AND coalesce(p.pages,0)=0
-            AND j.last_error_code IN ('http_404','http_500','http_502','http_503','http_504','SourceError')
+            AND j.last_error_code IN ('http_404','http_500','http_502','http_503','http_504','SourceError',
+                'profile_mismatch','anchor_mismatch','timeline_owner_mismatch','status_unavailable',
+                'invalid_response','invalid_cursor','missing_replies','source_unavailable')
           ORDER BY j.job_id DESC LIMIT 1 FOR UPDATE OF j""",
             (name,),
         ).fetchone()
@@ -178,7 +181,7 @@ def enqueue_anchor(db, items, pid):
             result["duplicates"] = 1
             return result
         db.execute(
-            """UPDATE jobs SET payload=payload || %s,state='ready',run_after=now(),
+            """UPDATE jobs SET payload=(payload-'anchorUserId') || %s,state='ready',run_after=now(),
                 last_error_code=NULL,attempts=0,updated_at=now() WHERE job_id=%s""",
             (
                 Jsonb({"anchorPostId": pid, "recent": False, "anchors": []}),
@@ -247,13 +250,14 @@ def control_target(db, name, action):
         return True
     if action == "pause" and target["state"] in ("ready", "waiting", "syncing"):
         db.execute("UPDATE targets SET state='disabled' WHERE handle=%s", (name,))
-        jobs = db.execute(
-            """SELECT job_id FROM jobs WHERE job_type='timeline' AND payload->>'handle'=%s
-                 AND (payload->>'backlog') IS DISTINCT FROM 'true' AND state IN ('ready','leased')""",
+        # Revoke leases on both the head and any historical continuation. Resume
+        # only the head here; backlog checkpoints remain available for manual retry.
+        db.execute(
+            """UPDATE jobs SET state='paused',lease_owner=NULL,lease_until=NULL,
+               last_error_code='manual_pause',updated_at=now()
+               WHERE job_type='timeline' AND payload->>'handle'=%s AND state IN ('ready','leased')""",
             (name,),
         )
-        for job in jobs:
-            pause_job(db, job["job_id"])
         return True
     if action == "resume" and target["state"] == "disabled":
         job = db.execute(
@@ -271,6 +275,35 @@ def control_target(db, name, action):
 
 def timestamps(rows):
     return [{k: v.isoformat() if isinstance(v, datetime) else v for k, v in row.items()} for row in rows]
+
+
+def attach_author(row, requested_handle):
+    """Never treat a pending post ID or a recycled handle as a verified user ID."""
+    uid = row.pop("author_id")
+    name = row.pop("author_name")
+    handle = row.pop("author_handle") or requested_handle
+    avatar = row.pop("author_avatar")
+    row["author"] = (
+        {
+            "id": uid,
+            "handle": handle,
+            "name": name or ("@" + handle if handle else uid),
+            "avatar": avatar,
+        }
+        if uid or handle
+        else None
+    )
+
+
+def targets(db):
+    rows = db.execute(
+        """SELECT t.handle,t.source,t.state,t.last_success AS "lastSuccess",t.next_sync AS "nextSync",
+                  a.id author_id,a.handle author_handle,a.name author_name,profile_media(a.id,'avatar') author_avatar
+           FROM targets t LEFT JOIN current_authors a ON a.id=t.user_id ORDER BY t.handle"""
+    ).fetchall()
+    for row in rows:
+        attach_author(row, row["handle"])
+    return timestamps(rows)
 
 
 def dashboard(db, args):
@@ -305,20 +338,26 @@ def dashboard(db, args):
              p.reported_replies AS "reportedReplies",p.reply_state AS "replyState",
              j.payload->'reportedStatuses' AS "reportedStatuses",
              j.payload->'reportedMedia' AS "reportedMedia",
+             j.payload->>'recoveryRoute' AS "recoveryRoute",
+             a.id author_id,a.handle author_handle,a.name author_name,profile_media(a.id,'avatar') author_avatar,
              CASE WHEN r.mode='timeline' AND j.payload ? 'anchorUserId' THEN
                (SELECT count(DISTINCT displayed_post_id) FROM timeline_events
                  WHERE owner_user_id=(j.payload->>'anchorUserId')) END AS "archivedPosts",
-             EXISTS(SELECT FROM posts WHERE post_id=r.target AND NOT is_stub AND r.mode='status') AS saved
+             root.post_id IS NOT NULL AS saved
       FROM recent r JOIN jobs j USING(job_id) LEFT JOIN source_progress p ON p.scope=r.scope
       LEFT JOIN provider_cooldowns c ON c.provider=r.provider
+      LEFT JOIN posts root ON r.mode='status' AND root.post_id=r.target AND NOT root.is_stub
+      LEFT JOIN targets t ON r.mode<>'status' AND t.handle=r.target
+      LEFT JOIN current_authors a ON a.id=CASE WHEN r.mode='status' THEN root.author_user_id
+          ELSE coalesce(j.payload->>'anchorUserId',j.payload->>'userId',t.user_id) END
       ORDER BY r.updated_at DESC,r.job_id DESC""",
         (selected == "all", STATES.get(selected, []), PAGE_SIZE, (page - 1) * PAGE_SIZE),
     ).fetchall()
-    targets = db.execute("""SELECT handle,source,state,last_success AS "lastSuccess",next_sync AS "nextSync"
-                  FROM targets ORDER BY handle""").fetchall()
+    for job in jobs:
+        attach_author(job, job["target"] if job["mode"] != "status" else None)
     return {
         "jobs": timestamps(jobs),
-        "targets": timestamps(targets),
+        "targets": targets(db),
         "counts": counts,
         "page": page,
         "pages": pages,

@@ -229,14 +229,13 @@ def pause(jid):
 @app.get("/api/status")
 def status():
     with connect() as db:
-        totals = db.execute("""SELECT (SELECT count(*) FROM posts WHERE NOT is_stub) posts,(SELECT count(*) FROM users) accounts,
+        totals = db.execute(reader.ARCHIVE_SUBJECTS + """
+            SELECT (SELECT count(*) FROM posts WHERE NOT is_stub) posts,(SELECT count(*) FROM subjects) accounts,
             count(*) AS "discoveredMedia",count(*) FILTER(WHERE is_complete) AS "verifiedMedia" FROM media_slot_completion""").fetchone()
         jobs = db.execute(
             """SELECT job_id::text id,job_type type,state,last_error_code error FROM jobs ORDER BY updated_at DESC,job_id DESC LIMIT 100"""
         ).fetchall()
-        targets = db.execute(
-            'SELECT handle,source,state,last_success AS "lastSuccess" FROM targets ORDER BY handle'
-        ).fetchall()
+        targets = crawl.targets(db)
         windows = db.execute("""
             WITH history AS (SELECT coalesce(p.scope,t.scope) scope, coalesce(p.provider,t.provider) provider,
                 coalesce(p.target,t.target) target, coalesce(p.mode,t.mode) mode, t.job_id::text AS "jobId",
@@ -263,7 +262,7 @@ def status():
         return {
             **totals,
             "jobs": jobs,
-            "targets": list(map(reader.iso, targets)),
+            "targets": targets,
             "coverage": windows,
             "paidSearchConfigured": bool(os.getenv("TWITTERAPI_IO_KEY", "").strip()),
         }

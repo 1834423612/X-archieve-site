@@ -222,18 +222,64 @@ def detail(db, pid):
     }
 
 
+# Derive membership from durable requests, not every user_snapshot. This also
+# covers old queues and restored archives without rewriting their evidence.
+# A status job for an imported like/bookmark is automatic enrichment.
+ARCHIVE_SUBJECTS = """
+WITH requested AS (
+    SELECT user_id,handle,state,true AS tracked FROM targets
+    UNION ALL
+    SELECT DISTINCT coalesce(j.payload->>'anchorUserId',j.payload->>'userId'),
+           j.payload->>'handle',NULL,false
+    FROM jobs j WHERE j.job_type IN ('window','timeline') AND j.payload->>'handle' IS NOT NULL
+      AND NOT EXISTS (SELECT FROM targets t WHERE t.handle=j.payload->>'handle'
+          AND (t.user_id IS NULL OR coalesce(j.payload->>'anchorUserId',j.payload->>'userId',t.user_id)=t.user_id))
+), roots AS (
+    SELECT p.author_user_id AS uid
+    FROM jobs j JOIN posts p ON p.post_id=j.payload->>'id'
+    WHERE j.job_type='status' AND NOT (j.payload ? 'mark') AND NOT starts_with(j.dedupe_key,'enrich:')
+      AND NOT p.is_stub AND NOT EXISTS (SELECT FROM exclusions x WHERE x.post_id=p.post_id)
+    UNION
+    SELECT coalesce(c.body->'owner'->>'id',c.body->'author'->>'id')
+    FROM raw_responses r JOIN captured_items c USING(response_id)
+    WHERE (r.endpoint_name IN ('import','restore','gallery-dl')
+           OR (r.endpoint_name='muse-xkit-fxembed' AND c.ordinal=0))
+      AND c.body->>'kind'<>'reply' AND NOT (c.body ? '_context')
+      AND NOT EXISTS (SELECT FROM exclusions x WHERE x.post_id=c.post_id)
+      AND NOT EXISTS (SELECT FROM post_relations q WHERE q.target_post_id=c.post_id
+                      AND q.response_id=c.response_id AND q.relation_type='quote_of')
+), subjects AS (
+    SELECT DISTINCT ON (coalesce(user_id,'@'||lower(handle))) user_id,handle,state,tracked
+    FROM (
+        SELECT user_id,handle,state,tracked FROM requested
+        UNION ALL
+        SELECT uid,NULL,NULL,false FROM roots WHERE uid IS NOT NULL
+    ) matches
+    ORDER BY coalesce(user_id,'@'||lower(handle)),tracked DESC,handle
+)
+"""
+
 ACCOUNT_SELECT = """SELECT a.id,a.handle,coalesce(a.name,a.handle,a.id) name,a.bio,profile_media(a.id,'avatar') avatar,profile_media(a.id,'banner') banner,
     (SELECT count(DISTINCT displayed_post_id)::int FROM timeline_events WHERE owner_user_id=a.id) count FROM current_authors a"""
 
 
 def accounts(db, uid=None, *, limit=None):
-    if limit is not None:
-        return db.execute(
-            ACCOUNT_SELECT + " ORDER BY count DESC,a.id LIMIT %s", (limit,)
-        ).fetchall()
     if uid is None:
+        query = ARCHIVE_SUBJECTS + """
+            SELECT a.id,coalesce(a.handle,s.handle) AS handle,
+                   coalesce(a.name,a.handle,'@'||s.handle,a.id) AS name,
+                   a.bio,profile_media(a.id,'avatar') AS avatar,profile_media(a.id,'banner') AS banner,
+                   (SELECT count(DISTINCT displayed_post_id)::int FROM timeline_events
+                    WHERE owner_user_id=a.id) AS count,
+                   s.tracked AS "isTarget",s.state
+            FROM subjects s LEFT JOIN current_authors a ON a.id=s.user_id
+        """
+        if limit is not None:
+            return db.execute(
+                query + " ORDER BY count DESC,a.id,lower(s.handle) LIMIT %s", (limit,)
+            ).fetchall()
         return db.execute(
-            ACCOUNT_SELECT + " ORDER BY lower(a.handle) NULLS LAST,a.id"
+            query + " ORDER BY lower(coalesce(a.handle,s.handle)) NULLS LAST,a.id"
         ).fetchall()
     return db.execute(
         ACCOUNT_SELECT
