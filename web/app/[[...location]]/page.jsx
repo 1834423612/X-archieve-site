@@ -64,7 +64,10 @@ export default async function Page({ params, searchParams }) {
       ? remembered
       : "original";
   }
-  if (section === "authors" && id && !filters.kind) filters.kind = "original";
+  if (section === "authors" && raw.remote === "unavailable")
+    filters.remote = "unavailable";
+  if (section === "authors" && id && !filters.kind && !filters.remote)
+    filters.kind = "original";
   if (filters.kind === "all") delete filters.kind;
   return (
     <Reader

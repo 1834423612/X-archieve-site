@@ -365,7 +365,7 @@ export default function Reader({ section, id, filters }) {
             id ? (
               <Profile {...{ profile, filters, revision, actions }} />
             ) : (
-              <Authors {...{ accounts, actions }} />
+              <Authors {...{ accounts, actions, filters }} />
             )
           ) : section === "posts" ? (
             <PostDetail id={id} revision={revision} retry={refresh} />

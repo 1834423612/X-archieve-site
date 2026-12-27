@@ -40,6 +40,7 @@ function hasFilters(section, filters) {
   const defaultKind = !section && filters.kind === "original";
   return !!(
     filters.q ||
+    filters.remote ||
     filters.author ||
     filters.since ||
     filters.until ||
@@ -91,7 +92,12 @@ function Filters({ section, id, filters, total, loading, grid, setGrid }) {
   return (
     <>
       {showBar && (
-        <div className="flex h-11 items-center gap-1 border-b border-line pr-2 pl-4 text-[13px] text-secondary">
+        <div
+          className={
+            "flex h-11 items-center gap-1 border-b border-line pr-2 pl-4 text-[13px] text-secondary " +
+            (section === "authors" ? "max-[680px]:pr-20" : "")
+          }
+        >
           {resultCount}
           {setGrid && (
             <button
@@ -208,6 +214,19 @@ function Filters({ section, id, filters, total, loading, grid, setGrid }) {
               />
             </label>
           )}
+          {section === "authors" && (
+            <label className="col-span-full">
+              原站状态
+              <select
+                name="remote"
+                className={field}
+                defaultValue={filters.remote || ""}
+              >
+                <option value="">全部备份</option>
+                <option value="unavailable">原站不可用</option>
+              </select>
+            </label>
+          )}
           {section !== "media" && (
             <label className={section === "authors" ? "col-span-full" : ""}>
               内容类型
@@ -251,6 +270,7 @@ function Filters({ section, id, filters, total, loading, grid, setGrid }) {
                 update({
                   q: "",
                   author: "",
+                  remote: "",
                   kind: "",
                   since: "",
                   until: "",
@@ -329,6 +349,37 @@ function PostText({ text, detail }) {
   );
 }
 
+const postStates = {
+  deleted: "原帖已删除",
+  restricted: "原帖访问受限",
+  unavailable: "原帖暂不可用",
+};
+
+function PostSource({ post, tile = false }) {
+  if (!Object.hasOwn(postStates, post.remoteState)) return null;
+  const label = postStates[post.remoteState];
+  if (tile)
+    return (
+      <span className="pointer-events-none absolute top-1 left-1 rounded bg-black/75 px-1 py-0.5 text-[11px] font-medium text-white">
+        {label}
+      </span>
+    );
+  return (
+    <div className="my-1.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[13px] leading-5 text-secondary">
+      <span className="inline-flex items-center gap-1 font-medium text-content">
+        <Icon icon="lucide:archive" size={14} />
+        {label}
+      </span>
+      <span>本站已备份</span>
+      {post.remoteObservedAt && (
+        <time dateTime={post.remoteObservedAt}>
+          核对于 {dateLabel(post.remoteObservedAt, true)}
+        </time>
+      )}
+    </div>
+  );
+}
+
 function Quote({ id, known }) {
   const ref = useRef(null);
   const [visible, setVisible] = useState(false);
@@ -390,6 +441,7 @@ function Quote({ id, known }) {
                   · {shortDate(quoted.createdAt)}
                 </time>
               </div>
+              <PostSource post={quoted} />
               {text && (
                 <p
                   dir="auto"
@@ -693,6 +745,7 @@ function PostCard({
   const body = (
     <>
       {byline}
+      <PostSource post={post} />
       {post.replyTo && parent === null && !directReply && (
         <span className="block text-[15px] leading-5 text-secondary">
           上文未归档
@@ -835,6 +888,7 @@ function PostCard({
             canBlock={Boolean(author.id)}
             tile
           />
+          <PostSource post={post} tile />
           <div className="absolute inset-x-0 bottom-0 flex h-9 items-center justify-between bg-gradient-to-t from-black/75 to-transparent px-1 text-white transition-opacity group-focus-within/tile:opacity-100 group-hover/tile:opacity-100 pointer-fine:opacity-0">
             <Link
               className={actionIcon}

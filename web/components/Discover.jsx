@@ -224,6 +224,58 @@ function SyncControl({ author: a, status, refresh, notify }) {
   );
 }
 
+const accountStates = {
+  suspended: "原账号已封禁",
+  protected: "原账号已设为私密",
+  unavailable: "原账号暂不可用",
+};
+
+function hasSourceIssue(a) {
+  return Object.hasOwn(accountStates, a.remoteState) || a.unavailablePosts > 0;
+}
+
+function AuthorSource({ a, viewing = false }) {
+  if (!viewing && !hasSourceIssue(a)) return null;
+  const state = Object.hasOwn(accountStates, a.remoteState)
+    ? accountStates[a.remoteState]
+    : null;
+  const path = authorPath(a);
+  return (
+    <div className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1 text-[13px] leading-5">
+      <span className="inline-flex items-center gap-1 rounded-md bg-surface px-2 py-0.5 font-bold">
+        <Icon
+          icon={
+            a.remoteState === "protected"
+              ? "lucide:lock-keyhole"
+              : "lucide:circle-alert"
+          }
+          size={14}
+        />
+        {state || (a.unavailablePosts > 0 ? "部分原帖不可用" : "原站状态筛选")}
+      </span>
+      <span className="text-secondary">本站保留已有备份</span>
+      {a.id && (viewing || a.unavailablePosts > 0) && (
+        <Link
+          className="relative inline-flex min-h-7 items-center gap-0.5 font-medium text-link hover:underline"
+          href={
+            viewing
+              ? path
+              : queryPath(path, { kind: "all", remote: "unavailable" })
+          }
+          prefetch={false}
+        >
+          {viewing
+            ? "返回作者时间线"
+            : "查看 " +
+              a.unavailablePosts.toLocaleString("zh-CN") +
+              " 条原站不可用的帖子"}
+          <Icon icon="lucide:chevron-right" size={15} />
+        </Link>
+      )}
+    </div>
+  );
+}
+
 function AuthorRow({ a }) {
   return (
     <li className="relative flex gap-3 px-4 py-3 transition-colors duration-200 hover:bg-hover">
@@ -239,6 +291,7 @@ function AuthorRow({ a }) {
             <span className="block truncate text-secondary">@{a.handle}</span>
           )}
         </Link>
+        <AuthorSource a={a} />
         {a.bio && (
           <p className="mt-1 whitespace-pre-wrap wrap-anywhere">{a.bio}</p>
         )}
@@ -247,7 +300,7 @@ function AuthorRow({ a }) {
   );
 }
 
-export function Authors({ accounts, actions }) {
+export function Authors({ accounts, actions, filters }) {
   const [value, setValue] = useState("");
   if (accounts.error)
     return <ErrorBox text={accounts.error} retry={actions.refresh} />;
@@ -260,7 +313,11 @@ export function Authors({ accounts, actions }) {
         manage
       />
     );
-  const list = accounts.data.accounts.filter((a) => matchesAuthor(a, value));
+  const all = accounts.data.accounts;
+  const affected = all.filter(hasSourceIssue);
+  const list = (filters.remote ? affected : all).filter((a) =>
+    matchesAuthor(a, value),
+  );
   return (
     <>
       <div className="px-4 py-3">
@@ -275,6 +332,20 @@ export function Authors({ accounts, actions }) {
           仅显示你主动归档的账号和单帖作者。评论、引用和转帖中的其他作者不会自动加入。
         </p>
       </div>
+      <div className="border-b border-line">
+        <Tabs
+          label="作者来源状态"
+          active={filters.remote || "all"}
+          tabs={[
+            ["all", "全部作者（" + all.length + "）", "/authors"],
+            [
+              "unavailable",
+              "来源异常（" + affected.length + "）",
+              "/authors?remote=unavailable",
+            ],
+          ]}
+        />
+      </div>
       {list.length ? (
         <ul>
           {list.map((a) => (
@@ -282,7 +353,18 @@ export function Authors({ accounts, actions }) {
           ))}
         </ul>
       ) : (
-        <Empty title="没有找到作者" info="试试其他名称或用户名。" />
+        <Empty
+          title={
+            filters.remote && !affected.length
+              ? "暂无来源异常记录"
+              : "没有找到作者"
+          }
+          info={
+            filters.remote
+              ? "切换到全部作者可查看完整列表。"
+              : "试试其他名称或用户名。"
+          }
+        />
       )}
     </>
   );
@@ -320,6 +402,15 @@ export function Profile({ profile, filters, revision, actions }) {
               <Avatar author={a} large />
             </div>
             <div className="flex items-center gap-2 pt-3">
+              <Link
+                className={iconButton + " border border-outline text-content"}
+                href={"/manage#cleanup-" + encodeURIComponent(a.id)}
+                title="清理作者帖子"
+                aria-label="清理作者帖子"
+                prefetch={false}
+              >
+                <Icon icon="lucide:list-checks" size={18} />
+              </Link>
               <button
                 className={iconButton + " border border-outline text-content"}
                 title="搜索作者帖子"
@@ -339,17 +430,20 @@ export function Profile({ profile, filters, revision, actions }) {
             {a.name}
           </h1>
           {a.handle && <p className="text-secondary">@{a.handle}</p>}
+          <AuthorSource a={a} viewing={filters.remote === "unavailable"} />
           {a.bio && (
             <p className="mt-3 whitespace-pre-wrap wrap-anywhere">{a.bio}</p>
           )}
           <AuthorExport key={a.id} accountId={a.id} />
         </div>
-        <Tabs
-          label="作者时间线"
-          tabs={links}
-          active={filters.kind || "original"}
-        />
+        <Tabs label="作者时间线" tabs={links} active={filters.kind} />
       </section>
+      {filters.remote && (
+        <h2 className="flex items-center gap-2 border-b border-line bg-surface px-4 py-3 font-bold">
+          <Icon icon="lucide:archive" size={18} />
+          原站不可用的帖子
+        </h2>
+      )}
       <Feed
         section="authors"
         id={a.id}

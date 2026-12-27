@@ -1,0 +1,190 @@
+import { expect, test } from "@playwright/test";
+
+const author = {
+  id: "1001",
+  name: "青山",
+  handle: "mountains",
+  remoteState: "suspended",
+  unavailablePosts: 3,
+};
+const accounts = [
+  author,
+  { id: "1002", name: "远山", remoteState: "protected" },
+  { id: "1003", name: "海岛", remoteState: "unavailable" },
+  { id: "1004", name: "月色", remoteState: null, unavailablePosts: 1 },
+  { id: "1005", name: "蓝天", remoteState: null, unavailablePosts: 0 },
+];
+const archived = ["deleted", "restricted", "unavailable", null].map(
+  (remoteState, i) => ({
+    id: String(400 + i),
+    author,
+    text: "本地档案 " + i,
+    kind: "original",
+    media: [],
+    createdAt: "2025-01-12T08:30:00Z",
+    remoteState,
+    remoteObservedAt: remoteState ? "2025-05-17T11:15:00Z" : null,
+  }),
+);
+
+async function mockArchive(page) {
+  const queries = [];
+  await page.route("**/api/**", (route) => {
+    const url = new URL(route.request().url());
+    const path = url.pathname;
+    const send = (json) => route.fulfill({ json });
+    if (path === "/api/status")
+      return send({
+        targets: [],
+        jobs: [],
+        accounts: accounts.length,
+        posts: 4,
+        verifiedMedia: 0,
+        discoveredMedia: 0,
+      });
+    if (path === "/api/accounts") return send({ accounts });
+    if (path === "/api/accounts/1001") return send({ account: author });
+    if (path === "/api/accounts/1001/exports") return send({ export: null });
+    if (path === "/api/accounts/1001/cleanup")
+      return send({ posts: archived, total: 4, nextCursor: null });
+    if (path === "/api/storage") return send({ bytes: 0, files: 0 });
+    if (path === "/api/feed") {
+      const query = Object.fromEntries(url.searchParams);
+      queries.push(query);
+      const posts = archived.filter(
+        (p) =>
+          (!query.remote || p.remoteState) &&
+          (!query.kind || query.kind === "all" || p.kind === query.kind),
+      );
+      return send({ posts, total: posts.length, nextCursor: null });
+    }
+    if (path.startsWith("/api/posts/")) {
+      const post = archived.find((p) => p.id === path.split("/").at(-1));
+      return send({ post, replies: [], versions: [] });
+    }
+    return route.fulfill({ status: 404 });
+  });
+  return queries;
+}
+
+test("归档作者可同时按名称和来源异常筛选，含仅帖子受影响的作者", async ({
+  page,
+}) => {
+  await mockArchive(page);
+  await page.goto("/authors");
+  const main = page.getByRole("main");
+  await expect(main.getByText("原账号已封禁")).toBeVisible();
+  await expect(main.getByText("原账号已设为私密")).toBeVisible();
+  await expect(main.getByText("原账号暂不可用")).toBeVisible();
+  await expect(main.getByText("蓝天")).toBeVisible();
+  await main.getByRole("link", { name: /来源异常.*4/ }).click();
+  await expect(page).toHaveURL(/\/authors\?remote=unavailable$/);
+  await expect(main.getByText("蓝天")).toHaveCount(0);
+  await expect(main.getByText("月色")).toBeVisible();
+  const search = main.getByLabel("查找作者");
+  await search.fill("山");
+  await expect(main.getByText("海岛")).toHaveCount(0);
+  await expect(main.getByText("远山")).toBeVisible();
+  await main.getByRole("link", { name: /青山/ }).click();
+  await expect(main.getByRole("heading", { name: "青山" })).toBeVisible();
+  await page.goBack();
+  await expect(main.getByRole("link", { name: /来源异常/ })).toHaveAttribute(
+    "aria-current",
+    "page",
+  );
+  await main.getByRole("link", { name: /全部作者/ }).click();
+  await expect(main.getByText("蓝天")).toBeVisible();
+});
+
+test("窄屏作者列表直接进入异常帖子，按内容类型筛选保留来源条件", async ({
+  page,
+}) => {
+  const requests = await mockArchive(page);
+  await page.setViewportSize({ width: 320, height: 620 });
+  await page.goto("/authors?remote=unavailable");
+  await page.getByRole("link", { name: "查看 3 条原站不可用的帖子" }).click();
+  await expect(
+    page.getByRole("heading", { name: "原站不可用的帖子" }),
+  ).toBeVisible();
+  const tabs = page.getByRole("navigation", { name: "作者时间线" });
+  await tabs.getByRole("link", { name: "回复" }).click();
+  await expect
+    .poll(() => requests.at(-1))
+    .toMatchObject({ owner: author.id, remote: "unavailable", kind: "reply" });
+  await expect(page.getByText("没有匹配的帖子")).toBeVisible();
+  await page.getByRole("button", { name: "筛选条件" }).click();
+  const filters = page.getByRole("dialog", { name: "筛选条件" });
+  await expect(filters.getByLabel("原站状态")).toHaveValue("unavailable");
+  await filters.getByLabel("内容类型").selectOption("");
+  await filters.getByRole("button", { name: "应用筛选" }).click();
+  await expect(page.getByRole("article")).toHaveCount(3);
+  expect(requests.at(-1).remote).toBe("unavailable");
+});
+
+test("个人页来源分区能排序、清除并返回，已删除和读取受限分别保留备份", async ({
+  page,
+}) => {
+  const requests = await mockArchive(page);
+  await page.setViewportSize({ width: 320, height: 640 });
+  await page.goto("/authors/1001");
+  const profile = page.getByRole("region", { name: "作者资料" });
+  await expect(profile.getByText("原账号已封禁")).toBeVisible();
+  await expect(profile).toContainText("保留");
+  await profile
+    .getByRole("link", { name: /查看 3 条原站不可用的帖子/ })
+    .click();
+  await expect(page).toHaveURL(/1001\?kind=all&remote=unavailable$/);
+  const items = page.getByRole("article");
+  await expect(items).toHaveCount(3);
+  expect(requests.at(-1)).toMatchObject({
+    owner: author.id,
+    remote: "unavailable",
+  });
+  await expect(items.nth(0)).toContainText("原帖已删除");
+  await expect(items.nth(1)).toContainText("原帖访问受限");
+  await expect(items.nth(2)).toContainText("原帖暂不可用");
+  await expect(items.nth(2)).not.toContainText("删除");
+  await expect(items.nth(0)).toContainText(archived[0].text);
+  const filter = page.getByRole("button", { name: "筛选条件" });
+  const bounds = await filter.boundingBox();
+  expect(bounds.x + bounds.width).toBeLessThanOrEqual(320 - 72);
+  await page.getByLabel("排列顺序").first().selectOption("oldest");
+  await expect
+    .poll(() => requests.at(-1))
+    .toMatchObject({ owner: author.id, remote: "unavailable", sort: "oldest" });
+  expect(
+    await page.evaluate(() => document.documentElement.scrollWidth),
+  ).toBeLessThanOrEqual(320);
+  await filter.click();
+  await page.getByRole("button", { name: "清除筛选" }).click();
+  await expect(items).toHaveCount(4);
+  expect(requests.at(-1).remote).toBeUndefined();
+  await expect(items.nth(3)).not.toContainText("原帖");
+  await page.goBack();
+  await expect(items).toHaveCount(3);
+  await profile.getByRole("link", { name: /返回作者时间线/ }).click();
+  await expect(page).toHaveURL(/\/authors\/1001$/);
+  await expect(items).toHaveCount(4);
+  await profile.getByRole("link", { name: "清理作者帖子" }).click();
+  await expect(page).toHaveURL(/\/manage#cleanup-1001$/);
+  await expect(page.locator("#cleanup")).toContainText("青山");
+  await expect(
+    page.locator("#cleanup").getByRole("checkbox", { checked: true }),
+  ).toHaveCount(0);
+});
+
+test("详情保留原帖正文和上次核对时间，来历不明的筛选参数不会发到后端", async ({
+  page,
+}) => {
+  const requests = await mockArchive(page);
+  await page.goto("/posts/400");
+  const focused = page.locator("#focused-post");
+  await expect(focused).toContainText("原帖已删除");
+  await expect(focused).toContainText(archived[0].text);
+  await expect(
+    focused.locator('time[datetime="2025-05-17T11:15:00Z"]'),
+  ).toContainText("2025");
+  await page.goto("/authors/1001?remote=deleted");
+  await expect(page.getByRole("article")).toHaveCount(4);
+  expect(requests.at(-1).remote).toBeUndefined();
+});
