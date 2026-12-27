@@ -1,3 +1,10 @@
+import { isAbsolute } from "node:path";
+
+const socketPath = process.env.ARCHIVE_API_SOCKET;
+if (socketPath && !isAbsolute(socketPath)) {
+  throw new Error("ARCHIVE_API_SOCKET must be an absolute path");
+}
+
 const origin = new URL(
   process.env.ARCHIVE_API_ORIGIN || "http://127.0.0.1:8810",
 );
@@ -22,6 +29,8 @@ export default {
   devIndicators: false,
   poweredByHeader: false,
   async rewrites() {
+    // External rewrites run before dynamic routes, including the socket handler.
+    if (socketPath) return [];
     return [
       ...(mediaOrigin
         ? [{ source: "/api/media/:variant", destination: origin.origin + "/api/media/:variant?signed=1" }]
