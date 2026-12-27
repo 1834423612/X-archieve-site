@@ -89,7 +89,7 @@ async function dashboard(page, options = {}, respond) {
           pages: 2,
           page: 1,
           privateFx: session,
-          providerCoolingUntil: options.providerCoolingUntil,
+          providerCoolingUntil: session.providerCoolingUntil,
         },
       });
     }
@@ -211,4 +211,187 @@ test("关闭后旧的本地请求不会覆盖下一位作者", async ({ page }) 
   await expect(dialog.getByLabel("本机管理码", { exact: true })).toHaveValue(
     "",
   );
+});
+
+const hourly = {
+  interval: 180,
+  limit: 24,
+  used: 5,
+  hourlyLimit: 6,
+  hourlyUsed: 1,
+};
+const future = "2099-01-01T01:03:00Z";
+
+test("个人会话每次查询都需再确认，验证资料后不自动读取时间线", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 320, height: 700 });
+  const { calls, main, dialog } = await dashboard(
+    page,
+    hourly,
+    (route, call, session) => {
+      session.targets = [
+        { ...profile, action: "timeline", lastResult: "ok" },
+        post,
+      ];
+      Object.assign(session, {
+        blocked: "interval",
+        nextAt: future,
+        used: 6,
+        hourlyUsed: 2,
+      });
+      return route.fulfill({
+        json: {
+          result: "ok",
+          saved: 0,
+          posts: [],
+          more: false,
+          action: "profile",
+        },
+      });
+    },
+  );
+  await main
+    .getByRole("listitem")
+    .filter({ hasText: "@Journal" })
+    .getByRole("button", { name: "需登录" })
+    .click();
+  await expect(dialog).toContainText("近 1 小时已用 1 / 6 次");
+  await expect(dialog).toContainText("近 24 小时已用 5 / 24 次");
+  await expect(dialog).toContainText("每次间隔 3 分钟");
+  const start = dialog.getByRole("button", { name: "验证账号" });
+  await expect(start).toBeDisabled();
+  await dialog.getByLabel("本机管理码", { exact: true }).fill(code);
+  await start.click();
+  await expect(dialog).toContainText("本次仅验证账号");
+  const confirm = dialog.getByRole("button", { name: "确认查询一次" });
+  await expect(confirm).toBeDisabled();
+  await dialog.getByRole("checkbox").check();
+  await dialog.getByRole("button", { name: "取消" }).click();
+  await start.click();
+  await expect(confirm).toBeDisabled();
+  expect(calls).toEqual([]);
+  await dialog.getByRole("checkbox").check();
+  await confirm.click();
+  await expect(dialog).toContainText("账号已验证");
+  await expect(dialog).toContainText("查询间隔内");
+  await expect(
+    dialog.getByRole("button", { name: "查询时间线首页" }),
+  ).toBeDisabled();
+  await expect(dialog.locator("time[datetime='" + future + "']")).toBeVisible();
+  expect(
+    await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth),
+  ).toBeTruthy();
+  expect(calls).toEqual([
+    [
+      "POST",
+      "/api/private-fx/query",
+      { id: profile.id, accessCode: code, action: "profile", confirm: true },
+    ],
+  ]);
+});
+
+for (const action of ["timeline", "next", "status"]) {
+  test(action + " 只查一次，更多页面也不自动跟进", async ({ page }) => {
+    const target = action === "status" ? post : { ...profile, action };
+    const { filter, main, dialog, calls } = await dashboard(
+      page,
+      { ...hourly, targets: [target, { ...post, id: "991", target: "100" }] },
+      (route, call, session) => {
+        Object.assign(session, { blocked: "interval", nextAt: future });
+        return route.fulfill({
+          json: { ...local, action, more: action !== "status" },
+        });
+      },
+    );
+    await filter.click();
+    await main
+      .getByRole("button", {
+        name: action === "status" ? "查看帖子 " + postId : "查看账号 @journal",
+      })
+      .click();
+    await dialog.getByLabel("本机管理码", { exact: true }).fill(code);
+    await dialog
+      .getByRole("button", {
+        name: {
+          timeline: "查询时间线首页",
+          next: "查询下一页",
+          status: "查询单帖",
+        }[action],
+      })
+      .click();
+    await dialog.getByRole("checkbox").check();
+    await dialog.getByRole("button", { name: "确认查询一次" }).click();
+    await expect(dialog).toContainText(record.text);
+    await expect(dialog).toContainText("查询间隔内");
+    if (action !== "status")
+      await expect(dialog).toContainText("下一页需手动查询");
+    expect(calls).toEqual([
+      [
+        "POST",
+        "/api/private-fx/query",
+        { id: target.id, accessCode: code, action, confirm: true },
+      ],
+    ]);
+  });
+}
+
+test("按小时、按日、会话失效和全局冷却都阻止线上请求，仍能查看本地存档", async ({
+  page,
+}) => {
+  const { main, filter, dialog, calls, session } = await dashboard(page, {
+    ...hourly,
+    blocked: "quota",
+    hourlyUsed: 6,
+    nextAt: future,
+  });
+  await filter.click();
+  const open = main.getByRole("button", { name: "查看帖子 " + postId });
+  for (const [data, reason] of [
+    [{}, "已用完 1 小时额度"],
+    [{ hourlyUsed: 1, used: 24 }, "已用完 24 小时额度"],
+    [{ blocked: "session", used: 2 }, "重新离线加密"],
+    [{ blocked: null, providerCoolingUntil: future }, "全局限流等待"],
+  ]) {
+    Object.assign(session, data);
+    const refetched = page.waitForResponse(/\/api\/crawl\?/);
+    await main.getByRole("button", { name: "刷新抓取状态" }).click();
+    await refetched;
+    await open.click();
+    await expect(dialog).toContainText(reason);
+    await dialog.getByLabel("本机管理码", { exact: true }).fill(code);
+    await expect(
+      dialog.getByRole("button", { name: "查询单帖" }),
+    ).toBeDisabled();
+    await expect(
+      dialog.getByRole("button", { name: "读取本地存档" }),
+    ).toBeEnabled();
+    await page.keyboard.press("Escape");
+    await expect(dialog).toHaveCount(0);
+  }
+  expect(calls).toEqual([]);
+});
+
+test("线上请求遇到限流只刷新本地状态，不重复提交", async ({ page }) => {
+  const { main, filter, dialog, calls } = await dashboard(
+    page,
+    hourly,
+    (route, call, session) => {
+      Object.assign(session, { blocked: "rate", nextAt: future });
+      return route.fulfill({
+        status: 429,
+        json: { error: "请等待来源恢复。" },
+      });
+    },
+  );
+  await filter.click();
+  await main.getByRole("button", { name: "查看帖子 " + postId }).click();
+  await dialog.getByLabel("本机管理码", { exact: true }).fill(code);
+  await dialog.getByRole("button", { name: "查询单帖" }).click();
+  await dialog.getByRole("checkbox").check();
+  await dialog.getByRole("button", { name: "确认查询一次" }).click();
+  await expect(dialog.getByRole("alert")).toContainText("请等待来源恢复。");
+  await expect(dialog).toContainText("个人会话已限流");
+  await expect(dialog.getByRole("button", { name: "查询单帖" })).toBeDisabled();
+  expect(calls).toHaveLength(1);
 });

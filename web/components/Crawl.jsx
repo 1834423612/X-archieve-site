@@ -545,10 +545,11 @@ export function Crawl({ onChange }) {
       </section>
       {selected && (
         <PrivateDialog
-          key={selected.id}
+          key={[selected.id, selected.kind, selected.target].join(":")}
           item={selected}
           session={session}
           providerUntil={providerUntil}
+          refresh={refresh}
           close={() => setPrivateId(null)}
         />
       )}
