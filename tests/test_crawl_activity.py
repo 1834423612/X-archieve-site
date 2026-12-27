@@ -37,6 +37,25 @@ class CrawlActivityTests(TestCase):
     def status(self, key):
         queue(self.db, "status", key, {"source": "fxembed", "id": key})
 
+    def test_unconfirmed_profile_can_resume_with_an_anchor_before_first_page(self):
+        self.db.execute(
+            "INSERT INTO targets(handle,source,state) VALUES ('sample','fxembed','paused')"
+        )
+        queue(self.db, "timeline", "sample", {"source": "fxembed", "handle": "sample"})
+        self.db.execute(
+            "UPDATE jobs SET state='paused',last_error_code='profile_unconfirmed'"
+        )
+        result = self.client.post(
+            "/api/crawl", json={"text": "@sample", "anchorPostId": "321"}
+        )
+        self.assertEqual(result.status_code, 202)
+        self.assertEqual(result.get_json()["queued"], 1)
+        self.assertEqual(self.dashboard()["activity"]["queued"], 1)
+        jobs = self.db.execute(
+            "SELECT payload->>'anchorPostId' AS anchor FROM jobs"
+        ).fetchall()
+        self.assertEqual(jobs, [{"anchor": "321"}])
+
     def test_empty_or_only_running_has_no_pending_schedule(self):
         empty = {
             "running": 0,
