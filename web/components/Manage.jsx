@@ -139,7 +139,7 @@ function Intake({ refresh, paidSearchConfigured }) {
         setValue("");
         setMessage(
           result.duplicate
-            ? "此链接已有任务，可在抓取管理中查看。"
+            ? "此帖已添加过，已跳过重复抓取。可在帖子菜单更新归档快照。"
             : "已提交帖子链接，可在抓取管理中查看进度。",
         );
       } else if (mode === "window") {
@@ -152,11 +152,11 @@ function Intake({ refresh, paidSearchConfigured }) {
         setMessage(`历史搜索任务 ${result.id} · ${textState(result.state)}。`);
         setConsent(false);
       } else {
-        await mutate("/targets", "POST", {
+        const result = await mutate("/targets", "POST", {
           handle: value.trim().replace(/^@/, ""),
         });
         setValue("");
-        setMessage("账号来源已保存。");
+        setMessage(result.duplicate ? "此账号已在同步列表中。" : "账号来源已保存。");
       }
       refresh();
     } catch (e) {

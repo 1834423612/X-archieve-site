@@ -339,7 +339,7 @@ export function Composer({ modal = false, done }) {
       const result = [
         data.queued && "已加入 " + data.queued + " 个抓取任务",
         data.added && "已添加 " + data.added + " 个账号",
-        data.duplicates && data.duplicates + " 项已在队列中",
+        data.duplicates && "已跳过 " + data.duplicates + " 个重复项",
         data.excluded && data.excluded + " 项已排除",
       ]
         .filter(Boolean)

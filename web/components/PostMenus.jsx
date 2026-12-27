@@ -241,6 +241,7 @@ function Recapture({ id }) {
     try {
       const r = await mutate("/crawl", "POST", {
         text: "https://x.com/i/web/status/" + id,
+        refresh: true,
       });
       setResult({
         message: r.queued

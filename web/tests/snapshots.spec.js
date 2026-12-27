@@ -104,7 +104,9 @@ test("滚到末尾自动翻页，帖子菜单能再次排队并保留旧快照",
   await menu.getByRole("button", { name: "更新归档快照" }).click();
   await expect(menu.getByRole("status")).toContainText("已加入抓取队列");
   await page.keyboard.press("Escape");
-  expect(requests).toEqual([{ text: "https://x.com/i/web/status/5031" }]);
+  expect(requests).toEqual([
+    { text: "https://x.com/i/web/status/5031", refresh: true },
+  ]);
   await expect(entry).toContainText("归档内容 31");
   expect(errors).toEqual([]);
 });
