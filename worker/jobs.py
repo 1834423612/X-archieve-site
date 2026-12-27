@@ -247,9 +247,20 @@ def schedule(db):
             SELECT payload->>'handle' FROM recovered
             WHERE job_type='timeline' AND payload->>'backlog' IS DISTINCT FROM 'true')
     """)
-    for target in db.execute(
-        "SELECT * FROM targets WHERE state IN ('ready','waiting') AND next_sync<=now() FOR UPDATE"
-    ).fetchall():
+    # Older workers detached even a failed first page. Let its retry budget
+    # finish before launching another scheduled head for the same account.
+    for target in db.execute("""
+        SELECT * FROM targets t WHERE t.state IN ('ready','waiting') AND t.next_sync<=now()
+        AND NOT EXISTS (
+            SELECT FROM jobs j JOIN source_progress s
+              ON s.scope=coalesce(j.payload->>'scope',j.job_id::text)||':fxembed'
+            WHERE t.state='waiting' AND t.source='fxembed' AND j.job_type='timeline'
+              AND j.state IN ('ready','leased') AND j.payload->>'source'=t.source
+              AND j.payload->>'handle'=t.handle AND j.payload->>'backlog'='true'
+              AND coalesce(j.payload->>'anchorUserId',j.payload->>'userId')=t.user_id
+              AND NOT j.payload ? 'recoveryRoute' AND s.pages=0 AND s.cursor IS NULL)
+        FOR UPDATE
+    """).fetchall():
         run = uuid.uuid4().hex
         p = {
             "handle": target["handle"],
@@ -287,9 +298,12 @@ def schedule_sweeps(db, job, payload):
         return
     for alternative in alternatives:
         if db.execute(
-            """SELECT FROM jobs WHERE job_type='timeline' AND payload->>'anchorUserId'=%s
-               AND payload->>'recoveryRoute'=%s AND
-               (state IN ('ready','leased') OR last_error_code='manual_pause')""",
+            """SELECT 1 FROM jobs WHERE job_type='timeline' AND payload->>'source'='fxembed'
+               AND payload->>'anchorUserId'=%s
+               AND coalesce(payload->>'recoveryRoute',payload->>'profileRoute')=%s
+               AND (state IN ('ready','leased') OR last_error_code='manual_pause'
+                    OR (payload ? 'recoveryRoute' AND updated_at>now()-interval '6 hours'))
+               LIMIT 1""",
             (payload["anchorUserId"], alternative),
         ).fetchone():
             continue
@@ -310,6 +324,29 @@ def schedule_sweeps(db, job, payload):
         )
     payload["sweepsQueued"] = True
     db.execute("UPDATE jobs SET payload=%s WHERE job_id=%s", (Jsonb(payload), job["job_id"]))
+
+
+def pending_history(db, job, payload, uid, route, cursor):
+    """Only the same account and lookup route can share an opaque continuation."""
+    return db.execute(
+        """SELECT FROM jobs j JOIN source_progress s
+           ON s.scope=coalesce(j.payload->>'scope',j.job_id::text)||':fxembed'
+           WHERE j.job_id<%s AND j.job_type='timeline' AND j.state<>'succeeded'
+             AND j.payload->>'source'='fxembed' AND j.payload->>'backlog'='true'
+             AND coalesce(j.payload->>'anchorUserId',j.payload->>'userId')=%s
+             AND j.payload->>'profileRoute'=%s AND s.cursor=%s
+             AND coalesce(j.payload->>'byHandle','false')=%s
+             AND (j.payload->>'byHandle' IS DISTINCT FROM 'true' OR j.payload->>'handle'=%s)
+           LIMIT 1""",
+        (
+            job["job_id"],
+            uid,
+            route,
+            cursor,
+            "true" if payload.get("byHandle") else "false",
+            payload["handle"],
+        ),
+    ).fetchone() is not None
 
 
 def defer_history(db, job, payload, error, *, retry, delay=300, reset=True):
@@ -794,9 +831,20 @@ def collect_page(db, j, *, early_profile=False):
     pages = progress.get("pages", 0) + 1
     cycle = bool(cursor and (cursor in seen or cursor == progress.get("cursor")))
     stalled = cycle or duplicate_page or invalid_cursor
+    joined = False
     if stalled:
         # Keep the input token, never rewind to a stale output token.
         cursor = progress.get("cursor")
+    elif (
+        anchored
+        and cursor
+        and not p.get("backlog")
+        and pending_history(db, j, p, uid, route, cursor)
+    ):
+        # The new head is saved. Leave the original job, retry budget, pause
+        # and input token intact, even at the new job's page budget boundary.
+        joined = True
+        cursor = None
     elif cursor:
         seen.append(cursor)
         if signature:
@@ -809,7 +857,7 @@ def collect_page(db, j, *, early_profile=False):
     if mode == "timeline" and pages == 1 and events and not p.get("backlog"):
         db.execute("UPDATE targets SET head_ids=%s WHERE handle=%s", (events[:6], p["handle"]))
     remaining = set(p.get("anchors", [])) - set(events)
-    recent_end = p.get("recent") and bool(p.get("anchors")) and not remaining and pages >= 2
+    recent_end = joined or (p.get("recent") and bool(p.get("anchors")) and not remaining and pages >= 2)
     if recent_end:
         at_limit = False
     if p.get("recent") and p.get("anchors") and not recent_end:
@@ -914,7 +962,9 @@ def process_mirror(db, j):
                 count = profile.get(field)
                 if type(count) is int and 0 <= count < 2**63:
                     p[key] = count
-        elif uid and not cooldown:
+        elif uid:
+            # Even a 429 consumes this account's daily mirror check. Once the
+            # shared cooldown expires the primary must get the next attempt.
             db.execute(
                 """INSERT INTO public_supplements(user_id) VALUES (%s)
                           ON CONFLICT(user_id) DO UPDATE SET checked_at=clock_timestamp()""",
@@ -1055,14 +1105,15 @@ def handle_failure(db, j, exc):
             schedule_sweeps(db, j, p)
         if (j["attempts"] == 5 or exhausted) and not p.get("recoveryRoute"):
             scope = p.get("scope", str(j["job_id"])) + ":fxembed"
-            db.execute(
-                """INSERT INTO source_progress(scope,provider,target,mode,state)
-                   VALUES (%s,'fxembed',%s,'timeline','partial_scan')
-                   ON CONFLICT (scope) DO UPDATE SET state='partial_scan',updated_at=now()""",
-                (scope, p["handle"]),
-            )
-            defer_history(db, j, p, error, retry=not exhausted, delay=delay, reset=False)
-            return
+            # No saved page or cursor means the failed request is itself the
+            # head. Detaching it would give every periodic check a fresh budget.
+            if db.execute(
+                """UPDATE source_progress SET state='partial_scan',updated_at=now()
+                   WHERE scope=%s AND (pages>0 OR cursor IS NOT NULL) RETURNING scope""",
+                (scope,),
+            ).fetchone():
+                defer_history(db, j, p, error, retry=not exhausted, delay=delay, reset=False)
+                return
     if status in (401, 402, 403, 404, 410, 429) or (
         isinstance(exc, (ValueError, KeyError)) and not getattr(exc, "retryable", False)
     ):
