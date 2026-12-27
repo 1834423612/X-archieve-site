@@ -31,6 +31,24 @@ from .media import CHUNK, open_object, publish_file
 BASE_FILES = ("posts", "marks", "rules", "exclusions", "media")
 V2_FILES = ("profiles", "relations", "authors", "targets", "progress", "tasks")
 EXTRA_FILES = (*V2_FILES, "parseFailures", "versionTimes")
+FXEMBED_ENDPOINTS = (
+    "fxembed-v2-conversation",
+    "fxembed-v2-status",
+    "fxembed-v1-status",
+    "fxembed-profile-anchor",
+    "fxembed-v2-profile-replies",
+    "fxembed-v2-profile-statuses",
+    "fxembed-v2-profile-media",
+)
+
+
+def check_endpoint(provider, endpoint):
+    # Legacy captures can omit the endpoint or store the provider itself.
+    if endpoint is None or (endpoint == provider and (provider == "restore" or provider in EVIDENCE_SOURCES)):
+        return
+    if provider == "fxembed" and endpoint in FXEMBED_ENDPOINTS:
+        return
+    raise ValueError("Invalid endpoint in archive")
 
 
 def archive_files(manifest):
@@ -224,14 +242,7 @@ def restore_bundle(db, path, latest_journal):
         for row in records("posts"):
             source = row.pop("_provider", "restore")
             endpoint = row.pop("_endpoint", None)
-            if endpoint not in (
-                None,
-                source,
-                "fxembed-v2-conversation",
-                "fxembed-v2-status",
-                "fxembed-v1-status",
-            ):
-                raise ValueError("Invalid endpoint in archive")
+            check_endpoint(source, endpoint)
             if source != "restore" and source not in EVIDENCE_SOURCES:
                 raise ValueError("Invalid provider in archive")
             if "_evidence" in row:
@@ -337,6 +348,7 @@ def restore_bundle(db, path, latest_journal):
                 ),
             )
         for r in records("progress"):
+            check_endpoint(r.get("provider"), r.get("endpoint"))
             if r.get("reply_ids"):
                 # The independent deletion journal may be newer than this snapshot.
                 retained = {

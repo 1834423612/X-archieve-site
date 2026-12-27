@@ -58,3 +58,77 @@ class BackupTests(unittest.TestCase):
                 dst.writestr("manifest.json", json.dumps(manifest))
             self.assertEqual(restore_bundle(db, root / "old.zip", journal)["recordSnapshots"], 1)
             db.rollback()
+
+    def test_profile_endpoints_round_trip_only_with_fxembed_provenance(self):
+        endpoints = (
+            "fxembed-profile-anchor",
+            "fxembed-v2-profile-replies",
+            "fxembed-v2-profile-statuses",
+            "fxembed-v2-profile-media",
+        )
+        with tempfile.TemporaryDirectory() as dirname, connect() as db:
+            root = Path(dirname)
+            journal = root / "journal"
+            journal.mkdir()
+            path = root / "profiles.zip"
+            for n, endpoint in enumerate(endpoints, 901):
+                post = {
+                    "id": str(n),
+                    "author": {"id": "900"},
+                    "text": "profile",
+                    "_evidence": {"id": str(n)},
+                }
+                ingest_page(db, {"posts": [post]}, "fxembed", endpoint=endpoint)
+            db.execute(
+                """INSERT INTO source_progress(scope,state,provider,endpoint)
+                   VALUES ('profile-test','media_only','fxembed',%s)""",
+                (endpoints[-1],),
+            )
+            export_bundle(db, path)
+            db.rollback()
+            restore_bundle(db, path, journal)
+            rows = db.execute(
+                """SELECT provider,endpoint_name FROM source_records JOIN raw_responses USING(response_id)
+                   WHERE post_id IN ('901','902','903','904') ORDER BY post_id"""
+            ).fetchall()
+            self.assertEqual(
+                [(r["provider"], r["endpoint_name"]) for r in rows],
+                [("fxembed", endpoint) for endpoint in endpoints],
+            )
+            self.assertEqual(
+                db.execute("SELECT endpoint FROM source_progress WHERE scope='profile-test'").fetchone()[
+                    "endpoint"
+                ],
+                endpoints[-1],
+            )
+            db.rollback()
+
+    def test_profile_endpoint_rejects_mismatched_provider_and_unknown_route(self):
+        with tempfile.TemporaryDirectory() as dirname, connect() as db:
+            root = Path(dirname)
+            journal = root / "journal"
+            journal.mkdir()
+            for source, route in (
+                ("twitterapi", "fxembed-v2-profile-media"),
+                ("fxembed", "fxembed-v2-profile-other"),
+                ("progress", "fxembed-profile-anchor"),
+            ):
+                with self.subTest(source=source):
+                    path = root / (source + ".zip")
+                    if source == "progress":
+                        db.execute(
+                            """INSERT INTO source_progress(scope,state,provider,endpoint)
+                               VALUES ('profile-test','media_only','twitterapi',%s)""",
+                            (route,),
+                        )
+                    else:
+                        post = {"id": "905", "author": {"id": "900"}, "text": "profile", "_evidence": {}}
+                        ingest_page(db, {"posts": [post]}, source, endpoint=route)
+                    export_bundle(db, path)
+                    db.rollback()
+                    with (
+                        db.transaction(force_rollback=True),
+                        self.assertRaisesRegex(ValueError, "Invalid endpoint"),
+                    ):
+                        restore_bundle(db, path, journal)
+                    db.rollback()
