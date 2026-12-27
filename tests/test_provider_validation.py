@@ -2,7 +2,13 @@ import unittest
 from unittest.mock import patch
 
 from worker.media import UpstreamError
-from worker.sources import PartialPage, SourceError, anchored_page, fetch_page, public_profile
+from worker.sources import (
+    PartialPage,
+    SourceError,
+    anchored_page,
+    fetch_page,
+    public_profile,
+)
 
 
 class ProviderValidation(unittest.TestCase):
