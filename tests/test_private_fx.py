@@ -377,3 +377,16 @@ class PrivateFxTest(TestCase):
         self.assertEqual(self.request().json["saved"], 1)
         self.assertEqual(self.client.get("/api/posts/11").status_code, 404)
         self.assertEqual(self.client.get("/api/posts/13").status_code, 200)
+
+    def test_archive_shows_only_lock_for_accessible_protected_posts(self):
+        self.assertEqual(self.request().status_code, 200)
+        self.db.execute("INSERT INTO remote_posts(post_id,reason) VALUES ('11','restricted')")
+        detail = self.client.get("/api/posts/11").json["post"]
+        self.assertTrue(detail["author"]["protected"])
+        self.assertIsNone(detail["remoteState"])
+        account = self.client.get("/api/accounts/42").json["account"]
+        self.assertEqual(account["unavailablePosts"], 0)
+        self.assertNotIn("private canary", self.client.get("/api/feed?remote=unavailable").text)
+        self.db.execute("UPDATE remote_posts SET reason='deleted' WHERE post_id='11'")
+        self.assertEqual(self.client.get("/api/posts/11").json["post"]["remoteState"], "deleted")
+        self.assertEqual(self.client.get("/api/accounts/42").json["account"]["unavailablePosts"], 1)

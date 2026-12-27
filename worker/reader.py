@@ -16,8 +16,8 @@ LOCAL_ATTACHMENTS = """  coalesce((SELECT jsonb_agg(jsonb_build_object('id',mv.v
 
 POST_SELECT = (
     """SELECT p.post_id id,p.source_created_at AS "createdAt",v.full_text AS text,v.rich_text->>'article' article,
-  (SELECT reason FROM remote_posts rp WHERE rp.post_id=p.post_id AND resolved_at IS NULL) AS "remoteState",
-  (SELECT observed_at FROM remote_posts rp WHERE rp.post_id=p.post_id AND resolved_at IS NULL) AS "remoteObservedAt",
+  (SELECT reason FROM displayed_post_issues rp WHERE rp.post_id=p.post_id) AS "remoteState",
+  (SELECT observed_at FROM displayed_post_issues rp WHERE rp.post_id=p.post_id) AS "remoteObservedAt",
   jsonb_build_object('id',a.id,'handle',a.handle,'name',coalesce(a.name,a.handle,a.id,'作者未知'),'bio',a.bio,'avatar',profile_media(a.id,'avatar'),
     'protected',EXISTS(SELECT FROM protected_authors pa WHERE pa.user_id=a.id)) author,
   jsonb_build_object('id',o.id,'handle',o.handle,'name',coalesce(o.name,o.handle,o.id),
@@ -124,7 +124,7 @@ def feed(db, args):
     if owner := args.get("owner"):
         clause("(o.id=%s OR lower(o.handle)=lower(%s))", owner, owner.lstrip("@"))
     if args.get("remote") == "unavailable":
-        clause("EXISTS(SELECT FROM remote_posts rp WHERE rp.post_id=p.post_id AND resolved_at IS NULL)")
+        clause("EXISTS(SELECT FROM displayed_post_issues rp WHERE rp.post_id=p.post_id)")
     if args.get("following") == "1":
         clause("""EXISTS(SELECT 1 FROM targets t WHERE t.state<>'disabled' AND
           (t.user_id=e.owner_user_id OR (t.user_id IS NULL AND lower(t.handle)=lower(o.handle))))""")
@@ -344,8 +344,8 @@ WITH requested AS (
 ACCOUNT_SELECT = """SELECT a.id,a.handle,coalesce(a.name,a.handle,a.id) name,a.bio,profile_media(a.id,'avatar') avatar,profile_media(a.id,'banner') banner,
     EXISTS (SELECT FROM protected_authors pa WHERE pa.user_id=a.id) AS protected,
     (SELECT reason FROM remote_accounts ra WHERE ra.user_id=a.id AND ra.resolved_at IS NULL ORDER BY observed_at DESC LIMIT 1) AS "remoteState",
-    (SELECT count(*)::int FROM remote_posts rp JOIN timeline_events te ON te.displayed_post_id=rp.post_id
-       WHERE te.owner_user_id=a.id AND rp.resolved_at IS NULL) AS "unavailablePosts",
+    (SELECT count(*)::int FROM displayed_post_issues rp JOIN timeline_events te ON te.displayed_post_id=rp.post_id
+       WHERE te.owner_user_id=a.id) AS "unavailablePosts",
     (SELECT count(DISTINCT displayed_post_id)::int FROM timeline_events WHERE owner_user_id=a.id) count FROM current_authors a"""
 
 
@@ -361,8 +361,8 @@ def accounts(db, uid=None, *, limit=None):
                    (SELECT reason FROM remote_accounts ra WHERE ra.resolved_at IS NULL AND
                      (ra.user_id=a.id OR (ra.user_id IS NULL AND a.id IS NULL AND ra.handle=lower(s.handle)))
                      ORDER BY observed_at DESC LIMIT 1) AS "remoteState",
-                   (SELECT count(*)::int FROM remote_posts rp JOIN timeline_events te ON te.displayed_post_id=rp.post_id
-                      WHERE te.owner_user_id=a.id AND rp.resolved_at IS NULL) AS "unavailablePosts",
+                   (SELECT count(*)::int FROM displayed_post_issues rp JOIN timeline_events te ON te.displayed_post_id=rp.post_id
+                      WHERE te.owner_user_id=a.id) AS "unavailablePosts",
                    (SELECT count(DISTINCT displayed_post_id)::int FROM timeline_events
                     WHERE owner_user_id=a.id) AS count,
                    s.tracked AS "isTarget",s.state
