@@ -5,6 +5,7 @@ import { useState } from "react";
 import { anchorRequest, canVerifyAuthor } from "./crawl-anchor.mjs";
 import { dateLabel } from "./client";
 import Icon from "./Icon";
+import { Avatar } from "./Shared";
 import { button, field, primary, textButton } from "./styles";
 
 const states = {
@@ -18,11 +19,12 @@ const states = {
   disabled: "已暂停",
   endpoint_exhausted: "已读至来源末尾",
   recent_scan: "已衔接上次同步",
-  media_only:
-    "账号时间线不可用，本次仅从媒体列表补抓，纯文字帖和回复可能缺失。",
+  media_only: "媒体已单独补抓，纯文字帖和回复可能缺失。后续同步会再查时间线。",
   posts_only: "已读取普通帖子列表，带回复的时间线不可用，可能缺少本人回复。",
   page_budget: "已达本轮页数上限，继续时会从断点读取。",
-  repeated_cursor: "来源重复返回相同页面，已停止翻页。",
+  repeated_cursor: "来源重复了分页位置，已保留上次有效断点。",
+  repeated_page: "来源再次返回同一批帖子，已去重并保留断点。",
+  partial_scan: "已保留断点，普通帖子和媒体分开补抓。",
   unparsed_records: "部分记录无法解析，已保留可读取的内容。",
   invalid_cursor: "来源的分页游标已失效。",
   lease_expired: "任务超时，请重试。",
@@ -33,7 +35,21 @@ const states = {
   http_404: "来源未返回目标内容。",
   http_410: "来源已不再提供此内容。",
   http_429: "来源限流，重试仍会等待冷却结束。",
-  SourceError: "无法确认来源数据，请稍后重试或检查来源配置。",
+  http_500: "上游暂时无法生成这一页，已保存的内容仍可阅读。",
+  http_502: "来源网关未返回有效数据。",
+  http_503: "来源服务暂时不可用。",
+  http_504: "来源网关等待超时。",
+  SourceError: "旧任务未记录具体原因，重试后将重新核验来源与作者。",
+  profile_mismatch: "资料中的账号和提交的账号不一致，请核对用户名。",
+  profile_protected:
+    "此账号已设置保护。公开来源无法读取，请使用有权限的本地只读工具。",
+  anchor_mismatch: "帖子作者与账号不匹配，请使用该账号本人发布的原帖。",
+  timeline_owner_mismatch: "时间线未能确认本人发布的内容，已跳过无关帖子。",
+  status_unavailable: "来源未返回所请求的帖子。请确认原帖仍然可见。",
+  invalid_response: "来源返回的数据不完整，已保留上次有效记录。",
+  missing_replies: "来源未提供这页评论，已保存的帖子仍可查看。",
+  profile_origin_invalid: "账号资料的备用来源配置有误。",
+  source_unavailable: "来源暂时没有提供可用数据。",
   ValueError: "来源数据无法解析，请检查内容格式。",
   URLError: "无法连接来源，请检查网络。",
   TimeoutError: "连接来源超时。",
@@ -101,7 +117,10 @@ function VerifyAuthor({ handle, busy, act }) {
     if (busy) return;
     setError("");
     try {
-      const body = anchorRequest(handle, event.currentTarget.elements.post.value);
+      const body = anchorRequest(
+        handle,
+        event.currentTarget.elements.post.value,
+      );
       await act(
         "/crawl",
         "已重新排队，将先核对帖子作者是否为 @" + handle + "。",
@@ -141,7 +160,8 @@ function VerifyAuthor({ handle, busy, act }) {
           </p>
         )}
         <p className="mt-1">
-          仅向 FxEmbed 提交账号和帖子 ID。确认作者后会重试时间线，必要时改查媒体列表。
+          仅向 FxEmbed 提交账号和帖子
+          ID。确认作者后会重试时间线，必要时改查媒体列表。
         </p>
         <div className="mt-2 flex justify-end">
           <button type="submit" disabled={busy} className={primary}>
@@ -189,10 +209,69 @@ const glyph =
   "grid size-10 shrink-0 place-items-center rounded-full bg-surface text-content";
 const title = "text-[15px] font-bold text-content";
 
+function Identity({ author, handle, fallback, href }) {
+  const user = author?.handle || handle;
+  const name = author?.name;
+  const content = (
+    <>
+      {name && name !== "@" + user && (
+        <b className="mr-1.5 text-content">{name}</b>
+      )}
+      {user ? (
+        <span
+          className={
+            name && name !== "@" + user ? "font-normal text-secondary" : ""
+          }
+        >
+          @{user}
+        </span>
+      ) : (
+        fallback
+      )}
+    </>
+  );
+  const url =
+    href || (author?.id && "/authors/" + encodeURIComponent(author.id));
+  return url ? (
+    <Link
+      className={title + " block truncate hover:underline"}
+      href={url}
+      prefetch={false}
+    >
+      {content}
+    </Link>
+  ) : (
+    <span className={title + " block truncate"}>{content}</span>
+  );
+}
+
+function State({ value, partial }) {
+  const color = ["leased", "syncing"].includes(value)
+    ? "text-link bg-accent/10"
+    : partial || ["paused", "dead_letter"].includes(value)
+      ? "bg-amber-500/10 text-amber-700 dark:text-amber-400"
+      : value === "succeeded"
+        ? "bg-emerald-500/10 text-emerald-700 dark:text-emerald-400"
+        : "text-secondary bg-surface";
+  return (
+    <span
+      className={
+        "inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-xs font-medium " +
+        color
+      }
+    >
+      {value === "leased" && (
+        <span className="size-1.5 rounded-full bg-current motion-safe:animate-pulse" />
+      )}
+      {partial ? "部分完成" : states[value] || value}
+    </span>
+  );
+}
+
 export function JobRow({ job, busy, act }) {
   const active = ["ready", "leased"].includes(job.state);
   const partial =
-    ["media_only", "posts_only"].includes(job.progress) ||
+    ["media_only", "posts_only", "partial_scan"].includes(job.progress) ||
     ["partial", "status_only"].includes(job.replyState);
   const manual = job.error === "manual_pause";
   const canContinue = job.error === "page_budget";
@@ -211,33 +290,41 @@ export function JobRow({ job, busy, act }) {
   }[job.mode];
   return (
     <li className={row}>
-      <span className={glyph}>
-        <Icon icon={icon} size={21} />
-      </span>
+      {job.author || job.mode !== "status" ? (
+        <Avatar author={job.author || { handle: job.target }} />
+      ) : (
+        <span className={glyph}>
+          <Icon icon={icon} size={21} />
+        </span>
+      )}
       <div className="min-w-0 flex-1">
         <div className="flex items-start justify-between gap-2">
-          {job.saved && job.mode === "status" ? (
-            <Link
-              className={title + " hover:underline"}
-              href={"/posts/" + encodeURIComponent(job.target)}
-            >
-              {name}
-            </Link>
-          ) : (
-            <span className={title}>{name}</span>
-          )}
-          <span
-            className={
-              "shrink-0 font-medium " +
-              (active ? "text-link" : "text-secondary")
-            }
-          >
-            {job.state === "succeeded" && partial
-              ? "部分完成"
-              : states[job.state] || job.state}
-          </span>
+          <div className="min-w-0">
+            <Identity
+              author={job.author}
+              handle={job.mode !== "status" ? job.target : null}
+              fallback={name}
+              href={
+                job.saved && job.mode === "status"
+                  ? "/posts/" + encodeURIComponent(job.target)
+                  : null
+              }
+            />
+            {job.mode === "status" && job.author?.handle && (
+              <p className="truncate">{name}</p>
+            )}
+          </div>
+          <State
+            value={job.state}
+            partial={job.state === "succeeded" && partial}
+          />
         </div>
         <p>
+          {job.recoveryRoute && (
+            <b className="mr-2 text-link">
+              {job.recoveryRoute === "media" ? "补抓媒体" : "补抓帖子"}
+            </b>
+          )}
           {endpoints[job.endpoint] || providerName(job.provider)}
           {job.mode === "window"
             ? " · 历史搜索"
@@ -250,7 +337,9 @@ export function JobRow({ job, busy, act }) {
         {job.mode === "timeline" && job.archivedPosts != null && (
           <p>
             本站已存 {job.archivedPosts} 条
-            {job.reportedStatuses != null && <> · 抓取时主页显示 {job.reportedStatuses} 条</>}
+            {job.reportedStatuses != null && (
+              <> · 抓取时主页显示 {job.reportedStatuses} 条</>
+            )}
             {job.reportedMedia != null && <> · 媒体帖 {job.reportedMedia} 条</>}
           </p>
         )}
@@ -265,6 +354,7 @@ export function JobRow({ job, busy, act }) {
             }
           >
             {errorText(job.error)}
+            {active && job.state === "ready" && !manual && " 将自动重试。"}
           </p>
         )}
         {canVerifyAuthor(job) && (
@@ -302,13 +392,11 @@ export function TargetRow({ target, busy, act, onFailures }) {
   const failed = ["paused", "dead_letter"].includes(target.state);
   return (
     <li className={row}>
-      <span className={glyph}>
-        <Icon icon="lucide:user-round" size={21} />
-      </span>
+      <Avatar author={target.author || { handle: target.handle }} />
       <div className="min-w-0 flex-1">
         <div className="flex items-center justify-between gap-2">
-          <span className={title}>@{target.handle}</span>
-          <span>{states[target.state] || target.state}</span>
+          <Identity author={target.author} handle={target.handle} />
+          <State value={target.state} />
         </div>
         <p>
           {providerName(target.source)} ·{" "}

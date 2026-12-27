@@ -10,7 +10,8 @@ import { primary, button, iconButton } from "./styles";
 import AuthorExport from "./AuthorExport";
 import { Feed } from "./Timeline";
 
-const authorPath = (a) => "/authors/" + encodeURIComponent(a.id);
+const authorPath = (a) =>
+  a.id ? "/authors/" + encodeURIComponent(a.id) : "/crawl";
 export function SearchBox({ filters, accounts, scoped = false }) {
   const router = useRouter();
   const [value, setValue] = useState(filters.q || "");
@@ -85,16 +86,14 @@ export function SearchBox({ filters, accounts, scoped = false }) {
               搜索「{query}」
             </Link>
           ) : (
-            <div className="p-4 text-secondary">
-              输入关键词搜索已备份的帖子
-            </div>
+            <div className="p-4 text-secondary">输入关键词搜索已备份的帖子</div>
           )}
           {matches.length > 0 && (
             <p className="px-4 pt-2 text-sm font-bold">已归档的作者</p>
           )}
           {matches.map((a) => (
             <Link
-              key={a.id}
+              key={a.id || a.handle}
               prefetch={false}
               className="flex items-center gap-3 p-3 hover:bg-surface"
               onClick={() => setOpen(false)}
@@ -103,7 +102,7 @@ export function SearchBox({ filters, accounts, scoped = false }) {
               <Avatar author={a} />
               <span className="truncate">
                 <b>{a.name}</b>
-                {a.handle && (
+                {a.handle && a.name !== "@" + a.handle && (
                   <span className="block text-secondary">@{a.handle}</span>
                 )}
               </span>
@@ -273,13 +272,13 @@ export function Authors({ accounts, actions }) {
           onChange={(e) => setValue(e.target.value)}
         />
         <p className="mt-2 text-sm text-secondary">
-          这里也包括转帖和回复中的作者。只有手动添加的账号会定期同步。
+          仅显示你主动归档的账号和单帖作者。评论、引用和转帖中的其他作者不会自动加入。
         </p>
       </div>
       {list.length ? (
         <ul>
           {list.map((a) => (
-            <AuthorRow key={a.id} a={a} />
+            <AuthorRow key={a.id || a.handle} a={a} />
           ))}
         </ul>
       ) : (
@@ -416,9 +415,21 @@ export function Sidebar({ section, filters, actions, accounts, open }) {
                     title={"查看 @" + target.handle + " 的本地帖子"}
                     className="flex items-center gap-3 px-4 py-3 transition-colors hover:bg-hover"
                   >
-                    <Avatar author={{ id: target.handle, handle: target.handle }} />
+                    <Avatar
+                      author={
+                        target.author || {
+                          id: target.handle,
+                          handle: target.handle,
+                        }
+                      }
+                    />
                     <span className="min-w-0 flex-1 leading-5">
-                      <b className="block truncate">@{target.handle}</b>
+                      <b className="block truncate">
+                        {target.author?.name &&
+                          target.author.name !== "@" + target.handle &&
+                          target.author.name + " "}
+                        @{target.handle}
+                      </b>
                       <span className="block truncate text-[13px] text-secondary">
                         {target.lastSuccess
                           ? "上次同步 " + dateLabel(target.lastSuccess)

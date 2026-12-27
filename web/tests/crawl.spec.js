@@ -5,6 +5,12 @@ test("手机批量提交，查看回复范围，暂停并恢复同一任务", as
   const requests = [];
   const job = {
     id: "71",
+    author: {
+      id: "12",
+      handle: "notebook",
+      name: "读书笔记",
+      avatar: "/api/media/42",
+    },
     target: "1234567890123456789",
     mode: "status",
     state: "ready",
@@ -23,6 +29,12 @@ test("手机批量提交，查看回复范围，暂停并恢复同一任务", as
   };
   const target = {
     handle: "folio",
+    author: {
+      id: "13",
+      handle: "folio",
+      name: "书页",
+      avatar: "/api/media/43",
+    },
     source: "fxembed",
     state: "waiting",
     nextSync: "2026-01-10T17:00:00Z",
@@ -75,6 +87,8 @@ test("手机批量提交，查看回复范围，暂停并恢复同一任务", as
   await expect(main.getByText(/跳过 1 个重复项/)).toBeVisible();
   await expect(input).toHaveValue("");
   const row = main.getByRole("listitem").filter({ hasText: job.target });
+  await expect(row).toContainText("读书笔记");
+  await expect(row).toContainText("@notebook");
   await expect(row).toContainText("已保存 30 条评论");
   await expect(row).toContainText("直接回复 26 条");
   await expect(row).toContainText("来源显示 44 条");
@@ -87,6 +101,7 @@ test("手机批量提交，查看回复范围，暂停并恢复同一任务", as
   await expect(row).toContainText("排队中");
   await main.getByRole("button", { name: "账号", exact: true }).click();
   const account = main.getByRole("listitem").filter({ hasText: "@folio" });
+  await expect(account).toContainText("书页");
   await account.getByRole("button", { name: "暂停同步" }).click();
   await expect(account.getByRole("button", { name: "恢复同步" })).toBeVisible();
   expect(requests).toEqual([
@@ -165,7 +180,9 @@ test("失败筛选与重试，提交错误时保留草稿", async ({ page }) => 
   expect(retried).toBe(true);
 });
 
-test("从公开帖子验证账号，媒体列表读取结束时明确标示缺失范围", async ({ page }) => {
+test("从公开帖子验证账号，媒体列表读取结束时明确标示缺失范围", async ({
+  page,
+}) => {
   await page.setViewportSize({ width: 360, height: 780 });
   const submitted = [];
   const job = {
@@ -238,7 +255,9 @@ test("从公开帖子验证账号，媒体列表读取结束时明确标示缺�
   await expect(row).toContainText("部分完成");
   await expect(row).toContainText("FxEmbed · 媒体列表 · 已读 3 页");
   await expect(row).toContainText("纯文字帖和回复可能缺失");
-  await expect(row).toContainText("本站已存 16 条 · 抓取时主页显示 19 条 · 媒体帖 14 条");
+  await expect(row).toContainText(
+    "本站已存 16 条 · 抓取时主页显示 19 条 · 媒体帖 14 条",
+  );
   await expect(row).not.toContainText("已完成");
   expect(submitted).toEqual([
     { text: "@folio", anchorPostId: "123" },
