@@ -68,6 +68,54 @@ MASTER = b'#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=100000,CODECS="avc1.64000c"\nvid
 
 
 class VideoTest(unittest.TestCase):
+    def test_reordered_duration_must_match_locally_and_the_complete_track(self):
+        from types import SimpleNamespace
+
+        from worker.video import _VideoTiming
+
+        def verify(durations, count=5, total=25, reordered=True):
+            timing = _VideoTiming()
+            for i, duration in enumerate(durations):
+                timing.observe(i if i < 2 else i + 20, duration, i == 2)
+            timing.verify(SimpleNamespace(
+                codec_context=SimpleNamespace(has_b_frames=reordered), frames=count, duration=total
+            ))
+
+        samples = [1, 1, 1, 21, 1]
+        verify(samples)
+        for wrong in ({"total": 31}, {"count": 6}, {"reordered": False}, {"count": 0}):
+            with self.subTest(wrong=wrong), self.assertRaises(ValueError):
+                verify(samples, **wrong)
+        for wrong in ([1, 1, 1, 20, 2], [1, 1, 0, 21, 2], [1] * 7 + [21]):
+            with self.subTest(wrong=wrong), self.assertRaises(ValueError):
+                verify(wrong, count=len(wrong), total=sum(wrong))
+
+    def test_variable_frame_rate_b_frames_keep_the_original_mp4(self):
+        # A long frame's MP4 sample duration follows decode order. Its
+        # presentation timestamp can precede that sample by several frames.
+        from worker.video import probe_video
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "hold.mp4"
+            with av.open(str(path), "w", format="mp4") as mux:
+                stream = mux.add_stream("libx264", rate=30)
+                stream.width, stream.height = 32, 24
+                stream.pix_fmt = "yuv420p"
+                stream.options = {"g": "60", "bf": "1", "sc_threshold": "0", "b_strategy": "0"}
+                for i in range(60):
+                    frame = av.VideoFrame(32, 24, "yuv420p")
+                    frame.pts = i + (20 if i >= 31 else 0)
+                    frame.time_base = Fraction(1, 30)
+                    for plane in frame.planes:
+                        plane.update(bytes([i * 2]) * plane.buffer_size)
+                    mux.mux(stream.encode(frame))
+                mux.mux(stream.encode())
+            width, height, duration, codec = probe_video(path)
+            self.assertEqual((width, height, codec), (32, 24, "h264"))
+            self.assertAlmostEqual(duration, 80 / 30, places=5)
+            with self.assertRaises(ValueError):
+                probe_video(path, expected=7)
+
     def test_rejects_empty_moov_and_metadata_only_mp4(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "empty.mp4"

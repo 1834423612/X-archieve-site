@@ -6,6 +6,7 @@ import io
 import math
 import os
 import re
+from collections import deque
 from dataclasses import dataclass
 from fractions import Fraction
 
@@ -56,6 +57,44 @@ def check_mp4_boxes(path):
         raise VideoValidationError("video_container", "Expected a self-contained MP4")
 
 
+class _VideoTiming:
+    """Match a long presentation interval to a nearby reordered MP4 sample."""
+
+    def __init__(self):
+        self.count = self.total = 0
+        self.last_pts = None
+        self.samples = deque(maxlen=5)
+        self.pending = []
+        self.reordered = False
+        self.complete = True
+
+    def observe(self, pts, duration, gap):
+        self.count += 1
+        if not duration or duration < 0:
+            self.complete = False
+        else:
+            self.total += duration
+            self.samples.append(duration)
+        if gap:
+            self.reordered = True
+            self.pending.append((self.count, pts - self.last_pts))
+        self.last_pts = pts
+        for index, interval in self.pending.copy():
+            if interval in self.samples:
+                self.samples.remove(interval)
+                self.pending.remove((index, interval))
+            elif self.count - index >= 4:
+                raise VideoValidationError("video_timeline", "No matching reordered video sample")
+
+    def verify(self, stream):
+        if self.reordered and (
+            self.pending or not self.complete or not stream.codec_context.has_b_frames
+            or stream.frames != self.count or not stream.duration
+            or abs(self.total - stream.duration) > 1
+        ):
+            raise VideoValidationError("video_timeline", "Incomplete reordered video timeline")
+
+
 def probe_video(path, expected=None, expect_audio=False):
     """Read through the actual video and audio streams, including decoder flush."""
     check_mp4_boxes(path)
@@ -79,6 +118,7 @@ def probe_video(path, expected=None, expect_audio=False):
                 stream.codec_context.thread_count = 2
                 stream.codec_context.options = {"err_detect": "explode", "max_pixels": "34000000"}
             spans = {}
+            timing = _VideoTiming()
             for packet in src.demux(streams):
                 for frame in packet.decode():
                     if frame.pts is None or frame.is_corrupt:
@@ -92,9 +132,15 @@ def probe_video(path, expected=None, expect_audio=False):
                             else float(1 / (video.average_rate or 25))
                         )
                     first, end = spans.get(packet.stream.index, (start, start))
-                    if start - end > max(0.5, 3 * duration):
+                    gap = start - end > max(0.5, 3 * duration)
+                    if packet.stream.index == video.index and expected is None:
+                        if frame.time_base != video.time_base:
+                            timing.complete = False
+                        timing.observe(frame.pts, frame.duration, gap)
+                    elif gap:
                         raise VideoValidationError("video_timeline", "Gap in playback timestamps")
                     spans[packet.stream.index] = first, max(end, start + duration)
+            timing.verify(video)
             for stream in streams:
                 if stream.index not in spans:
                     raise VideoValidationError("video_empty", "Empty playback stream")
