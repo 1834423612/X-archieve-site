@@ -949,7 +949,9 @@ def process_mirror(db, j):
             if getattr(exc, "limit_recorded", False):
                 cooldown = None
     except SourceError as exc:
-        if exc.code in ("profile_protected", "profile_suspended", "profile_mismatch"):
+        if exc.code in (
+            "profile_protected", "profile_login_required", "profile_suspended", "profile_mismatch"
+        ):
             raise
     except (ValueError, OSError, urllib3.exceptions.HTTPError):
         pass

@@ -7,6 +7,7 @@ POST_REASONS = {
     "private": "restricted",
     "blocked": "restricted",
     "protected": "restricted",
+    "login_required": "restricted",
     "restricted": "restricted",
     "suspended": "restricted",
     "unavailable": "unavailable",
@@ -49,6 +50,20 @@ def record_failure(db, job, exc):
         return
     code = str(getattr(exc, "code", ""))
     status = getattr(exc, "status", None)
+    if code in (
+        "profile_protected", "profile_login_required", "post_protected", "post_login_required"
+    ):
+        # Keep a verified identity with this observation, never infer a new
+        # account target from a reply or change an existing target's owner.
+        uid = getattr(exc, "remote_uid", None)
+        if not isinstance(uid, str) or not re.fullmatch("[1-9][0-9]{0,31}", uid):
+            uid = None
+        db.execute(
+            """UPDATE jobs SET payload=(payload-'privateUid') ||
+               jsonb_strip_nulls(jsonb_build_object('privateUid',%s::text))
+               WHERE job_id=%s AND job_type=%s""",
+            (uid, job["job_id"], job["job_type"]),
+        )
     if job["job_type"] == "timeline":
         reason = {
             "profile_suspended": "suspended",
@@ -64,11 +79,11 @@ def record_failure(db, job, exc):
         )
         db.execute(
             """INSERT INTO remote_accounts(handle,user_id,reason)
-            SELECT handle,user_id,%s FROM targets WHERE handle=%s AND state<>'disabled'
+            SELECT handle,coalesce(user_id,%s),%s FROM targets WHERE handle=%s AND state<>'disabled'
               AND (%s::text IS NULL OR user_id IS NULL OR user_id=%s)
             ON CONFLICT(handle) DO UPDATE SET user_id=excluded.user_id,reason=excluded.reason,
                 observed_at=clock_timestamp(),resolved_at=NULL""",
-            (reason, handle, uid, uid),
+            (uid, reason, handle, uid, uid),
         )
     elif job["job_type"] == "status":
         reason = code.removeprefix("post_") if code.startswith("post_") else None

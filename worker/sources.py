@@ -92,39 +92,94 @@ def pace(endpoint):
         _next_request[host] = time.monotonic() + max(1, int(os.getenv("ARCHIVE_PAGE_INTERVAL", "6")))
 
 
+def _access_reason(row):
+    reason = row.get("reason")
+    if reason in ("private", "protected"):
+        return "protected"
+    if reason in ("login_required", "authentication_required", "requires_login"):
+        return "login_required"
+    if reason:
+        return None
+    if row.get("protected") is True:
+        return "protected"
+    if row.get("login_required") is True or row.get("requires_login") is True:
+        return "login_required"
+    return None
+
+
+def _access_error(kind, reason, uid):
+    error = SourceError("Explicit access requirement", f"{kind}_{reason}")
+    if isinstance(uid, str) and re.fullmatch(r"[1-9][0-9]{0,31}", uid):
+        error.remote_uid = uid
+    return error
+
+
 def check_visibility(endpoint, data):
     """Interpret structured provider reasons only for the requested resource."""
-    if not isinstance(data, dict) or str(data.get("code", 200)) not in (
+    if not isinstance(data, dict) or is_recommendation(data) or str(data.get("code", 200)) not in (
         "200",
+        "401",
         "403",
         "404",
         "410",
     ):
         return
     path = urlsplit(endpoint).path
-    if re.fullmatch(r"/2/profile/[^/]+(?:/statuses|/media)?", path):
-        if data.get("reason") == "suspended":
-            error = SourceError("Account suspended", "profile_suspended")
-            uid = data.get("id")
-            if isinstance(uid, str) and uid.isdecimal():
-                error.remote_uid = uid
-            raise error
+    if match := re.fullmatch(r"/2/profile/([^/]+)(?:/statuses|/media)?", path):
+        target = match[1]
+        owner = data.get("profile") or data.get("user") or data
+        if not isinstance(owner, dict) or is_recommendation(owner):
+            return
+        uid = owner.get("id", owner.get("user_id", data.get("id")))
+        if uid is not None and data.get("id", uid) != uid:
+            return
+        if target.startswith("id:"):
+            if uid is not None and uid != target[3:]:
+                return
+            uid = target[3:]
+        elif str(owner.get("screen_name", target)).lower() != target.lower():
+            return
+        if data.get("reason") == "suspended" or owner.get("reason") == "suspended":
+            raise _access_error("profile", "suspended", uid)
+        if any(
+            entry.get("reason") in ("blocked", "deleted", "restricted")
+            for entry in (data, owner)
+        ):
+            return
+        access = _access_reason(data)
+        if owner is not data and (target.startswith("id:") or owner.get("screen_name")):
+            access = access or _access_reason(owner)
+        if access:
+            raise _access_error("profile", access, uid)
         return
     match = re.fullmatch(r"/(?:2/)?(?:conversation|status)/(\d+)", path)
     if not match:
         return
     row = data.get("status") or data.get("tweet") or data
-    if not isinstance(row, dict) or str(row.get("id", match[1])) != match[1]:
+    if (
+        not isinstance(row, dict)
+        or is_recommendation(row)
+        or any(str(entry.get("id", match[1])) != match[1] for entry in (data, row))
+    ):
         return
     if row.get("type") != "tombstone" and row is not data:
         return
     reason = row.get("reason")
+    if data.get("reason") in ("deleted", "restricted", "blocked", "suspended"):
+        reason = data["reason"]
     if reason == "deleted":
         raise SourceError("Post deleted at source", "post_deleted")
-    if reason in ("protected", "restricted", "private", "blocked"):
+    if reason in ("restricted", "blocked"):
         raise SourceError("Post restricted at source", "post_restricted")
     if reason == "suspended":
         raise SourceError("Post author suspended", "post_suspended")
+    author = row.get("author") or {}
+    if (
+        isinstance(author, dict)
+        and not is_recommendation(author)
+        and (access := _access_reason(row))
+    ):
+        raise _access_error("post", access, author.get("id", row.get("author_id")))
     if reason == "unavailable" and row.get("type") == "tombstone":
         raise SourceError("Post unavailable at source", "post_unavailable")
 
@@ -178,7 +233,7 @@ def _request_json(endpoint, params, headers, attempt=None):
                         reason = None
                     if provider_limit.limited_body(reason):
                         attempt.body(reason)
-                    if response.status in (403, 404, 410) and not params.get("cursor"):
+                    if response.status in (401, 403, 404, 410) and not params.get("cursor"):
                         check_visibility(endpoint, reason)
                 raise UpstreamError(
                     response.status, provider_limit.retry_after(response.headers.get("Retry-After", ""))
@@ -369,10 +424,8 @@ def public_profile(name, *, secondary_only=False, official_only=False):
                 identifier(profile.get("id"))
             except ValueError as exc:
                 raise SourceError("Invalid profile owner ID", "profile_mismatch") from exc
-            if profile.get("protected"):
-                error = SourceError("Private profile owner", "profile_protected")
-                error.remote_uid = profile["id"]
-                raise error
+            if profile.get("protected") is True or is_recommendation(body):
+                raise SourceError("Conflicting profile evidence", "profile_mismatch")
         except (UpstreamError, SourceError, OSError, urllib3.exceptions.HTTPError) as exc:
             if (primary_failure and isinstance(exc, UpstreamError)
                     and exc.status == 404 and not exc.retry_after):
@@ -430,6 +483,7 @@ def status_request(path, target, params, conversation):
             raise
         try:
             data = request_json(mirror + "/" + path + target, params, {})
+            check_visibility("/" + path + target, data)
             code = response_code(data)
             if code != 200:
                 raise UpstreamError(code)
@@ -448,7 +502,11 @@ def status_request(path, target, params, conversation):
             if second.status in (401, 403, 429) or second.retry_after:
                 raise
             raise first
-        except (SourceError, OSError, urllib3.exceptions.HTTPError):
+        except (SourceError, OSError, urllib3.exceptions.HTTPError) as second:
+            if isinstance(second, SourceError) and second.code in (
+                "post_protected", "post_login_required"
+            ):
+                raise
             # An anonymous miss cannot make an infrastructure failure permanent.
             raise first
 
@@ -639,7 +697,8 @@ def fetch_page(
             raise SourceError("Incompatible timeline origin", "profile_origin_invalid")
         with route_health.watch(secondary, profile, cursor, target):
             data = request_json(origin + "/2/" + path, params, {})
-            check_visibility("/2/" + path, data)
+            if not cursor:
+                check_visibility("/2/" + path, data)
             code = response_code(data)
             if code not in (200, 204):
                 raise UpstreamError(code)
