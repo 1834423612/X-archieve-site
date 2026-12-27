@@ -602,7 +602,21 @@ def checkpoint_identity(db, j, payload):
     j["payload"] = payload.copy()
 
 
+def checkpoint_stopped(db, j):
+    # Auto-resumed jobs can wait for 30 minutes before their first probe.
+    # Keep the cursor intact if the subject changed during the wait or I/O.
+    if "checkpointOwner" not in j["payload"]:
+        return False
+    timeline = j["job_type"] == "timeline"
+    if public_recovery.still_public(db, j["job_id"], timeline=timeline):
+        return False
+    release(db, j, "paused", error="checkpoint_scope_changed" if timeline else "reply_scope_changed")
+    return True
+
+
 def collect_page(db, j, *, early_profile=False):
+    if checkpoint_stopped(db, j):
+        return
     profile = None
     p = j["payload"].copy()
     scope = p.get("scope", str(j["job_id"])) + ":" + p.get("source", "fxembed")
@@ -760,12 +774,15 @@ def collect_page(db, j, *, early_profile=False):
         items, cursor, failed, route = exc.items, exc.cursor, exc.failures, exc.profile
     guard(db)
     fence(db, j)
-    if mode == "status" and (p.get("replyQueue") or p.get("replyRechecks")):
+    if checkpoint_stopped(db, j):
+        return
+    if mode == "status" and (p.get("replyQueue") or p.get("replyRechecks") or p.get("checkpointOwner")):
         if not reply_queue.allowed(db, p, j["job_id"]):
             release(db, j, "paused", error="reply_scope_changed")
             return
+        expected_owner = p.get("checkpointOwner") or p.get("replyOwnerId", uid)
         if any(
-            item["id"] == target and (item.get("author") or {}).get("id") != p.get("replyOwnerId", uid)
+            item["id"] == target and (item.get("author") or {}).get("id") != expected_owner
             for item in items
         ):
             raise SourceError("Conversation owner changed", "timeline_owner_mismatch")
@@ -1047,6 +1064,8 @@ def collect_page(db, j, *, early_profile=False):
 
 def process_mirror(db, j):
     """Prepare an independent account or fill gaps without changing its official cursor."""
+    if checkpoint_stopped(db, j):
+        return
     p = j["payload"]
     name = p["handle"]
     target = db.execute("SELECT user_id FROM targets WHERE handle=%s", (name,)).fetchone()
@@ -1089,6 +1108,8 @@ def process_mirror(db, j):
         pass
     guard(db)
     fence(db, j)
+    if checkpoint_stopped(db, j):
+        return
     current = db.execute(
         "SELECT user_id,state FROM targets WHERE handle=%s FOR UPDATE", (name,)
     ).fetchone()

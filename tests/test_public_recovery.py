@@ -181,3 +181,74 @@ class PublicRecovery(TestCase):
         jobs.schedule(self.db)
         self.assertEqual(self.job()["state"], "paused")
         self.assertEqual(self.http.call_count, 1)
+
+    def resume_post(self, error):
+        crawl.enqueue(self.db, [("status", "70")])
+        key = self.db.execute("SELECT dedupe_key FROM jobs").fetchone()["dedupe_key"]
+        self.process({
+            "status": post("70", replies=2),
+            "replies": [post("71", replying_to={"status": "70"})],
+            "cursor": {"bottom": "saved"},
+        }, key)
+        self.db.execute(
+            "UPDATE jobs SET state='paused', last_error_code=%s, run_after=now() WHERE dedupe_key=%s",
+            (error, key),
+        )
+        jobs.schedule(self.db)
+        self.assertEqual(self.job(key)["state"], "ready")
+        self.http.reset_mock()
+        return key
+
+    def test_delayed_probe_rechecks_access_but_does_not_block_an_explicit_retry(self):
+        key = self.resume_post("repeated_cursor")
+        self.db.execute("""INSERT INTO targets(handle,source,user_id,state)
+            VALUES ('sample','fxembed','7','disabled')""")
+        data = {"replies": [post("72", replying_to={"status": "70"})]}
+        self.process(data, key)
+        self.http.assert_not_called()
+        self.assertEqual(self.job(key)["last_error_code"], "reply_scope_changed")
+        self.assertTrue(crawl.retry_job(self.db, self.job(key)["job_id"]))
+        self.process(data, key)
+        self.assertEqual(self.http.call_args.args[1]["cursor"], "saved")
+        self.assertEqual(self.job(key)["state"], "succeeded")
+
+    def test_resumed_page_budget_discards_inflight_replies_if_access_changes(self):
+        key = self.resume_post("page_budget")
+
+        def changed(*args, **kwargs):
+            mark_protected(self.db, "7", "sample")
+            return {"replies": [post("72", replying_to={"status": "70"})]}
+
+        self.http.side_effect = changed
+        self.process(None, key)
+        self.assertEqual(self.job(key)["state"], "paused")
+        self.assertIsNone(self.db.execute("SELECT FROM posts WHERE post_id='72'").fetchone())
+        self.assertEqual(
+            self.db.execute("SELECT cursor, direct_reply_ids FROM source_progress").fetchone(),
+            {"cursor": "saved", "direct_reply_ids": ["71"]},
+        )
+
+    def test_resumed_timeline_obeys_new_protection(self):
+        self.sweep()
+        jobs.schedule(self.db)
+        mark_protected(self.db, "7", "sample")
+        self.process({"results": [post("8")]})
+        self.http.assert_not_called()
+        self.assertEqual(self.job()["state"], "paused")
+        self.assertEqual(self.db.execute("SELECT cursor FROM source_progress").fetchone()["cursor"], "after")
+
+    def test_resumed_mirror_disallows_a_newly_protected_account_before_commit(self):
+        self.sweep()
+        jobs.schedule(self.db)
+        self.db.execute("UPDATE jobs SET run_after=now()")
+        task = jobs.claim(self.db, lane="source")
+
+        def changed(*args, **kwargs):
+            mark_protected(self.db, "7", "sample")
+            return {"results": [post("8")]}
+
+        self.http.side_effect = changed
+        with patch("worker.sources.secondary_origin", return_value="https://example.invalid"):
+            jobs.process_mirror(self.db, task)
+        self.assertEqual(self.job()["state"], "paused")
+        self.assertIsNone(self.db.execute("SELECT FROM posts WHERE post_id='8'").fetchone())

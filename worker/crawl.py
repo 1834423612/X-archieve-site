@@ -278,6 +278,7 @@ def retry_job(db, jid):
     guard(db)
     row = db.execute(
         """UPDATE jobs SET state='ready',attempts=0,updated_at=now(),
+             payload=payload-'checkpointOwner',
              run_after=CASE WHEN last_error_code IN ('http_429','manual_pause') THEN greatest(run_after,now())
                            ELSE now() END,
              last_error_code=CASE WHEN last_error_code='manual_pause' THEN NULL ELSE last_error_code END

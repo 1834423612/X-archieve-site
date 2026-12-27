@@ -12,6 +12,7 @@ _PUBLIC_POST = sql.SQL("""
         SELECT FROM posts root
         WHERE root.post_id=j.payload->>'id' AND NOT root.is_stub
           AND root.selected_version_id IS NOT NULL
+          AND (NOT j.payload ? 'checkpointOwner' OR root.author_user_id=j.payload->>'checkpointOwner')
           AND NOT EXISTS (SELECT FROM targets WHERE user_id=root.author_user_id AND state='disabled')
           AND NOT EXISTS (SELECT FROM exclusions WHERE post_id=root.post_id)
           AND NOT EXISTS (SELECT FROM private_fx_items WHERE post_id=root.post_id)
@@ -25,6 +26,15 @@ _PUBLIC_POST = sql.SQL("""
         SELECT FROM jobs n WHERE n.job_type='status' AND n.payload->>'id'=j.payload->>'id'
           AND (n.job_id>j.job_id OR (n.job_id<>j.job_id AND n.state IN ('ready','leased'))))
 """)
+_PUBLIC_TIMELINE = sql.SQL("""
+    EXISTS (
+        SELECT FROM targets t WHERE t.source='fxembed' AND t.handle=j.payload->>'handle'
+          AND t.user_id=j.payload->>'anchorUserId' AND t.state IN ('waiting','syncing','ready')
+          AND NOT EXISTS (SELECT FROM protected_authors WHERE user_id=t.user_id)
+          AND NOT EXISTS (SELECT FROM remote_accounts WHERE resolved_at IS NULL
+              AND (user_id=t.user_id OR handle=t.handle))
+          AND NOT EXISTS (SELECT FROM exclusions WHERE post_id=j.payload->>'anchorPostId'))
+""")
 
 
 def resume_checkpoints(db):
@@ -32,7 +42,10 @@ def resume_checkpoints(db):
     db.execute(
         sql.SQL("""
         WITH due AS (
-            SELECT j.job_id FROM jobs j
+            SELECT j.job_id, CASE WHEN j.job_type='status' THEN
+                        (SELECT author_user_id FROM posts WHERE post_id=j.payload->>'id')
+                    ELSE j.payload->>'anchorUserId' END AS owner
+            FROM jobs j
             JOIN source_progress p ON p.scope=coalesce(j.payload->>'scope',j.job_id::text)||':fxembed'
             WHERE j.state='paused' AND j.payload->>'source'='fxembed' AND j.run_after<=now()
               AND (j.last_error_code='page_budget' OR
@@ -40,13 +53,7 @@ def resume_checkpoints(db):
                     AND NOT j.payload ? 'cursorProbe'))
               AND NOT EXISTS (SELECT FROM provider_cooldowns WHERE provider='fxembed' AND retry_at>now())
               AND ((j.job_type='timeline' AND j.payload->>'backlog'='true' AND p.cursor IS NOT NULL
-                    AND EXISTS (
-                        SELECT FROM targets t WHERE t.source='fxembed' AND t.handle=j.payload->>'handle'
-                          AND t.user_id=j.payload->>'anchorUserId' AND t.state IN ('waiting','syncing','ready')
-                          AND NOT EXISTS (SELECT FROM protected_authors WHERE user_id=t.user_id)
-                          AND NOT EXISTS (SELECT FROM remote_accounts WHERE resolved_at IS NULL
-                              AND (user_id=t.user_id OR handle=t.handle))
-                          AND NOT EXISTS (SELECT FROM exclusions WHERE post_id=j.payload->>'anchorPostId'))
+                    AND {}
                     AND NOT EXISTS (
                         SELECT FROM jobs n JOIN source_progress s
                           ON s.scope=coalesce(n.payload->>'scope',n.job_id::text)||':fxembed'
@@ -61,21 +68,24 @@ def resume_checkpoints(db):
             ORDER BY j.run_after,j.job_id LIMIT 1 FOR UPDATE OF j SKIP LOCKED
         )
         UPDATE jobs j SET state='ready',attempts=0,
-            payload=CASE WHEN j.last_error_code='page_budget' THEN j.payload
-                         ELSE j.payload||jsonb_build_object('cursorProbe',true) END,
+            payload=j.payload || jsonb_build_object('checkpointOwner',due.owner)
+                    || CASE WHEN j.last_error_code='page_budget' THEN jsonb_build_object()
+                            ELSE jsonb_build_object('cursorProbe',true) END,
             run_after=greatest(j.run_after,j.updated_at+CASE WHEN j.last_error_code='page_budget'
                 THEN interval '1 minute' ELSE interval '30 minutes' END),
             updated_at=clock_timestamp()
         FROM due WHERE j.job_id=due.job_id
-        """).format(_PUBLIC_POST)
+        """).format(_PUBLIC_TIMELINE, _PUBLIC_POST)
     )
 
 
-def still_public(db, job_id):
+def still_public(db, job_id, *, timeline=False):
     """Verify an automatic repair again before I/O and before writing it."""
     return (
         db.execute(
-            sql.SQL("SELECT FROM jobs j WHERE j.job_id=%s AND {}").format(_PUBLIC_POST),
+            sql.SQL("SELECT FROM jobs j WHERE j.job_id=%s AND {}").format(
+                _PUBLIC_TIMELINE if timeline else _PUBLIC_POST
+            ),
             (job_id,),
         ).fetchone()
         is not None
