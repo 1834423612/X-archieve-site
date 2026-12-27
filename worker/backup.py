@@ -16,16 +16,15 @@ from psycopg.types.json import Jsonb
 from .evidence import EVIDENCE_SOURCES
 from .ingest import (
     clean_author,
-    exclude,
     guard,
     identifier,
     ingest_page,
     upsert_author,
 )
+from .journal import apply_exclusions, restore_decisions, retain_restored_decisions
 from .journal import apply_journal as apply_journal
 from .journal import recover_exclusions as recover_exclusions
 from .journal import remember as remember
-from .journal import restore_decisions, retain_restored_decisions
 from .media import CHUNK, open_object, publish_file
 
 BASE_FILES = ("posts", "marks", "rules", "exclusions", "media")
@@ -105,7 +104,7 @@ def export_bundle(db, path, database_dump=False):
             lines(
                 archive,
                 "exclusions.jsonl",
-                db.execute("SELECT post_id FROM exclusions ORDER BY post_id"),
+                db.execute("SELECT post_id,fingerprints FROM exclusions ORDER BY post_id"),
             )
             lines(
                 archive,
@@ -227,8 +226,7 @@ def restore_bundle(db, path, latest_journal):
                         continue
                     yield row
 
-        for row in records("exclusions"):
-            exclude(db, identifier(row["post_id"]))
+        apply_exclusions(db, ((row["post_id"], row.get("fingerprints")) for row in records("exclusions")))
         for row in records("rules"):
             db.execute(
                 "INSERT INTO users(user_id) VALUES (%s) ON CONFLICT DO NOTHING",

@@ -435,44 +435,62 @@ def ingest_page(db, page, source="import", *, endpoint=None, profile_ids=None):
 
 
 def exclude(db, pid):
+    exclude_many(db, [pid])
+
+
+def exclude_many(db, ids):
     guard(db)
-    identifier(pid)
-    db.execute("INSERT INTO exclusions(post_id) VALUES (%s) ON CONFLICT DO NOTHING", (pid,))
+    ids = [identifier(pid) for pid in ids]
+    if not ids:
+        return
     db.execute(
-        """UPDATE source_progress SET reply_ids=array_remove(reply_ids,%s),
-           direct_reply_ids=array_remove(direct_reply_ids,%s),reply_state='partial'
-           WHERE %s=ANY(reply_ids)""",
-        (pid, pid, pid),
+        "INSERT INTO exclusions(post_id) SELECT unnest(%s::text[]) ON CONFLICT DO NOTHING", (ids,)
     )
-    db.execute("DELETE FROM parse_failures WHERE post_id=%s", (pid,))
-    db.execute("DELETE FROM captured_items WHERE post_id=%s", (pid,))
-    db.execute("DELETE FROM marks WHERE post_id=%s", (pid,))
-    db.execute("DELETE FROM timeline_events WHERE displayed_post_id=%s", (pid,))
-    db.execute("DELETE FROM post_relations WHERE source_post_id=%s", (pid,))
     db.execute(
-        "UPDATE posts SET selected_version_id=NULL,author_user_id=NULL,source_created_at=NULL,source_created_at_provenance='unknown',is_stub=true WHERE post_id=%s",
-        (pid,),
+        """UPDATE source_progress SET
+           reply_ids=ARRAY(SELECT id FROM unnest(reply_ids) id WHERE id<>ALL(%s)),
+           direct_reply_ids=CASE WHEN direct_reply_ids IS NOT NULL THEN
+               ARRAY(SELECT id FROM unnest(direct_reply_ids) id WHERE id<>ALL(%s)) END,
+           reply_state='partial' WHERE reply_ids && %s::text[]""",
+        (ids, ids, ids),
     )
-    versions = "SELECT version_id FROM post_versions WHERE post_id=%s"
+    db.execute("DELETE FROM parse_failures WHERE post_id=ANY(%s)", (ids,))
+    db.execute("DELETE FROM captured_items WHERE post_id=ANY(%s)", (ids,))
+    db.execute("DELETE FROM marks WHERE post_id=ANY(%s)", (ids,))
+    db.execute("DELETE FROM timeline_events WHERE displayed_post_id=ANY(%s)", (ids,))
+    db.execute("DELETE FROM post_relations WHERE source_post_id=ANY(%s)", (ids,))
+    db.execute(
+        """UPDATE posts SET selected_version_id=NULL,author_user_id=NULL,source_created_at=NULL,
+           source_created_at_provenance='unknown',is_stub=true WHERE post_id=ANY(%s)""",
+        (ids,),
+    )
+    versions = "SELECT version_id FROM post_versions WHERE post_id=ANY(%s)"
     slots = f"SELECT slot_id FROM media_slots WHERE post_version_id IN ({versions})"
     db.execute(
         f"DELETE FROM jobs WHERE media_variant_id IN (SELECT variant_id FROM media_variants WHERE slot_id IN ({slots}))",
-        (pid,),
+        (ids,),
     )
     hashes = db.execute(
-        f"DELETE FROM media_variants WHERE slot_id IN ({slots}) RETURNING object_sha256", (pid,)
+        f"DELETE FROM media_variants WHERE slot_id IN ({slots}) RETURNING object_sha256", (ids,)
     ).fetchall()
-    db.execute(f"DELETE FROM media_slots WHERE post_version_id IN ({versions})", (pid,))
-    db.execute("DELETE FROM post_versions WHERE post_id=%s", (pid,))
-    for sha in {r["object_sha256"] for r in hashes if r["object_sha256"]}:
-        retire_unused(db, sha)
+    db.execute(f"DELETE FROM media_slots WHERE post_version_id IN ({versions})", (ids,))
+    db.execute("DELETE FROM post_versions WHERE post_id=ANY(%s)", (ids,))
+    retire_unused(db, {r["object_sha256"] for r in hashes if r["object_sha256"]})
 
 
-def retire_unused(db, sha):
-    replicas = db.execute(
-        """UPDATE object_replicas SET retired=true WHERE object_sha256=%s AND NOT retired AND NOT EXISTS
-                        (SELECT 1 FROM media_variants WHERE object_sha256=%s) RETURNING replica_id""",
-        (sha, sha),
-    ).fetchall()
-    for r in replicas:
-        queue(db, "gc", str(r["replica_id"]), {"replica": r["replica_id"]})
+def retire_unused(db, hashes):
+    # A pending generation may belong to another post uploading identical
+    # bytes. Only finish_upload or recovery can decide its fate.
+    if not hashes:
+        return
+    db.execute(
+        """WITH retired AS (
+            UPDATE object_replicas r SET retired=true
+            WHERE r.object_sha256=ANY(%s) AND NOT retired AND state<>'pending'
+              AND NOT EXISTS (SELECT 1 FROM media_variants v WHERE v.object_sha256=r.object_sha256)
+            RETURNING replica_id
+        ) INSERT INTO jobs(job_type,dedupe_key,payload)
+        SELECT 'gc',replica_id::text,jsonb_build_object('replica',replica_id) FROM retired
+        ON CONFLICT(job_type,dedupe_key) DO NOTHING""",
+        (sorted(hashes),),
+    )
