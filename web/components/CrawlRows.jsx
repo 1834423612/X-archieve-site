@@ -91,6 +91,27 @@ function errorText(error) {
   return states[error] || error;
 }
 
+function MirrorResult({ mirror }) {
+  if (!mirror) return null;
+  const label = {
+    profile: "已读取账号资料",
+    supplement:
+      mirror.added > 0
+        ? "核对时间线，新增 " + mirror.added + " 条主帖"
+        : "已核对时间线，没有新增主帖",
+    handoff: "已接手单帖",
+    unavailable: "未取得有效结果，交由官方来源处理",
+    limited: "需等待冷却",
+  }[mirror.state];
+  if (!label) return null;
+  return (
+    <p className="flex items-start gap-1.5">
+      <Icon icon="lucide:git-merge" size={14} className="mt-0.5 shrink-0" />
+      <span>自建来源 · {label}</span>
+    </p>
+  );
+}
+
 function Replies({ job }) {
   if (!job.replyState && job.replyCount == null) return null;
   return (
@@ -340,6 +361,7 @@ export function JobRow({ job, busy, act }) {
               : ""}{" "}
           · 已读 {job.pages} 页
         </p>
+        <MirrorResult mirror={job.mirror} />
         {job.mode === "status" && <Replies job={job} />}
         {job.mode === "timeline" && job.archivedPosts != null && (
           <p>

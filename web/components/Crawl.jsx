@@ -99,6 +99,9 @@ function Intake({ data, busy, submit }) {
       <details className="mt-2 text-[13px] leading-5 text-secondary">
         <summary className="flex min-h-9 w-fit list-none items-center gap-1.5 hover:text-link">
           <Icon icon="lucide:globe-2" size={15} />
+          {data?.dualSource && (
+            <span className="shrink-0 font-medium text-link">双源并行 ·</span>
+          )}
           {data?.paidFallback
             ? "FxEmbed · 已启用付费备用来源"
             : "公开来源与隐私"}
@@ -113,10 +116,16 @@ function Intake({ data, busy, submit }) {
           {data?.paidFallback && (
             <p>公开来源持续出错时，服务器可能改用 TwitterAPI.io，产生费用。</p>
           )}
+          {data?.dualSource && (
+            <p>
+              FxEmbed 官方与自建来源各自间隔 {data.interval} 秒，共享限流冷却。
+              同批账号每两项一组，单帖仍逐条处理。
+            </p>
+          )}
           {data && (
             <p>
-              同批任务错开 {data.interval} 秒，每轮最多 {data.pageBudget}{" "}
-              页。账号每{" "}
+              {!data.dualSource && <>同批任务错开 {data.interval} 秒，</>}
+              每轮最多 {data.pageBudget} 页。账号每{" "}
               {data.syncSeconds % 60 === 0
                 ? data.syncSeconds / 60 + " 分钟"
                 : data.syncSeconds + " 秒"}{" "}

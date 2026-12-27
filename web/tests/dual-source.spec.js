@@ -1,0 +1,77 @@
+import { expect, test } from "@playwright/test";
+
+async function openCrawl(page, dualSource, snapshots) {
+  const jobs = snapshots.map((mirror, i) => ({
+    id: String(i + 1),
+    target: mirror?.state === "handoff" ? "83090" : "author" + i,
+    mode: mirror?.state === "handoff" ? "status" : "timeline",
+    provider: "fxembed",
+    state: "ready",
+    pages: 2,
+    attempts: 1,
+    maxAttempts: 5,
+    updatedAt: "2026-01-10T16:00:00Z",
+    mirror,
+  }));
+  await page.route("**/api/**", (route) => {
+    if (new URL(route.request().url()).pathname === "/api/crawl")
+      return route.fulfill({
+        json: {
+          jobs,
+          targets: [],
+          counts: { all: jobs.length, active: jobs.length, paused: 0, done: 0 },
+          page: 1,
+          pages: 1,
+          interval: 9,
+          syncSeconds: 3600,
+          pageBudget: 25,
+          dualSource,
+        },
+      });
+    return route.fulfill({
+      json: { posts: 0, accounts: [], targets: [], jobs: [] },
+    });
+  });
+  await page.goto("/crawl");
+  return page.getByRole("main");
+}
+
+test("双源显示每个来源的间隔与补抓结果，任务进度保持独立", async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 760 });
+  const main = await openCrawl(page, true, [
+    { state: "profile", added: 0 },
+    { state: "supplement", added: 3 },
+    { state: "supplement", added: 0 },
+    { state: "handoff", added: 1 },
+    { state: "unavailable", added: 0 },
+    { state: "limited", added: 0 },
+    null,
+  ]);
+  await main
+    .locator("summary")
+    .filter({ hasText: "双源" })
+    .click({ timeout: 4000 });
+  await expect(main.getByText(/各自间隔 9 秒/)).toBeVisible();
+  await expect(main.getByText(/共享限流冷却/)).toBeVisible();
+  const rows = main.getByRole("listitem");
+  await expect(rows.nth(0)).toContainText("已读取账号资料");
+  await expect(rows.nth(1)).toContainText("新增 3 条主帖");
+  await expect(rows.nth(2)).toContainText("没有新增主帖");
+  await expect(rows.nth(3)).toContainText("已接手单帖");
+  await expect(rows.nth(4)).toContainText("交由官方来源处理");
+  await expect(rows.nth(5)).toContainText("需等待冷却");
+  await expect(rows.nth(6)).not.toContainText("自建");
+  await expect(rows.nth(1)).toContainText("排队中");
+  await expect(rows.nth(1)).toContainText("已读 2 页");
+  await expect(rows.nth(1).getByRole("button", { name: "暂停" })).toBeVisible();
+  expect(
+    await page.evaluate(() => document.documentElement.scrollWidth),
+  ).toBeLessThanOrEqual(320);
+});
+
+test("未启用双源时仍按原有间隔说明抓取节奏", async ({ page }) => {
+  const main = await openCrawl(page, false, [null]);
+  await main.getByText("公开来源与隐私").click();
+  await expect(main.getByText(/同批任务错开 9 秒/)).toBeVisible();
+  await expect(main).not.toContainText("双源");
+});
