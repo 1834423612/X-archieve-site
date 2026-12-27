@@ -22,6 +22,7 @@ from .media import (
     reap_uploads,
     variant_info,
 )
+from .remote_state import record_failure, record_success
 from .sources import (
     Conversation,
     PartialPage,
@@ -146,10 +147,45 @@ def release(db, j, state, delay=0, error=None, reset=False):
 
 def schedule(db):
     guard(db)
+    # Reuse the same lease history, scope, cursor and provider. Only extend the
+    # default five attempts once, including jobs stranded by earlier workers.
+    # A 429 always passes through the provider cooldown before it can be claimed.
+    # Don't revive an obsolete request after an account change or a manual pause.
     # Older workers paused an entire target on a stalled cursor or a generic
     # provider parse error. Retry just its latest foreground checkpoint once.
     db.execute("""
-        WITH resumed AS (
+        WITH recovered AS (
+            UPDATE jobs j SET state='ready', updated_at=now(),
+                max_attempts=CASE WHEN j.max_attempts=5 AND j.attempts=5 THEN 12 ELSE j.max_attempts END,
+                run_after=greatest(j.run_after,
+                     CASE WHEN j.attempts>=5 THEN j.updated_at+interval '15 min' END,
+                     now()+make_interval(secs=>mod(j.job_id,60)))
+            WHERE j.job_type IN ('timeline','status') AND j.payload->>'source'='fxembed'
+              AND j.state IN ('paused','dead_letter') AND j.attempts>0
+              AND ((j.max_attempts=5 AND j.attempts=5 AND (
+                    j.last_error_code ~ '^http_5[0-9]{2}$' OR j.last_error_code IN (
+                    'http_408','http_429','invalid_response','missing_replies','URLError',
+                    'TimeoutError','ConnectionError','ConnectionResetError','NewConnectionError',
+                    'NameResolutionError','ConnectTimeoutError','ReadTimeoutError','ProtocolError')))
+                OR (j.last_error_code='http_429' AND j.attempts<j.max_attempts))
+              AND NOT EXISTS (SELECT FROM exclusions e
+                              WHERE e.post_id IN (j.payload->>'id',j.payload->>'anchorPostId'))
+              AND CASE WHEN j.job_type='status' THEN NOT EXISTS (
+                   SELECT FROM jobs n WHERE n.job_type='status' AND n.job_id>j.job_id
+                       AND n.payload->>'id'=j.payload->>'id')
+              ELSE EXISTS (
+                   SELECT FROM targets t WHERE t.handle=j.payload->>'handle' AND t.source='fxembed'
+                       AND coalesce(j.payload->>'anchorUserId',j.payload->>'userId',t.user_id)
+                           IS NOT DISTINCT FROM t.user_id
+                       AND CASE WHEN j.payload->>'backlog'='true'
+                           THEN t.state IN ('syncing','waiting','ready')
+                           ELSE t.state IN ('paused','dead_letter') AND NOT EXISTS (
+                               SELECT FROM jobs n WHERE n.job_type='timeline' AND n.job_id>j.job_id
+                                   AND n.payload->>'handle'=t.handle
+                                   AND n.payload->>'backlog' IS DISTINCT FROM 'true') END
+              ) END
+            RETURNING j.job_type,j.payload
+        ), resumed AS (
             UPDATE jobs j SET state='ready', attempts=0, updated_at=now(),
                 payload=j.payload || '{"resumedCheckpoint":true}'::jsonb
             FROM targets t
@@ -164,7 +200,10 @@ def schedule(db):
               AND NOT j.payload ? 'resumedCheckpoint'
             RETURNING t.handle
         )
-        UPDATE targets SET state='syncing' FROM resumed WHERE targets.handle=resumed.handle
+        UPDATE targets SET state='syncing' WHERE handle IN (
+            SELECT handle FROM resumed UNION ALL
+            SELECT payload->>'handle' FROM recovered
+            WHERE job_type='timeline' AND payload->>'backlog' IS DISTINCT FROM 'true')
     """)
     for target in db.execute(
         "SELECT * FROM targets WHERE state IN ('ready','waiting') AND next_sync<=now() FOR UPDATE"
@@ -231,9 +270,16 @@ def schedule_sweeps(db, job, payload):
     db.execute("UPDATE jobs SET payload=%s WHERE job_id=%s", (Jsonb(payload), job["job_id"]))
 
 
-def defer_history(db, job, payload, error, *, retry, delay=300):
+def defer_history(db, job, payload, error, *, retry, delay=300, reset=True):
     """Release the account for head scans without declaring history complete."""
-    release(db, job, "ready" if retry else "paused", delay=delay, error=error, reset=retry)
+    release(
+        db,
+        job,
+        "ready" if retry else "paused",
+        delay=delay,
+        error=error,
+        reset=retry and reset,
+    )
     if not payload.get("backlog"):
         db.execute(
             "UPDATE jobs SET payload=%s WHERE job_id=%s",
@@ -405,6 +451,7 @@ def checkpoint_identity(db, j, payload):
 
 
 def collect_page(db, j, *, early_profile=False):
+    profile = None
     p = j["payload"].copy()
     scope = p.get("scope", str(j["job_id"])) + ":" + p.get("source", "fxembed")
     progress = db.execute("SELECT * FROM source_progress WHERE scope=%s", (scope,)).fetchone() or {}
@@ -692,6 +739,8 @@ def collect_page(db, j, *, early_profile=False):
             p.update(profileRoute="media", emptyPages=0, pageHistory=[])
     else:
         ingest_page(db, {"posts": items}, p["source"], profile_ids=profile_ids)
+    if mode in ("timeline", "status"):
+        record_success(db, {**j, "payload": p}, items, profile)
     seen = [] if supplement else list(progress.get("seen", []))
     pages = progress.get("pages", 0) + 1
     cycle = bool(cursor and (cursor in seen or cursor == progress.get("cursor")))
@@ -807,6 +856,8 @@ def process(db, j, *, early_profile=False):
 def handle_failure(db, j, exc):
     guard(db)
     fence(db, j)
+    if j["job_type"] in ("timeline", "status"):
+        record_failure(db, j, exc)
     status = exc.status if isinstance(exc, UpstreamError) else None
     error = (
         f"http_{status}" if status else exc.code if isinstance(exc, SourceError) else type(exc).__name__
@@ -833,11 +884,22 @@ def handle_failure(db, j, exc):
     p = j["payload"]
     timeline = j["job_type"] == "timeline" and p.get("source") == "fxembed"
     exhausted = j["attempts"] >= j["max_attempts"]
-    transient = bool(status and 500 <= status < 600) or (not status and can_try_alternative(exc))
+    transient = bool(status and (500 <= status < 600 or status == 408)) or (
+        not status and can_try_alternative(exc)
+    )
+    if (
+        (transient or status == 429)
+        and p.get("source") == "fxembed"
+        and j["job_type"] in ("timeline", "status")
+        and j["attempts"] >= 5
+    ):
+        # Per-page delays grow from 15 minutes to 8 hours. This never raises
+        # the provider-wide cooldown or reduces Retry-After.
+        delay = max(delay, 900 * 2 ** min(j["attempts"] - 5, 5) + j["job_id"] % 60)
     if timeline and transient and (p.get("anchorUserId") or p.get("userId")):
         if j["attempts"] >= 2 and not getattr(exc, "retry_after", 0):
             schedule_sweeps(db, j, p)
-        if exhausted and not p.get("recoveryRoute"):
+        if (j["attempts"] == 5 or exhausted) and not p.get("recoveryRoute"):
             scope = p.get("scope", str(j["job_id"])) + ":fxembed"
             db.execute(
                 """INSERT INTO source_progress(scope,provider,target,mode,state)
@@ -845,7 +907,7 @@ def handle_failure(db, j, exc):
                    ON CONFLICT (scope) DO UPDATE SET state='partial_scan',updated_at=now()""",
                 (scope, p["handle"]),
             )
-            defer_history(db, j, p, error, retry=False, delay=delay)
+            defer_history(db, j, p, error, retry=not exhausted, delay=delay, reset=False)
             return
     if status in (401, 402, 403, 404, 410, 429) or (
         isinstance(exc, (ValueError, KeyError)) and not getattr(exc, "retryable", False)
@@ -875,6 +937,20 @@ def handle_failure(db, j, exc):
             "dead_letter" if j["attempts"] >= j["max_attempts"] else "ready",
             delay,
             error,
+        )
+    if (
+        timeline
+        and exhausted
+        and j["max_attempts"] == 12
+        and not p.get("backlog")
+        and (transient or status == 429)
+    ):
+        # A first profile lookup may fail before we have a stable user ID.
+        # Leave the exhausted job for inspection and try again next sync.
+        db.execute(
+            """UPDATE targets SET state='waiting',next_sync=now()+make_interval(secs=>%s)
+               WHERE handle=%s AND state IN ('paused','dead_letter')""",
+            (max(delay, int(os.getenv("ARCHIVE_SYNC_SECONDS", "3600"))), p["handle"]),
         )
     if j["media_variant_id"]:
         db.execute(

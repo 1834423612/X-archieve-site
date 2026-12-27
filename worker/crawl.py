@@ -308,29 +308,40 @@ def targets(db):
 
 def dashboard(db, args):
     selected = args.get("filter", "all")
-    if selected != "all" and selected not in STATES:
+    if selected not in ("all", "retry") and selected not in STATES:
         raise ValueError("未知的任务筛选条件。")
     page = args.get("page", "1")
     if not re.fullmatch(r"[1-9][0-9]{0,6}", page):
         raise ValueError("页码无效。")
     counts = {key: 0 for key in STATES}
-    visible = """FROM collection_tasks t WHERE NOT (t.mode='status' AND EXISTS
-                       (SELECT FROM exclusions e WHERE e.post_id=t.target))"""
-    for row in db.execute("SELECT t.job_state,count(*) n " + visible + " GROUP BY t.job_state"):
+    retry_count = 0
+    visible = """WITH visible AS (
+        SELECT t.*, (t.job_state='ready' AND t.last_error_code IS NOT NULL AND EXISTS (
+            SELECT FROM jobs j WHERE j.job_id=t.job_id AND j.attempts>0
+        )) AS retry
+        FROM collection_tasks t
+        WHERE NOT (t.mode='status' AND EXISTS (SELECT FROM exclusions e WHERE e.post_id=t.target)))"""
+    for row in db.execute(
+        visible
+        + """
+        SELECT job_state,count(*) n,count(*) FILTER (WHERE retry) retries
+        FROM visible GROUP BY job_state"""
+    ):
+        retry_count += row["retries"]
         for key, states in STATES.items():
             if row["job_state"] in states:
                 counts[key] += row["n"]
     counts["all"] = sum(counts.values())
-    pages = max(1, (counts[selected] + PAGE_SIZE - 1) // PAGE_SIZE)
+    total = retry_count if selected == "retry" else counts[selected]
+    pages = max(1, (total + PAGE_SIZE - 1) // PAGE_SIZE)
     page = min(int(page), pages)
     jobs = db.execute(
-        """
-      WITH recent AS (SELECT t.* """
-        + visible
-        + """
-        AND (%s OR t.job_state=ANY(%s))
-        ORDER BY t.updated_at DESC,t.job_id DESC LIMIT %s OFFSET %s)
+        visible
+        + """, recent AS (SELECT * FROM visible
+        WHERE (%s OR job_state=ANY(%s) OR (%s AND retry))
+        ORDER BY updated_at DESC,job_id DESC LIMIT %s OFFSET %s)
       SELECT r.job_id::text id,r.mode,r.target,r.provider,r.job_state state,r.last_error_code error,
+             r.retry AS "autoRetry",
              r.updated_at AS "updatedAt",greatest(j.run_after,c.retry_at) AS "runAfter",j.attempts,j.max_attempts AS "maxAttempts",
              r.requested_from AS "requestedFrom",r.requested_until AS "requestedUntil",
              p.state AS progress,coalesce(p.pages,0) pages,p.observed_from AS "observedFrom",p.observed_until AS "observedUntil",
@@ -351,7 +362,13 @@ def dashboard(db, args):
       LEFT JOIN current_authors a ON a.id=CASE WHEN r.mode='status' THEN root.author_user_id
           ELSE coalesce(j.payload->>'anchorUserId',j.payload->>'userId',t.user_id) END
       ORDER BY r.updated_at DESC,r.job_id DESC""",
-        (selected == "all", STATES.get(selected, []), PAGE_SIZE, (page - 1) * PAGE_SIZE),
+        (
+            selected == "all",
+            STATES.get(selected, []),
+            selected == "retry",
+            PAGE_SIZE,
+            (page - 1) * PAGE_SIZE,
+        ),
     ).fetchall()
     for job in jobs:
         attach_author(job, job["target"] if job["mode"] != "status" else None)
@@ -359,6 +376,7 @@ def dashboard(db, args):
         "jobs": timestamps(jobs),
         "targets": targets(db),
         "counts": counts,
+        "retryCount": retry_count,
         "page": page,
         "pages": pages,
         "interval": interval(),
