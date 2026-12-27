@@ -148,6 +148,22 @@ class MirrorTests(TestCase):
             "INSERT INTO source_progress(scope,cursor,state,pages) VALUES('abc:fxembed','private-cursor','in_progress',4)"
         )
 
+    def test_mirror_uses_first_page_only_partial_statuses_without_forwarding_to_official(self):
+        self.transport.return_value = {
+            "code": 200, "partial": True, "source_code": 500, "source_route": "replies",
+            "results": [row("111")], "cursor": {"bottom": "foreign"},
+        }
+        posts, cursor = sources.fetch_page(
+            "fxembed", "timeline", "id:9", None, profile="statuses", secondary=True
+        )
+        self.assertEqual(self.transport.call_args.args[1]["partial"], "1")
+        self.assertNotIn("fallback", self.transport.call_args.args[1])
+        self.assertEqual([post["id"] for post in posts], ["111"])
+        self.assertIsNone(cursor)
+        with self.assertRaises(sources.SourceError):
+            sources.fetch_page("fxembed", "timeline", "id:9", "old", profile="statuses", secondary=True)
+        self.assertEqual(self.transport.call_count, 1)
+
     def test_partial_media_is_only_for_mirror_and_never_provides_a_cursor(self):
         self.transport.return_value = {
             "code": 200, "partial": True, "source_code": 500,

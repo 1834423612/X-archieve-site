@@ -857,9 +857,9 @@ def fetch_page(
         params = {"count": 20, "cursor": cursor}
         if profile == "replies":
             params["with_replies"] = "true"
-        if secondary and profile == "media":
-            # Explicitly accept an incomplete guest media subset only for a
-            # supplement. No server-side forwarding to the official instance.
+        if secondary and profile in ("media", "statuses"):
+            # Explicitly accept a filtered guest subset only as a first-page
+            # supplement. Never ask the mirror to relay to the official API.
             params["partial"] = "1"
         origin = secondary_origin() if secondary else OFFICIAL
         if not origin or (secondary and cursor):
