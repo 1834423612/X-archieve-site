@@ -105,6 +105,7 @@ def claim(db, *, lane="all"):
             UPDATE jobs SET state='dead_letter',lease_owner=NULL,lease_until=NULL,
                 last_error_code='lease_expired' FROM expired WHERE jobs.job_id=expired.job_id""").format(jobs)
     )
+    health_join = health_rank = sql.SQL("")
     if lane == "mirror":
         # A supplement must not take the first probe from the primary lane.
         jobs += sql.SQL(" AND NOT EXISTS (SELECT FROM provider_cooldowns WHERE provider='fxembed')")
@@ -116,24 +117,35 @@ def claim(db, *, lane="all"):
     elif lane in ("source", "archive", "all"):
         # Skip an entire failing list before the lease or attempts change.
         # A first page with no fixed route can still use a healthy alternative.
-        jobs += sql.SQL(""" AND NOT EXISTS (
-            SELECT FROM timeline_health h WHERE h.source='official' AND h.retry_at>now()
+        health_join = sql.SQL(""" LEFT JOIN timeline_health h ON h.source='official'
             AND jobs.job_type='timeline' AND jobs.payload->>'source'='fxembed'
             AND h.route=jobs.payload->>'profileRoute'
+            AND (h.retry_at IS NOT NULL OR h.last_failure>now()-interval '10 minutes')
             AND h.pagination=EXISTS (SELECT FROM source_progress sp
                 WHERE sp.scope=coalesce(jobs.payload->>'scope',jobs.job_id::text)||':fxembed'
-                AND sp.cursor IS NOT NULL))""")
+                AND sp.cursor IS NOT NULL)""")
+        jobs += sql.SQL(" AND (h.retry_at IS NULL OR h.retry_at<=now())")
+        # A single broken cursor is a poor test of service recovery. Within
+        # the same priority, interleave clean pages after failures and rotate
+        # away from recent owners. A success removes the row, restoring FIFO.
+        health_rank = sql.SQL("""
+            CASE WHEN h.route IS NULL THEN 3 ELSE
+                CASE WHEN jobs.attempts=0 THEN 0 ELSE 2 END
+                + CASE WHEN h.owners && ARRAY[jobs.payload->>'handle',
+                     'id:'||coalesce(jobs.payload->>'anchorUserId',jobs.payload->>'userId')]
+                     THEN 1 ELSE 0 END
+            END,""")
     return db.execute(
         sql.SQL("""WITH candidate AS (
-        SELECT job_id FROM jobs WHERE {} AND attempts<max_attempts AND
+        SELECT job_id FROM jobs {} WHERE {} AND attempts<max_attempts AND
           ((state='ready' AND run_after<=now()) OR (state='leased' AND lease_until<now()))
           AND NOT EXISTS (SELECT FROM provider_cooldowns WHERE provider=jobs.payload->>'source'
                           AND retry_at>now())
-        ORDER BY CASE WHEN job_type IN ('download','gc') THEN 0 ELSE 1 END,priority,run_after,job_id
-        FOR UPDATE SKIP LOCKED LIMIT 1)
+        ORDER BY CASE WHEN job_type IN ('download','gc') THEN 0 ELSE 1 END,priority,{} run_after,job_id
+        FOR UPDATE OF jobs SKIP LOCKED LIMIT 1)
         UPDATE jobs j SET state='leased',lease_token=lease_token+1,lease_until=now()+interval '15 minutes',
           lease_owner=%s,attempts=attempts+%s,updated_at=now()
-        FROM candidate c WHERE j.job_id=c.job_id RETURNING j.*""").format(jobs),
+        FROM candidate c WHERE j.job_id=c.job_id RETURNING j.*""").format(health_join, jobs, health_rank),
         (uuid.uuid4().hex, int(lane != "mirror")),
     ).fetchone()
 

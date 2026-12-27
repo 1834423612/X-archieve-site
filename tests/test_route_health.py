@@ -253,3 +253,96 @@ class RouteHealthTests(TestCase):
             with self.assertRaises(UpstreamError):
                 self.read("14")
         self.assertFalse(dashboard(self.db, {})["routeCooldowns"])
+
+    def checkpoint(self, uid, *, attempts=0, route="statuses", page=True, by_handle=False):
+        name = "owner" + uid
+        scope = name + route
+        self.db.execute(
+            """INSERT INTO targets(handle,user_id,source,state)
+               VALUES (%s,%s,'fxembed','waiting') ON CONFLICT DO NOTHING""",
+            (name, uid),
+        )
+        queue(self.db, "timeline", scope, {
+            "source": "fxembed", "handle": name, "anchorUserId": uid, "scope": scope,
+            "profileRoute": route, "recoveryRoute": route, "backlog": True, "byHandle": by_handle,
+        })
+        if page:
+            self.db.execute(
+                """INSERT INTO source_progress(scope,cursor,state,pages)
+                   VALUES (%s,%s,'in_progress',4)""", (scope + ":fxembed", "token-" + uid),
+            )
+        if attempts:
+            self.db.execute(
+                """UPDATE jobs SET attempts=%s,last_error_code='http_500',
+                          run_after=now()-interval '1 hour' WHERE dedupe_key=%s""",
+                (attempts, scope),
+            )
+
+    def test_expired_route_probes_clean_page_then_returns_to_oldest_checkpoint(self):
+        self.outage()
+        self.checkpoint("11", attempts=3)
+        self.checkpoint("12")
+        self.checkpoint("14")
+        self.assertIsNone(jobs.claim(self.db, lane="source"))
+        self.db.execute("UPDATE timeline_health SET retry_at=now()-interval '1 second'")
+        self.db.execute("INSERT INTO provider_cooldowns VALUES ('fxembed',now()+interval '2 minutes')")
+        self.assertIsNone(jobs.claim(self.db, lane="source"))
+        self.db.execute("DELETE FROM provider_cooldowns")
+        probe = jobs.claim(self.db, lane="source")
+        self.assertEqual(probe["payload"]["anchorUserId"], "14")
+        jobs.process(self.db, probe)
+        self.assertEqual(self.transport.call_args.args[1]["cursor"], "token-14")
+        self.assertFalse(self.db.execute("SELECT FROM timeline_health").fetchone())
+        retry = jobs.claim(self.db, lane="source")
+        self.assertEqual((retry["payload"]["anchorUserId"], retry["attempts"]), ("11", 4))
+        jobs.process(self.db, retry)
+        self.assertEqual(self.transport.call_args.args[1]["cursor"], "token-11")
+
+    def test_repeated_probe_failure_rotates_owners_and_keeps_per_job_backoff(self):
+        self.outage()
+        self.checkpoint("14", attempts=2)
+        self.checkpoint("11", attempts=2)
+        self.db.execute("UPDATE timeline_health SET retry_at=now()-interval '1 second'")
+        probe = jobs.claim(self.db, lane="source")
+        self.assertEqual(probe["payload"]["anchorUserId"], "14")
+        self.transport.side_effect = UpstreamError(500)
+        with self.assertRaises(UpstreamError) as failed:
+            jobs.process(self.db, probe)
+        jobs.handle_failure(self.db, probe, failed.exception)
+        row = self.db.execute(
+            """SELECT j.attempts,j.run_after>now() delayed,p.cursor
+               FROM jobs j JOIN source_progress p ON p.scope=j.dedupe_key||':fxembed'
+               WHERE j.job_id=%s""", (probe["job_id"],),
+        ).fetchone()
+        self.assertEqual(row, {"attempts": 3, "delayed": True, "cursor": "token-14"})
+        self.assertEqual(self.local_delay(), 120)
+        self.assertIsNone(jobs.claim(self.db, lane="source"))
+        self.db.execute("UPDATE timeline_health SET retry_at=now()-interval '1 second'")
+        self.db.execute("UPDATE jobs SET run_after=now()-interval '2 hours' WHERE job_id=%s", (probe["job_id"],))
+        other = jobs.claim(self.db, lane="source")
+        self.assertEqual(other["payload"]["anchorUserId"], "11")
+
+    def test_recent_failures_interleave_clean_pages_without_waiting_for_an_outage(self):
+        self.transport.side_effect = UpstreamError(500)
+        with self.assertRaises(UpstreamError):
+            self.read("11")
+        self.checkpoint("12", attempts=1)
+        self.checkpoint("13")
+        task = jobs.claim(self.db, lane="source")
+        self.assertEqual(task["payload"]["anchorUserId"], "13")
+        self.transport.side_effect = None
+        self.transport.return_value = {"results": []}
+        jobs.process(self.db, task)
+        self.assertEqual(jobs.claim(self.db, lane="source")["payload"]["anchorUserId"], "12")
+
+    def test_probe_rank_respects_page_class_and_same_account_mutex(self):
+        self.outage()
+        self.checkpoint("11", attempts=1, page=False)
+        self.checkpoint("12", page=False)
+        self.checkpoint("11", route="replies")
+        with patch.dict("os.environ", {"ARCHIVE_SOURCE_WORKERS": "2"}):
+            first = jobs.claim(self.db, lane="source")
+            self.assertEqual(first["payload"]["anchorUserId"], "11")
+            other = jobs.claim(self.db, lane="source")
+            self.assertEqual(other["payload"]["anchorUserId"], "12")
+            self.assertIsNone(jobs.claim(self.db, lane="source"))

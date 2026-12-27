@@ -78,8 +78,10 @@ def _failed(key, owner, exc, lease):
             return
         level = row["level"]
         owners = [] if not level and row["stale"] else row["owners"]
-        if owner not in owners and len(owners) < 3:
-            owners.append(owner)
+        # Keep three distinct recent failures, including failed recovery
+        # probes. A permanently frozen first trio would favor the same failing
+        # account on every subsequent cooldown expiry.
+        owners = [prior for prior in owners if prior != owner][-2:] + [owner]
         if level or len(owners) >= 3:
             level = min(level + 1, len(DELAYS))
         delay = DELAYS[level - 1] if level else None
