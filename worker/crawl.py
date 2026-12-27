@@ -8,7 +8,7 @@ from urllib.parse import urlsplit
 
 from psycopg.types.json import Jsonb
 
-from . import source_diagnostics
+from . import private_targets, source_diagnostics
 from .ingest import guard, handle, queue
 from .sources import public_interval, secondary_origin
 
@@ -45,7 +45,12 @@ RESERVED = {
     "status",
     "statuses",
 }
-STATES = {"active": ["ready", "leased"], "paused": ["paused", "dead_letter"], "done": ["succeeded"]}
+STATES = {
+    "active": ["ready", "leased"],
+    "paused": ["paused", "dead_letter"],
+    "partial": ["partial"],
+    "done": ["succeeded"],
+}
 PAGE_SIZE = 30
 
 
@@ -372,7 +377,13 @@ def targets(db):
     return timestamps(rows)
 
 
-def dashboard(db, args):
+def dashboard(db, args, *, private=None):
+    if private is None:
+        private = private_targets.list_targets(db)
+    # Use the same eligibility snapshot as the dedicated section, before
+    # pagination. Ambiguous/disabled subjects still need a public control.
+    private_handles = {i["target"].lower() for i in private if i["kind"] == "timeline"}
+    hidden = ([int(i["id"]) for i in private], list(private_handles))
     global_limit = db.execute(
         """SELECT retry_at FROM provider_cooldowns
            WHERE provider='fxembed' AND retry_at>clock_timestamp()"""
@@ -385,13 +396,26 @@ def dashboard(db, args):
         raise ValueError("页码无效。")
     counts = {key: 0 for key in STATES}
     activity = {"running": 0, "queued": 0, "retrying": 0, "nextRetryAt": None, "nextQueuedAt": None}
-    visible = """WITH visible AS NOT MATERIALIZED (
-        SELECT t.*, (t.job_state='ready' AND t.last_error_code IS NOT NULL AND EXISTS (
-            SELECT FROM jobs j WHERE j.job_id=t.job_id AND j.attempts>0
-        )) AS retry
-        FROM collection_tasks t
+    visible = """WITH classified AS (
+        SELECT t.*,
+            (t.job_state='ready' AND t.last_error_code IS NOT NULL AND j.attempts>0) AS retry,
+            CASE WHEN t.job_state='succeeded' AND (
+                    sp.state IN ('media_only','posts_only','partial_scan')
+                    OR sp.reply_state='partial'
+                    OR (sp.reply_state='status_only' AND sp.reported_replies IS DISTINCT FROM 0))
+                 THEN 'partial' ELSE t.job_state END AS bucket,
+            row_number() OVER (PARTITION BY t.provider,t.mode,t.target,
+                CASE WHEN j.payload->>'backlog'='true' OR t.mode='window' THEN t.job_id END
+                ORDER BY t.job_id DESC) AS recency
+        FROM collection_tasks t JOIN jobs j USING(job_id)
+        LEFT JOIN source_progress sp ON sp.scope=t.scope AND t.job_state='succeeded'
         WHERE t.last_error_code IS DISTINCT FROM 'merged_sweep'
-          AND NOT (t.mode='status' AND EXISTS (SELECT FROM exclusions e WHERE e.post_id=t.target)))"""
+          AND NOT t.job_id=ANY(%s::bigint[])
+          AND NOT (t.mode='timeline' AND lower(t.target)=ANY(%s::text[]))
+          AND NOT (t.mode='status' AND EXISTS (SELECT FROM exclusions e WHERE e.post_id=t.target))
+    ), visible AS NOT MATERIALIZED (
+        SELECT * FROM classified WHERE bucket<>'partial' OR recency=1
+    )"""
     # Keep the global schedule and the rows on this page consistent with claim().
     cooldowns = """
       LEFT JOIN provider_cooldowns c ON c.provider=r.provider
@@ -404,14 +428,15 @@ def dashboard(db, args):
     for row in db.execute(
         visible
         + f"""
-        SELECT job_state,false AS retry,count(*) n,NULL AS next_at
-        FROM visible WHERE job_state<>'ready' GROUP BY job_state
+        SELECT bucket AS job_state,false AS retry,count(*) n,NULL AS next_at
+        FROM visible WHERE job_state<>'ready' GROUP BY bucket
         UNION ALL
         SELECT r.job_state,r.retry,count(*) n,min({run_after}) AS next_at
         FROM visible r JOIN jobs j ON j.job_id=r.job_id AND j.state='ready'
         LEFT JOIN source_progress p ON p.scope=r.scope AND r.mode='timeline' AND p.cursor IS NOT NULL
         {cooldowns}
-        WHERE r.job_state='ready' GROUP BY r.job_state,r.retry"""
+        WHERE r.job_state='ready' GROUP BY r.job_state,r.retry""",
+        hidden,
     ):
         if row["job_state"] == "leased":
             activity["running"] = row["n"]
@@ -428,10 +453,22 @@ def dashboard(db, args):
     jobs = db.execute(
         visible
         + f""", recent AS (SELECT * FROM visible
-        WHERE (%s OR job_state=ANY(%s) OR (%s AND retry))
+        WHERE (%s OR bucket=ANY(%s) OR (%s AND retry))
         ORDER BY updated_at DESC,job_id DESC LIMIT %s OFFSET %s)
       SELECT r.job_id::text id,r.mode,r.target,r.provider,r.job_state state,r.last_error_code error,
              r.retry AS "autoRetry", j.payload->'mirror' AS mirror,
+             r.bucket='partial' AS "needsCoverage",
+             CASE WHEN r.bucket='partial' AND t.state='waiting' THEN t.next_sync END AS "nextSync",
+             j.payload->'replyRechecks' AS "replyRechecks",
+             j.payload->>'coverageCheck' AS "coverageCheck",
+             CASE WHEN r.bucket='partial' AND r.mode='status' AND r.provider='fxembed'
+                  AND p.state='endpoint_exhausted' AND p.cursor IS NULL
+                  AND (p.reported_replies>p.direct_reply_count OR
+                       (p.reported_replies IS NULL AND NOT j.payload ? 'replyRechecks'))
+                 THEN r.updated_at+CASE coalesce(j.payload->>'replyRechecks','0')
+                     WHEN '0' THEN interval '30 minutes'
+                     WHEN '1' THEN interval '6 hours'
+                     WHEN '2' THEN interval '24 hours' END END AS "recheckAfter",
              j.payload ? 'replyQueue' AS "replyQueue", j.payload->'replyExpected' AS "replyExpected",
              h.retry_at AS "routeCoolingUntil",
              r.updated_at AS "updatedAt",{run_after} AS "runAfter",j.attempts,j.max_attempts AS "maxAttempts",
@@ -458,6 +495,7 @@ def dashboard(db, args):
           ELSE coalesce(j.payload->>'anchorUserId',j.payload->>'userId',t.user_id) END
       ORDER BY r.updated_at DESC,r.job_id DESC""",
         (
+            *hidden,
             selected == "all",
             STATES.get(selected, []),
             selected == "retry",
@@ -469,7 +507,7 @@ def dashboard(db, args):
         attach_author(job, job["target"] if job["mode"] != "status" else None)
     return {
         "jobs": timestamps(jobs),
-        "targets": targets(db),
+        "targets": [row for row in targets(db) if row["handle"].lower() not in private_handles],
         "counts": counts,
         "retryCount": activity["retrying"],
         "activity": activity,

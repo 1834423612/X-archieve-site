@@ -113,7 +113,7 @@ class CrawlTests(TestCase):
         self.assertEqual(result.status_code, 200)
         self.assertNotIn(b"secret", result.data)
         self.assertIn("no-store", result.headers["Cache-Control"])
-        self.assertEqual(result.json["counts"], {"all": 2, "active": 1, "paused": 1, "done": 0})
+        self.assertEqual(result.json["counts"], {"all": 2, "active": 1, "paused": 1, "done": 0, "partial": 0})
         (row,) = result.json["jobs"]
         self.assertEqual(
             [row[k] for k in ("target", "pages", "provider", "error")],
@@ -123,6 +123,34 @@ class CrawlTests(TestCase):
         self.assertEqual(
             self.client.get("/api/crawl", headers={"Origin": "https://other.test"}).status_code, 403
         )
+
+    def test_private_and_partial_work_have_their_own_counts_before_paging(self):
+        self.db.execute("""INSERT INTO targets(handle,source,state) VALUES
+                       ('locked','fxembed','paused'),('public','fxembed','waiting')""")
+        for key in ("locked", "public1", "public2", "public3"):
+            queue(self.db, "timeline", key, {
+                "source": "fxembed", "handle": "locked" if key == "locked" else "public", "scope": key,
+            })
+        self.db.execute("UPDATE jobs SET state='succeeded' WHERE dedupe_key LIKE 'public%'")
+        self.db.execute("""UPDATE jobs SET state='paused', last_error_code='profile_protected'
+                         WHERE dedupe_key='locked'""")
+        self.db.execute("""INSERT INTO source_progress(scope,state,pages) VALUES
+                ('public1:fxembed','media_only',1), ('public2:fxembed','posts_only',2),
+                ('public3:fxembed','posts_only',3)""")
+        for key in ("901", "902"):
+            queue(self.db, "status", key, {"source": "fxembed", "id": key, "scope": key})
+        self.db.execute("UPDATE jobs SET state='succeeded' WHERE job_type='status'")
+        self.db.execute("""INSERT INTO source_progress(scope,state,reply_state,reported_replies)
+                            VALUES ('901:fxembed','endpoint_exhausted','partial',11)""")
+        result = self.client.get("/api/crawl?filter=partial").json
+        self.assertEqual(result["counts"], {"active":0,"done":1,"partial":2,"paused":0,"all":3})
+        self.assertEqual({j["target"] for j in result["jobs"]}, {"public","901"})
+        self.assertEqual([t["handle"] for t in result["targets"]], ["public"])
+        self.assertEqual([t["target"] for t in result["privateFx"]["targets"]], ["locked"])
+        self.assertEqual([j["target"] for j in self.client.get("/api/crawl?filter=done").json["jobs"]], ["902"])
+        self.assertEqual(self.client.get("/api/crawl?filter=paused").json["jobs"], [])
+        self.db.execute("UPDATE source_progress SET state='recent_scan' WHERE scope='public3:fxembed'")
+        self.assertEqual(self.client.get("/api/crawl").json["counts"]["partial"], 1)
 
     def test_dashboard_preserves_comment_boundaries_and_displays_provider_cooldown(self):
         queue(self.db, "status", "example", {"id": "19", "scope": "article", "source": "fxembed"})

@@ -228,7 +228,11 @@ def capture():
 @app.get("/api/crawl")
 def crawl_status():
     with connect() as db:
-        return {**crawl.dashboard(db, request.args), "privateFx": private_fx.dashboard(db)}
+        session = private_fx.dashboard(db)
+        return {
+            **crawl.dashboard(db, request.args, private=session.get("targets", [])),
+            "privateFx": session,
+        }
 
 
 @app.post("/api/crawl")
