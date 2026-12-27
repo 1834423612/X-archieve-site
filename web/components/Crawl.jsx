@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
-import { Cooldowns, QueueActivity } from "./QueueActivity";
+import { Cooldowns, QueueActivity, TimelineRequests } from "./QueueActivity";
 import { api, mutate } from "./client";
 import { useViewState } from "./useViewMemory";
 import { JobRow, TargetRow } from "./CrawlRows";
@@ -21,6 +21,7 @@ const filters = {
   all: "全部",
   active: "未完成",
   paused: "待处理",
+  partial: "待补齐",
   done: "已完成",
   targets: "账号",
 };
@@ -29,6 +30,7 @@ const empty = {
   active: "没有排队或执行中的任务",
   retry: "没有等待自动重试的任务",
   paused: "没有待处理的任务",
+  partial: "当前没有已知缺口",
   done: "还没有完成的任务",
   targets: "还没有同步账号",
 };
@@ -55,7 +57,7 @@ function Intake({ data, busy, submit }) {
         <div className="group min-w-0 flex-1">
           <textarea
             id="crawl-input"
-            className="block min-h-17 w-full resize-y bg-transparent pt-1.5 text-[17px] leading-6 text-content placeholder:text-secondary focus-visible:outline-none sm:text-[19px]"
+            className="block max-h-56 min-h-12 w-full resize-none bg-transparent pt-1.5 text-[17px] leading-6 text-content caret-accent placeholder:text-secondary focus-visible:outline-none sm:text-[19px] [field-sizing:content]"
             rows={2}
             aria-label="帖子链接或账号"
             aria-describedby="crawl-hint"
@@ -80,7 +82,7 @@ function Intake({ data, busy, submit }) {
             id="crawl-hint"
             className="mt-1 border-b border-line pb-3 text-[13px] text-secondary group-focus-within:border-accent"
           >
-            每行一项，最多 50 项。帖子会一并抓取公开评论，账号会定时同步。
+            每行一项，最多 50 项。自动去重，账号定时同步。
           </p>
           <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
             <Link href="/manage" className={textButton}>
@@ -128,8 +130,8 @@ function Intake({ data, busy, submit }) {
           {data?.officialInterval ? (
             <p>
               FxEmbed 官方最短间隔 {Number(data.officialInterval.toFixed(3))} 秒
-              {data.dualSource && <>，自建最短间隔 {data.mirrorInterval} 秒</>}。
-              剩余额度偏低时自动放慢，触发限流后所有公开任务共同等待。
+              {data.dualSource && <>，自建最短间隔 {data.mirrorInterval} 秒</>}
+              。 剩余额度偏低时自动放慢，触发限流后所有公开任务共同等待。
             </p>
           ) : data?.dualSource ? (
             <p>
@@ -147,7 +149,7 @@ function Intake({ data, busy, submit }) {
             </p>
           )}
           <p>
-            达到页数上限后可从断点继续。来源提供的评论可能不完整。暂停不删除已有备份，已发出的请求仍可能完成。
+            每轮结束后，后台会从有效断点继续补抓。来源提供的评论可能不完整。暂停会保留备份，已发出的请求仍可能完成。
           </p>
         </div>
       </details>
@@ -266,7 +268,8 @@ export function Crawl({ onChange }) {
   );
   useEffect(() => {
     // The server clamps old page numbers when a live queue shrinks.
-    if (data?.page > 0 && data.page < page) setView({ filter, page: data.page });
+    if (data?.page > 0 && data.page < page)
+      setView({ filter, page: data.page });
     if (privateOnly && data && !data.privateFx) setView(defaultView);
   }, [data, page, filter, privateOnly, setView]);
   const [privateId, setPrivateId] = useState(null);
@@ -393,7 +396,7 @@ export function Crawl({ onChange }) {
           </div>
         </div>
         <div
-          className="grid grid-cols-5 border-b border-line"
+          className="sticky top-[53px] z-20 grid grid-cols-6 border-b border-line bg-canvas/95 backdrop-blur-md"
           role="group"
           aria-label="筛选抓取任务"
         >
@@ -401,8 +404,12 @@ export function Crawl({ onChange }) {
             <button
               key={key}
               aria-pressed={filter === key}
-              className="flex min-h-12 items-stretch justify-center text-sm text-secondary hover:bg-surface aria-pressed:font-bold aria-pressed:text-content sm:text-[15px]"
-              onClick={() => switchTo(key)}
+              className="flex min-h-12 items-stretch justify-center text-[13px] whitespace-nowrap text-secondary hover:bg-surface aria-pressed:font-bold aria-pressed:text-content min-[360px]:text-sm sm:text-[15px]"
+              onClick={() => {
+                if (toolbar.current?.getBoundingClientRect().top < 50)
+                  toolbar.current.scrollIntoView({ block: "start" });
+                if (key !== filter || page !== 1) switchTo(key);
+              }}
             >
               <span className="relative grid place-items-center px-1">
                 {label}
@@ -413,6 +420,11 @@ export function Crawl({ onChange }) {
             </button>
           ))}
         </div>
+        {filter === "partial" && (
+          <p className="border-b border-line bg-surface px-4 py-3 text-[13px] leading-5 text-secondary">
+            这里只列出仍缺少帖子或回复的最新记录。补查启动后，任务会移到「未完成」。
+          </p>
+        )}
         {data && ["all", "active", "retry"].includes(filter) && (
           <QueueActivity
             data={data}
@@ -427,6 +439,7 @@ export function Crawl({ onChange }) {
             routes={privateOnly ? [] : data.routeCooldowns}
           />
         )}
+        {!privateOnly && <TimelineRequests rows={data?.timelineRequests} />}
         {session && (
           <PrivateFilter
             session={session}

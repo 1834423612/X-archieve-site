@@ -304,9 +304,13 @@ function limitedListing(item) {
   return (
     item.kind === "timeline" &&
     item.run?.state === "done" &&
-    ["statuses", "profile_statuses", "media", "articles", "profile_articles"].includes(
-      item.run.listing,
-    )
+    [
+      "statuses",
+      "profile_statuses",
+      "media",
+      "articles",
+      "profile_articles",
+    ].includes(item.run.listing)
   );
 }
 
@@ -322,12 +326,13 @@ function RunProgress({ item, session, providerUntil, compact }) {
     !exhausted &&
     blocked !== "session";
   const when = latest(run.nextAt, nextAt, providerUntil);
-  const partial = limitedListing(item);
-  const tone = partial || ["failed", "quota"].includes(run.state)
-    ? "text-amber-700 dark:text-amber-400"
-    : isActive(item)
-      ? "text-link"
-      : "text-content";
+  const partial = run.partial ?? limitedListing(item);
+  const tone =
+    partial || ["failed", "quota"].includes(run.state)
+      ? "text-amber-700 dark:text-amber-400"
+      : isActive(item)
+        ? "text-link"
+        : "text-content";
   return (
     <span className="block text-[13px] leading-5 tabular-nums text-secondary">
       <span className={"font-semibold " + tone}>
@@ -338,7 +343,7 @@ function RunProgress({ item, session, providerUntil, compact }) {
             : run.state === "quota" && !exhausted
               ? "已停止"
               : partial
-                ? "部分完成"
+                ? "待补齐"
                 : (runLabels[run.state] ?? "进度更新中")}
       </span>
       {compact && (
@@ -354,12 +359,20 @@ function RunProgress({ item, session, providerUntil, compact }) {
           {" "}
           · <span className="whitespace-nowrap">{run.pages} 页</span>
           {Number.isInteger(item.savedReplies) && (
-            <span className="whitespace-nowrap"> · 含本人回复 {item.savedReplies} 条</span>
+            <span className="whitespace-nowrap">
+              {" "}
+              · 含本人回复 {item.savedReplies} 条
+            </span>
           )}
         </>
       )}
       {listingNames[run.listing] && (
         <span className="block">{listingNames[run.listing]}</span>
+      )}
+      {partial && automatic && run.recoveryRound > 0 && (
+        <span className="block text-link">
+          已保存可见内容 · 第 {run.recoveryRound} 轮补查
+        </span>
       )}
       {run.message && (
         <span className="block wrap-anywhere">{run.message}</span>

@@ -81,6 +81,77 @@ test("单独列出官方和自建节流，提示剩余额度生效", async ({ pa
   await expect(main.getByText(/剩余额度/)).toBeVisible();
 });
 
+test("待补齐单列，接口记录区分空 500 和限流，窄屏保持可用", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 320, height: 700 });
+  const main = await openCrawl(page, true, [], {
+    counts: { all: 1, active: 0, done: 0, partial: 1, paused: 0 },
+    jobs: [
+      {
+        id: "1",
+        target: "reader",
+        mode: "timeline",
+        provider: "fxembed",
+        state: "succeeded",
+        pages: 2,
+        progress: "posts_only",
+        needsCoverage: true,
+        nextSync: "2099-01-01T00:00:00Z",
+      },
+    ],
+    timelineRequests: [
+      {
+        at: "2026-01-10T16:00:00Z",
+        source: "official",
+        route: "statuses",
+        byId: true,
+        http: 500,
+        code: 500,
+        count: 20,
+        pagination: true,
+        elapsedMs: 1180,
+        results: 0,
+        hasNext: false,
+        limitSignal: false,
+      },
+      {
+        at: "2026-01-10T15:59:50Z",
+        source: "mirror",
+        route: "statuses",
+        byId: true,
+        http: 500,
+        code: 500,
+        count: 20,
+        allowPartial: true,
+        elapsedMs: 1360,
+        reason: "upstream_non_json",
+        results: 0,
+        hasNext: false,
+        limitSignal: false,
+      },
+    ],
+  });
+  const partial = main.getByRole("button", { name: "待补齐", exact: true });
+  await partial.click({ timeout: 3500 });
+  await expect(partial).toHaveAttribute("aria-pressed", "true");
+  await expect(main.getByRole("listitem").first()).toContainText(
+    "下次自动补查",
+  );
+  await main.getByText("请求记录", { exact: true }).click();
+  await expect(main).toContainText("HTTP 500");
+  await expect(main).toContainText("未收到限流提示");
+  await expect(main).toContainText("0 条");
+  await expect(main).toContainText("翻页");
+  await expect(main).toContainText("上游返回了非 JSON 内容");
+  await expect(main).toContainText(
+    "GET /2/profile/id:…/statuses?count=20&partial=1",
+  );
+  expect(
+    await page.evaluate(() => document.documentElement.scrollWidth),
+  ).toBeLessThanOrEqual(320);
+});
+
 test("未启用双源时仍按原有间隔说明抓取节奏", async ({ page }) => {
   const main = await openCrawl(page, false, [null]);
   await main.getByText("公开来源与隐私").click();

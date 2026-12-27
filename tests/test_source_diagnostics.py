@@ -44,6 +44,20 @@ class PublicDiagnostics(TestCase):
         self.assertTrue(rows[0]["limitSignal"])
         self.assertNotIn("private details", json.dumps(rows))
 
+    def test_only_safe_worker_reasons_and_canonical_partial_routes_survive(self):
+        for reason in ("upstream_non_json", "private details", ["secret"]):
+            source_diagnostics.observe(False, self.uri, {"partial": "1"}, 500, {}, {"reason": reason}, 14)
+        self.assertEqual([r["reason"] for r in source_diagnostics.recent()], [None, None, "upstream_non_json"])
+        for route in ("replies", "secret"):
+            source_diagnostics.observe(
+                False, self.uri, {"partial": "1"}, 200, {},
+                {"source_route": route, "partial": True, "source_code": 500, "results": [{}]}, 200,
+            )
+        rows = source_diagnostics.recent()
+        self.assertTrue(rows[0]["allowPartial"])
+        self.assertEqual([r["supplement"] for r in rows[:2]], [None, "replies"])
+        self.assertNotIn("secret", json.dumps(rows))
+
     def test_count_is_bounded_and_private_inputs_not_observed(self):
         for i in range(145):
             source_diagnostics.observe(True, self.uri, {}, 200, {}, {}, 100)

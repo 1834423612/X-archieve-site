@@ -252,7 +252,7 @@ test("从公开帖子验证账号，媒体列表读取结束时明确标示缺�
   await input.fill("https://x.com/Folio/status/2125830110867837229?s=19");
   await verify.click();
   await expect(main.getByRole("status")).toContainText("已重新排队");
-  await expect(row).toContainText("部分完成");
+  await expect(row).toContainText("待补齐");
   await expect(row).toContainText("FxEmbed · 媒体列表 · 已读 3 页");
   await expect(row).toContainText("纯文字帖和回复可能缺失");
   await expect(row).toContainText(

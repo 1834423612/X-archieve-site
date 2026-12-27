@@ -85,7 +85,7 @@ test("普通列表结束后说明回复覆盖范围，查看进度不会重新�
   );
   await filter.click();
   const row = account(main);
-  await expect(row).toContainText("部分完成");
+  await expect(row).toContainText("待补齐");
   await row.click();
   await expect(dialog).toContainText("优先复查本人回复");
   await expect(dialog).not.toContainText("从下一页继续");

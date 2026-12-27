@@ -62,7 +62,8 @@ const states = {
   status_unavailable: "来源未返回所请求的帖子。请确认原帖仍然可见。",
   invalid_response: "来源返回的数据不完整，已保留上次有效记录。",
   missing_replies: "来源未提供这页评论，已保存的帖子仍可查看。",
-  reply_scope_changed: "账号已暂停、权限已变化或原帖不再允许补抓，评论任务已停止。",
+  reply_scope_changed:
+    "账号已暂停、权限已变化或原帖不再允许补抓，评论任务已停止。",
   profile_origin_invalid: "账号资料的备用来源配置有误。",
   source_unavailable: "来源暂时没有提供可用数据。",
   ValueError: "来源数据无法解析，请检查内容格式。",
@@ -326,6 +327,29 @@ function JobDetails({ job, status, providerUntil, children }) {
 }
 
 function JobNotice({ job, status, earliest }) {
+  if (job.needsCoverage) {
+    if (job.nextSync)
+      return (
+        <p className="mt-1 text-link">
+          下次自动补查 <RunTime value={job.nextSync} />
+        </p>
+      );
+    if (job.recheckAfter)
+      return (
+        <p className="mt-1 text-link">
+          第 {(job.replyRechecks ?? 0) + 1} 次评论补查 ·{" "}
+          {Date.parse(job.recheckAfter) > Date.now() ? (
+            <>
+              最早 <RunTime value={job.recheckAfter} />
+            </>
+          ) : (
+            "等待空闲名额"
+          )}
+        </p>
+      );
+    if (job.mode === "status")
+      return <p>本轮补查已结束，仍有缺口。可在帖子菜单更新快照。</p>;
+  }
   if (status === "manual") return <p>进度已保留，任务不会自动恢复。</p>;
   if (status === "checkpoint") return <p>{states.page_budget}</p>;
   if (["paused", "dead_letter"].includes(status)) {
@@ -422,7 +446,7 @@ function State({ value, partial }) {
       ) : (
         <Icon icon={"lucide:" + icon} size={14} />
       )}
-      {partial ? "部分完成" : states[value] || value}
+      {partial ? "待补齐" : states[value] || value}
     </span>
   );
 }
@@ -446,8 +470,9 @@ function LoginFlag({ open }) {
 export function JobRow({ job, busy, act, providerUntil, openPrivate }) {
   const active = ["ready", "leased"].includes(job.state);
   const partial =
-    ["media_only", "posts_only", "partial_scan"].includes(job.progress) ||
-    ["partial", "status_only"].includes(job.replyState);
+    job.needsCoverage ??
+    (["media_only", "posts_only", "partial_scan"].includes(job.progress) ||
+      ["partial", "status_only"].includes(job.replyState));
   const now = Date.now();
   const status = jobStatus(job, providerUntil, now);
   const earliest = latest(
@@ -526,6 +551,13 @@ export function JobRow({ job, busy, act, providerUntil, openPrivate }) {
           · <span className="whitespace-nowrap">已读 {job.pages} 页</span>
         </p>
         <MirrorResult mirror={job.mirror} />
+        {active && (job.coverageCheck || job.replyRechecks > 0) && (
+          <p className="text-link">
+            {job.coverageCheck
+              ? "本轮优先补查帖子和本人回复"
+              : "第 " + job.replyRechecks + " 次补查缺失评论"}
+          </p>
+        )}
         <LoginFlag open={openPrivate} />
         {job.mode === "status" && <Replies job={job} />}
         {job.mode === "timeline" && job.archivedPosts != null && (

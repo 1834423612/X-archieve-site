@@ -10,6 +10,36 @@ const routeNames = {
   articles: "文章",
 };
 
+const responseReasons = {
+  upstream_5xx: "上游服务返回了 5xx",
+  upstream_http: "上游返回了异常 HTTP 状态",
+  upstream_network: "未能连接上游",
+  upstream_non_json: "上游返回了非 JSON 内容",
+  upstream_graphql: "上游 GraphQL 返回错误",
+  upstream_shape: "上游返回的数据结构异常",
+  empty_data: "上游未提供列表数据",
+  guest_activation: "访客会话初始化失败",
+};
+
+function requestPath(r) {
+  const route = r.route === "replies" ? "statuses" : r.route;
+  const query = [
+    r.count && "count=" + r.count,
+    r.route === "replies" && "with_replies=true",
+    r.pagination && "cursor=…",
+    r.allowPartial && "partial=1",
+  ]
+    .filter(Boolean)
+    .join("&");
+  return (
+    "GET /2/profile/" +
+    (r.byId ? "id:…" : "…") +
+    "/" +
+    route +
+    (query ? "?" + query : "")
+  );
+}
+
 function failureLabel(error) {
   if (error === "timeout") return "请求超时";
   if (error === "network") return "网络异常";
@@ -54,10 +84,88 @@ function Deadline({ until, relative = false }) {
       {timeLabel(until, now)}
       {showWait && (
         <span className="hidden font-normal text-secondary sm:inline">
-          {" "}（{wait}）
+          {" "}
+          （{wait}）
         </span>
       )}
     </time>
+  );
+}
+
+export function TimelineRequests({ rows }) {
+  if (!rows?.length) return null;
+  const failed = rows.filter((r) => r.http >= 400 || r.code >= 400).length;
+  return (
+    <details className="group/log border-b border-line text-[13px] leading-5 text-secondary">
+      <summary className="flex min-h-11 list-none items-center gap-2 px-4 hover:bg-hover">
+        <Icon icon="lucide:activity" size={16} />
+        <span className="font-medium text-content">请求记录</span>
+        <span className="ml-auto tabular-nums">
+          最近 {rows.length} 次 · {failed ? failed + " 次异常" : "全部正常"}
+        </span>
+        <Icon
+          icon="lucide:chevron-down"
+          size={15}
+          className="transition-transform group-open/log:rotate-180"
+        />
+      </summary>
+      <p className="px-4 pb-2">
+        仅显示本次服务启动后的公开列表请求，不含账号和分页令牌。
+      </p>
+      <div
+        className="max-h-72 divide-y divide-line overflow-y-auto overscroll-contain px-4 tabular-nums"
+        tabIndex={0}
+        role="region"
+        aria-label="最近的公开列表请求"
+      >
+        {rows.map((r, index) => (
+          <div key={r.at + index} className="py-2">
+            <div className="flex flex-wrap items-baseline gap-x-2">
+              <time dateTime={r.at}>
+                {new Date(r.at).toLocaleTimeString("zh-CN", { hour12: false })}
+              </time>
+              <span className="font-medium text-content">
+                {r.source === "official" ? "官方" : "自建"} ·{" "}
+                {routeNames[r.route]} · {r.pagination ? "翻页" : "首页"}
+              </span>
+              <span className="ml-auto">{r.elapsedMs} ms</span>
+            </div>
+            <code className="block text-xs leading-5 [overflow-wrap:anywhere]">
+              {requestPath(r)}
+            </code>
+            {r.reason && (
+              <p className="text-content">{responseReasons[r.reason]}</p>
+            )}
+            {r.supplement && (
+              <p className="text-link">
+                已从{routeNames[r.supplement]}列表补抓，覆盖不完整
+              </p>
+            )}
+            <div className="flex flex-wrap gap-x-2">
+              <b
+                className={
+                  r.http >= 400 || r.code >= 400
+                    ? "text-danger"
+                    : "text-content"
+                }
+              >
+                HTTP {r.http}
+              </b>
+              {r.code != null && r.code !== r.http && (
+                <span>业务码 {r.code}</span>
+              )}
+              <span>
+                {r.results == null ? "无结果字段" : r.results + " 条"}
+              </span>
+              <span>{r.hasNext ? "有下一页" : "无下一页游标"}</span>
+              <span>
+                {r.limitSignal ? "收到限流或等待提示" : "未收到限流提示"}
+              </span>
+            </div>
+          </div>
+        ))}
+      </div>
+    </details>
   );
 }
 
@@ -114,7 +222,9 @@ export function Cooldowns({ until, routes }) {
                 <Deadline until={next} relative />
               </span>
             </>
-          ) : "探测中"}
+          ) : (
+            "探测中"
+          )}
         </span>
         <Icon
           icon="lucide:chevron-down"
@@ -127,35 +237,48 @@ export function Cooldowns({ until, routes }) {
           多个账号访问同一类列表时连续失败，等待时间由本站设置。当前未收到上游全局限流信号。首页和翻页分别计时，等待不消耗重试次数，已存内容不变。
         </p>
         <dl className="mt-2 divide-y divide-line">
-          {active.map(({ source, route, pagination, until, probing, lastError, level }) => (
-            <div
-              key={[source, route, pagination].join("-")}
-              className="flex flex-wrap items-baseline justify-between gap-x-3 py-2"
-            >
-              <dt>
-                <span className="block font-medium text-content">
-                  {source === "mirror" ? "自建" : "官方"} ·{" "}
-                  {routeNames[route] ?? "时间线"} · {pagination ? "翻页" : "首页"}
-                </span>
-                {failureLabel(lastError)}
-                {level > 1 && !probing && " · 等待已延长"}
-              </dt>
-              <dd className="ml-auto text-right">
-                {probing ? (
-                  <span className="text-link">探测中</span>
-                ) : (
-                  <>
-                    预计探测
-                    <span className="block font-medium text-content">
-                      <Deadline until={until} />
-                    </span>
-                  </>
-                )}
-              </dd>
-            </div>
-          ))}
+          {active.map(
+            ({
+              source,
+              route,
+              pagination,
+              until,
+              probing,
+              lastError,
+              level,
+            }) => (
+              <div
+                key={[source, route, pagination].join("-")}
+                className="flex flex-wrap items-baseline justify-between gap-x-3 py-2"
+              >
+                <dt>
+                  <span className="block font-medium text-content">
+                    {source === "mirror" ? "自建" : "官方"} ·{" "}
+                    {routeNames[route] ?? "时间线"} ·{" "}
+                    {pagination ? "翻页" : "首页"}
+                  </span>
+                  {failureLabel(lastError)}
+                  {level > 1 && !probing && " · 等待已延长"}
+                </dt>
+                <dd className="ml-auto text-right">
+                  {probing ? (
+                    <span className="text-link">探测中</span>
+                  ) : (
+                    <>
+                      预计探测
+                      <span className="block font-medium text-content">
+                        <Deadline until={until} />
+                      </span>
+                    </>
+                  )}
+                </dd>
+              </div>
+            ),
+          )}
         </dl>
-        <p>到时会先尝试一次请求，成功后恢复调度。实际执行时间还取决于队列顺序。</p>
+        <p>
+          到时会先尝试一次请求，成功后恢复调度。实际执行时间还取决于队列顺序。
+        </p>
       </div>
     </details>
   );

@@ -4,7 +4,7 @@ import logging
 import re
 import threading
 from collections import deque
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from urllib.parse import urlsplit
 
 from . import provider_limit
@@ -17,6 +17,10 @@ def buffer():
 _samples = buffer()
 _lock = threading.Lock()
 _log = logging.getLogger(__name__)
+_REASONS = (
+    "upstream_5xx", "upstream_http", "upstream_network", "upstream_non_json",
+    "upstream_graphql", "upstream_shape", "empty_data", "guest_activation",
+)
 
 
 def observe(official, endpoint, params, status, headers, data, elapsed_ms):
@@ -32,13 +36,18 @@ def observe(official, endpoint, params, status, headers, data, elapsed_ms):
     rows = body.get("results")
     cursor = body.get("cursor")
     cache = headers.get("CF-Cache-Status", "")
+    reason = body.get("reason")
+    alternate = body.get("source_route") if body.get("partial") is True else None
     limited = provider_limit.header_delay(status, headers) is not None or provider_limit.limited_body(body)
     sample = {
-        "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "at": datetime.now(UTC).isoformat(timespec="seconds"),
         "source": "official" if official else "mirror",
         "route": route,
         "byId": match[1].startswith("id:"),
         "pagination": bool(params.get("cursor")),
+        "allowPartial": str(params.get("partial")) == "1",
+        "supplement": alternate if alternate in ("media", "replies", "statuses") else None,
+        "reason": reason if reason in _REASONS else None,
         "count": 20 if params.get("count") == 20 else None,
         "http": status,
         "code": int(code) if re.fullmatch("[1-5][0-9]{2}", code) else None,
