@@ -30,6 +30,7 @@ from .media import CHUNK, open_object, publish_file
 BASE_FILES = ("posts", "marks", "rules", "exclusions", "media")
 V2_FILES = ("profiles", "relations", "authors", "targets", "progress", "tasks")
 EXTRA_FILES = (*V2_FILES, "parseFailures", "versionTimes")
+SOURCE_FILES = ("remoteAccounts", "remotePosts", "profilePins")
 FXEMBED_ENDPOINTS = (
     "fxembed-v2-conversation",
     "fxembed-v2-status",
@@ -52,7 +53,8 @@ def check_endpoint(provider, endpoint):
 
 def archive_files(manifest):
     if manifest["format"] == 3:
-        files = (*BASE_FILES, *EXTRA_FILES)
+        # Older format 3 bundles predate source observations.
+        files = (*BASE_FILES, *EXTRA_FILES, *(f for f in SOURCE_FILES if f in manifest["metadata"]))
     elif manifest["format"] == 2:
         files = (
             *BASE_FILES,
@@ -142,6 +144,9 @@ def export_bundle(db, path, database_dump=False):
                 ),
             )
             lines(archive, "progress.jsonl", db.execute("SELECT * FROM source_progress ORDER BY scope"))
+            lines(archive, "remoteAccounts.jsonl", db.execute("SELECT * FROM remote_accounts ORDER BY handle"))
+            lines(archive, "remotePosts.jsonl", db.execute("SELECT * FROM remote_posts ORDER BY post_id"))
+            lines(archive, "profilePins.jsonl", db.execute("SELECT * FROM profile_pins ORDER BY user_id"))
             lines(
                 archive,
                 "tasks.jsonl",
@@ -182,7 +187,7 @@ def export_bundle(db, path, database_dump=False):
                 from .backup_verify import add_database_dump
 
                 add_database_dump(db, archive, manifest, path.parent)
-            for name in (*BASE_FILES, *EXTRA_FILES):
+            for name in (*BASE_FILES, *EXTRA_FILES, *SOURCE_FILES):
                 with archive.open(name + ".jsonl") as stream:
                     manifest["metadata"][name] = hashlib.file_digest(stream, "sha256").hexdigest()
             archive.writestr("manifest.json", json.dumps(manifest))
@@ -344,6 +349,27 @@ def restore_bundle(db, path, latest_journal):
                         "head_ids",
                     )
                 ),
+            )
+        for r in records("remoteAccounts"):
+            db.execute(
+                """INSERT INTO remote_accounts(handle,user_id,reason,observed_at,resolved_at)
+                   VALUES (%(handle)s,%(user_id)s,%(reason)s,%(observed_at)s,%(resolved_at)s)
+                   ON CONFLICT DO NOTHING""", r,
+            )
+        for r in records("remotePosts"):
+            db.execute(
+                """INSERT INTO remote_posts(post_id,reason,observed_at,resolved_at)
+                   SELECT post_id,%(reason)s,%(observed_at)s,%(resolved_at)s FROM posts
+                   WHERE post_id=%(post_id)s AND NOT is_stub AND selected_version_id IS NOT NULL
+                   AND NOT EXISTS (SELECT FROM exclusions WHERE post_id=%(post_id)s)
+                   ON CONFLICT DO NOTHING""", r,
+            )
+        for r in records("profilePins"):
+            db.execute(
+                """INSERT INTO profile_pins(user_id,post_id,observed_at)
+                   SELECT user_id,%(post_id)s,%(observed_at)s FROM users WHERE user_id=%(user_id)s
+                   AND NOT EXISTS (SELECT FROM exclusions WHERE post_id=%(post_id)s)
+                   ON CONFLICT DO NOTHING""", r,
             )
         for r in records("progress"):
             check_endpoint(r.get("provider"), r.get("endpoint"))

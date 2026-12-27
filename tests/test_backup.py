@@ -10,6 +10,35 @@ from worker.reader import feed
 
 
 class BackupTests(unittest.TestCase):
+    def test_optional_source_observations_and_pins_obey_newer_exclusions(self):
+        from worker.backup_verify import verify_bundle
+        from worker.reader import accounts
+
+        with tempfile.TemporaryDirectory() as dirname, connect() as db:
+            root = Path(dirname)
+            journal = root / "journal"
+            journal.mkdir()
+            dest = root / "bundle.zip"
+            with patch.dict("os.environ", {"ARCHIVE_JOURNAL_DIR": str(journal)}):
+                for pid in ("711", "712"):
+                    ingest_page(db, {"posts": [{"id": pid, "author": {"id": "710", "handle": "notes"},
+                                                  "text": "copy " + pid}]})
+                    db.execute("INSERT INTO remote_posts(post_id,reason) VALUES (%s,'deleted')", (pid,))
+                db.execute("INSERT INTO profile_pins(user_id,post_id) VALUES ('710','711')")
+                db.execute("INSERT INTO remote_accounts(handle,user_id,reason) VALUES ('notes','710','suspended')")
+                export_bundle(db, dest)
+                verify_bundle(dest)
+                db.rollback()
+                remember("712")
+                restore_bundle(db, dest, journal)
+                self.assertEqual(accounts(db, "710")["remoteState"], "suspended")
+                self.assertEqual(accounts(db, "710")["unavailablePosts"], 1)
+                posts = feed(db, {"owner": "710", "kind": "original"})["posts"]
+                self.assertEqual([p["id"] for p in posts], ["711"])
+                self.assertTrue(posts[0]["pinned"])
+                self.assertEqual(posts[0]["remoteState"], "deleted")
+                db.rollback()
+
     def test_old_bundle_obeys_new_journal(self):
         with tempfile.TemporaryDirectory() as dirname, connect() as db:
             root = Path(dirname)
