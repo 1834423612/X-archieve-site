@@ -46,9 +46,25 @@ export function SearchBox({ filters, accounts, scoped = false }) {
         router.push(destination);
       }}
       onKeyDown={(e) => {
-        if (e.key === "Escape") {
+        if (e.nativeEvent.isComposing) return;
+        if (e.key === "Escape" && open) {
+          e.preventDefault();
+          input.current.focus();
           setOpen(false);
-          input.current.blur();
+        } else if (open && ["ArrowDown", "ArrowUp"].includes(e.key)) {
+          const options = Array.from(
+            e.currentTarget.querySelectorAll("a[href]"),
+          );
+          if (!options.length) return;
+          e.preventDefault();
+          const current = options.indexOf(e.target);
+          const next =
+            e.key === "ArrowDown"
+              ? current + 1
+              : current === -1
+                ? options.length - 1
+                : current - 1;
+          (options[next] ?? input.current).focus();
         }
       }}
       onBlur={(e) => {
@@ -80,16 +96,30 @@ export function SearchBox({ filters, accounts, scoped = false }) {
             : "搜索"
         }
         aria-label="搜索备份站"
-        className="h-full min-w-0 flex-1 rounded-r-full pr-3 outline-none placeholder:text-secondary focus-visible:outline-none"
+        className="h-full min-w-0 flex-1 rounded-r-full pr-1 outline-none placeholder:text-secondary focus-visible:outline-none [&::-webkit-search-cancel-button]:hidden"
       />
+      {value && (
+        <button
+          type="button"
+          className="grid size-10 shrink-0 place-items-center rounded-full text-link hover:bg-accent/10"
+          aria-label="清空搜索"
+          onClick={() => {
+            setValue("");
+            input.current.focus();
+            setOpen(true);
+          }}
+        >
+          <Icon icon="lucide:circle-x" size={19} />
+        </button>
+      )}
       {open && (
-        <div className="absolute inset-x-0 top-[calc(100%+4px)] overflow-hidden rounded-xl bg-canvas text-[15px] shadow-[0_2px_14px_#53647140]">
+        <div className="absolute inset-x-0 top-[calc(100%+4px)] max-h-[calc(100dvh-124px)] overflow-y-auto overscroll-contain rounded-xl border border-line bg-canvas text-[15px] shadow-[0_2px_14px_#53647140]">
           {query ? (
             <Link
               href={destination}
               prefetch={false}
               onClick={() => setOpen(false)}
-              className="block truncate p-4 hover:bg-surface"
+              className="block truncate p-4 hover:bg-surface focus-visible:bg-surface focus-visible:-outline-offset-2"
             >
               搜索「{query}」
             </Link>
@@ -103,7 +133,7 @@ export function SearchBox({ filters, accounts, scoped = false }) {
             <Link
               key={a.id || a.handle}
               prefetch={false}
-              className="flex items-center gap-3 p-3 hover:bg-surface"
+              className="flex items-center gap-3 p-3 hover:bg-surface focus-visible:bg-surface focus-visible:-outline-offset-2"
               onClick={() => setOpen(false)}
               href={authorPath(a)}
             >

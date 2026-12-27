@@ -21,6 +21,32 @@ const primary = (page, name) =>
   page.getByRole("navigation", { name: "主导航" }).getByRole("link", { name });
 const top = (page) => page.evaluate(() => window.scrollY);
 
+test("搜索联想支持上下键、退出和触控清空", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 680 });
+  await page.goto("/search");
+  const form = page.getByRole("search");
+  const input = form.getByRole("searchbox");
+  await input.fill("author");
+  const profile = form.locator('a[href="/authors/1"]');
+  await expect(profile).toBeVisible();
+  await input.press("ArrowDown");
+  await expect(form.getByRole("link").first()).toBeFocused();
+  await page.keyboard.press("ArrowDown");
+  await expect(profile).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(input).toBeFocused();
+  await expect(profile).not.toBeVisible();
+  await expect(input).toHaveValue("author");
+  await form.getByRole("button", { name: "清空搜索" }).click();
+  await expect(input).toBeFocused();
+  await expect(input).toHaveValue("");
+  await input.fill("author");
+  await input.press("ArrowUp");
+  await expect(form.getByRole("link").last()).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(page).toHaveURL(/\/authors\/3$/);
+});
+
 test.beforeEach(async ({ page }) => {
   await page.route("**/api/**", (route) => {
     const { pathname, searchParams } = new URL(route.request().url());
@@ -61,7 +87,9 @@ test.beforeEach(async ({ page }) => {
   });
 });
 
-test("从队列翻页后切换页面，恢复分类、页码与独立的前进后退记录", async ({ page }) => {
+test("从队列翻页后切换页面，恢复分类、页码与独立的前进后退记录", async ({
+  page,
+}) => {
   await page.goto("/crawl");
   const main = page.getByRole("main");
   const done = main.getByRole("button", { name: "已完成", exact: true });
@@ -84,11 +112,17 @@ test("从队列翻页后切换页面，恢复分类、页码与独立的前进�
   await page.goForward();
   await expect(main.getByLabel("查找作者")).toBeVisible();
   await page.goForward();
-  await expect(main.getByRole("button", { name: "账号", exact: true })).toHaveAttribute("aria-pressed", "true");
+  await expect(
+    main.getByRole("button", { name: "账号", exact: true }),
+  ).toHaveAttribute("aria-pressed", "true");
 });
 
-test("普通 HTTP 下从资料页返回作者列表，找回筛选和滚动位置", async ({ page }) => {
-  await page.addInitScript(() => Object.defineProperty(window, "navigation", { value: undefined }));
+test("普通 HTTP 下从资料页返回作者列表，找回筛选和滚动位置", async ({
+  page,
+}) => {
+  await page.addInitScript(() =>
+    Object.defineProperty(window, "navigation", { value: undefined }),
+  );
   await page.setViewportSize({ width: 360, height: 625 });
   await page.goto("/authors");
   const main = page.getByRole("main");
@@ -107,7 +141,9 @@ test("普通 HTTP 下从资料页返回作者列表，找回筛选和滚动位�
   await expect(link).toBeInViewport();
 });
 
-test("搜索深页、作者回复深页、帖子与另一位作者之间逐层返回", async ({ page }) => {
+test("搜索深页、作者回复深页、帖子与另一位作者之间逐层返回", async ({
+  page,
+}) => {
   await page.goto("/search?q=记录");
   const main = page.getByRole("main");
   const card = main.getByRole("article").nth(29);
@@ -116,7 +152,10 @@ test("搜索深页、作者回复深页、帖子与另一位作者之间逐层�
   await card.evaluate((el) => el.scrollIntoView({ block: "center" }));
   const y = await top(page);
   await card.getByRole("link", { name: "查看作者主页" }).click();
-  await main.getByRole("navigation", { name: "作者时间线" }).getByRole("link", { name: "回复" }).click();
+  await main
+    .getByRole("navigation", { name: "作者时间线" })
+    .getByRole("link", { name: "回复" })
+    .click();
   await expect(page).toHaveURL(/kind=reply/);
   await more.click();
   await card.evaluate((el) => el.scrollIntoView({ block: "center" }));

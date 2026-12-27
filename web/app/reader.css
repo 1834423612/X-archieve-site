@@ -55,11 +55,21 @@
   :focus-visible {
     @apply outline-2 outline-offset-2 outline-accent;
   }
+  input, textarea {
+    @apply caret-accent;
+  }
   ::selection {
     @apply bg-accent/30;
   }
   dialog::backdrop {
     background: rgb(91 112 131 / 0.4);
+  }
+}
+
+/* Keep the viewport stable when the iPhone keyboard opens. */
+@media (pointer: coarse) {
+  input:is([type="search"], [type="text"], :not([type])), select {
+    font-size: max(16px, 1em);
   }
 }
 

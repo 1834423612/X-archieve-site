@@ -56,7 +56,8 @@ function Links({ section, open, close, drawer = false, bottom = false }) {
           bottom
             ? "relative"
             : "inline-flex items-center gap-5 rounded-full p-3 text-xl leading-6 transition-colors duration-200 group-hover:bg-content/10 " +
-              (drawer ? "" : "xl:pr-6 [@media(max-height:748px)]:py-2")
+              (drawer ? "" : "xl:pr-6 [@media(max-height:748px)]:py-2") +
+              (!drawer && active ? " max-xl:bg-accent/10 max-xl:text-link" : "")
         }
       >
         <Icon

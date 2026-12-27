@@ -1,9 +1,9 @@
 export const button =
-  "inline-flex min-h-9 items-center justify-center gap-2 rounded-full border border-outline bg-canvas px-4 text-sm font-bold text-content hover:bg-surface";
+  "inline-flex min-h-9 pointer-coarse:min-h-10 items-center justify-center gap-2 rounded-full border border-outline bg-canvas px-4 text-sm font-bold text-content hover:bg-surface";
 export const primary =
-  "inline-flex min-h-9 items-center justify-center gap-2 rounded-full bg-content px-4 text-sm font-bold text-canvas hover:opacity-90";
+  "inline-flex min-h-9 pointer-coarse:min-h-10 items-center justify-center gap-2 rounded-full bg-content px-4 text-sm font-bold text-canvas hover:opacity-90";
 export const iconButton =
-  "inline-flex size-9 shrink-0 items-center justify-center rounded-full text-secondary hover:bg-surface hover:text-content";
+  "inline-flex size-9 pointer-coarse:size-10 shrink-0 items-center justify-center rounded-full text-secondary hover:bg-surface hover:text-content";
 export const textButton =
   "inline-flex items-center justify-center gap-1.5 text-sm font-medium text-link hover:underline";
 export const panel = "border-b border-line bg-canvas";

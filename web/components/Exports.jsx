@@ -241,7 +241,11 @@ const isExportGroup = (value) => tabs.some(([key]) => key === value);
 const firstPage = [];
 
 export default function Exports() {
-  const [group, setGroup, ready] = useViewState("exports", "all", isExportGroup);
+  const [group, setGroup, ready] = useViewState(
+    "exports",
+    "all",
+    isExportGroup,
+  );
   const [pages, setPages] = useViewState("export-pages", firstPage);
   const [picker, setPicker] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -333,8 +337,8 @@ export default function Exports() {
   return (
     <>
       <div className="flex flex-wrap items-center gap-3 px-4 py-3">
-        <p className="min-w-36 flex-1 text-[15px] leading-5 text-secondary">
-          离线包在后台独立生成。下载后完整解压，打开{" "}
+        <p className="min-w-36 flex-1 text-sm leading-5 text-balance text-secondary">
+          离线包独立生成。下载并解压后，打开{" "}
           <span className="whitespace-nowrap">index.html</span> 阅读。
         </p>
         <button
@@ -349,13 +353,19 @@ export default function Exports() {
           新建离线包
         </button>
       </div>
-      <nav aria-label="离线包分类" className="flex border-b border-line">
+      <nav
+        aria-label="离线包分类"
+        className="sticky top-[53px] z-20 flex border-b border-line bg-canvas/95 backdrop-blur-md"
+      >
         {tabs.map(([key, label]) => (
           <button
             key={key}
-            className="flex h-[53px] flex-1 justify-center font-bold text-secondary hover:bg-hover aria-current:text-content"
+            className="flex h-[53px] flex-1 justify-center font-medium text-secondary hover:bg-hover aria-current:font-bold aria-current:text-content"
             aria-current={group === key ? "page" : undefined}
-            onClick={() => reset(key)}
+            onClick={() => {
+              window.scrollTo(0, 0);
+              reset(key);
+            }}
           >
             <span className="relative flex items-center">
               {label}
