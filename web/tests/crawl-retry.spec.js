@@ -66,7 +66,8 @@ test("自动重试可单独筛选，保留上游提示、时间和暂停操作",
   });
   await page.goto("/crawl");
   const main = page.getByRole("main");
-  await expect(main.getByText(/来源已将此账号停用/)).toBeVisible();
+  await expect(main.getByText(/来源报告账号停用/)).toBeVisible();
+  await expect(main.getByText("用公开帖子确认作者")).toHaveCount(0);
   const trigger = main.getByRole("button", { name: /自动重试 1 项/ });
   await trigger.click({ timeout: 3000 });
   await expect(trigger).toHaveAttribute("aria-pressed", "true");

@@ -13,6 +13,7 @@ const accounts = [
   { id: "1003", name: "海岛", remoteState: "unavailable" },
   { id: "1004", name: "月色", remoteState: null, unavailablePosts: 1 },
   { id: "1005", name: "蓝天", remoteState: null, unavailablePosts: 0 },
+  { id: null, handle: "legacy", name: "旧记录", remoteState: "suspended" },
 ];
 const archived = ["deleted", "restricted", "unavailable", null].map(
   (remoteState, i) => ({
@@ -79,7 +80,9 @@ test("作者主页仅按来源证据展示置顶，其他页面仍按时间排�
   await expect(label.locator("svg")).toBeVisible();
   await expect(page.locator("article").first()).toContainText("本地档案 3");
   await page.goto("/");
-  await expect(page.getByText("本地档案 0", { exact: true }).first()).toBeVisible();
+  await expect(
+    page.getByText("本地档案 0", { exact: true }).first(),
+  ).toBeVisible();
   await expect(label).toHaveCount(0);
 });
 
@@ -89,12 +92,21 @@ test("归档作者可同时按名称和来源异常筛选，含仅帖子受影�
   await mockArchive(page);
   await page.goto("/authors");
   const main = page.getByRole("main");
-  await expect(main.getByText("原账号已封禁")).toBeVisible();
+  const reported = main.getByRole("listitem").filter({ hasText: "青山" });
+  await expect(reported.getByText("来源报告账号停用")).toBeVisible();
+  await expect(reported).toContainText("本站未独立核实，已保留现有归档");
+  await expect(main).not.toContainText("原账号已封禁");
   await expect(main.getByText("原账号已设为私密")).toHaveCount(0);
   await expect(main.getByRole("img", { name: "受保护账号" })).toBeVisible();
-  await expect(main.getByText("原账号暂不可用")).toBeVisible();
+  const unavailable = main.getByRole("listitem").filter({ hasText: "海岛" });
+  await expect(unavailable).toContainText("暂时无法读取账号");
+  await expect(unavailable).toContainText("不代表账号已停用");
+  await expect(unavailable).not.toContainText("来源报告账号停用");
   await expect(main.getByText("蓝天")).toBeVisible();
-  await main.getByRole("link", { name: /来源异常.*3/ }).click();
+  const legacy = main.getByRole("listitem").filter({ hasText: "@legacy" });
+  await expect(legacy).toContainText("账号状态待核实");
+  await expect(legacy).not.toContainText("来源报告账号停用");
+  await main.getByRole("link", { name: /来源异常.*4/ }).click();
   await expect(page).toHaveURL(/\/authors\?remote=unavailable$/);
   await expect(main.getByText("蓝天")).toHaveCount(0);
   await expect(main.getByText("月色")).toBeVisible();
@@ -145,8 +157,8 @@ test("个人页来源分区能排序、清除并返回，已删除和读取受�
   await page.setViewportSize({ width: 320, height: 640 });
   await page.goto("/authors/1001");
   const profile = page.getByRole("region", { name: "作者资料" });
-  await expect(profile.getByText("原账号已封禁")).toBeVisible();
-  await expect(profile).toContainText("保留");
+  await expect(profile.getByText("来源报告账号停用")).toBeVisible();
+  await expect(profile).toContainText("本站未独立核实，已保留现有归档");
   await profile
     .getByRole("link", { name: /查看 3 条原站不可用的帖子/ })
     .click();

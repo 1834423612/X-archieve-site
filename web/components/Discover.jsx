@@ -226,11 +226,22 @@ function SyncControl({ author: a, status, refresh, notify }) {
 }
 
 const accountStates = {
-  suspended: "原账号已封禁",
-  unavailable: "原账号暂不可用",
+  suspended: {
+    label: "来源报告账号停用",
+    note: "本站未独立核实，已保留现有归档。",
+  },
+  unavailable: {
+    label: "暂时无法读取账号",
+    note: "不代表账号已停用，本站已保留现有归档。",
+  },
+  unconfirmed: {
+    label: "账号状态待核实",
+    note: "仅凭用户名无法确认账号是否停用。",
+  },
 };
 
 function sourceIssue(a) {
+  if (a.remoteState === "suspended" && !a.id) return accountStates.unconfirmed;
   return Object.hasOwn(accountStates, a.remoteState)
     ? accountStates[a.remoteState]
     : null;
@@ -248,9 +259,12 @@ function AuthorSource({ a, viewing = false }) {
     <div className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1 text-[13px] leading-5">
       <span className="inline-flex items-center gap-1 rounded-md bg-surface px-2 py-0.5 font-bold">
         <Icon icon="lucide:circle-alert" size={14} />
-        {state || (a.unavailablePosts > 0 ? "部分原帖不可用" : "原站状态筛选")}
+        {state?.label ||
+          (a.unavailablePosts > 0 ? "部分原帖不可用" : "原站状态筛选")}
       </span>
-      <span className="text-secondary">本站保留已有备份</span>
+      <span className="text-secondary">
+        {state?.note || "本站保留已有备份"}
+      </span>
       {a.id && (viewing || a.unavailablePosts > 0) && (
         <Link
           className="relative inline-flex min-h-7 items-center gap-0.5 font-medium text-link hover:underline"

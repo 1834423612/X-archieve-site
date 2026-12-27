@@ -5,7 +5,7 @@ export function canVerifyAuthor(job) {
     ["paused", "dead_letter"].includes(job.state) &&
     job.pages === 0 &&
     !job.recoveryRoute &&
-    /^(?:http_(?:404|500|502|503|504)|SourceError|profile_unconfirmed|profile_mismatch|anchor_mismatch|timeline_owner_mismatch|status_unavailable|invalid_response|invalid_cursor|missing_replies|source_unavailable)$/.test(
+    /^(?:http_(?:404|500|502|503|504)|SourceError|profile_unconfirmed|profile_suspended|profile_mismatch|anchor_mismatch|timeline_owner_mismatch|status_unavailable|invalid_response|invalid_cursor|missing_replies|source_unavailable)$/.test(
       job.error,
     )
   );

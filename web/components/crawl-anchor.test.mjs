@@ -14,6 +14,7 @@ const job = {
 test("初次查找账号失败时允许用帖子重试，保留已有断点和限流", () => {
   assert.equal(canVerifyAuthor(job), true);
   assert.equal(canVerifyAuthor({ ...job, error: "profile_unconfirmed" }), true);
+  assert.equal(canVerifyAuthor({ ...job, error: "profile_suspended" }), true);
   assert.equal(
     canVerifyAuthor({ ...job, error: "http_500", state: "dead_letter" }),
     true,
@@ -27,6 +28,9 @@ test("初次查找账号失败时允许用帖子重试，保留已有断点和�
     { error: "http_429" },
     { error: "http_403" },
     { error: "manual_pause" },
+    { error: "profile_suspended", pages: 1 },
+    { error: "profile_suspended", recoveryRoute: "media" },
+    { error: "post_suspended", mode: "status" },
   ])
     assert.equal(canVerifyAuthor({ ...job, ...changes }), false);
 });

@@ -47,10 +47,10 @@ const states = {
   http_504: "来源网关等待超时。",
   SourceError: "旧任务未记录具体原因，重试后将重新核验来源与作者。",
   profile_mismatch: "资料中的账号和提交的账号不一致，请核对用户名。",
-  profile_suspended: "上次查询显示，来源已将此账号停用。本站保留已存内容。",
-  profile_unconfirmed: "公开来源暂时无法确认账号状态。",
+  profile_suspended: "来源报告账号停用。本站未独立核实，已保留现有归档。",
+  profile_unconfirmed: "公开来源暂时无法确认账号状态，不代表账号已停用。",
   post_deleted: "来源显示原帖已删除，本站保留已存内容。",
-  post_suspended: "来源显示原作者已被停用，本站仍保留备份。",
+  post_suspended: "来源报告原作者账号停用。本站未独立核实，已保留现有归档。",
   post_unavailable: "原帖暂时不可用，本站仍保留备份。",
   post_restricted: "来源限制了此帖的访问，本站保留已存内容。",
   profile_protected: "此账号已设置保护，公开来源无法读取。",
@@ -245,8 +245,8 @@ function VerifyAuthor({ handle, busy, act }) {
           </p>
         )}
         <p className="mt-1">
-          仅向 FxEmbed 提交账号和帖子
-          ID。确认作者后会重试时间线，必要时改查媒体列表。
+          请使用该账号本人发布的原帖。仅向 FxEmbed 提交账号和帖子
+          ID，确认作者后重试时间线，必要时改查媒体列表。
         </p>
         <div className="mt-2 flex justify-end">
           <button type="submit" disabled={busy} className={primary}>
@@ -328,12 +328,7 @@ function JobNotice({ job, status, earliest }) {
     return (
       <div className="mt-1 space-y-0.5">
         {job.error && job.error !== "route_cooling" && (
-          <p className="text-content">
-            {errorText(job.error)}
-            {job.error === "profile_unconfirmed" &&
-              canVerifyAuthor(job) &&
-              "若 X 上仍可见，可用本人原帖核对。"}
-          </p>
+          <p className="text-content">{errorText(job.error)}</p>
         )}
         {status === "dead_letter" && <p>本轮自动重试已结束，可手动重试。</p>}
       </div>
@@ -457,13 +452,20 @@ export function JobRow({ job, busy, act, providerUntil, openPrivate }) {
     job.routeCoolingUntil,
     job.provider === "fxembed" ? providerUntil : null,
   );
+  const recheck = [
+    "profile_suspended",
+    "profile_unconfirmed",
+    "post_suspended",
+  ].includes(job.error);
   const label = active
     ? "暂停任务"
     : status === "manual"
       ? "恢复任务"
       : status === "checkpoint"
         ? "继续抓取"
-        : "手动重试";
+        : recheck
+          ? "重新查询"
+          : "手动重试";
   const name = job.mode === "status" ? "帖子 " + job.target : "@" + job.target;
   return (
     <li className={row}>

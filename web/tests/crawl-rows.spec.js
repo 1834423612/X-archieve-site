@@ -243,8 +243,11 @@ test("同步任务已安排时提醒查看队列，不把排队中的账号误�
   await expect(row("scheduled")).not.toContainText("抓取中");
 });
 
-test("来源无法确认账号时提供原帖验证，不推断账号已停用", async ({ page }) => {
-  const { row } = await dashboard(page, [
+test("来源状态不确定与来源报告停用均保留初次查询的原帖验证", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 320, height: 740 });
+  const { row, changes } = await dashboard(page, [
     {
       target: "unknown",
       state: "paused",
@@ -252,7 +255,7 @@ test("来源无法确认账号时提供原帖验证，不推断账号已停用",
       attempts: 1,
     },
     {
-      target: "confirmed",
+      target: "reported",
       state: "paused",
       error: "profile_suspended",
       attempts: 1,
@@ -260,13 +263,46 @@ test("来源无法确认账号时提供原帖验证，不推断账号已停用",
   ]);
   const item = row("unknown");
   await expect(item).toContainText("公开来源暂时无法确认账号状态");
-  await expect(item).not.toContainText(/停用|封禁|需登录/);
+  await expect(item).toContainText("不代表账号已停用");
+  await expect(item).not.toContainText(/来源报告账号停用|封禁|需登录/);
   await item.getByText("用公开帖子确认作者").click();
   await expect(
     item.getByRole("textbox", { name: "@unknown 的公开帖子链接" }),
   ).toBeVisible();
-  await expect(row("confirmed")).toContainText("来源已将此账号停用");
-  await expect(row("confirmed").getByText("用公开帖子确认作者")).toHaveCount(0);
+  const reported = row("reported");
+  await expect(reported).toContainText("来源报告账号停用");
+  await expect(reported).toContainText("本站未独立核实，已保留现有归档");
+  await expect(reported).not.toContainText(/来源已将|已封禁|需登录/);
+  await reported.getByText("用公开帖子确认作者").click();
+  await expect(
+    reported.getByRole("textbox", { name: "@reported 的公开帖子链接" }),
+  ).toBeVisible();
+  await reported.getByRole("button", { name: "重新查询" }).click();
+  await expect.poll(() => changes.at(-1)).toBe("/api/jobs/2/retry");
+  expect(
+    await page.evaluate(() => document.documentElement.scrollWidth),
+  ).toBeLessThanOrEqual(320);
+});
+
+test("单帖收到作者停用报告时仍能查原帖，不展示账号验证表单", async ({
+  page,
+}) => {
+  const { main } = await dashboard(page, [
+    {
+      mode: "status",
+      target: "8342",
+      saved: true,
+      state: "paused",
+      error: "post_suspended",
+      attempts: 1,
+    },
+  ]);
+  const item = main.getByRole("listitem").filter({ hasText: "帖子 8342" });
+  await expect(item).toContainText("来源报告原作者账号停用");
+  await expect(item).toContainText("本站未独立核实，已保留现有归档");
+  await expect(item.getByRole("link")).toHaveAttribute("href", "/posts/8342");
+  await expect(item.getByRole("button", { name: "重新查询" })).toBeVisible();
+  await expect(item.getByText("用公开帖子确认作者")).toHaveCount(0);
 });
 
 test("手机上昵称、保护标志和账号只显示一次，任务详情独占正文宽度", async ({
