@@ -76,6 +76,34 @@ def pace(endpoint):
         _next_request[host] = time.monotonic() + max(1, int(os.getenv("ARCHIVE_PAGE_INTERVAL", "6")))
 
 
+def check_visibility(endpoint, data):
+    """Interpret structured provider reasons only for the requested resource."""
+    if not isinstance(data, dict) or str(data.get("code", 200)) not in ("200", "403", "404", "410"):
+        return
+    path = urlsplit(endpoint).path
+    if re.fullmatch(r"/2/profile/[^/]+(?:/statuses|/media)?", path):
+        if data.get("reason") == "suspended":
+            error = SourceError("Account suspended", "profile_suspended")
+            uid = data.get("id")
+            if isinstance(uid, str) and uid.isdecimal():
+                error.remote_uid = uid
+            raise error
+        return
+    match = re.fullmatch(r"/(?:2/)?(?:conversation|status)/(\d+)", path)
+    if not match:
+        return
+    row = data.get("status") or data.get("tweet") or data
+    if not isinstance(row, dict) or str(row.get("id", match[1])) != match[1]:
+        return
+    if row.get("type") != "tombstone" and row is not data:
+        return
+    reason = row.get("reason")
+    if reason == "deleted":
+        raise SourceError("Post deleted at source", "post_deleted")
+    if reason in ("protected", "restricted"):
+        raise SourceError("Post restricted at source", "post_restricted")
+
+
 def request_json(endpoint, params, headers):
     url = endpoint + "?" + urlencode({k: v for k, v in params.items() if v is not None})
     pace(endpoint)
@@ -91,6 +119,12 @@ def request_json(endpoint, params, headers):
             if response.status == 204:
                 return {"code": 204, "results": []}
             if response.status != 200:
+                if response.status in (403, 404, 410) and not params.get("cursor"):
+                    try:
+                        reason = json.loads(response.read(16384))
+                    except (ValueError, RecursionError):
+                        reason = None
+                    check_visibility(endpoint, reason)
                 raw = response.headers.get("Retry-After", "0")
                 try:
                     wait = (
@@ -256,6 +290,7 @@ def public_profile(name):
     for origin in origins:
         try:
             body = request_json(origin + "/2/profile/" + name, {}, {})
+            check_visibility("/2/profile/" + name, body)
             code = response_code(body)
             if code == 204:
                 raise SourceError("Empty public profile", "invalid_response", retryable=True)
@@ -264,8 +299,6 @@ def public_profile(name):
             profile = body.get("profile") or body.get("user")
             if not isinstance(profile, dict) or not profile:
                 raise SourceError("Missing public profile", "invalid_response", retryable=True)
-            if profile.get("protected"):
-                raise SourceError("Private profile owner", "profile_protected")
             if (
                 is_recommendation(profile)
                 or str(profile.get("screen_name", "")).lower() != name.lower()
@@ -275,6 +308,10 @@ def public_profile(name):
                 identifier(profile.get("id"))
             except ValueError as exc:
                 raise SourceError("Invalid profile owner ID", "profile_mismatch") from exc
+            if profile.get("protected"):
+                error = SourceError("Private profile owner", "profile_protected")
+                error.remote_uid = profile["id"]
+                raise error
         except (UpstreamError, SourceError, OSError, urllib3.exceptions.HTTPError) as exc:
             if origin == origins[-1] or not can_try_alternative(exc):
                 raise
@@ -320,6 +357,8 @@ def public_status(target, cursor, conversation):
         last = bool(cursor) or conversation.ranking == "recency" or name == routes[-1][0]
         try:
             data = request_json("https://api.fxtwitter.com/" + path + target, params, {})
+            if not cursor:
+                check_visibility("/" + path + target, data)
             code = response_code(data)
             if code == 204:
                 raise SourceError("Empty provider page", "status_unavailable")
@@ -347,6 +386,8 @@ def public_status(target, cursor, conversation):
                 raise
             continue
         except (*PARSE_ERRORS, urllib3.exceptions.HTTPError) as exc:
+            if isinstance(exc, SourceError) and exc.code in ("post_deleted", "post_restricted"):
+                raise
             if last:
                 if isinstance(exc, (SourceError, OSError, urllib3.exceptions.HTTPError)):
                     raise
@@ -452,6 +493,7 @@ def fetch_page(source, mode, target, cursor, window=None, *, conversation=None, 
         if profile == "replies":
             params["with_replies"] = "true"
         data = request_json("https://api.fxtwitter.com/2/" + path, params, {})
+        check_visibility("/2/" + path, data)
         code = response_code(data)
         if code not in (200, 204):
             raise UpstreamError(code)
