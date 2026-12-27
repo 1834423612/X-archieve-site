@@ -29,7 +29,7 @@ function play(video, manual = false) {
   players.get(video).manual = manual;
   if (!manual) video.muted = true;
   // Autoplay may be blocked. Leave the visible play button usable.
-  video.play().catch(() => {});
+  video.play().catch(() => players.get(video)?.ready());
 }
 
 function choosePlayer() {
@@ -73,7 +73,7 @@ function choosePlayer() {
   play(item?.paused ? null : next);
 }
 
-function observe(video, full, preference, resume = false) {
+function observe(video, full, preference, resume, ready) {
   if (!observer) {
     observer = new IntersectionObserver(
       (changes) => {
@@ -84,6 +84,11 @@ function observe(video, full, preference, resume = false) {
             target.preload = "metadata";
         }
         choosePlayer();
+        // Wait for the first visibility decision before painting a play button.
+        // play() flips paused synchronously, before React receives "play".
+        for (const { target } of changes) {
+          if (target.paused) players.get(target)?.ready();
+        }
       },
       { threshold: [0, 0.5, 0.75, 1] },
     );
@@ -117,7 +122,13 @@ function observe(video, full, preference, resume = false) {
     document.addEventListener("visibilitychange", choosePlayer);
     document.addEventListener("fullscreenchange", choosePlayer);
   }
-  players.set(video, { ratio: 0, full, paused: preference.current, resume });
+  players.set(video, {
+    ratio: 0,
+    full,
+    paused: preference.current,
+    resume,
+    ready,
+  });
   observer.observe(video);
   return () => {
     observer.unobserve(video);
@@ -141,7 +152,7 @@ function Control({ label, icon, filled, shortcut, className = "", ...props }) {
     <button
       type="button"
       className={
-        "relative grid size-[30px] shrink-0 place-items-center rounded-full hover:bg-white/20 focus-visible:bg-white/20 focus-visible:-outline-offset-2 focus-visible:outline-white @min-[330px]:pointer-coarse:size-9 @min-[650px]:size-10 " +
+        "relative grid size-8 shrink-0 place-items-center rounded-full transition-colors duration-200 hover:bg-white/20 focus-visible:bg-white/20 focus-visible:-outline-offset-2 focus-visible:outline-white @min-[330px]:pointer-coarse:size-9 @min-[650px]:size-10 " +
         className
       }
       aria-label={label}
@@ -151,8 +162,8 @@ function Control({ label, icon, filled, shortcut, className = "", ...props }) {
     >
       <Icon
         icon={"lucide:" + icon}
-        size={icon === "settings" ? 22 : 20}
-        className="drop-shadow-sm @max-[270px]:size-[18px]"
+        size={icon === "settings" ? 17 : 18}
+        className="drop-shadow-sm @min-[650px]:size-[22px]"
         fill={filled ? "currentColor" : "none"}
       />
     </button>
@@ -249,6 +260,8 @@ function Player({ src, item, full, compact, onExpand, suspended, playback }) {
   const box = useRef(null);
   const video = useRef(null);
   const timer = useRef(null);
+  const pointer = useRef("");
+  const adjusting = useRef(false);
   const pausedByUser = useRef(false);
   const waiting = useRef(null);
   const [buffering, setBuffering] = useState(false);
@@ -263,6 +276,8 @@ function Player({ src, item, full, compact, onExpand, suspended, playback }) {
   const [volume, setVolume] = useState(1);
   const [muted, setMuted] = useState(true);
   const [playing, setPlaying] = useState(false);
+  const [ready, setReady] = useState(false);
+  const [held, setHeld] = useState(false);
   const [visible, setVisible] = useState(false);
   const [settings, setSettings] = useState(false);
   const [rate, setRate] = useState(1);
@@ -270,16 +285,23 @@ function Player({ src, item, full, compact, onExpand, suspended, playback }) {
   const [pip, setPip] = useState(null);
   const [failed, setFailed] = useState(false);
   const silent = muted || !volume;
-  const controls = visible || settings || buffering;
+  const controls = visible || settings || held;
   const expanded = full || fullscreen;
+
+  function hide() {
+    clearTimeout(timer.current);
+    setVisible(false);
+    setNotice("");
+  }
 
   function reveal() {
     setVisible(true);
     clearTimeout(timer.current);
     timer.current = setTimeout(() => {
       if (
-        !matchMedia("(hover: hover)").matches ||
-        !box.current?.querySelector("[data-controls]:hover")
+        !adjusting.current &&
+        (pointer.current !== "mouse" ||
+          !box.current?.querySelector("[data-controls]:hover"))
       )
         setVisible(false);
       setNotice("");
@@ -295,7 +317,7 @@ function Player({ src, item, full, compact, onExpand, suspended, playback }) {
     // A normal seek often causes a brief wait. Avoid flashing the spinner.
     waiting.current = setTimeout(() => {
       if (!video.current?.paused) setBuffering(true);
-    }, 250);
+    }, 600);
   }
 
   // Layout cleanup runs before React removes the old video or pauses it for
@@ -314,6 +336,7 @@ function Player({ src, item, full, compact, onExpand, suspended, playback }) {
     }
     if (saved) {
       pausedByUser.current = saved.paused;
+      setHeld(saved.paused);
       v.muted = saved.muted;
       v.volume = saved.volume;
       setMuted(saved.muted);
@@ -324,7 +347,9 @@ function Player({ src, item, full, compact, onExpand, suspended, playback }) {
       else
         v.addEventListener("loadedmetadata", restorePosition, { once: true });
     }
-    const stop = observe(v, full, pausedByUser, saved && !saved.paused);
+    const stop = observe(v, full, pausedByUser, saved && !saved.paused, () =>
+      setReady(true),
+    );
     return () => {
       v.removeEventListener("loadedmetadata", restorePosition);
       if (playback) {
@@ -374,9 +399,28 @@ function Player({ src, item, full, compact, onExpand, suspended, playback }) {
     if (!state) return;
     state.resume = false;
     state.paused = !v.paused;
+    setHeld(state.paused);
     if (v.paused) play(v, true);
     else v.pause();
     reveal();
+  }
+
+  function pressSurface(event) {
+    if (settings) {
+      setSettings(false);
+      reveal();
+      return;
+    }
+    const type = event.nativeEvent.pointerType || pointer.current;
+    if (type === "touch" || type === "pen") {
+      // Decide on a completed tap, never on pointerdown during a scroll/swipe.
+      if (!video.current.paused) {
+        if (visible) hide();
+        else reveal();
+        return;
+      }
+    }
+    toggle();
   }
 
   function mute() {
@@ -486,9 +530,15 @@ function Player({ src, item, full, compact, onExpand, suspended, playback }) {
       }
       onClick={(e) => e.stopPropagation()}
       onKeyDown={keys}
-      onPointerEnter={reveal}
-      onPointerMove={reveal}
+      onPointerMove={(e) => {
+        if (e.pointerType !== "mouse") return;
+        pointer.current = "mouse";
+        reveal();
+      }}
       onPointerDown={(e) => {
+        pointer.current = e.pointerType;
+        if (e.target.tagName === "VIDEO") return;
+        adjusting.current = e.target.tagName === "INPUT";
         if (
           settings &&
           !e.target.closest("[data-settings], [data-rates], video")
@@ -496,10 +546,26 @@ function Player({ src, item, full, compact, onExpand, suspended, playback }) {
           setSettings(false);
         reveal();
       }}
-      onPointerLeave={(e) => {
-        if (e.pointerType === "mouse") setVisible(false);
+      onLostPointerCapture={() => {
+        if (!adjusting.current) return;
+        adjusting.current = false;
+        reveal();
       }}
-      onFocus={reveal}
+      onPointerUp={() => {
+        if (!adjusting.current) return;
+        adjusting.current = false;
+        reveal();
+      }}
+      onPointerCancel={() => {
+        adjusting.current = false;
+        hide();
+      }}
+      onPointerLeave={(e) => {
+        if (e.pointerType === "mouse" && !adjusting.current) hide();
+      }}
+      onFocus={(e) => {
+        if (e.target.matches(":focus-visible")) reveal();
+      }}
       onBlur={(e) => {
         if (!e.currentTarget.contains(e.relatedTarget)) setSettings(false);
       }}
@@ -512,7 +578,7 @@ function Player({ src, item, full, compact, onExpand, suspended, playback }) {
         preload={full ? "metadata" : "none"}
         aria-label={item.alt || "归档视频"}
         className="absolute inset-0 size-full cursor-pointer object-contain"
-        onClick={() => (settings ? setSettings(false) : toggle())}
+        onClick={pressSurface}
         onLoadedMetadata={({ currentTarget: v }) => {
           if (v.videoHeight) setRatio(v.videoWidth / v.videoHeight);
           if (Number.isFinite(v.duration)) setDuration(v.duration);
@@ -539,15 +605,19 @@ function Player({ src, item, full, compact, onExpand, suspended, playback }) {
             active = v;
           }
           setPlaying(true);
+          setReady(true);
+          setHeld(false);
           setEnded(false);
-          reveal();
         }}
         onPlaying={() => bufferingState(false)}
         onCanPlay={() => bufferingState(false)}
         onWaiting={() => bufferingState(true)}
-        onPause={() => {
+        onPause={({ currentTarget: v }) => {
           bufferingState(false);
           setPlaying(false);
+          if (players.get(v)?.paused) return;
+          hide();
+          setSettings(false);
         }}
         onEnded={() => setEnded(true)}
         onError={() => {
@@ -590,7 +660,7 @@ function Player({ src, item, full, compact, onExpand, suspended, playback }) {
               {notice}
             </span>
           )}
-          {!playing && !settings && !buffering && (
+          {ready && !playing && !held && !settings && !buffering && (
             <button
               type="button"
               aria-label={ended ? "重新播放" : "播放视频"}
@@ -604,25 +674,20 @@ function Player({ src, item, full, compact, onExpand, suspended, playback }) {
               />
             </button>
           )}
-          {!controls && duration > 0 && (
-            <span className="pointer-events-none absolute bottom-2 left-2 rounded bg-black/70 px-1.5 py-0.5 text-[13px] font-medium tabular-nums">
-              {clock(Math.max(0, duration - time))}
-            </span>
-          )}
           <div
             data-controls
             className={
-              "absolute inset-x-0 bottom-0 bg-linear-to-t from-black/80 via-black/45 to-transparent px-[5px] pt-5 pb-[7px] transition-opacity duration-150 has-focus-visible:pointer-events-auto has-focus-visible:opacity-100 motion-reduce:transition-none @min-[650px]:px-3 @min-[650px]:pb-3 " +
+              "absolute inset-x-0 bottom-0 bg-linear-to-t from-black/77 to-transparent bg-size-[100%_62px] bg-bottom bg-no-repeat px-[5px] pb-[7px] transition-opacity duration-250 ease-[ease] has-focus-visible:pointer-events-auto has-focus-visible:opacity-100 motion-reduce:transition-none @min-[650px]:bg-size-[100%_88px] @min-[650px]:px-3 @min-[650px]:pb-3 " +
               (controls ? "opacity-100" : "pointer-events-none opacity-0")
             }
             onClick={(e) => {
-              if (e.target === e.currentTarget) toggle();
+              if (e.target === e.currentTarget) pressSurface(e);
             }}
             onTouchStart={(e) => e.stopPropagation()}
             onTouchEnd={(e) => e.stopPropagation()}
           >
             <Progress {...{ time, duration, buffered, seek }} />
-            <div className="flex items-center gap-0.5">
+            <div className="flex items-center">
               <Control
                 className="@max-[112px]:hidden"
                 shortcut="K"
@@ -661,7 +726,7 @@ function Player({ src, item, full, compact, onExpand, suspended, playback }) {
                 label="播放设置"
                 icon="settings"
                 data-settings
-                className="@max-[214px]:hidden aria-expanded:bg-white/20"
+                className="@max-[214px]:hidden pointer-fine:@max-[650px]:size-6 aria-expanded:bg-white/20"
                 aria-expanded={settings}
                 onClick={() => setSettings(!settings)}
               />

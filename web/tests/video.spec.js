@@ -86,6 +86,82 @@ async function feed(page, withPhoto = false, carousel = false) {
   return page.getByRole("group", { name: "视频播放器" });
 }
 
+test("自动播放和重新进入视口时保持画面干净，鼠标与键盘可唤出底栏", async ({
+  page,
+}) => {
+  const players = await feed(page);
+  const player = players.first();
+  const video = player.locator("video");
+  const controls = player.locator("[data-controls]");
+  await expect(video).toHaveJSProperty("paused", false);
+  await expect(video).toHaveJSProperty("readyState", 4);
+  await expect(controls).toHaveCSS("opacity", "0", { timeout: 900 });
+  await expect(controls).toHaveCSS("pointer-events", "none");
+  await expect(
+    player.locator(":scope > span").filter({ hasText: /\d+:\d\d/ }),
+  ).toHaveCount(0);
+  await player.hover();
+  await expect(controls).toHaveCSS("opacity", "1");
+  await page.mouse.move(1, 1);
+  await expect(controls).toHaveCSS("opacity", "0");
+  await players.last().scrollIntoViewIfNeeded();
+  await expect(video).toHaveJSProperty("paused", true);
+  await player.scrollIntoViewIfNeeded();
+  await expect(video).toHaveJSProperty("paused", false);
+  await expect(controls).toHaveCSS("opacity", "0", { timeout: 900 });
+  await player.press("k");
+  await expect(video).toHaveJSProperty("paused", true);
+  await expect(controls).toHaveCSS("opacity", "1");
+  await expect(
+    player.getByRole("button", { name: "播放视频", exact: true }),
+  ).toHaveCount(0);
+});
+
+test.describe("触屏自动播放", () => {
+  test.use({
+    viewport: { width: 390, height: 844 },
+    hasTouch: true,
+    isMobile: true,
+  });
+
+  test("轻触画面只切换控件，拖动不触发播放暂停，点明确的按钮再暂停", async ({
+    page,
+  }) => {
+    const player = (await feed(page)).first();
+    const video = player.locator("video");
+    const controls = player.locator("[data-controls]");
+    await expect(video).toHaveJSProperty("paused", false);
+    await expect(controls).toHaveCSS("opacity", "0", { timeout: 900 });
+    await video.dispatchEvent("pointerdown", {
+      pointerType: "touch",
+      pointerId: 5,
+    });
+    await video.dispatchEvent("pointermove", {
+      pointerType: "touch",
+      pointerId: 5,
+      clientY: 120,
+    });
+    await video.dispatchEvent("pointercancel", {
+      pointerType: "touch",
+      pointerId: 5,
+    });
+    await expect(controls).toHaveCSS("pointer-events", "none");
+    await video.tap({ position: { x: 100, y: 40 } });
+    await expect(controls).toHaveCSS("opacity", "1");
+    await expect(video).toHaveJSProperty("paused", false);
+    await video.tap({ position: { x: 100, y: 40 } });
+    await expect(controls).toHaveCSS("opacity", "0", { timeout: 1000 });
+    await expect(video).toHaveJSProperty("paused", false);
+    await video.tap({ position: { x: 100, y: 40 } });
+    await player.getByRole("button", { name: "暂停", exact: true }).tap();
+    await expect(video).toHaveJSProperty("paused", true);
+    await player.getByRole("button", { name: "播放", exact: true }).tap();
+    await expect(video).toHaveJSProperty("paused", false);
+    await expect(controls).toHaveCSS("opacity", "0", { timeout: 4000 });
+    await expect(page).toHaveURL(/\/$/);
+  });
+});
+
 test("首次打开静音自动播放，手动关闭跨刷新保留，允许重新开启", async ({
   page,
 }) => {
@@ -147,11 +223,11 @@ test("单个可见视频静音自动播放，手动暂停和键盘操作不会�
   const bar = await player
     .getByRole("slider", { name: "播放进度" })
     .boundingBox();
-  expect(button.width).toBe(30);
-  expect(button.height).toBe(30);
+  expect(button.width).toBe(32);
+  expect(button.height).toBe(32);
   expect(button.x - frame.x).toBeCloseTo(5, 0);
   expect(frame.y + frame.height - button.y - button.height).toBeCloseTo(7, 0);
-  expect(frame.y + frame.height - bar.y - bar.height / 2).toBeCloseTo(51, 0);
+  expect(frame.y + frame.height - bar.y - bar.height / 2).toBeCloseTo(53, 0);
   expect(bar.x - frame.x).toBeCloseTo(10, 0);
   await pause.click();
   await expect(video).toHaveJSProperty("paused", true);
