@@ -214,3 +214,26 @@ class AutomaticRetry(TestCase):
         self.db.execute("UPDATE targets SET next_sync=now()")
         schedule(self.db)
         self.assertEqual(claim(self.db)["payload"]["handle"], "case")
+
+    def test_batch_retry_deadlines_are_spread_out_and_paginated_without_duplicates(self):
+        self.db.execute("""INSERT INTO targets(handle,source,state,user_id,next_sync)
+            SELECT 'bulk'||i,'fxembed','waiting',i::text,now()+interval '1 hour'
+            FROM generate_series(1,180) i""")
+        self.db.execute("""INSERT INTO jobs(job_type,dedupe_key,payload,state,attempts,last_error_code)
+            SELECT 'timeline',handle,jsonb_build_object('scope',handle,'source','fxembed',
+                     'handle',handle,'backlog',true,'anchorUserId',user_id),
+                   CASE WHEN user_id::integer%2=1 THEN 'paused' ELSE 'dead_letter' END,5,'http_500'
+            FROM targets""")
+        schedule(self.db)
+        self.assertIsNone(claim(self.db, lane="source"))
+        pages = [dashboard(self.db, {"filter": "retry", "page": str(n)}) for n in range(1, 7)]
+        rows = [row for page in pages for row in page["jobs"]]
+        self.assertEqual(len(rows), 180)
+        self.assertEqual(len({row["id"] for row in rows}), 180)
+        self.assertTrue(all(page["retryCount"] == 180 and page["pages"] == 6 for page in pages))
+        self.assertTrue(all(row["attempts"] == 5 and row["autoRetry"] for row in rows))
+        self.assertEqual(len({row["runAfter"] for row in rows}), 60)
+        self.assertTrue(control_target(self.db, "bulk1", "pause"))
+        schedule(self.db)
+        self.assertEqual(dashboard(self.db, {"filter": "retry"})["retryCount"], 179)
+        self.assertEqual(self.current("bulk1")["state"], "paused")

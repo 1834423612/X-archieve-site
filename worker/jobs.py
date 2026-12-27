@@ -157,9 +157,9 @@ def schedule(db):
         WITH recovered AS (
             UPDATE jobs j SET state='ready', updated_at=now(),
                 max_attempts=CASE WHEN j.max_attempts=5 AND j.attempts=5 THEN 12 ELSE j.max_attempts END,
-                run_after=greatest(j.run_after,
-                     CASE WHEN j.attempts>=5 THEN j.updated_at+interval '15 min' END,
-                     now()+make_interval(secs=>mod(j.job_id,60)))
+                run_after=greatest(j.run_after, greatest(now(),
+                     CASE WHEN j.attempts>=5 THEN j.updated_at+interval '15 min' END)
+                     + make_interval(secs=>mod(j.job_id,60)))
             WHERE j.job_type IN ('timeline','status') AND j.payload->>'source'='fxembed'
               AND j.state IN ('paused','dead_letter') AND j.attempts>0
               AND ((j.max_attempts=5 AND j.attempts=5 AND (
