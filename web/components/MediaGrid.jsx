@@ -1,6 +1,13 @@
 "use client";
 
-import { createRef, useEffect, useMemo, useRef, useState } from "react";
+import {
+  createRef,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import Icon from "./Icon";
 import ArchiveVideo from "./ArchiveVideo";
 import MediaViewer from "./MediaViewer";
@@ -49,6 +56,7 @@ function Thumbnail({ item, index, open, tile, stacked, single, style }) {
   return (
     <button
       type="button"
+      data-rail-photo={!tile && !single && !video ? "" : undefined}
       aria-label={"查看" + (video ? "视频" : "图片") + " " + (index + 1)}
       onClick={() => open(index)}
       className={
@@ -57,7 +65,7 @@ function Thumbnail({ item, index, open, tile, stacked, single, style }) {
           ? "size-full"
           : single
             ? "max-w-full min-h-24 rounded-2xl"
-            : "rounded-lg")
+            : "rounded-lg pointer-fine:data-rail-photo:cursor-grab pointer-fine:data-rail-photo:active:cursor-grabbing")
       }
       style={style}
     >
@@ -87,7 +95,7 @@ function Thumbnail({ item, index, open, tile, stacked, single, style }) {
           onError={() => setFailed(url)}
           className={
             single
-              ? "max-h-[610px] w-full object-contain"
+              ? "max-h-[510px] w-full object-contain"
               : "absolute inset-0 size-full object-cover"
           }
         />
@@ -104,8 +112,117 @@ function Thumbnail({ item, index, open, tile, stacked, single, style }) {
   );
 }
 
-function Carousel({ items, open, inset, playback, suspended }) {
-  const rail = useRef(null);
+// Slides have different widths. The final ones can share a single end stop.
+function stops(el) {
+  const max = Math.max(0, el.scrollWidth - el.clientWidth);
+  const origin = el.firstElementChild.offsetLeft;
+  return Array.from(el.children, (child) =>
+    Math.min(max, child.offsetLeft - origin),
+  );
+}
+
+function nearest(points, left) {
+  return points.reduce((best, point) =>
+    Math.abs(point - left) < Math.abs(best - left) ? point : best,
+  );
+}
+
+function usePhotoDrag(rail) {
+  useEffect(() => {
+    const el = rail.current;
+    let active;
+    let blockClick = false;
+
+    function down(e) {
+      if (active || !e.isPrimary) return;
+      blockClick = false;
+      const button = e.target.closest("[data-rail-photo]");
+      if (
+        !button ||
+        e.pointerType !== "mouse" ||
+        e.button !== 0 ||
+        el.scrollWidth <= el.clientWidth
+      )
+        return;
+
+      const { pointerId, clientX, clientY, timeStamp } = e;
+      const left = el.scrollLeft;
+      const points = stops(el);
+      const anchor = nearest(points, left);
+      let dragging = false;
+      active = new AbortController();
+      const { signal } = active;
+      button.setPointerCapture(pointerId);
+
+      function move(event) {
+        if (event.pointerId !== pointerId) return;
+        const dx = clientX - event.clientX;
+        const dy = clientY - event.clientY;
+        if (!dragging) {
+          if (Math.max(Math.abs(dx), Math.abs(dy)) < 6) return;
+          blockClick = true;
+          if (Math.abs(dy) > Math.abs(dx)) return;
+          dragging = true;
+          el.style.scrollSnapType = "none";
+        }
+        el.scrollTo({ left: left + dx, behavior: "instant" });
+      }
+
+      function finish(event) {
+        if (event.pointerId !== undefined && event.pointerId !== pointerId)
+          return;
+        if (event.type === "keydown" && event.key !== "Escape") return;
+        active.abort();
+        active = undefined;
+        if (button.hasPointerCapture(pointerId))
+          button.releasePointerCapture(pointerId);
+        if (!dragging) return;
+        let target = anchor;
+        if (event.type === "pointerup") {
+          const distance = el.scrollLeft - left;
+          const flick =
+            Math.abs(distance) >= 24 &&
+            Math.abs(distance) > (event.timeStamp - timeStamp) * 0.45;
+          target = nearest(points, el.scrollLeft);
+          if (target === anchor && (flick || Math.abs(distance) >= 64)) {
+            target =
+              (distance > 0
+                ? points.find((x) => x > anchor)
+                : points.findLast((x) => x < anchor)) ?? anchor;
+          }
+        }
+        el.style.removeProperty("scroll-snap-type");
+        el.scrollTo({
+          left: target,
+          behavior: event.type === "pointerup" ? "auto" : "instant",
+        });
+      }
+
+      el.addEventListener("pointermove", move, { signal });
+      for (const type of ["pointerup", "pointercancel", "lostpointercapture"])
+        el.addEventListener(type, finish, { signal });
+      window.addEventListener("keydown", finish, { signal });
+      window.addEventListener("blur", finish, { signal });
+    }
+
+    function click(e) {
+      if (!blockClick || !e.detail) return;
+      blockClick = false;
+      e.preventDefault();
+      e.stopPropagation();
+    }
+    el.addEventListener("pointerdown", down);
+    el.addEventListener("click", click, true);
+    return () => {
+      active?.abort();
+      el.removeEventListener("pointerdown", down);
+      el.removeEventListener("click", click, true);
+    };
+  }, [rail]);
+}
+
+function Carousel({ items, open, inset, playback, suspended, rail }) {
+  usePhotoDrag(rail);
   const [edges, setEdges] = useState({ start: true, end: true });
   useEffect(() => {
     const el = rail.current;
@@ -126,10 +243,7 @@ function Carousel({ items, open, inset, playback, suspended }) {
   }, [items]);
   function move(dir) {
     const el = rail.current;
-    const starts = Array.from(
-      el.children,
-      (child) => child.offsetLeft - el.firstElementChild.offsetLeft,
-    );
+    const starts = stops(el);
     const target =
       dir === 1
         ? starts.find((x) => x > el.scrollLeft + 2)
@@ -219,8 +333,28 @@ export default function MediaGrid({
   actions,
   sideActions,
   inset,
+  videoFeed,
 }) {
-  const [index, open] = useState(null);
+  const [index, setIndex] = useState(null);
+  const rail = useRef(null);
+  const viewed = useRef(null);
+  const onIndexChange = useCallback((position) => {
+    viewed.current = position;
+  }, []);
+  function open(position) {
+    viewed.current = position;
+    setIndex(position);
+  }
+  function close() {
+    const el = rail.current;
+    const last = viewed.current;
+    if (el?.children[last]) {
+      el.scrollTo({ left: stops(el)[last], behavior: "instant" });
+      if (el.contains(document.activeElement))
+        el.children[last].focus({ preventScroll: true });
+    }
+    setIndex(null);
+  }
   const playback = useMemo(
     () => items?.map((item) => (item.kind === "video" ? createRef() : null)),
     [items],
@@ -243,7 +377,7 @@ export default function MediaGrid({
         />
       ) : items.length > 1 ? (
         <Carousel
-          {...{ items, open, inset, playback }}
+          {...{ items, open, inset, playback, rail }}
           suspended={index !== null}
         />
       ) : first.kind === "video" ? (
@@ -262,7 +396,7 @@ export default function MediaGrid({
           style={{
             width:
               first.width && first.height
-                ? "min(100%, " + 610 * ratio(first) + "px)"
+                ? "min(100%, " + 510 * ratio(first) + "px)"
                 : "100%",
             aspectRatio: first.width && first.height ? ratio(first) : undefined,
           }}
@@ -270,10 +404,18 @@ export default function MediaGrid({
       )}
       {index !== null && items[index] && (
         <MediaViewer
-          {...{ items, canBlock, post, actions, sideActions }}
-          playback={tile ? undefined : playback}
+          {...{
+            items,
+            canBlock,
+            post,
+            actions,
+            sideActions,
+            playback,
+            videoFeed,
+            onIndexChange,
+          }}
           initial={index}
-          close={() => open(null)}
+          close={close}
         />
       )}
     </div>
