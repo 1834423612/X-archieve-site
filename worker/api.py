@@ -13,7 +13,7 @@ from waitress import serve
 from werkzeug.exceptions import HTTPException
 from werkzeug.http import parse_range_header
 
-from . import crawl, reader
+from . import crawl, private_fx, reader
 from .backup import recover_exclusions
 from .database import connect, migrate
 from .deletions import remove_posts
@@ -28,6 +28,7 @@ from .xkit_import import import_document
 app = Flask(__name__)
 app.register_blueprint(organize)
 app.register_blueprint(exports)
+app.register_blueprint(private_fx.private_fx)
 app.config["MAX_CONTENT_LENGTH"] = 20 * 1024 * 1024
 
 
@@ -216,7 +217,7 @@ def capture():
 @app.get("/api/crawl")
 def crawl_status():
     with connect() as db:
-        return crawl.dashboard(db, request.args)
+        return {**crawl.dashboard(db, request.args), "privateFx": private_fx.dashboard(db)}
 
 
 @app.post("/api/crawl")

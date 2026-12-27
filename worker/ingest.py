@@ -455,6 +455,7 @@ def exclude_many(db, ids):
         (ids, ids, ids),
     )
     db.execute("DELETE FROM parse_failures WHERE post_id=ANY(%s)", (ids,))
+    db.execute("DELETE FROM private_fx_items WHERE post_id=ANY(%s)", (ids,))
     db.execute("DELETE FROM captured_items WHERE post_id=ANY(%s)", (ids,))
     db.execute("DELETE FROM marks WHERE post_id=ANY(%s)", (ids,))
     db.execute("DELETE FROM timeline_events WHERE displayed_post_id=ANY(%s)", (ids,))

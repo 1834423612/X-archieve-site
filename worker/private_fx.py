@@ -1,0 +1,602 @@
+"""Explicit, owner-authorized single-page reads. Never called by the automatic collector."""
+
+import fcntl
+import hashlib
+import hmac
+import json
+import math
+import os
+import re
+import secrets
+import shutil
+import stat
+import subprocess
+from contextlib import contextmanager
+from datetime import datetime, timedelta
+
+from flask import Blueprint, jsonify, request
+
+from . import remote_state
+from .database import ROOT, connect
+from .evidence import is_recommendation
+from .ingest import (
+    clean_author,
+    guard,
+    handle,
+    identifier,
+    ingest_page,
+    observation,
+    upsert_author,
+)
+from .private_targets import list_targets, lookup
+from .quality import original_profile
+from .sources import convert
+
+STATE = ROOT / ".state" / "private-fx"
+FX = ROOT.parent / "FxEmbed"
+INTERVAL, MINUTE, HOURLY, DAILY = 3, 20, 240, 1200
+LOCK = 735399442
+private_fx = Blueprint("private_fx", __name__, url_prefix="/api/private-fx")
+
+
+class Refused(Exception):
+    def __init__(self, message, code=409, seconds=0):
+        super().__init__(message)
+        self.code = code
+        self.seconds = seconds
+
+
+def secure(path, directory=False):
+    info = path.lstat()
+    if (
+        info.st_uid != os.geteuid()
+        or info.st_mode & 0o077
+        or (
+            not stat.S_ISDIR(info.st_mode)
+            if directory
+            else not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+        )
+    ):
+        raise OSError("Unsafe private file")
+
+
+def initialize():
+    STATE.mkdir(parents=True, exist_ok=True, mode=0o700)
+    secure(STATE, True)
+    dest = STATE / "access-code.txt"
+    if not dest.exists():
+        with os.fdopen(os.open(dest, os.O_CREAT | os.O_WRONLY | os.O_EXCL, 0o600), "wb") as out:
+            out.write((secrets.token_urlsafe(24) + "\n").encode())
+    secure(dest)
+    if len(dest.read_bytes().strip()) != 32:
+        raise OSError("Invalid access code")
+
+
+def session_tag():
+    try:
+        if not os.environ.get("ARCHIVE_API_SOCKET") or not (STATE / "enabled").is_file():
+            return None
+        secure(STATE, True)
+        for name in ("access-code.txt", "enabled"):
+            secure(STATE / name)
+        secure(FX / "private-x", True)
+        bundle = FX / "private-x" / "credentials.enc.json"
+        secure(bundle)
+        secure(bundle.with_name(".credential-key"))
+        if not (FX / "tools/dist/private-provider.mjs").is_file() or not shutil.which("node"):
+            return None
+        # Identify a replaced encrypted bundle without opening the account or key.
+        return hashlib.sha256(bundle.read_bytes()).hexdigest()
+    except OSError:
+        return None
+
+
+def launch(payload=None):
+    # Private FxEmbed has no listener. argv, logs and the child environment carry
+    # neither user input nor archive/Cloudflare credentials.
+    runner = shutil.which("node")
+    if not runner:
+        raise OSError("Missing node runtime")
+    check = payload is None
+    result = subprocess.run(
+        [runner, "tools/private-read.mjs", *(["--check"] if check else [])],
+        input=b"" if check else json.dumps(payload).encode(),
+        cwd=FX,
+        env={"PATH": os.environ.get("PATH", "/usr/bin"), "LANG": "C.UTF-8"},
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        timeout=30,
+        check=True,
+    )
+    if len(result.stdout) > 12 * 1024 * 1024:
+        raise ValueError("Oversized response")
+    data = json.loads(result.stdout)
+    if not isinstance(data, dict) or type(data.get("code")) is not int:
+        raise ValueError("Malformed response")
+    return data
+
+
+def _check_author(db, uid, name):
+    # A protected post can reveal its author for the first time. Recheck any
+    # opt-out by ID and, for unresolved handles, by name before persisting it.
+    if db.execute(
+        """
+        SELECT 1 FROM targets WHERE state='disabled'
+          AND (user_id=%s OR (user_id IS NULL AND handle=lower(%s)))
+        UNION ALL SELECT 1 FROM remote_accounts WHERE reason='suspended' AND resolved_at IS NULL
+          AND (user_id=%s OR (user_id IS NULL AND handle=lower(%s))) LIMIT 1
+    """,
+        (uid, name, uid, name),
+    ).fetchone():
+        raise Refused("作者已暂停或停用，未归档。")
+
+
+def _progress(db, target):
+    p = db.execute(
+        """SELECT p.*,a.handle FROM private_fx_progress p
+                  LEFT JOIN current_authors a ON a.id=p.author_uid
+                  WHERE p.job_id=%s""",
+        (target["id"],),
+    ).fetchone()
+    if p and (
+        p["kind"] != target["kind"]
+        or p["subject"] != target["target"]
+        or (target["uid"] and target["uid"] != p["author_uid"])
+    ):
+        raise Refused("此前归档身份与当前目标不符。")
+    uid = p["author_uid"] if p else target["uid"]
+    name = target["target"] if target["kind"] == "timeline" else (p or {}).get("handle")
+    if uid or name:
+        _check_author(db, uid, name)
+    return {"uid": uid, "cursor": p["cursor"] if p else None, "seen": p["seen"] if p else []}
+
+
+def _action(target, identified, more):
+    if target["kind"] == "status":
+        return "status"
+    if not identified:
+        return "profile"
+    return "next" if more else "timeline"
+
+
+def _payload(target, snapshot, action):
+    if action != _action(target, snapshot["uid"], snapshot["cursor"]):
+        raise Refused("查询步骤已改变，请刷新后再次确认。")
+    if action == "profile":
+        return {"kind": "profile", "target": handle(target["target"])}
+    if action == "status":
+        return {"kind": "status", "target": identifier(target["target"])}
+    data = {"kind": "timeline", "target": "id:" + identifier(snapshot["uid"])}
+    if action == "next":
+        data["cursor"] = snapshot["cursor"]
+    return data
+
+
+def _matched_posts(target, snap, data):
+    single = target["kind"] == "status"
+    rows = [data.get("status")] if single else data.get("results")
+    if not isinstance(rows, list) or len(rows) > 20:
+        raise ValueError("Unexpected page")
+    accepted = {}
+    for row in rows:
+        if (
+            not isinstance(row, dict)
+            or row.get("type") != "status"
+            or is_recommendation(row)
+            or row.get("reposted_by")
+            or row.get("retweeted_tweet")
+            or row.get("reposted_status")
+        ):
+            continue
+        author = row.get("author")
+        if not isinstance(author, dict) or is_recommendation(author):
+            continue
+        if single and row.get("id") != target["target"]:
+            continue
+        if snap["uid"] and author.get("id") != snap["uid"]:
+            continue
+        if not single and handle(author.get("screen_name")).lower() != target["target"].lower():
+            continue
+        # Keep only the focal author's own rows. A quote can link an already
+        # archived post but cannot add another account to the collection.
+        converted = convert(row, False, include_context=False)
+        if not converted:
+            continue
+        item = converted[0]
+        if not (item.get("text") or item["media"] or item.get("article")):
+            continue
+        accepted[item["id"]] = item
+    if not accepted and (single or rows):
+        raise Refused(MESSAGES["mismatch"])
+    return list(accepted.values())
+
+
+def _advance(snap, data, payload):
+    cursor = (data.get("cursor") or {}).get("bottom")
+    if not payload.get("cursor"):
+        snap["seen"] = []
+    if (
+        not isinstance(cursor, str)
+        or not cursor
+        or len(cursor) > 4096
+        or re.search(r"[\x00-\x1f\x7f]", cursor)
+        or cursor in snap["seen"]
+    ):
+        cursor = None
+    if cursor:
+        snap["seen"].append(cursor)
+    snap["cursor"] = cursor
+
+
+def _archive(db, target, snap, payload, data):
+    profile = payload["kind"] == "profile"
+    timeline = target["kind"] == "timeline"
+    items = []
+    if profile:
+        user = data.get("user") or data.get("profile")
+        if (
+            not isinstance(user, dict)
+            or is_recommendation(user)
+            or handle(user.get("screen_name")).lower() != target["target"].lower()
+        ):
+            raise Refused(MESSAGES["mismatch"])
+        uid = identifier(user.get("id"))
+        name = handle(user["screen_name"])
+        _check_author(db, uid, name)
+        author = clean_author(
+            {
+                "id": uid,
+                "handle": name,
+                "name": user.get("name"),
+                "bio": user.get("description"),
+                "avatar": original_profile(user.get("avatar_url")),
+                "banner": original_profile(user.get("banner_url")),
+            }
+        )
+        rid = observation(db, "fxembed", "fxembed-session-profile", "profile")
+        upsert_author(db, author, rid, promote=True)
+        protected = user.get("protected") is True
+    else:
+        items = _matched_posts(target, snap, data)
+        if (
+            not items
+            and not db.execute("SELECT 1 FROM users WHERE user_id=%s", (snap["uid"],)).fetchone()
+        ):
+            return "empty", None, 0, False
+        uid = items[0]["author"]["id"] if items else snap["uid"]
+        name = handle(items[0]["author"]["handle"]) if items else target["target"]
+        _check_author(db, uid, name)
+        if db.execute(
+            """SELECT 1 FROM posts WHERE post_id=ANY(%s) AND author_user_id<>%s LIMIT 1""",
+            ([i["id"] for i in items], uid),
+        ).fetchone():
+            raise Refused(MESSAGES["mismatch"])
+        protected = any(item["_evidence"]["author"].get("protected") is True for item in items)
+        if timeline:
+            _advance(snap, data, payload)
+        if items:
+            saved = ingest_page(
+                db, {"posts": items}, "fxembed", endpoint="fxembed-session", profile_ids={uid}
+            )
+            if (
+                not saved["saved"]
+                and not db.execute("SELECT 1 FROM users WHERE user_id=%s", (uid,)).fetchone()
+            ):
+                return "empty", None, 0, False
+    if timeline:
+        if not db.execute(
+            """UPDATE targets SET user_id=%s WHERE handle=lower(%s)
+                AND state<>'disabled' AND (user_id IS NULL OR user_id=%s) RETURNING handle""",
+            (uid, name, uid),
+        ).fetchone():
+            raise Refused(MESSAGES["mismatch"])
+        remote_state._profile_pin(db, uid, name, user if profile else None, items)
+    if protected or target["reason"] == "protected":
+        remote_state.mark_protected(db, uid, name)
+    db.execute(
+        """INSERT INTO private_fx_progress(job_id,kind,subject,author_uid,cursor,seen)
+                VALUES (%s,%s,%s,%s,%s,%s)
+                ON CONFLICT(job_id) DO UPDATE SET cursor=excluded.cursor,seen=excluded.seen""",
+        (target["id"], target["kind"], target["target"], uid, snap["cursor"], snap["seen"]),
+    )
+    if items:
+        db.execute(
+            """INSERT INTO private_fx_items(job_id,post_id)
+            SELECT %s,post_id FROM posts WHERE post_id=ANY(%s) AND NOT is_stub AND author_user_id=%s
+            AND NOT EXISTS(SELECT FROM exclusions x WHERE x.post_id=posts.post_id)
+            ON CONFLICT DO NOTHING""",
+            (target["id"], [i["id"] for i in items], uid),
+        )
+    count = db.execute(
+        """SELECT count(*) n FROM private_fx_items JOIN posts USING(post_id)
+                WHERE job_id=%s AND NOT is_stub""",
+        (target["id"],),
+    ).fetchone()["n"]
+    result = "ok" if profile or (items and saved["saved"]) else "empty"
+    return result, uid, count, bool(snap["cursor"])
+
+
+def _budget(db, tag):
+    row = db.execute(
+        """
+        WITH t AS (SELECT clock_timestamp() AS n),
+        recent AS (SELECT started_at,finished_at,result FROM private_fx_requests,t
+                   WHERE started_at>n-interval '24 hours')
+        SELECT n,
+          (SELECT max(coalesce(finished_at,started_at)) FROM recent) AS latest,
+          (SELECT max(started_at) FROM recent WHERE result='running' AND finished_at IS NULL) AS pending,
+          (SELECT count(*) FROM recent WHERE started_at>n-interval '1 minute') AS minute,
+          (SELECT started_at FROM recent ORDER BY started_at DESC OFFSET %s LIMIT 1) AS minute_edge,
+          (SELECT count(*) FROM recent) AS daily,
+          (SELECT count(*) FROM recent WHERE started_at>n-interval '1 hour') AS hourly,
+          (SELECT started_at FROM recent ORDER BY started_at DESC OFFSET %s LIMIT 1) AS hourly_edge,
+          (SELECT started_at FROM recent ORDER BY started_at DESC OFFSET %s LIMIT 1) AS daily_edge,
+          (SELECT max(pause_until) FROM private_fx_requests WHERE pause_until>n) AS pause,
+          EXISTS(SELECT FROM private_fx_requests WHERE result='session' AND session_tag=%s) AS locked,
+          (SELECT retry_at FROM provider_cooldowns WHERE provider='fxembed') AS provider
+        FROM t""",
+        (MINUTE - 1, HOURLY - 1, DAILY - 1, tag),
+    ).fetchone()
+    now = row["n"]
+    waits = []
+    if row["pending"]:
+        waits.append((row["pending"] + timedelta(minutes=2), "busy"))
+    if row["minute_edge"]:
+        waits.append((row["minute_edge"] + timedelta(minutes=1), "quota"))
+    if row["latest"]:
+        waits.append((row["latest"] + timedelta(seconds=INTERVAL), "interval"))
+    for key, hours in (("hourly_edge", 1), ("daily_edge", 24)):
+        if row[key]:
+            waits.append((row[key] + timedelta(hours=hours), "quota"))
+    if row["pause"]:
+        waits.append((row["pause"], "rate"))
+    # An expired global cooldown with no successful public probe still blocks the
+    # personal session. Only a normal public request is allowed to lift it.
+    if row["provider"]:
+        waits.append((max(row["provider"], now + timedelta(seconds=1)), "provider"))
+    until, block = max(waits, default=(now, None))
+    if until <= now:
+        until, block = None, None
+    if row["locked"]:
+        until, block = None, "session"
+    return {
+        "enabled": bool(tag),
+        "interval": INTERVAL,
+        "minuteLimit": MINUTE,
+        "minuteUsed": row["minute"],
+        "hourlyLimit": HOURLY,
+        "limit": DAILY,
+        "used": row["daily"],
+        "hourlyUsed": row["hourly"],
+        "blocked": block,
+        "nextAt": until.isoformat() if until else None,
+    }
+
+
+def dashboard(db):
+    items = list_targets(db)
+    info = _budget(db, session_tag())
+    if not items:
+        return {**info, "targets": []}
+    last = {
+        str(r["job_id"]): r
+        for r in db.execute(
+            """SELECT j.job_id,j.started_at,j.result,p.author_uid,p.kind,p.subject,p.cursor IS NOT NULL AS more,
+           j.started_at<clock_timestamp()-interval '2 minutes' AS expired,
+           (SELECT count(*) FROM private_fx_items i JOIN posts USING(post_id)
+             WHERE i.job_id=j.job_id AND NOT is_stub) AS saved
+           FROM (SELECT DISTINCT ON (job_id) job_id,started_at,result FROM private_fx_requests
+                 WHERE job_id=ANY(%s::bigint[]) ORDER BY job_id,seq DESC) j
+           LEFT JOIN private_fx_progress p ON p.job_id=j.job_id""",
+            ([int(t["id"]) for t in items],),
+        )
+    }
+    visible = []
+    for t in items:
+        row = last.get(t["id"], {})
+        uid = row.get("author_uid")
+        if uid and (
+            row["kind"] != t["kind"]
+            or row["subject"] != t["target"]
+            or (t["uid"] and uid != t["uid"])
+        ):
+            continue
+        result = row.get("result")
+        if result == "running" and row["expired"]:
+            result = "failed"
+        visible.append(
+            {k: v for k, v in t.items() if k != "uid"}
+            | {
+                "lastResult": result,
+                "lastAt": row["started_at"].isoformat() if row else None,
+                "authorId": uid,
+                "postId": t["target"] if t["kind"] == "status" and row.get("saved") else None,
+                "saved": row.get("saved", 0),
+                "action": _action(t, t["uid"] or uid, row.get("more")),
+            }
+        )
+    return {**info, "targets": visible}
+
+
+def _auth():
+    if not request.headers.get("Origin") or request.headers["Origin"] != request.host_url.rstrip(
+        "/"
+    ):
+        raise Refused("请从本站管理页操作。", 403)
+    if request.args or not request.content_length or request.content_length > 1024:
+        raise Refused("请求格式错误。", 400)
+    data = request.get_json(silent=True)
+    fields = {"accessCode", "id", "action", "confirm"}
+    if not isinstance(data, dict) or set(data) != fields or not isinstance(data.get("id"), str):
+        raise Refused("仅允许选择已标记的任务。", 400)
+    if data["confirm"] is not True:
+        raise Refused("请先确认本次手动查询。", 400)
+    try:
+        secure(STATE, True)
+        codefile = STATE / "access-code.txt"
+        secure(codefile)
+        expected = codefile.read_bytes().strip()
+    except OSError:
+        raise Refused("本机管理码不可用。", 403) from None
+    code = data.pop("accessCode")
+    if (
+        not isinstance(code, str)
+        or len(expected) != 32
+        or not hmac.compare_digest(code.encode(), expected)
+    ):
+        raise Refused("管理码不正确。", 403)
+    return data
+
+
+def _eligible(db, jid):
+    target = lookup(db, jid)
+    if not target:
+        raise Refused("没有可用的明确登录要求，或目标已停用、移除。", 404)
+    return target
+
+
+@contextmanager
+def _exclusive():
+    # Keep a local cross-process lock over the actual request, even if a
+    # database connection is recycled or an upstream response takes >3s.
+    with (STATE / "access-code.txt").open("rb") as f:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Refused("已有个人会话查询，请等待完成。", 429, INTERVAL) from None
+        yield
+
+
+def _reserve(data):
+    with connect() as db:
+        db.execute("SELECT pg_advisory_xact_lock(%s)", (LOCK,))
+        guard(db)
+        target = _eligible(db, data["id"])
+        tag = session_tag()
+        if not tag:
+            raise Refused("本机私有 FxEmbed 未就绪。", 503)
+        info = _budget(db, tag)
+        if info["blocked"] == "session":
+            raise Refused("会话已失效。请在本机更新凭据并重新加密。")
+        if info["blocked"]:
+            until = datetime.fromisoformat(info["nextAt"])
+            seconds = max(1, math.ceil((until - datetime.now(until.tzinfo)).total_seconds()))
+            raise Refused("仍在等待恢复或本期额度已用完，未发送请求。", 429, seconds)
+        snap = _progress(db, target)
+        payload = _payload(target, snap, data["action"])
+        seq = db.execute(
+            """INSERT INTO private_fx_requests(job_id,session_tag) VALUES (%s,%s) RETURNING seq""",
+            (int(target["id"]), tag),
+        ).fetchone()["seq"]
+    # Commit the charge before running the one-shot process. Crashes, disconnects
+    # and timeouts cannot silently refund the attempt. No database transaction over network I/O.
+    return seq, target, tag, payload
+
+
+MESSAGES = {
+    "denied": "当前账号无查看权限或需要安全验证，已停止查询。",
+    "session": "会话已失效，请在本机更新后重新加密。",
+    "missing": "未能读取该目标，原存档不变。",
+    "rate": "个人会话受到限流，已暂停后续查询。",
+    "mismatch": "无法确认目标或作者身份，未保存。",
+    "failed": "此次查询失败，未重试，原存档不变。",
+}
+
+
+def _finish(seq, target, tag, payload, data):
+    code = data.get("code")
+    result = {401: "session", 403: "denied", 404: "missing", 410: "missing", 429: "rate"}.get(
+        code, "failed"
+    )
+    delay = data.get("retryAfter")
+    delay = min(delay, 2147483647) if type(delay) is int and delay > 0 else 0
+    if delay or code == 429 or (code == 403 and data.get("reason") != "protected"):
+        delay = max(86400, delay)
+    # Persist any provider pause before doing fallible archive writes. A crash
+    # leaves the reservation charged and cannot erase an observed rate limit.
+    if code != 200 or delay:
+        with connect() as db:
+            db.execute(
+                """UPDATE private_fx_requests SET
+              result=CASE WHEN %s THEN result ELSE %s END,
+              finished_at=CASE WHEN %s THEN NULL ELSE clock_timestamp() END,
+              pause_until=CASE WHEN %s>0 THEN clock_timestamp()+make_interval(secs=>%s) END
+              WHERE seq=%s""",
+                (code == 200, result, code == 200, delay, delay, seq),
+            )
+    if code != 200:
+        raise Refused(MESSAGES[result], 429 if result == "rate" else 409, delay)
+    try:
+        with connect() as db:
+            guard(db)
+            if lookup(db, target["id"]) != target or tag != session_tag():
+                raise Refused(MESSAGES["mismatch"])
+            snap = _progress(db, target)
+            if _payload(target, snap, _action(target, snap["uid"], snap["cursor"])) != payload:
+                raise Refused(MESSAGES["mismatch"])
+            result, uid, count, more = _archive(db, target, snap, payload, data)
+            db.execute(
+                """UPDATE private_fx_requests SET result=%s,finished_at=clock_timestamp(),
+                saved=%s,identified=%s,has_more=%s WHERE seq=%s""",
+                (result, count, bool(uid), more, seq),
+            )
+    except Exception as exc:
+        with connect() as db:
+            db.execute(
+                """UPDATE private_fx_requests SET result=%s,finished_at=clock_timestamp()
+                          WHERE seq=%s AND result='running'""",
+                ("mismatch" if isinstance(exc, Refused) else "failed", seq),
+            )
+        raise
+    return {
+        "authorId": uid,
+        "postId": target["target"] if target["kind"] == "status" and count else None,
+        "action": "next" if payload.get("cursor") else payload["kind"],
+        "more": more,
+        "saved": count,
+        "result": result,
+    }
+
+
+@private_fx.errorhandler(Refused)
+def refused(exc):
+    response = jsonify(error=str(exc))
+    if exc.seconds:
+        response.headers["Retry-After"] = str(exc.seconds)
+    return response, exc.code
+
+
+@private_fx.post("/query")
+def query():
+    data = _auth()
+    try:
+        with _exclusive():
+            seq, target, tag, payload = _reserve(data)
+            try:
+                response = launch(payload)
+            except Exception:
+                response = {"code": 502}
+            return _finish(seq, target, tag, payload, response)
+    except Refused:
+        raise
+    except Exception:
+        raise Refused("本机查询暂不可用，未自动重试。", 503) from None
+
+
+if __name__ == "__main__":
+    import sys
+
+    if sys.argv[1:] == ["disable"]:
+        (STATE / "enabled").unlink(missing_ok=True)
+        print("已关闭手动查询，原有归档保留。")
+    elif sys.argv[1:] == ["enable"]:
+        if launch() != {"code": 200, "ok": True}:
+            raise SystemExit("私有 FxEmbed 离线验证未通过。")
+        initialize()
+        marker = STATE / "enabled"
+        if not marker.exists():
+            marker.touch(mode=0o600, exist_ok=False)
+        secure(marker)
+        print("已启用手动入口。管理码位于 .state/private-fx/access-code.txt。")
+    else:
+        raise SystemExit("用法为 python -m worker.private_fx enable 或 disable")

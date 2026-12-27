@@ -292,7 +292,7 @@ def reply_parent(row):
     return parent
 
 
-def convert(row, paid, depth=0):
+def convert(row, paid, depth=0, *, include_context=True):
     if not isinstance(row, dict):
         raise SourceError("Invalid post record")
     if row.get("type") in (
@@ -315,7 +315,7 @@ def convert(row, paid, depth=0):
         "banner": original_profile(author.get("banner_url") or author.get("coverPicture")),
     }
     original = row.get("retweeted_tweet") or row.get("reposted_status")
-    if isinstance(original, dict) and depth < 2:
+    if include_context and isinstance(original, dict) and depth < 2:
         items = convert(original, paid, depth + 1)
         if items:
             if not depth:
@@ -380,7 +380,7 @@ def convert(row, paid, depth=0):
         item["_quoteReason"] = quote["reason"]
     children = (
         convert(quote, paid, depth + 1)
-        if depth < 2 and quote.get("id") and quote.get("author") and quote.get("type") != "tombstone"
+        if include_context and depth < 2 and quote.get("id") and quote.get("author") and quote.get("type") != "tombstone"
         else []
     )
     if depth:
