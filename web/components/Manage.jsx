@@ -5,6 +5,7 @@ import Link from "next/link";
 import Icon from "./Icon";
 import { providerName } from "./CrawlRows";
 import Organize from "./Organize";
+import AuthorCleanup from "./AuthorCleanup";
 import StorageUsage from "./StorageUsage";
 import { button, field, muted, panel, primary, textButton } from "./styles";
 import { dateLabel, mutate } from "./client";
@@ -454,6 +455,7 @@ export function Manage({ status, refresh }) {
         />
       </Link>
       <StorageUsage revision={storageRevision} />
+      <AuthorCleanup refresh={refreshAfterCleanup} />
       <Intake
         refresh={refresh}
         paidSearchConfigured={status.data?.paidSearchConfigured}
