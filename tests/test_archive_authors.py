@@ -127,6 +127,25 @@ class ArchiveAuthorsTest(unittest.TestCase):
         ingest.save_public_profile(self.db, "writer", PROFILE)
         self.assertEqual(tasks(), preserved)
 
+    def test_reimporting_the_same_quote_does_not_promote_its_author(self):
+        root = {"id": "701", "author": {"id": "71", "handle": "writer"}, "quoteId": "702"}
+        quoted = {"id": "702", "author": {"id": "72", "handle": "guest"}, "text": "Context"}
+        for posts in ([root, quoted], [root, quoted], [quoted, root]):
+            result = self.client.post("/api/import", json={"posts": posts})
+            self.assertEqual(result.json["saved"], 2)
+            self.assertEqual([r["id"] for r in reader.accounts(self.db)], ["71"])
+            self.assertEqual(self.client.get("/api/status").json["accounts"], 1)
+        self.assertEqual(reader.detail(self.db, "701")["quote"]["text"], "Context")
+        self.client.post("/api/import", json={"posts": [quoted]})
+        self.assertEqual({r["id"] for r in reader.accounts(self.db)}, {"71", "72"})
+
+    def test_changed_quote_does_not_hide_explicit_import_in_a_later_batch(self):
+        root = {"id": "801", "author": {"id": "81"}, "quoteId": "802"}
+        quoted = {"id": "802", "author": {"id": "82"}}
+        ingest.ingest_page(self.db, {"posts": [root, quoted]})
+        ingest.ingest_page(self.db, {"posts": [{**root, "quoteId": "803"}, quoted]})
+        self.assertEqual({r["id"] for r in reader.accounts(self.db)}, {"81", "82"})
+
     def test_historical_status_only_lists_its_root_and_exclusion_removes_it(self):
         ingest.queue(self.db, "status", "manual", {"id": "100", "source": "fxembed"})
         ingest.queue(

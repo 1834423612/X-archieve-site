@@ -246,8 +246,13 @@ WITH requested AS (
            OR (r.endpoint_name='muse-xkit-fxembed' AND c.ordinal=0))
       AND c.body->>'kind'<>'reply' AND NOT (c.body ? '_context')
       AND NOT EXISTS (SELECT FROM exclusions x WHERE x.post_id=c.post_id)
-      AND NOT EXISTS (SELECT FROM post_relations q WHERE q.target_post_id=c.post_id
-                      AND q.response_id=c.response_id AND q.relation_type='quote_of')
+      -- The relation keeps its first response ID across reimports. Check the
+      -- actual quoting record in this batch so an independent import still counts.
+      AND NOT EXISTS (
+          SELECT FROM post_relations q JOIN captured_items src ON src.post_id=q.source_post_id
+          WHERE q.target_post_id=c.post_id AND q.relation_type='quote_of'
+            AND src.response_id=c.response_id AND src.body->>'quoteId'=c.post_id
+      )
 ), subjects AS (
     SELECT DISTINCT ON (coalesce(user_id,'@'||lower(handle))) user_id,handle,state,tracked
     FROM (
