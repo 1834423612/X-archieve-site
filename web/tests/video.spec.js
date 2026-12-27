@@ -160,6 +160,52 @@ test.describe("触屏自动播放", () => {
     isMobile: true,
   });
 
+  test("触屏拖动进度只预览，取消时还原，松手定位不切换媒体", async ({
+    page,
+  }) => {
+    const inline = (await feed(page, false, true)).first();
+    await expect(inline.locator("video")).toHaveJSProperty("paused", false);
+    await inline.press("k");
+    await inline.getByRole("button", { name: "展开视频" }).tap();
+    const viewer = page.getByRole("dialog", { name: "媒体查看器" });
+    const video = viewer.locator("video");
+    await expect(video).toHaveJSProperty("duration", 15);
+    await expect(video).toHaveJSProperty("paused", true);
+    await video.evaluate((v) => (v.currentTime = 4));
+    const slider = viewer.getByRole("slider", { name: "播放进度" });
+    await expect(slider).toHaveValue("4");
+    const rect = await slider.boundingBox();
+    const cdp = await page.context().newCDPSession(page);
+    const touch = (type, ratio) =>
+      cdp.send("Input.dispatchTouchEvent", {
+        type,
+        touchPoints:
+          ratio == null
+            ? []
+            : [
+                {
+                  x: rect.x + rect.width * ratio,
+                  y: rect.y + rect.height / 2,
+                },
+              ],
+      });
+    for (const end of ["touchCancel", "touchEnd"]) {
+      await touch("touchStart", 0.12);
+      await touch("touchMove", 0.82);
+      await expect(viewer.getByRole("tooltip")).toHaveText(/0:12/);
+      await expect(slider).toHaveAttribute("aria-valuetext", /0:12 \/ 0+:15/);
+      await expect(video).toHaveJSProperty("currentTime", 4);
+      await touch(end);
+      await expect(viewer.getByRole("tooltip")).toBeHidden();
+      await expect(video).toHaveAttribute("src", "/api/media/201");
+      await expect(video).toHaveJSProperty("paused", true);
+      await expect
+        .poll(() => video.evaluate((v) => v.currentTime))
+        .toBeCloseTo(end === "touchCancel" ? 4 : 12.3, 1);
+    }
+    await cdp.detach();
+  });
+
   test("轻触画面只切换控件，拖动不触发播放暂停，点明确的按钮再暂停", async ({
     page,
   }) => {
@@ -423,10 +469,9 @@ test("浏览器原生倍速和暂停操作同步到控制栏，离开视野后�
   });
   await player.hover();
   await player.getByRole("button", { name: "播放设置" }).click();
-  await expect(player.getByRole("button", { name: "1.75 倍速" })).toHaveAttribute(
-    "aria-pressed",
-    "true",
-  );
+  await expect(
+    player.getByRole("button", { name: "1.75 倍速" }),
+  ).toHaveAttribute("aria-pressed", "true");
   await player.press("Escape");
   const other = players.nth(4).locator("video");
   await other.scrollIntoViewIfNeeded();
@@ -474,6 +519,38 @@ test("短暂等待后标明缓冲状态，进度条可以用键盘定位", async
   await expect(video).toHaveJSProperty("currentTime", 5);
   await seek.press("ArrowLeft");
   await expect(video).toHaveJSProperty("currentTime", 0);
+});
+
+test("鼠标拖动离开进度条仍可预览和定位，松开只触发一次跳转", async ({
+  page,
+}) => {
+  const player = (await feed(page)).first();
+  const video = player.locator("video");
+  await expect(video).toHaveJSProperty("paused", false);
+  await player.press("k");
+  await expect(video).toHaveJSProperty("paused", true);
+  const slider = player.getByRole("slider", { name: "播放进度" });
+  await slider.press("Home");
+  await expect(video).toHaveJSProperty("currentTime", 0);
+  await expect(video).toHaveJSProperty("seeking", false);
+  await video.evaluate((v) => {
+    v.addEventListener("seeking", () => {
+      v.dataset.seeks = String(Number(v.dataset.seeks || 0) + 1);
+    });
+  });
+  const rect = await slider.boundingBox();
+  await page.mouse.move(rect.x + rect.width * 0.25, rect.y + rect.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(rect.x + rect.width * 0.82, rect.y - 45, { steps: 6 });
+  await expect(player.getByRole("tooltip")).toHaveText(/0:12/);
+  await expect(video).toHaveJSProperty("currentTime", 0);
+  await page.mouse.up();
+  await expect
+    .poll(() => video.evaluate((v) => v.currentTime))
+    .toBeCloseTo(12.3, 1);
+  await expect(video).toHaveAttribute("data-seeks", "1");
+  await expect(video).toHaveJSProperty("paused", true);
+  await expect(player.getByRole("tooltip")).toBeHidden();
 });
 
 test("多视频轮播适应窄屏，单次播放一个视频，切换后可以展开", async ({

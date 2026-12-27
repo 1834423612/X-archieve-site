@@ -179,12 +179,25 @@ function Control({ label, icon, filled, shortcut, className = "", ...props }) {
   );
 }
 
-function Progress({ time, duration, buffered, seek }) {
+function Progress({ time, duration, buffered, seek, scrub }) {
+  const drag = useRef(null);
   const [preview, setPreview] = useState(null);
   const played = duration ? percent(time / duration) : "0%";
   function point(e) {
     const box = e.currentTarget.getBoundingClientRect();
-    setPreview(clamp((e.clientX - box.left) / box.width));
+    return clamp((e.clientX - box.left) / box.width);
+  }
+  function move(e) {
+    if (drag.current !== null && drag.current !== e.pointerId) return;
+    const fraction = point(e);
+    setPreview(fraction);
+    if (drag.current !== null) scrub(fraction * duration);
+  }
+  function cancel(e) {
+    if (drag.current !== e.pointerId) return;
+    drag.current = null;
+    scrub(null);
+    setPreview(null);
   }
   return (
     <div className="group/seek relative z-10 mx-[5px] -mb-0.5 flex h-8 items-center rounded-md has-focus-visible:outline-2 has-focus-visible:outline-white @max-[245px]:h-6">
@@ -228,20 +241,44 @@ function Progress({ time, duration, buffered, seek }) {
         value={time}
         disabled={!duration}
         className="absolute inset-0 size-full cursor-pointer touch-none opacity-0"
-        onChange={(e) => seek(e.target.valueAsNumber)}
+        onChange={(e) => {
+          if (drag.current === null) seek(e.target.valueAsNumber);
+        }}
         onKeyDown={(e) => {
-          if (e.key === "ArrowRight" || e.key === "ArrowLeft") {
-            e.preventDefault();
-            seek(time + (e.key === "ArrowRight" ? 5 : -5));
-          }
+          const next = {
+            ArrowRight: time + 5,
+            ArrowLeft: time - 5,
+            Home: 0,
+            End: duration,
+          };
+          if (!Object.hasOwn(next, e.key)) return;
+          e.preventDefault();
+          seek(next[e.key]);
         }}
-        onPointerMove={point}
-        onPointerDown={point}
+        onPointerMove={move}
+        onPointerDown={(e) => {
+          if (!e.isPrimary || e.button !== 0 || drag.current !== null) return;
+          // The visible thumb spans the entire rail, unlike the browser's
+          // inset range thumb. Match the pointer and only seek on release.
+          e.preventDefault();
+          e.currentTarget.setPointerCapture(e.pointerId);
+          e.currentTarget.focus({ preventScroll: true });
+          drag.current = e.pointerId;
+          move(e);
+        }}
         onPointerUp={(e) => {
-          if (e.pointerType !== "mouse") setPreview(null);
+          if (drag.current !== e.pointerId) return;
+          drag.current = null;
+          scrub(null);
+          seek(duration * point(e));
+          if (e.pointerType !== "mouse" || !e.currentTarget.matches(":hover"))
+            setPreview(null);
         }}
-        onPointerLeave={() => setPreview(null)}
-        onPointerCancel={() => setPreview(null)}
+        onPointerLeave={() => {
+          if (drag.current === null) setPreview(null);
+        }}
+        onPointerCancel={cancel}
+        onLostPointerCapture={cancel}
       />
     </div>
   );
@@ -277,6 +314,7 @@ function Player({ src, item, full, compact, onExpand, suspended, playback }) {
   const [notice, setNotice] = useState("");
   const [ended, setEnded] = useState(false);
   const [time, setTime] = useState(0);
+  const [previewTime, scrub] = useState(null);
   const [duration, setDuration] = useState(Number(item.duration) || 0);
   const [ratio, setRatio] = useState(
     item.width > 0 && item.height > 0 ? item.width / item.height : 16 / 9,
@@ -294,7 +332,8 @@ function Player({ src, item, full, compact, onExpand, suspended, playback }) {
   const [pip, setPip] = useState(null);
   const [failed, setFailed] = useState(false);
   const silent = muted || !volume;
-  const controls = visible || settings || held;
+  const controls = visible || settings || held || previewTime !== null;
+  const displayTime = previewTime ?? time;
   const expanded = full || fullscreen;
 
   function hide() {
@@ -640,7 +679,13 @@ function Player({ src, item, full, compact, onExpand, suspended, playback }) {
           setPlaying(false);
           const state = players.get(v);
           if (state?.paused) return;
-          if (state && active === v && !v.ended && !v.error && !document.hidden) {
+          if (
+            state &&
+            active === v &&
+            !v.ended &&
+            !v.error &&
+            !document.hidden
+          ) {
             state.paused = true;
             setHeld(true);
             return;
@@ -715,7 +760,10 @@ function Player({ src, item, full, compact, onExpand, suspended, playback }) {
             onTouchStart={(e) => e.stopPropagation()}
             onTouchEnd={(e) => e.stopPropagation()}
           >
-            <Progress {...{ time, duration, buffered, seek }} />
+            <Progress
+              time={displayTime}
+              {...{ duration, buffered, seek, scrub }}
+            />
             <div className="flex items-center">
               <Control
                 className="@max-[112px]:hidden"
@@ -726,7 +774,9 @@ function Player({ src, item, full, compact, onExpand, suspended, playback }) {
                 onClick={toggle}
               />
               <span className="flex-1 min-w-0 truncate px-0.5 text-xs font-medium whitespace-nowrap tabular-nums drop-shadow-sm @min-[350px]:px-1.5 @min-[350px]:text-[13px]">
-                <span className="@max-[260px]:hidden">{clock(time)} / </span>
+                <span className="@max-[260px]:hidden">
+                  {clock(displayTime)} /{" "}
+                </span>
                 <span className="@max-[144px]:hidden">{clock(duration)}</span>
               </span>
               <div className="group/volume relative @max-[76px]:hidden">
