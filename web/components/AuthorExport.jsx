@@ -87,6 +87,7 @@ export default function AuthorExport({ accountId }) {
 
   async function download(event) {
     event.preventDefault();
+    if (busy) return;
     const href = event.currentTarget.href;
     setBusy(true);
     setError("");
@@ -94,14 +95,28 @@ export default function AuthorExport({ accountId }) {
       const latest = await api("/exports/" + id);
       setJob(latest);
       if (latest.state === "succeeded") {
+        // Test the actual file endpoint without buffering a large ZIP in JS.
+        // A successful metadata lookup alone cannot guarantee a usable file.
+        const check = await fetch(href, { method: "HEAD", cache: "no-store" });
+        if (
+          !check.ok ||
+          check.headers.get("content-type")?.split(";")[0] !== "application/zip"
+        ) {
+          if (check.status === 410) {
+            setJob(await api("/exports/" + id));
+            return;
+          }
+          setError("暂时无法下载离线包，请稍后重试。");
+          return;
+        }
         const link = document.createElement("a");
         link.href = href;
         document.body.append(link);
         link.click();
         link.remove();
       }
-    } catch (e) {
-      setError(e.message);
+    } catch {
+      setError("下载检查失败，请检查连接后重试。");
     } finally {
       setBusy(false);
     }
@@ -114,6 +129,8 @@ export default function AuthorExport({ accountId }) {
           <a
             className={primary}
             href={"/api/exports/" + id + "/file"}
+            aria-disabled={busy}
+            download
             onClick={download}
           >
             <Icon icon="lucide:download" size={16} />

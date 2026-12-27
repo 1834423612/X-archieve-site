@@ -847,6 +847,9 @@ test("作者离线包排队、轮询、刷新恢复和撤销后的下载检查",
     return r.fulfill({ json: summary() });
   });
   await page.route("**/api/exports/" + id + "/file", async (r) => {
+    if (r.request().method() === "HEAD") {
+      return r.fulfill({ status: 200, contentType: "application/zip" });
+    }
     downloads++;
     return r.fulfill({
       body: "PK",
@@ -870,6 +873,15 @@ test("作者离线包排队、轮询、刷新恢复和撤销后的下载检查",
   );
   await page.reload();
   await expect(region.getByRole("link", { name: "下载 ZIP" })).toBeVisible();
+  await page.route(
+    "**/api/exports/" + id + "/file",
+    (r) => r.fulfill({ status: 500, json: { error: "Internal Server Error" } }),
+    { times: 1 },
+  );
+  await region.getByRole("link", { name: "下载 ZIP" }).click();
+  await expect(region.getByRole("alert")).toContainText("暂时无法下载离线包");
+  await expect(page).toHaveURL(/\/authors\/a1$/);
+  expect(downloads).toBe(0);
   await Promise.all([
     page.waitForEvent("download"),
     region.getByRole("link", { name: "下载 ZIP" }).click(),
