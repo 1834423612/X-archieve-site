@@ -58,3 +58,35 @@
    用公开样例验证无令牌、错误令牌和其他域名均不能取得 API 数据，正确令牌才可到达应用。不要自动跟随登录跳转。任何一次未授权访问能读到正文，都应先停下修复。
 5. **最后才考虑接入账号。** 仅在已有合法授权、符合 FxEmbed 要求的凭据时继续。官方流程由 `credentials.json` 生成加密的 `credentials.enc.json`，构建时嵌入私有 Worker。将匹配的 `CREDENTIAL_KEY` 保存为该 Worker 独享的 [Secret](https://developers.cloudflare.com/workers/configuration/secrets/)。更换凭据后要重新构建并部署私有实例。仅更新 R2 文件或 Secret 不会替换构建中的凭据包。本机 OAuth 工具生成的令牌不能直接填入该格式。
 6. **单独限速并验证。** 私有入口需在服务端另设低频限制，不接入公开双源队列。本机工具的限额不会自动约束 Worker。先用自己发布的内容确认流程。Access 拒绝、X 无权访问或内容不可用时停止，429 按上游要求等待。停用时先撤销 Access 令牌，再移除私有实例的账号配置并撤销对应的 X 授权。
+
+### 私有实例的构建顺序
+
+下面的命令只适用于第 4 步已验证通过的**独立私有实例**。不要在当前公开部署目录直接执行，也不要把私有实例写入归档站的 `FXEMBED_PROFILE_ORIGIN` 或 `FXEMBED_SECONDARY_ORIGIN`。普通的公开回退参数不会检查身份。
+
+1. 在独立工作目录准备项目依赖及 `wrangler.private.toml`。确认 Worker 名、Cloudflare 账户和唯一私有域名。以 `fx-private` 为例，固定 `name = "fx-private"`、`main = "./dist/worker.js"`、`workers_dev = false`、`preview_urls = false`。若要按下方命令手动构建，请移除示例配置中的自动构建段，防止部署时重复构建。先以匿名版测试拒绝策略，确认不存在可直接访问的备用入口。
+2. 运行 `umask 077`。仅在此前提下按 [FxEmbed 凭据格式](https://docs.fxembed.com/deployment/credentials/) 准备自己已获授权的 `credentials.json`。文件顶层是 `twitter.accounts` 数组，每个账号使用 `username`、`authToken`、`csrfToken`，可选 `suspended`。这些是敏感的会话凭据，不要发给他人、粘贴到聊天或写进命令行。官方 OAuth 令牌和 Cloudflare 服务令牌均不能代替这些字段。若不希望维护网页会话凭据，请用上方的本机 OAuth 方案。
+3. 检查 `git check-ignore credentials.json credentials.enc.json .credential-key` 能列出这三个文件，并且 `git ls-files -- credentials.json credentials.enc.json .credential-key` 没有输出。以下命令使用当前仓库的 npm 脚本。首次加密时工具会生成并打印密钥，故关闭命令跟踪并丢弃标准输出。
+
+   ```bash
+   set -eu
+   set +x
+   umask 077
+   chmod 600 credentials.json
+   npm run credentials:encrypt >/dev/null
+   chmod 600 .credential-key credentials.enc.json
+   test -s .credential-key
+   test -s credentials.enc.json
+   npm run build:atmosphere
+   npm run build-local
+   ```
+
+4. 确认上述私有构建仍包含 Access 验证、只读路径和限速。用 `npx wrangler whoami` 核对账户。下面两条命令会更新线上私有实例。[写入 Worker Secret](https://developers.cloudflare.com/workers/configuration/secrets/) 自身也会发布版本。保持 Access 策略生效，凭据加密密钥只通过标准输入传入。
+
+   ```bash
+   npx wrangler secret put CREDENTIAL_KEY --config wrangler.private.toml --name fx-private < .credential-key
+   npx wrangler deploy --no-bundle --config wrangler.private.toml --name fx-private
+   ```
+
+5. 再次检查匿名请求、错误令牌和过期令牌均失败。使用正确服务令牌，从自己的后端发起一次本人账号可见的测试请求。核对没有共享缓存和公共回退。创建账号凭据包不需要把文件放进现有媒体桶。按密钥管理要求保管或清理本地明文，避免 Git、CI 日志、备份同步工具收录。
+
+**访问权限的边界**　网页上有权查看不代表 FxEmbed 一定能返回受保护内容。若还有 X 的权限拒绝、账号限制或上游错误，保留失败状态。当前站点不接受 `?private=1`、`?sig=...` 等参数来调用个人账号。
