@@ -170,7 +170,7 @@ def heartbeat(job):
         stop.set()
 
 
-def release(db, j, state, delay=0, error=None, reset=False):
+def release(db, j, state, delay=0, error=None, reset=False, *, partial=False):
     fence(db, j)
     db.execute(
         """UPDATE jobs SET state=%s,lease_owner=NULL,lease_until=NULL,run_after=now()+make_interval(secs=>%s),
@@ -186,7 +186,7 @@ def release(db, j, state, delay=0, error=None, reset=False):
                       next_sync=CASE WHEN %s THEN now()+make_interval(secs=>%s) ELSE next_sync END WHERE handle=%s""",
             (
                 target_state,
-                state == "succeeded",
+                state == "succeeded" and not partial,
                 state == "succeeded",
                 max(60, int(os.getenv("ARCHIVE_SYNC_SECONDS", "3600"))),
                 handle,
@@ -280,7 +280,10 @@ def schedule(db):
         }
         if target["source"] == "fxembed" and target["user_id"]:
             previous = db.execute(
-                """SELECT payload->>'headRoute' AS route FROM jobs
+                """SELECT payload->>'headRoute' AS route, (
+                     SELECT state FROM source_progress
+                     WHERE scope=coalesce(jobs.payload->>'scope',jobs.job_id::text)||':fxembed'
+                   ) AS coverage FROM jobs
                    WHERE job_type='timeline' AND payload ? 'headRoute' AND NOT payload ? 'recoveryRoute'
                    AND (state='succeeded' OR payload->>'backlog'='true')
                    AND payload->>'handle'=%s AND payload->>'anchorUserId'=%s
@@ -289,6 +292,10 @@ def schedule(db):
             ).fetchone()
             if previous:
                 p.update(anchorUserId=target["user_id"], headRoute=previous["route"])
+                if previous["coverage"] in ("media_only", "posts_only"):
+                    # The ordinary incremental job owns this repair. Start on
+                    # the richest available route without replaying the old list.
+                    p["coverageCheck"] = previous["coverage"]
         queue(db, "timeline", run, p)
         db.execute("UPDATE targets SET state='syncing' WHERE handle=%s", (target["handle"],))
     schedule_healthy_media(db)
@@ -1006,7 +1013,7 @@ def collect_page(db, j, *, early_profile=False):
     elif stalled or at_limit:
         release(db, j, "paused", error=state)
     elif not more or recent_end:
-        release(db, j, "succeeded")
+        release(db, j, "succeeded", partial=state in ("media_only", "posts_only"))
         if anchored and p.get("recheckPartial") and not p.get("backlog"):
             # One early retry per degraded period. Schedule relative to completion,
             # preserving shorter custom intervals and all provider cooldowns.

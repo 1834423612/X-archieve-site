@@ -6,6 +6,7 @@ from unittest.mock import patch
 from worker import crawl, jobs
 from worker.database import connect
 from worker.ingest import queue
+from worker.media import UpstreamError
 from worker.remote_state import mark_protected
 
 
@@ -54,6 +55,40 @@ class PublicRecovery(TestCase):
                 "INSERT INTO source_progress(scope,cursor,pages,state) VALUES (%s,%s,25,%s)",
                 (name + ":fxembed", cursor, state),
             )
+
+    def test_degraded_account_is_not_success_until_scheduled_full_coverage_recovers(
+        self,
+    ):
+        crawl.enqueue(self.db, [("handle", "sample")])
+        jobs.schedule(self.db)
+        task = jobs.claim(self.db)
+        self.http.side_effect = [
+            {"user": post("8")["author"]},
+            UpstreamError(500),
+            UpstreamError(500),
+            {"results": [post("8")]},
+        ]
+        jobs.process(self.db, task)
+        self.assertIsNone(
+            self.db.execute("SELECT last_success FROM targets").fetchone()[
+                "last_success"
+            ]
+        )
+        self.db.execute("UPDATE targets SET next_sync=now()")
+        jobs.schedule(self.db)
+        jobs.schedule(self.db)
+        retry = jobs.claim(self.db)
+        self.assertEqual(retry["payload"]["coverageCheck"], "media_only")
+        self.http.side_effect = [{"results": [post("9"), post("8")]}, {"results": []}]
+        jobs.process(self.db, retry)
+        self.assertEqual(self.http.call_args.args[1]["with_replies"], "true")
+        self.db.execute("UPDATE jobs SET run_after=now()")
+        jobs.process(self.db, jobs.claim(self.db))
+        self.assertIsNotNone(
+            self.db.execute("SELECT last_success FROM targets").fetchone()[
+                "last_success"
+            ]
+        )
 
     def job(self, key="sample"):
         return self.db.execute(
