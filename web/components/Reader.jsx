@@ -159,9 +159,12 @@ export default function Reader({ section, id, filters }) {
   const router = useRouter();
   const [revision, setRevision] = useState(0);
   const [statusRevision, setStatusRevision] = useState(0);
-  const [dialog, open] = useState(null);
+  const [dialog, setDialog] = useState(null);
+  // Each opening owns its close callback, even if a pending capture finishes later.
+  const open = useCallback((name) => setDialog({ name }), []);
+  const close = () =>
+    setDialog((current) => (current === dialog ? null : current));
   const [message, notify] = useState("");
-  const close = () => open(null);
   const refresh = useCallback(() => setRevision((x) => x + 1), []);
   const status = useResource("/status", revision + statusRevision);
   const accounts = useResource(
@@ -221,9 +224,8 @@ export default function Reader({ section, id, filters }) {
     }
     window.addEventListener("keydown", shortcut);
     return () => window.removeEventListener("keydown", shortcut);
-  }, [section, router]);
+  }, [section, router, open]);
   function done(text) {
-    close();
     notify(text);
     setStatusRevision((r) => r + 1);
   }
@@ -256,7 +258,7 @@ export default function Reader({ section, id, filters }) {
           gesture.current =
             !section &&
             e.touches.length === 1 &&
-              !e.target.closest("dialog,button,input,video,textarea,[data-count]")
+            !e.target.closest("dialog,button,input,video,textarea,[data-count]")
               ? e.touches[0]
               : null;
         }}
@@ -291,14 +293,20 @@ export default function Reader({ section, id, filters }) {
         </main>
       </div>
       <Sidebar {...{ section, id, filters, actions, accounts, open }} />
-      {dialog === "drawer" && <Drawer {...{ section, open, close }} />}
-      {dialog === "capture" && (
+      {dialog?.name === "drawer" && <Drawer {...{ section, open, close }} />}
+      {dialog?.name === "capture" && (
         <ArchiveDialog name="备份帖子" close={close}>
-          <Composer modal done={done} />
+          <Composer
+            modal
+            done={(text) => {
+              close();
+              done(text);
+            }}
+          />
         </ArchiveDialog>
       )}
-      {dialog === "settings" && <Settings close={close} />}
-      {dialog === "stats" && (
+      {dialog?.name === "settings" && <Settings close={close} />}
+      {dialog?.name === "stats" && (
         <Summary status={status} retry={refresh} close={close} />
       )}
       {message && (
