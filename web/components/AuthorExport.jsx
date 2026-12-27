@@ -1,11 +1,12 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import Link from "next/link";
 import Icon from "./Icon";
 import { api, dateLabel, mutate } from "./client";
-import { button, muted, primary } from "./styles";
+import { button, muted, primary, textButton } from "./styles";
 
-const labels = {
+export const labels = {
   queued: "离线包已排队",
   running: "正在生成离线包",
   succeeded: "离线包已就绪",
@@ -14,7 +15,35 @@ const labels = {
   missing: "离线包文件已不可用",
   failed: "离线包生成失败",
 };
-const working = (job) => job && ["queued", "running"].includes(job.state);
+export const working = (job) =>
+  job && ["queued", "running"].includes(job.state);
+
+// Let the browser stream the attachment to disk, even for multi-GB exports.
+// Metadata may still look ready when the server cannot open the actual ZIP.
+export async function downloadZip(id, onChange) {
+  const path = "/exports/" + encodeURIComponent(id);
+  const latest = await api(path);
+  onChange(latest);
+  if (latest.state !== "succeeded") return;
+  const href = "/api" + path + "/file";
+  const check = await fetch(href, { method: "HEAD", cache: "no-store" });
+  if (
+    !check.ok ||
+    check.headers.get("content-type")?.split(";")[0] !== "application/zip"
+  ) {
+    if (check.status === 410) {
+      const changed = await api(path);
+      onChange(changed);
+      if (changed.state !== "succeeded") return;
+    }
+    throw new Error("暂时无法下载离线包，请稍后重试。");
+  }
+  const link = document.createElement("a");
+  link.href = href;
+  document.body.append(link);
+  link.click();
+  link.remove();
+}
 
 export default function AuthorExport({ accountId }) {
   const path = "/accounts/" + encodeURIComponent(accountId) + "/exports";
@@ -88,35 +117,12 @@ export default function AuthorExport({ accountId }) {
   async function download(event) {
     event.preventDefault();
     if (busy) return;
-    const href = event.currentTarget.href;
     setBusy(true);
     setError("");
     try {
-      const latest = await api("/exports/" + id);
-      setJob(latest);
-      if (latest.state === "succeeded") {
-        // Test the actual file endpoint without buffering a large ZIP in JS.
-        // A successful metadata lookup alone cannot guarantee a usable file.
-        const check = await fetch(href, { method: "HEAD", cache: "no-store" });
-        if (
-          !check.ok ||
-          check.headers.get("content-type")?.split(";")[0] !== "application/zip"
-        ) {
-          if (check.status === 410) {
-            setJob(await api("/exports/" + id));
-            return;
-          }
-          setError("暂时无法下载离线包，请稍后重试。");
-          return;
-        }
-        const link = document.createElement("a");
-        link.href = href;
-        document.body.append(link);
-        link.click();
-        link.remove();
-      }
-    } catch {
-      setError("下载检查失败，请检查连接后重试。");
+      await downloadZip(id, setJob);
+    } catch (error) {
+      setError(error.message);
     } finally {
       setBusy(false);
     }
@@ -156,6 +162,9 @@ export default function AuthorExport({ accountId }) {
           />
           {job && !working(job) ? "重新生成离线包" : "生成离线包"}
         </button>
+        <Link href="/exports" className={textButton + " px-2 py-2"}>
+          管理离线包
+        </Link>
       </div>
       {job && (
         <p className={muted + " mt-2"} role="status">
