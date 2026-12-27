@@ -7,7 +7,11 @@ import Icon from "./Icon";
 import { previewText, textParts } from "./post-text.mjs";
 import Share from "./Share";
 import { actionIcon, AuthorCard, PostMenu } from "./PostMenus";
-import { rememberFeed, returnPosition } from "./reading-position";
+import {
+  rememberFeed,
+  rememberPostMarks,
+  returnPosition,
+} from "./reading-position";
 import {
   button,
   field,
@@ -504,6 +508,7 @@ function PostCard({
     setPending(values);
     try {
       await mutate(postUrl(post.id) + "/marks", "PUT", values);
+      rememberPostMarks(post.id, values);
       onMarks(post.id, values);
       return true;
     } catch (e) {
@@ -980,7 +985,7 @@ function FeedResults({
             tile={grid}
             quote={byId.get(p.quoteId)}
             key={p.eventId || p.id}
-            remember={(postId) => rememberFeed(endpoint, postId, extra)}
+            remember={(postId) => rememberFeed(endpoint, postId, extra, marks)}
             post={p}
             onMarks={(id, values) => {
               setMarks((old) => ({ ...old, [id]: { ...old[id], ...values } }));

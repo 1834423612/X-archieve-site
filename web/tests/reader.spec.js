@@ -565,7 +565,9 @@ test("首页记住媒体库，分享面板复制本地链接并切换书签", as
   await expect(page.getByRole("article")).toContainText(first.text);
 });
 
-test("打开第二页帖子空白处再返回，恢复准确滚动位置及分页", async ({ page }) => {
+test("打开第二页帖子再返回，恢复滚动位置、分页和两处操作过的喜欢与书签", async ({
+  page,
+}) => {
   await archive(page);
   const rows = Array.from({ length: 40 }, (_, i) => ({
     ...first,
@@ -588,14 +590,20 @@ test("打开第二页帖子空白处再返回，恢复准确滚动位置及分�
   await page.getByRole("button", { name: "加载更多" }).click();
   const entry = page.getByRole("article").filter({ hasText: "夏日阅读笔记" });
   await entry.evaluate((el) => el.scrollIntoView({ block: "center" }));
+  await entry.getByRole("button", { name: "加入书签" }).click();
+  await expect(entry.getByRole("button", { name: "移除书签" })).toBeEnabled();
   const before = await page.evaluate(() => window.scrollY);
   expect(before).toBeGreaterThan(1500);
   await entry.click({ position: { x: 5, y: 20 } });
   await expect(page).toHaveURL(/\/posts\/100$/);
+  await entry.getByRole("button", { name: "喜欢这条帖子" }).click();
+  await expect(entry.getByRole("button", { name: "取消喜欢" })).toBeEnabled();
   await page.getByRole("link", { name: "返回时间线" }).click();
   await expect(entry).toBeVisible();
   await expect(page.getByRole("article")).toHaveCount(41);
   await expect.poll(() => page.evaluate(() => window.scrollY)).toBe(before);
+  await expect(entry.getByRole("button", { name: "移除书签" })).toBeEnabled();
+  await expect(entry.getByRole("button", { name: "取消喜欢" })).toBeEnabled();
 });
 
 test("触屏滑动媒体，离线图标和未知作者保持可读", async ({ page }) => {
