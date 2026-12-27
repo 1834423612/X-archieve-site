@@ -560,18 +560,7 @@ function MarkButton({ type, active, busy, toggle, size, count }) {
   );
 }
 
-function PostCard({
-  post,
-  detail = false,
-  onMarks,
-  quote,
-  tile,
-  connected,
-  linkedAbove,
-  directReply,
-  parent = post.parentAuthor,
-  replyCount,
-}) {
+function usePostActions({ post, onMarks, detail, replyCount }) {
   const [pending, setPending] = useState(null);
   const [error, setError] = useState("");
   const busy = !!pending;
@@ -592,8 +581,6 @@ function PostCard({
     }
   };
   const current = pending ? { ...post, ...pending } : post;
-  const router = useRouter();
-  const author = post.author;
   const size = detail ? 22.5 : 18.75;
   const metrics = post.metrics || {};
   const share = (
@@ -616,58 +603,10 @@ function PostCard({
     />
   );
   const href = postUrl(post.id);
-  const avatar = author.id ? (
-    <Link
-      href={authorUrl(author.id)}
-      className="shrink-0 rounded-full transition-[filter] duration-200 hover:brightness-90"
-      aria-label="查看作者主页"
-    >
-      <Avatar author={author} />
-    </Link>
-  ) : (
-    <Avatar author={author} />
-  );
-  const byline = (
-    <header
-      className={"flex min-w-0 items-start gap-2 " + (detail ? "mb-3" : "")}
-    >
-      {detail && avatar}
-      <div
-        className={
-          "flex min-w-0 flex-1 gap-x-1 text-[15px] leading-5 " +
-          (detail
-            ? "flex-col items-start [&>span]:max-w-full [&>button]:max-w-full"
-            : "items-baseline")
-        }
-      >
-        <AuthorCard author={author} />
-        {author.handle && (
-          <span className="min-w-0 truncate text-secondary">
-            @{author.handle}
-          </span>
-        )}
-        {!detail && (
-          <>
-            <span className="text-secondary">·</span>
-            <Link
-              className="shrink-0 text-secondary hover:underline"
-              href={href}
-              title={dateLabel(post.createdAt, true)}
-            >
-              <time dateTime={post.createdAt || undefined}>
-                {shortDate(post.createdAt)}
-              </time>
-            </Link>
-          </>
-        )}
-      </div>
-      <PostMenu id={post.id} detail={detail} />
-    </header>
-  );
   function renderActions(mode) {
     const stage = mode === "stage";
     const panel = mode === "panel";
-    const size = stage || panel || detail ? 22.5 : 18.75;
+    const size = panel || detail ? 22.5 : 18.75;
     return (
       <>
         <Link
@@ -737,6 +676,92 @@ function PostCard({
       </>
     );
   }
+
+  return { renderActions, error, bookmark, share };
+}
+
+function ClipActions({ post, onMarks, mode }) {
+  const { renderActions } = usePostActions({ post, onMarks });
+  return renderActions(mode);
+}
+
+function PostCard({
+  post,
+  detail = false,
+  onMarks,
+  quote,
+  tile,
+  videoFeed,
+  connected,
+  linkedAbove,
+  directReply,
+  parent = post.parentAuthor,
+  replyCount,
+}) {
+  const router = useRouter();
+  const author = post.author;
+  const href = postUrl(post.id);
+  const metrics = post.metrics || {};
+  const { renderActions, error, bookmark, share } = usePostActions({
+    post,
+    onMarks,
+    detail,
+    replyCount,
+  });
+  const clips = videoFeed && {
+    ...videoFeed,
+    actionsFor: (other, mode) => (
+      <ClipActions key={other.id} post={other} onMarks={onMarks} mode={mode} />
+    ),
+  };
+  const avatar = author.id ? (
+    <Link
+      href={authorUrl(author.id)}
+      className="shrink-0 rounded-full transition-[filter] duration-200 hover:brightness-90"
+      aria-label="查看作者主页"
+    >
+      <Avatar author={author} />
+    </Link>
+  ) : (
+    <Avatar author={author} />
+  );
+  const byline = (
+    <header
+      className={"flex min-w-0 items-start gap-2 " + (detail ? "mb-3" : "")}
+    >
+      {detail && avatar}
+      <div
+        className={
+          "flex min-w-0 flex-1 gap-x-1 text-[15px] leading-5 " +
+          (detail
+            ? "flex-col items-start [&>span]:max-w-full [&>button]:max-w-full"
+            : "items-baseline")
+        }
+      >
+        <AuthorCard author={author} />
+        {author.handle && (
+          <span className="min-w-0 truncate text-secondary">
+            @{author.handle}
+          </span>
+        )}
+        {!detail && (
+          <>
+            <span className="text-secondary">·</span>
+            <Link
+              className="shrink-0 text-secondary hover:underline"
+              href={href}
+              title={dateLabel(post.createdAt, true)}
+            >
+              <time dateTime={post.createdAt || undefined}>
+                {shortDate(post.createdAt)}
+              </time>
+            </Link>
+          </>
+        )}
+      </div>
+      <PostMenu id={post.id} detail={detail} />
+    </header>
+  );
   const actions = renderActions("feed");
   const body = (
     <>
@@ -794,6 +819,7 @@ function PostCard({
         post={post}
         actions={renderActions("stage")}
         sideActions={renderActions("panel")}
+        videoFeed={clips}
         canBlock={Boolean(author.id)}
         inset={detail ? "detail" : "feed"}
       />
@@ -868,6 +894,7 @@ function PostCard({
             post={post}
             actions={renderActions("stage")}
             sideActions={renderActions("panel")}
+            videoFeed={clips}
             canBlock={Boolean(author.id)}
             tile
           />
@@ -1007,6 +1034,7 @@ function FeedResults({
   const byId = new Map(posts.map((post) => [post.id, post]));
   const cursor = extra ? extra.nextCursor : first.data.nextCursor;
   const loadMore = async () => {
+    if (!cursor || busy) return;
     setBusy(true);
     setMoreError("");
     try {
@@ -1072,13 +1100,14 @@ function FeedResults({
       <div
         className={
           grid
-            ? "grid grid-cols-3 gap-0.5 p-0.5"
+            ? "grid grid-cols-3 gap-1 p-1"
             : "divide-y divide-line border-b border-line bg-canvas empty:hidden"
         }
       >
         {posts.map((p) => (
           <PostCard
             tile={grid}
+            videoFeed={{ posts, hasMore: !!cursor, loadMore, busy, moreError }}
             quote={byId.get(p.quoteId)}
             key={p.eventId || p.id}
             post={p}

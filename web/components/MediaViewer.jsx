@@ -5,6 +5,8 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import ArchiveVideo from "./ArchiveVideo";
 import { localMedia, mutate, dateLabel, useResource } from "./client";
 import { AuthorName, Avatar, Loading, ErrorBox } from "./Shared";
+import useClipNavigation from "./useClipNavigation";
+import { mediaStatusLabel } from "./useMediaAvailability";
 import Icon from "./Icon";
 
 const control =
@@ -141,16 +143,38 @@ function PostPanel({ post, close, actions, collapsed }) {
   );
 }
 
-function Photograph({ item, zoom, toggle, dismiss }) {
+function Photograph({ item, zoom, toggle, dismiss, onTap }) {
   const [failed, setFailed] = useState(false);
   const panel = useRef(null);
+  const anchor = useRef(null);
+  const lastTap = useRef(null);
+  function magnify(e) {
+    const box = panel.current.getBoundingClientRect();
+    anchor.current = { x: e.clientX - box.left, y: e.clientY - box.top };
+    toggle();
+  }
+  function tap(e) {
+    if (dismissOutside(e) || !onTap || e.target.tagName !== "IMG") return;
+    const previous = lastTap.current;
+    if (
+      previous &&
+      e.timeStamp - previous.at < 300 &&
+      Math.hypot(e.clientX - previous.x, e.clientY - previous.y) < 28
+    ) {
+      lastTap.current = null;
+      return magnify(e);
+    }
+    lastTap.current = { at: e.timeStamp, x: e.clientX, y: e.clientY };
+    onTap();
+  }
   const drag = useRef(null);
   const url = localMedia(item.url);
   useLayoutEffect(() => {
     const el = panel.current;
     if (!el || !zoom) return;
-    el.scrollLeft = (el.scrollWidth - el.clientWidth) / 2;
-    el.scrollTop = (el.scrollHeight - el.clientHeight) / 2;
+    el.scrollLeft = anchor.current?.x ?? (el.scrollWidth - el.clientWidth) / 2;
+    el.scrollTop = anchor.current?.y ?? (el.scrollHeight - el.clientHeight) / 2;
+    anchor.current = null;
   }, [zoom]);
   function dismissOutside(e) {
     if (zoom || e.target.tagName !== "IMG" || e.detail > 1 || e.touches?.length)
@@ -172,12 +196,13 @@ function Photograph({ item, zoom, toggle, dismiss }) {
       // A tap immediately after a flick may not generate a click.
       e.preventDefault();
       dismiss();
+      return true;
     }
   }
   if (!url || failed)
     return (
       <span className="grid size-full place-items-center">
-        {url ? "媒体读取失败" : "媒体尚未保存"}
+        {url ? "媒体读取失败" : mediaStatusLabel(item)}
       </span>
     );
   return (
@@ -200,13 +225,13 @@ function Photograph({ item, zoom, toggle, dismiss }) {
       onLostPointerCapture={() => {
         drag.current = null;
       }}
-      onDoubleClick={toggle}
-      onClick={dismissOutside}
+      onDoubleClick={onTap ? undefined : magnify}
+      onClick={tap}
       onTouchEnd={dismissOutside}
       className={
         zoom
           ? "size-full cursor-grab overflow-auto overscroll-contain [scrollbar-width:none] active:cursor-grabbing"
-          : "size-full cursor-default"
+          : "size-full cursor-default touch-pinch-zoom"
       }
     >
       <img
@@ -223,16 +248,74 @@ function Photograph({ item, zoom, toggle, dismiss }) {
   );
 }
 
-function MediaTrack({ index, count, zoom, step, pullToClose, children }) {
+function MediaTrack({
+  index,
+  count,
+  zoom,
+  step,
+  pullToClose,
+  vertical,
+  children,
+}) {
   const touch = useRef(null);
   const suppressClick = useRef(false);
+  const track = useRef(null);
+  const wheel = useRef({});
+  useEffect(() => {
+    // A passive React touchmove lets the browser consume the following tap
+    // to stop a fling. Cancel only a viewer drag, never a pinch or a slider.
+    const el = track.current;
+    function ownDrag(e) {
+      const drag = touch.current;
+      if (!drag || !e.cancelable || e.touches.length !== 1) return;
+      const finger = e.touches[0];
+      if (Math.hypot(finger.clientX - drag.x, finger.clientY - drag.y) >= 8)
+        e.preventDefault();
+    }
+    el.addEventListener("touchmove", ownDrag, { passive: false });
+    return () => el.removeEventListener("touchmove", ownDrag);
+  }, []);
+  function browse(e) {
+    if (
+      zoom ||
+      e.ctrlKey ||
+      e.metaKey ||
+      document.fullscreenElement ||
+      window.visualViewport?.scale > 1.01 ||
+      e.target.closest("button,input,a,[data-controls],[data-rates]")
+    )
+      return;
+    const horizontal = Math.abs(e.deltaX) > Math.abs(e.deltaY);
+    if (horizontal ? count < 2 : !vertical) return;
+    const value =
+      (horizontal ? e.deltaX : e.deltaY) *
+      (e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? 500 : 1);
+    const w = wheel.current;
+    if (
+      !w.last ||
+      e.timeStamp - w.last > 190 ||
+      w.axis !== horizontal ||
+      Math.sign(w.total) !== Math.sign(value)
+    ) {
+      w.total = 0;
+      w.used = false;
+    }
+    w.axis = horizontal;
+    w.last = e.timeStamp;
+    w.total += value;
+    if (!w.used && Math.abs(w.total) >= 60) {
+      w.used = true;
+      if (horizontal) step(Math.sign(w.total));
+      else vertical.change(Math.sign(w.total));
+    }
+  }
   function reset(el) {
     const dialog = touch.current?.dialog;
     if (dialog) {
       dialog.style.removeProperty("transition");
       dialog.style.removeProperty("opacity");
-      el.style.removeProperty("--pull");
     }
+    el.style.removeProperty("--pull");
     touch.current = null;
     el.style.removeProperty("transition");
     el.style.removeProperty("--drag");
@@ -240,13 +323,15 @@ function MediaTrack({ index, count, zoom, step, pullToClose, children }) {
   function start(e) {
     if (e.touches.length !== 1) {
       suppressClick.current = true;
-      return reset(e.currentTarget);
+      return reset(e.currentTarget.firstElementChild);
     }
     suppressClick.current = false;
     if (
       zoom ||
       document.fullscreenElement ||
-      e.target.closest("button,input,a,[data-controls],[data-rates]")
+      e.target.closest(
+        "button,input,a,[data-controls],[data-rates],[data-preview-mute],[role=slider]",
+      )
     )
       return;
     if (window.visualViewport?.scale > 1.01) {
@@ -265,7 +350,7 @@ function MediaTrack({ index, count, zoom, step, pullToClose, children }) {
   function move(e) {
     const drag = touch.current;
     if (!drag) return;
-    const el = e.currentTarget;
+    const el = e.currentTarget.firstElementChild;
     if (zoom || drag.index !== index || e.touches.length !== 1) {
       suppressClick.current = true;
       return reset(el);
@@ -276,6 +361,20 @@ function MediaTrack({ index, count, zoom, step, pullToClose, children }) {
     suppressClick.current = true;
     // Lock the axis once. A change of direction cancels rather than switching
     // from paging to dismissing the viewer partway through the same gesture.
+    if (!drag.axis && vertical && Math.abs(dy) > Math.abs(dx) * 1.3) {
+      drag.axis = "clip";
+      drag.height = el.clientHeight;
+      el.style.transition = "none";
+    }
+    if (drag.axis === "clip") {
+      if (!vertical || Math.abs(dx) > Math.abs(dy) * 1.25) return reset(el);
+      const edge = dy < 0 && !vertical.next;
+      const y = edge
+        ? dy / (2 + Math.abs(dy) / 100)
+        : Math.sign(dy) * Math.min(drag.height, Math.abs(dy));
+      el.style.setProperty("--pull", y + "px");
+      return;
+    }
     if (!drag.axis && drag.photo && dy > Math.abs(dx) * 1.5) {
       drag.axis = "y";
       drag.height = el.clientHeight;
@@ -315,8 +414,39 @@ function MediaTrack({ index, count, zoom, step, pullToClose, children }) {
       zoom ||
       drag.index !== index
     )
-      return reset(e.currentTarget);
+      return reset(e.currentTarget.firstElementChild);
     const dx = e.changedTouches[0].clientX - drag.x;
+    if (drag.axis === "clip") {
+      const el = e.currentTarget.firstElementChild;
+      const dy = e.changedTouches[0].clientY - drag.y;
+      const distance = Math.abs(dy);
+      const flick =
+        distance >= 44 && distance > (e.timeStamp - drag.time) * 0.55;
+      reset(el);
+      if (
+        !vertical ||
+        distance < Math.abs(dx) * 1.25 ||
+        (!flick && distance < Math.min(115, drag.height * 0.16))
+      )
+        return;
+      if (dy > 0 && !vertical.prev) return vertical.dismiss();
+      if (
+        (dy > 0 || vertical.next) &&
+        !matchMedia("(prefers-reduced-motion: reduce)").matches
+      ) {
+        // The next slide starts where the preview reached, independently of horizontal paging.
+        const gap = (dy < 0 ? 1 : -1) * Math.max(0, drag.height - distance);
+        el.style.transition = "none";
+        el.style.setProperty("--pull", gap + "px");
+        el.getBoundingClientRect();
+        requestAnimationFrame(() => {
+          el.style.removeProperty("transition");
+          el.style.removeProperty("--pull");
+        });
+      }
+      vertical.change(dy < 0 ? 1 : -1);
+      return;
+    }
     if (drag.axis === "y") {
       const dy = e.changedTouches[0].clientY - drag.y;
       if (
@@ -324,7 +454,7 @@ function MediaTrack({ index, count, zoom, step, pullToClose, children }) {
         dy < Math.min(130, drag.height * 0.2) ||
         dy <= Math.abs(dx) * 1.25
       )
-        return reset(e.currentTarget);
+        return reset(e.currentTarget.firstElementChild);
       touch.current = null;
       e.preventDefault();
       const dialog = drag.dialog;
@@ -339,7 +469,7 @@ function MediaTrack({ index, count, zoom, step, pullToClose, children }) {
       };
       return;
     }
-    reset(e.currentTarget);
+    reset(e.currentTarget.firstElementChild);
     const distance = Math.abs(dx);
     const flick = distance >= 36 && distance > (e.timeStamp - drag.time) * 0.5;
     if (flick || distance >= Math.min(drag.width * 0.2, 100))
@@ -347,14 +477,13 @@ function MediaTrack({ index, count, zoom, step, pullToClose, children }) {
   }
   return (
     <div
-      className="relative size-full motion-safe:transition-transform motion-safe:duration-220 motion-safe:ease-[cubic-bezier(.2,.8,.2,1)] motion-reduce:transition-none"
-      style={{
-        transform: `translate3d(calc(${-index * 100}% + var(--drag, 0px)),var(--pull, 0px),0)`,
-      }}
+      ref={track}
+      onWheel={browse}
+      className="relative size-full"
       onTouchStartCapture={start}
       onTouchMove={move}
       onTouchEndCapture={end}
-      onTouchCancelCapture={(e) => reset(e.currentTarget)}
+      onTouchCancelCapture={(e) => reset(e.currentTarget.firstElementChild)}
       onPointerDownCapture={() => {
         suppressClick.current = false;
       }}
@@ -365,7 +494,31 @@ function MediaTrack({ index, count, zoom, step, pullToClose, children }) {
         e.stopPropagation();
       }}
     >
-      {children}
+      <div
+        className="relative size-full motion-safe:transition-transform motion-safe:duration-220 motion-safe:ease-[cubic-bezier(.2,.8,.2,1)] motion-reduce:transition-none"
+        style={{
+          transform: `translate3d(calc(${-index * 100}% + var(--drag, 0px)),var(--pull, 0px),0)`,
+        }}
+      >
+        {children}
+        {vertical &&
+          [vertical.prev, vertical.next].map(
+            (target, i) =>
+              target && (
+                <div
+                  key={i}
+                  aria-hidden="true"
+                  className="pointer-events-none absolute grid size-full place-content-center justify-items-center gap-3 bg-black text-white/80"
+                  style={{ left: index * 100 + "%", top: i ? "100%" : "-100%" }}
+                >
+                  <Icon icon="lucide:play" size={32} />
+                  {target.post?.author?.handle && (
+                    <span>@{target.post.author.handle}</span>
+                  )}
+                </div>
+              ),
+          )}
+      </div>
     </div>
   );
 }
@@ -411,17 +564,26 @@ function ImageRule({ item }) {
   );
 }
 
-export default function MediaViewer({
-  items,
-  initial,
-  close,
-  post,
-  actions,
-  sideActions,
-  canBlock,
-  playback,
-}) {
-  const [index, setIndex] = useState(initial);
+export default function MediaViewer(view) {
+  const { initial, close, post: origin } = view;
+  const [hidden, setHidden] = useState(false);
+  const [more, setMore] = useState(false);
+  const {
+    index,
+    items,
+    post,
+    actions,
+    sideActions,
+    canBlock,
+    playback,
+    step,
+    vertical,
+  } = useClipNavigation(view, () => {
+    dialog.current?.focus({ preventScroll: true });
+    setZoom(false);
+    setHidden(false);
+    setMore(false);
+  });
   const [zoom, setZoom] = useState(false);
   const [pinched, setPinched] = useState(false);
   const [desktop, setDesktop] = useState(() => matchMedia(wide).matches);
@@ -437,13 +599,13 @@ export default function MediaViewer({
   const url = localMedia(item.url);
   const panel = !!post && desktop;
   const pullToClose = !desktop && !video && url ? dismiss : null;
-  const toggle = () => setZoom((z) => !z);
-  function step(delta) {
-    if (!items[index + delta]) return;
-    dialog.current.focus({ preventScroll: true });
-    setZoom(false);
-    setIndex(index + delta);
-  }
+  const controlsHidden = !desktop && hidden && !video;
+  const toggle = () => {
+    setZoom((z) => !z);
+    setHidden(false);
+    setMore(false);
+  };
+  const single = items.length === 1;
   useEffect(() => {
     const viewport = window.visualViewport;
     if (!viewport) return;
@@ -463,11 +625,11 @@ export default function MediaViewer({
       startUrl.current = null;
       closeRef.current();
     };
-    if (post?.id) {
+    if (origin?.id) {
       history.pushState(
         null,
         "",
-        "#media-" + encodeURIComponent(post.id) + "-" + (initial + 1),
+        "#media-" + encodeURIComponent(origin.id) + "-" + (initial + 1),
       );
       window.addEventListener("popstate", back);
     }
@@ -479,7 +641,7 @@ export default function MediaViewer({
         history.replaceState(null, "", startUrl.current);
       el.close();
     };
-  }, [post?.id, initial]);
+  }, [origin?.id, initial]);
   useEffect(() => {
     if (post?.id && startUrl.current)
       history.replaceState(
@@ -506,10 +668,11 @@ export default function MediaViewer({
       ref={dialog}
       tabIndex={-1}
       aria-label="媒体查看器"
-      className="archive-viewer fixed inset-0 m-0 h-dvh max-h-dvh w-screen max-w-full cursor-default overflow-hidden overscroll-none border-0 bg-black/90 p-0 text-[15px] text-white motion-safe:transition-opacity motion-safe:duration-200 open:flex [&::backdrop]:bg-black/40"
+      className="archive-viewer fixed inset-0 m-0 h-dvh max-h-dvh w-screen max-w-full cursor-default overflow-hidden overscroll-none border-0 bg-black min-[900px]:bg-black/90 p-0 text-[15px] text-white motion-safe:transition-opacity motion-safe:duration-200 open:flex [&::backdrop]:bg-black/40"
       onCancel={(e) => {
         e.preventDefault();
-        dismiss();
+        if (more) setMore(false);
+        else dismiss();
       }}
       onKeyDown={(e) => {
         if (
@@ -518,6 +681,14 @@ export default function MediaViewer({
           e.target.closest("dialog") !== dialog.current
         )
           return;
+        if (
+          vertical &&
+          (e.key === "ArrowUp" || e.key === "ArrowDown") &&
+          !e.target.closest("aside,[data-controls],[data-rates]")
+        ) {
+          e.preventDefault();
+          vertical.change(e.key === "ArrowDown" ? 1 : -1);
+        }
         if (e.key === "ArrowRight" || e.key === "ArrowLeft") {
           e.preventDefault();
           step(e.key === "ArrowRight" ? 1 : -1);
@@ -525,7 +696,14 @@ export default function MediaViewer({
       }}
     >
       <div className="relative flex min-w-0 flex-1 flex-col">
-        <div className="pointer-events-none absolute inset-x-0 top-0 z-20 flex items-center gap-1 p-3 sm:gap-2 [&>a]:pointer-events-auto [&>button]:pointer-events-auto">
+        <div
+          inert={controlsHidden}
+          aria-hidden={controlsHidden}
+          className={
+            "pointer-events-none absolute inset-x-0 top-0 z-20 flex items-center gap-1 p-3 pt-[max(12px,env(safe-area-inset-top))] sm:gap-2 [&>a]:pointer-events-auto [&>button]:pointer-events-auto motion-safe:transition-opacity motion-safe:duration-150 " +
+            (controlsHidden ? "opacity-0" : "")
+          }
+        >
           <button
             type="button"
             aria-label="关闭媒体"
@@ -536,12 +714,26 @@ export default function MediaViewer({
           </button>
           <span
             aria-live="polite"
-            className="rounded-full bg-black/60 px-2 py-1 text-xs tabular-nums"
+            className={
+              single && !desktop
+                ? "sr-only"
+                : "rounded-full bg-black/60 px-2 py-1 text-xs tabular-nums"
+            }
           >
             {video ? "视频" : "图片"}　{index + 1} / {items.length}
           </span>
+          {!desktop && video && post?.author?.handle && (
+            <Link
+              href={postUrl(post.id)}
+              prefetch={false}
+              onClick={() => dismiss(true)}
+              className="min-w-0 truncate rounded-full bg-black/60 px-3 py-1 font-bold"
+            >
+              @{post.author.handle}
+            </Link>
+          )}
           <div className="flex-1" />
-          {!!url && (
+          {!!url && (desktop || more || !single || zoom) && (
             <>
               {!video && canBlock && <ImageRule key={item.id} item={item} />}
               {!video && (
@@ -564,6 +756,16 @@ export default function MediaViewer({
               </a>
             </>
           )}
+          {!desktop && !!url && single && !zoom && (
+            <button
+              className={control}
+              aria-label="更多媒体操作"
+              aria-expanded={more}
+              onClick={() => setMore((value) => !value)}
+            >
+              <Icon icon="lucide:ellipsis" />
+            </button>
+          )}
           {panel && (
             <button
               className={control}
@@ -584,13 +786,14 @@ export default function MediaViewer({
             "relative flex min-h-0 flex-1 items-center justify-center overflow-hidden " +
             (zoom || pinched
               ? "touch-auto"
-              : pullToClose
+              : pullToClose || vertical
                 ? "touch-pinch-zoom"
                 : "touch-pan-y touch-pinch-zoom")
           }
         >
           <MediaTrack
             {...{ index, zoom, step, pullToClose }}
+            vertical={vertical && { ...vertical, dismiss }}
             count={items.length}
           >
             {[index - 1, index, index + 1].map((i) => {
@@ -599,7 +802,7 @@ export default function MediaViewer({
               const active = i === index;
               return (
                 <div
-                  key={slide.id}
+                  key={(post?.id || "") + "-" + slide.id}
                   inert={!active}
                   aria-hidden={!active}
                   className="absolute top-0 size-full"
@@ -610,6 +813,14 @@ export default function MediaViewer({
                       item={slide}
                       zoom={active && zoom}
                       {...{ toggle, dismiss }}
+                      onTap={
+                        !desktop
+                          ? () => {
+                              if (more) setMore(false);
+                              else setHidden((value) => !value);
+                            }
+                          : undefined
+                      }
                     />
                   ) : active ? (
                     <ArchiveVideo item={slide} full playback={playback?.[i]} />
@@ -622,8 +833,44 @@ export default function MediaViewer({
               );
             })}
           </MediaTrack>
+          {vertical && desktop && (
+            <div className="absolute right-3 bottom-24 z-10 flex flex-col gap-3">
+              {[-1, 1].map(
+                (d) =>
+                  (d < 0
+                    ? vertical.prev
+                    : vertical.next || vertical.hasMore) && (
+                    <button
+                      key={d}
+                      type="button"
+                      disabled={d > 0 && !vertical.next && vertical.busy}
+                      aria-label={d < 0 ? "上一个视频" : "下一个视频"}
+                      className={control}
+                      onClick={() => vertical.change(d)}
+                    >
+                      <Icon
+                        icon={d < 0 ? "lucide:arrow-up" : "lucide:arrow-down"}
+                      />
+                    </button>
+                  ),
+              )}
+            </div>
+          )}
+          {vertical &&
+            !vertical.next &&
+            vertical.hasMore &&
+            (vertical.busy || vertical.error) && (
+              <button
+                className="absolute top-16 z-10 rounded-full bg-black/75 px-4 py-2 text-[13px]"
+                disabled={vertical.busy}
+                onClick={() => vertical.change(1)}
+              >
+                {vertical.busy ? "正在查找下一个视频…" : "读取失败，重试"}
+              </button>
+            )}
           {[-1, 1].map(
             (d) =>
+              !controlsHidden &&
               items[index + d] && (
                 <button
                   key={d}
@@ -645,7 +892,15 @@ export default function MediaViewer({
         </div>
         {actions ? (
           <div
-            className="mx-auto flex h-12 w-full max-w-[576px] shrink-0 items-center justify-between px-4"
+            inert={controlsHidden}
+            aria-hidden={controlsHidden}
+            className={
+              "mx-auto flex w-full shrink-0 items-center justify-between px-4 pb-[env(safe-area-inset-bottom)] h-[calc(48px+env(safe-area-inset-bottom))] max-w-[390px] min-[900px]:max-w-[576px] motion-safe:transition-opacity motion-safe:duration-150 " +
+              (!desktop && !video
+                ? "absolute inset-x-0 bottom-0 z-10 bg-linear-to-t from-black/65 "
+                : "") +
+              (controlsHidden ? "pointer-events-none opacity-0" : "")
+            }
             onClick={(e) => {
               if (e.target.closest('a[href^="/posts/"]')) dismiss(true);
             }}
@@ -662,6 +917,7 @@ export default function MediaViewer({
       </div>
       {panel && (
         <PostPanel
+          key={post.id}
           collapsed={collapsed}
           post={post}
           close={() => dismiss(true)}

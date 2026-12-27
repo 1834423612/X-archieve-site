@@ -12,6 +12,7 @@ import Icon from "./Icon";
 import ArchiveVideo from "./ArchiveVideo";
 import MediaViewer from "./MediaViewer";
 import { localMedia } from "./client";
+import useMediaAvailability, { mediaStatusLabel } from "./useMediaAvailability";
 
 function ratio(item) {
   return item.width > 0 && item.height > 0 ? item.width / item.height : 1;
@@ -72,7 +73,7 @@ function Thumbnail({ item, index, open, tile, stacked, single, style }) {
       {!url || failed === url ? (
         <span className="flex flex-col items-center gap-1 text-sm">
           <Icon icon="lucide:image-off" />
-          {url ? "媒体读取失败" : "媒体尚未保存"}
+          {url ? "媒体读取失败" : mediaStatusLabel(item)}
         </span>
       ) : video ? (
         <>
@@ -326,7 +327,7 @@ function Carousel({ items, open, inset, playback, suspended, rail }) {
 }
 
 export default function MediaGrid({
-  items,
+  items: originals,
   canBlock = false,
   tile = false,
   post,
@@ -336,6 +337,7 @@ export default function MediaGrid({
   videoFeed,
 }) {
   const [index, setIndex] = useState(null);
+  const items = useMediaAvailability(originals);
   const rail = useRef(null);
   const viewed = useRef(null);
   const onIndexChange = useCallback((position) => {
@@ -356,8 +358,9 @@ export default function MediaGrid({
     setIndex(null);
   }
   const playback = useMemo(
-    () => items?.map((item) => (item.kind === "video" ? createRef() : null)),
-    [items],
+    () =>
+      originals?.map((item) => (item.kind === "video" ? createRef() : null)),
+    [originals],
   );
   if (!items?.length) return null;
   const first = items[0];
