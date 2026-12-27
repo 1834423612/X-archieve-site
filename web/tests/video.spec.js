@@ -6,16 +6,7 @@ const clip = Buffer.from(
   "base64",
 );
 
-async function feed(page, withPhoto = false, autoplay = true) {
-  if (autoplay) {
-    await page.context().addCookies([
-      {
-        name: "archive_autoplay",
-        value: "1",
-        url: new URL("/", test.info().project.use.baseURL).href,
-      },
-    ]);
-  }
+async function feed(page, withPhoto = false, carousel = false) {
   const author = { id: "7", handle: "reader", name: "读书人" };
   const posts = Array.from({ length: 8 }, (_, i) => ({
     author,
@@ -34,6 +25,14 @@ async function feed(page, withPhoto = false, autoplay = true) {
       },
     ],
   }));
+  if (carousel) {
+    posts[0].media.push({
+      ...posts[0].media[0],
+      id: "301",
+      url: "/api/media/301",
+      alt: "第 2 个片段",
+    });
+  }
   if (withPhoto) {
     posts[1].media = [
       {
@@ -87,21 +86,42 @@ async function feed(page, withPhoto = false, autoplay = true) {
   return page.getByRole("group", { name: "视频播放器" });
 }
 
-test("首次打开默认暂停，设置里的自动播放开关跨刷新生效", async ({ page }) => {
-  const player = (await feed(page, false, false)).first();
+test("首次打开静音自动播放，手动关闭跨刷新保留，允许重新开启", async ({
+  page,
+}) => {
+  const player = (await feed(page)).first();
   const video = player.locator("video");
+  await expect(video).toHaveJSProperty("paused", false);
+  await expect(video).toHaveJSProperty("muted", true);
+  await page.keyboard.press("Shift+?");
+  const pref = page.getByRole("switch", { name: "静音自动播放视频" });
+  await expect(pref).toBeChecked();
+  await pref.click();
+  await page.keyboard.press("Escape");
+  await expect(video).toHaveJSProperty("paused", true);
+  await page.reload();
   await expect(video).toHaveJSProperty("duration", 15);
   await expect(video).toHaveJSProperty("paused", true);
   await expect(player.getByRole("button", { name: "播放视频" })).toBeVisible();
   await page.keyboard.press("Shift+?");
-  const pref = page.getByRole("switch", { name: "静音自动播放视频" });
   await expect(pref).not.toBeChecked();
   await pref.click();
   await page.keyboard.press("Escape");
   await expect(video).toHaveJSProperty("paused", false);
-  await page.reload();
-  await expect(video).toHaveJSProperty("paused", false);
   await expect(video).toHaveJSProperty("muted", true);
+});
+
+test("系统减少动态效果实时生效，保留手动播放和暂停", async ({ page }) => {
+  const player = (await feed(page)).first();
+  const video = player.locator("video");
+  await expect(video).toHaveJSProperty("paused", false);
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await expect(video).toHaveJSProperty("paused", true);
+  await player.press("k");
+  await expect(video).toHaveJSProperty("paused", false);
+  await player.press("k");
+  await page.emulateMedia({ reducedMotion: "no-preference" });
+  await expect(video).toHaveJSProperty("paused", true);
 });
 
 test("单个可见视频静音自动播放，手动暂停和键盘操作不会打开帖子", async ({
@@ -121,7 +141,19 @@ test("单个可见视频静音自动播放，手动暂停和键盘操作不会�
       );
   await expect.poll(playing).toEqual([true]);
   await player.hover();
-  await player.getByRole("button", { name: "暂停", exact: true }).click();
+  const pause = player.getByRole("button", { name: "暂停", exact: true });
+  const frame = await player.boundingBox();
+  const button = await pause.boundingBox();
+  const bar = await player
+    .getByRole("slider", { name: "播放进度" })
+    .boundingBox();
+  expect(button.width).toBe(30);
+  expect(button.height).toBe(30);
+  expect(button.x - frame.x).toBeCloseTo(5, 0);
+  expect(frame.y + frame.height - button.y - button.height).toBeCloseTo(7, 0);
+  expect(frame.y + frame.height - bar.y - bar.height / 2).toBeCloseTo(51, 0);
+  expect(bar.x - frame.x).toBeCloseTo(10, 0);
+  await pause.click();
   await expect(video).toHaveJSProperty("paused", true);
   await player.press("m");
   await expect(video).toHaveJSProperty("muted", false);
@@ -246,4 +278,55 @@ test("打开图片查看器时暂停后台视频，离开后自动播放保持�
   await viewer.getByRole("button", { name: "关闭媒体" }).click();
   await expect(video).toHaveJSProperty("paused", false);
   await expect(video).toHaveJSProperty("muted", true);
+});
+
+test("短暂等待后标明缓冲状态，进度条可以用键盘定位", async ({ page }) => {
+  const player = (await feed(page)).first();
+  const video = player.locator("video");
+  await expect(video).toHaveJSProperty("readyState", 4);
+  const loading = player.getByRole("status", { name: "正在缓冲" });
+  await video.dispatchEvent("waiting");
+  await expect(loading).toBeVisible();
+  await video.dispatchEvent("playing");
+  await expect(loading).toBeHidden();
+  await player.press("k");
+  const seek = player.getByRole("slider", { name: "播放进度" });
+  await seek.press("Home");
+  await seek.press("ArrowRight");
+  await expect(video).toHaveJSProperty("currentTime", 5);
+  await seek.press("ArrowLeft");
+  await expect(video).toHaveJSProperty("currentTime", 0);
+});
+
+test("多视频轮播适应窄屏，单次播放一个视频，切换后可以展开", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 320, height: 720 });
+  await feed(page, false, true);
+  const post = page.getByRole("article").first();
+  const clips = post.getByRole("group", { name: "视频播放器" });
+  await expect(clips).toHaveCount(2);
+  const first = clips.first().locator("video");
+  const second = clips.last().locator("video");
+  await expect(first).toHaveJSProperty("paused", false);
+  await post.getByRole("button", { name: "向右滚动媒体" }).click();
+  await expect(second).toHaveJSProperty("paused", false);
+  await expect(first).toHaveJSProperty("paused", true);
+  await expect(second).toHaveJSProperty("muted", true);
+  await clips.last().hover();
+  const expand = clips.last().getByRole("button", { name: "展开视频" });
+  await expect(expand).toBeInViewport();
+  await expand.click();
+  const viewer = page.getByRole("dialog", { name: "媒体查看器" });
+  await expect(viewer.locator("video")).toHaveAttribute(
+    "src",
+    "/api/media/301",
+  );
+  await expect(page.locator("article video").first()).toHaveJSProperty(
+    "paused",
+    true,
+  );
+  expect(
+    await page.evaluate(() => document.documentElement.scrollWidth),
+  ).toBeLessThanOrEqual(320);
 });

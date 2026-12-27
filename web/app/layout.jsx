@@ -10,7 +10,7 @@ export const metadata = {
 export default async function Layout({ children }) {
   const preferences = await cookies();
   const dark = preferences.get("archive_theme")?.value === "dark";
-  const autoplay = preferences.get("archive_autoplay")?.value === "1";
+  const autoplay = preferences.get("archive_autoplay")?.value !== "0";
   return (
     <html
       lang="zh-CN"

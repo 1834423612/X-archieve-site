@@ -52,7 +52,7 @@ export function ArchiveDialog({ name, close, children }) {
 
 export function Settings({ close }) {
   const [autoplay, setAutoplay] = useState(
-    () => document.documentElement.dataset.autoplay === "1",
+    () => document.documentElement.dataset.autoplay !== "0",
   );
   const [theme, setTheme] = useState(
     () => document.documentElement.dataset.theme || "light",
@@ -90,7 +90,7 @@ export function Settings({ close }) {
         <span>
           <b>静音自动播放视频</b>
           <span className="block text-sm text-secondary">
-            开启后只播放视野内的一个视频。系统开启减少动态效果时仍需手动播放。
+            默认静音播放画面中最完整的一段视频。系统开启「减少动态效果」时需手动播放。
           </span>
         </span>
         <input
