@@ -45,7 +45,7 @@ export function SiteAvatar() {
 function Links({ section, open, close, drawer = false, bottom = false }) {
   const router = useRouter();
   const classes = bottom
-    ? "flex h-[52px] flex-1 items-center justify-center"
+    ? "flex h-full flex-1 items-center justify-center rounded-full motion-safe:transition-transform motion-safe:duration-150 motion-safe:active:scale-90"
     : "group flex w-full items-center py-px " +
       (drawer ? "" : "justify-center xl:justify-start");
   const nameStyle = drawer ? "" : "hidden xl:block";
@@ -84,7 +84,11 @@ function Links({ section, open, close, drawer = false, bottom = false }) {
   return (
     <nav
       aria-label={bottom ? "底部导航" : drawer ? "所有页面" : "主导航"}
-      className={bottom ? "flex w-full" : "w-full"}
+      className={
+        bottom
+          ? "flex h-16 w-full rounded-full bg-canvas/90 px-1.5 shadow-[0_2px_16px_rgba(0,0,0,0.13)] ring-1 ring-content/5 backdrop-blur-xl"
+          : "w-full"
+      }
     >
       {destinations
         .filter(
@@ -181,12 +185,12 @@ export function Navigation({ section, open }) {
           </button>
         </div>
       </aside>
-      <div className="fixed inset-x-0 bottom-0 z-30 border-t border-line bg-canvas/95 pb-[env(safe-area-inset-bottom)] backdrop-blur-md min-[680px]:hidden">
+      <div className="fixed inset-x-4 bottom-[calc(4px+env(safe-area-inset-bottom))] z-30 min-[680px]:hidden">
         <Links section={section} bottom />
         {!["crawl", "exports", "manage", "posts"].includes(section) && (
           <button
             aria-label="备份帖子"
-            className="absolute right-4 bottom-[calc(100%+16px)] grid size-14 place-items-center rounded-full bg-accent text-white shadow-lg"
+            className="absolute right-0 bottom-[calc(100%+12px)] grid size-14 place-items-center rounded-full bg-accent text-white shadow-lg motion-safe:transition-transform motion-safe:duration-150 motion-safe:active:scale-95"
             onClick={() => open("capture")}
           >
             <Icon icon="lucide:plus" size={29} />

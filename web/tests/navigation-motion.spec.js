@@ -61,6 +61,32 @@ for (const origin of ["时间线", "已关闭的弹窗"]) {
 test.describe("移动导航", () => {
   test.use({ viewport: { width: 390, height: 450 }, hasTouch: true });
 
+  test("底栏使用 16px 安全边距，五个触控入口与浮动按钮分离", async ({
+    page,
+  }) => {
+    await page.goto("/");
+    const nav = page.getByRole("navigation", { name: "底部导航" });
+    await expect(nav).toBeVisible();
+    expect(await nav.boundingBox()).toMatchObject({
+      x: 16,
+      y: 382,
+      width: 358,
+      height: 64,
+    });
+    const capture = await page
+      .getByRole("button", { name: "备份帖子" })
+      .boundingBox();
+    expect(capture.y + capture.height).toBeLessThan(382);
+    const buttons = nav.getByRole("link");
+    await expect(buttons).toHaveCount(5);
+    for (const link of await buttons.all()) {
+      const box = await link.boundingBox();
+      expect(Math.min(box.width, box.height)).toBeGreaterThanOrEqual(44);
+    }
+    await buttons.nth(1).tap();
+    await expect(page).toHaveURL(/\/search$/);
+  });
+
   test("Esc、遮罩和浏览器返回只关闭抽屉，恢复焦点与滚动位置", async ({
     page,
   }) => {
