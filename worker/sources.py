@@ -64,6 +64,7 @@ class Conversation:
     has_replies: bool = False
     previous: set[str] = field(default_factory=set)
     mirror: bool = False
+    revisited: set[str] = field(default_factory=set)
 
 
 PARSE_ERRORS = (ValueError, TypeError, KeyError, AttributeError, OverflowError, OSError)
@@ -727,18 +728,29 @@ def public_status(target, cursor, conversation):
     raise transient or failure
 
 
-def conversation_rows(target, replies, thread, previous):
+def conversation_rows(target, replies, thread, previous, *, revisited=None):
     """Order only descendants of the focal post or a reply saved in this job.
 
     The two provider lists can be out of order, overlap, or contain other
     conversations. Keep each row with its own quote until the parent is known.
     """
     children = {}
-    for row in [*replies, *(thread if isinstance(thread, list) else [])]:
+    for index, row in enumerate([*replies, *(thread if isinstance(thread, list) else [])]):
         if not isinstance(row, dict) or is_recommendation(row):
             continue
         parent = reply_parent(row)
         if isinstance(parent, str):
+            # Previously verified replies still demonstrate page progress on a
+            # revisit. A separate, repeated author thread cannot do so.
+            pid = row.get("id")
+            if (
+                revisited is not None
+                and index < len(replies)
+                and isinstance(pid, str)
+                and pid in previous
+                and (parent == target or parent in previous)
+            ):
+                revisited.add(pid)
             children.setdefault(parent, []).append(row)
     seen = {target, *previous}
     pending = list(seen)
@@ -841,7 +853,10 @@ def fetch_page(
             data.get("replies"), list
         ):
             conversation.has_replies = True
-            rows = conversation_rows(target, data["replies"], data.get("thread"), conversation.previous)
+            rows = conversation_rows(
+                target, data["replies"], data.get("thread"), conversation.previous,
+                revisited=conversation.revisited,
+            )
             tokens = data.get("cursor") or {}
             next_cursor = tokens.get("bottom") if isinstance(tokens, dict) else tokens
         else:

@@ -481,7 +481,8 @@ def record_progress(db, scope, payload, mode, items, cursor, seen, state, pages)
 
 
 def capture_replies(
-    db, scope, target, conversation, progress, items, cursor, *, profile_ids, incomplete=False
+    db, scope, target, conversation, progress, items, cursor, *, profile_ids,
+    incomplete=False, traversed=None,
 ):
     """Keep distinct reply IDs across pages and count only records retained locally."""
     previous = set(progress.get("reply_ids") or [])
@@ -496,9 +497,16 @@ def capture_replies(
     new = conversation.replies.keys() - previous - excluded
     direct.update(pid for pid in new if conversation.replies[pid] == target)
     archived = previous | new
+    # Lifetime IDs deduplicate writes, but on a revisit a page full of saved
+    # replies can still advance this ranking toward an unseen older reply.
+    advancing = bool(new)
+    if traversed is not None:
+        page_ids = new | (conversation.revisited & previous)
+        advancing = bool(page_ids - traversed)
+        traversed.update(page_ids)
     # FxEmbed can return empty pages with an endless series of fresh cursors.
     repeated = bool(cursor and cursor in (progress.get("seen") or []))
-    if not incomplete and (repeated or (progress.get("cursor") and not new)):
+    if not incomplete and (repeated or (progress.get("cursor") and not advancing)):
         cursor = None
     # Keep the first observation of each reply and the original focal post.
     seen = previous | ({target} if progress.get("endpoint") else set())
@@ -905,11 +913,16 @@ def collect_page(db, j, *, early_profile=False):
             "INSERT INTO source_progress(scope,state) VALUES (%s,'in_progress') ON CONFLICT DO NOTHING",
             (scope,),
         )
+        traversed = set(p.pop("replyTraversal", [])) if p.get("replyRechecks") else None
         cursor, supplement = capture_replies(
-            db, scope, target, conversation, progress, items, cursor, profile_ids=profile_ids
+            db, scope, target, conversation, progress, items, cursor, profile_ids=profile_ids,
+            traversed=traversed,
         )
         if supplement:
             p = {**p, "ranking": "recency"}
+        elif traversed is not None and cursor:
+            p["replyTraversal"] = sorted(traversed)
+        if supplement or traversed is not None:
             db.execute("UPDATE jobs SET payload=%s WHERE job_id=%s", (Jsonb(p), j["job_id"]))
     elif anchored:
         endpoint = "fxembed-v2-profile-" + route

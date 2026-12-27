@@ -38,11 +38,11 @@ class ReplyRecovery(TestCase):
         self.http.return_value = data
         jobs.process(self.db, task)
 
-    def seed(self, pid="70", direct=("71",)):
+    def seed(self, pid="70", direct=("71",), total=2):
         crawl.enqueue(self.db, [("status", pid)])
-        self.fetch(page(pid, direct))
+        self.fetch(page(pid, direct, total))
         self.db.execute("UPDATE jobs SET run_after=now()")
-        self.fetch(page(pid, direct))
+        self.fetch(page(pid, direct, total))
         self.assertEqual(self.job(pid)["state"], "succeeded")
         return self.job(pid)["job_id"]
 
@@ -77,6 +77,59 @@ class ReplyRecovery(TestCase):
         self.assertEqual(self.http.call_count, 3)
         self.assertEqual(
             self.db.execute("SELECT count(*) AS n FROM jobs").fetchone()["n"], 1
+        )
+
+    def recheck_page(self, key, cursor):
+        self.db.execute("UPDATE jobs SET run_after=now()")
+        data = page(direct=(key,) if key else (), total=3)
+        self.fetch({**data, "cursor": {"bottom": cursor}})
+        return self.db.execute("SELECT * FROM source_progress").fetchone()
+
+    def test_recheck_traverses_known_pages_to_reach_new_reply_after_page_two(self):
+        self.seed(direct=("71", "72"), total=3)
+        self.age(1801)
+        jobs.schedule(self.db)
+        self.recheck_page("71", "second")
+        progress = self.recheck_page("72", "third")
+        self.assertEqual(progress["cursor"], "third")
+        progress = self.recheck_page("73", None)
+        self.assertEqual(self.http.call_args.args[1]["cursor"], "third")
+        self.assertEqual(progress["direct_reply_ids"], ["71", "72", "73"])
+        self.assertEqual(progress["reply_state"], "endpoint_exhausted")
+        self.assertEqual(self.job()["state"], "succeeded")
+        self.assertEqual(self.db.execute("SELECT count(*) n FROM captured_items").fetchone()["n"], 4)
+
+    def test_recheck_stops_rotating_replays_and_restarts_traversal_on_new_ranking(self):
+        self.seed(direct=("71", "72"), total=3)
+        self.age(1801)
+        jobs.schedule(self.db)
+        self.recheck_page("71", "second")
+        self.assertIsNone(self.recheck_page("71", "rotating")["cursor"])
+        self.assertEqual(self.job()["payload"]["ranking"], "recency")
+        self.recheck_page("72", "second")
+        self.assertEqual(self.recheck_page("71", "third")["cursor"], "third")
+        self.assertIsNone(self.recheck_page(None, "empty")["cursor"])
+        self.assertEqual(self.job()["state"], "succeeded")
+        self.assertEqual(self.http.call_count, 7)
+
+    def test_known_thread_alone_or_repeated_cursor_never_extends_a_recheck(self):
+        self.seed(direct=("71", "72"), total=3)
+        self.age(1801)
+        jobs.schedule(self.db)
+        self.recheck_page("71", "second")
+        self.assertIsNone(self.recheck_page("72", "second")["cursor"])
+        self.assertEqual(self.job()["payload"]["ranking"], "recency")
+        self.recheck_page("71", "second")
+        self.db.execute("UPDATE jobs SET run_after=now()")
+        self.fetch({
+            **page(direct=(), total=3),
+            "thread": page(direct=("72",))["replies"],
+            "cursor": {"bottom": "thread-only"},
+        })
+        self.assertEqual(self.job()["state"], "succeeded")
+        self.assertEqual(
+            self.db.execute("SELECT cursor, direct_reply_ids FROM source_progress").fetchone(),
+            {"cursor": None, "direct_reply_ids": ["71", "72"]},
         )
 
     def test_status_only_without_a_count_gets_a_later_conversation_check(self):
