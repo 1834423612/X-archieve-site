@@ -114,11 +114,11 @@ async function dashboard(page, options = {}, control = {}) {
         )
       ) {
         session.targets = session.targets.map((item) =>
-          item.id === session.activeId
+          item.id === (body.id ?? session.activeId)
             ? { ...item, run: { ...item.run, state: "stopped" } }
             : item,
         );
-        session.activeId = null;
+        if (!body.id || body.id === session.activeId) session.activeId = null;
         if (url.pathname.endsWith("/logout")) {
           control.signedIn = false;
           return route.fulfill({ json: auth() });
@@ -336,13 +336,13 @@ test("只在登录时提交管理码，刷新保留登录，每个账号一次�
         pages: 3,
         requests: 4,
         state: "waiting",
-        message: "等待额度恢复",
+        message: "等待来源恢复",
         nextAt: future,
       },
     },
     post,
   ];
-  await expect(dialog).toContainText("等待额度恢复", { timeout: 4500 });
+  await expect(dialog).toContainText("等待来源恢复", { timeout: 4500 });
   await expect(dialog).toContainText("4 次请求");
   await expect(dialog).toContainText("自动继续");
   for (const scope of [dialog, account(main)]) {
@@ -471,7 +471,9 @@ test("关闭或错误登录不会保存管理码，也不会触发查询", async
   ]);
 });
 
-test("额度耗尽仍可首次绑定，其余查询等待额度或间隔恢复", async ({ page }) => {
+test("额度耗尽仍可首次绑定，常规查询禁止提交，短间隔允许排队", async ({
+  page,
+}) => {
   const { main, filter, calls, dialog, session } = await dashboard(
     page,
     { blocked: "quota", nextAt: future, used: 3000 },
@@ -483,6 +485,7 @@ test("额度耗尽仍可首次绑定，其余查询等待额度或间隔恢复",
   await account(main).click();
   await expect(dialog).toContainText("首次绑定不计入额度");
   await expect(dialog).not.toContainText("已用完");
+  await expect(dialog).toContainText("仅能绑定");
   await expect(confirm(dialog)).toBeEnabled();
   await page.keyboard.press("Escape");
   for (const [data, reason] of [
@@ -497,15 +500,22 @@ test("额度耗尽仍可首次绑定，其余查询等待额度或间隔恢复",
     await refetched;
     await status(main).click();
     await expect(dialog).toContainText(reason);
-    await expect(dialog).toContainText("排队等待");
-    await expect(dialog).toContainText("自动开始");
-    await expect(confirm(dialog)).toBeEnabled();
+    if (session.blocked === "interval") {
+      await expect(dialog).toContainText("排队等待");
+      await expect(dialog).toContainText("自动开始");
+      await expect(confirm(dialog)).toBeEnabled();
+    } else {
+      await expect(dialog).not.toContainText("自动开始");
+      await expect(confirm(dialog)).toBeDisabled();
+    }
     await page.keyboard.press("Escape");
   }
   expect(calls).toEqual([]);
 });
 
-test("首次绑定遵守上游、全局和会话保护，恢复后需重新确认", async ({ page }) => {
+test("首次绑定遵守上游、全局和会话保护，明确拒绝后提示处理原因", async ({
+  page,
+}) => {
   const { main, filter, calls, dialog, session } = await dashboard(
     page,
     { blocked: "quota", nextAt: future, used: 3000 },
@@ -546,23 +556,29 @@ test("首次绑定遵守上游、全局和会话保护，恢复后需重新确�
   }
   Object.assign(session, {
     providerCoolingUntil: null,
+    blocked: null,
+    used: 31,
+    nextAt: null,
     targets: [
       {
         ...profile,
         freeBinding: false,
-        run: { ...run, state: "failed", message: "来源限流，请重新确认" },
+        run: { ...run, state: "failed", message: "当前账号没有查看权限。" },
       },
       post,
     ],
   });
   await main.getByRole("button", { name: "刷新抓取状态" }).click();
-  await expect(account(main)).toContainText("请重新确认");
+  await expect(account(main)).toContainText("需处理");
   await account(main).click();
   await expect(dialog).not.toContainText("首次绑定不计入额度");
   await expect(dialog).toContainText("验证计入 1 次");
-  await expect(confirm(dialog)).toBeEnabled();
+  await expect(dialog).toContainText("当前账号没有查看权限");
+  await expect(dialog).not.toContainText("请重新确认");
+  const restart = dialog.getByRole("button", { name: "处理后启动" });
+  await expect(restart).toBeEnabled();
   expect(calls).toEqual([]);
-  await confirm(dialog).click();
+  await restart.click();
   await expect(dialog).toContainText("已排队");
   expect(calls).toEqual([
     [
@@ -711,7 +727,7 @@ test("已绑定的账号和单帖区分作者和帖子编号，外部头像显�
   const row = account(main);
   await expect(row).toContainText(nickname);
   await expect(row).toContainText("@journal");
-  await expect(row).toContainText("请重新确认");
+  await expect(row).toContainText("需处理");
   await expect(row.locator("img")).toHaveCount(0);
   await expect(row.getByRole("img", { name: "受保护账号" })).toBeVisible();
   await expect(row.locator("time")).toHaveCount(0);
@@ -720,7 +736,7 @@ test("已绑定的账号和单帖区分作者和帖子编号，外部头像显�
   await expect(dialog).toContainText(nickname);
   await expect(dialog.getByRole("img", { name: "受保护账号" })).toHaveCount(1);
   await expect(dialog).toContainText("接口拒绝访问");
-  await expect(dialog).toContainText("请重新确认");
+  await expect(dialog).toContainText("需处理");
   await expect(dialog.locator("time")).toHaveCount(0);
   expect(
     await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth),
@@ -820,4 +836,146 @@ test("刚绑定但没有帖子时也显示作者资料，不误用其他同名�
   ).toHaveAttribute("href", "/authors/" + boundAuthor.id);
   await expect(dialog.getByRole("img", { name: "受保护账号" })).toHaveCount(1);
   expect(calls).toEqual([]);
+});
+
+const retryItem = {
+  ...profile,
+  action: "next",
+  saved: 27,
+  author: boundAuthor,
+  run: {
+    ...run,
+    state: "retry",
+    nextAt: future,
+    retries: 3,
+    message: "上游暂时不可用。",
+  },
+};
+
+test("暂时失败进入自动重试，等待期间可处理另一个目标，停止只影响指定任务", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 320, height: 740 });
+  const { main, filter, calls, dialog, session } = await dashboard(
+    page,
+    { targets: [retryItem, post] },
+    { signedIn: true },
+  );
+  await expect(filter).toContainText("自动重试");
+  await filter.click();
+  await expect(account(main)).toContainText("自动重试");
+  await expect(account(main)).toContainText("上游暂时不可用");
+  await account(main).click();
+  await expect(dialog).toContainText("自动重试");
+  await expect(dialog).toContainText("等待第 3 次重试");
+  await expect(dialog).toContainText("无需再次确认");
+  await expect(dialog.locator("time")).toHaveAttribute("datetime", future);
+  await expect(confirm(dialog)).toHaveCount(0);
+  await expect(dialog.getByRole("button", { name: "停止任务" })).toBeEnabled();
+  expect(
+    await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth),
+  ).toBeTruthy();
+  await page.keyboard.press("Escape");
+  await status(main).click();
+  await expect(confirm(dialog)).toBeEnabled();
+  expect(calls).toEqual([]);
+  await confirm(dialog).click();
+  await expect(dialog).toContainText("已排队");
+  await page.keyboard.press("Escape");
+  await account(main).click();
+  await dialog.getByRole("button", { name: "停止任务" }).click();
+  await expect(dialog).toContainText("已停止");
+  await expect(dialog).toContainText("已有任务");
+  await expect(dialog).not.toContainText("无需再次确认");
+  expect(session.activeId).toEqual(post.id);
+  expect(calls).toEqual([
+    [
+      "POST",
+      "/api/private-fx/run",
+      { id: post.id, action: "status", confirm: true },
+    ],
+    ["POST", "/api/private-fx/stop", { id: profile.id }],
+  ]);
+});
+
+test("上游冷却和登录到期不会要求再次启动已授权任务", async ({ page }) => {
+  const { main, filter, calls, dialog } = await dashboard(page, {
+    targets: [
+      {
+        ...retryItem,
+        run: {
+          ...run,
+          state: "waiting",
+          message: "等待来源恢复",
+          nextAt: "2098-01-01T00:00:00Z",
+        },
+      },
+      post,
+    ],
+    blocked: "rate",
+    nextAt: future,
+    providerCoolingUntil: future,
+    activeId: profile.id,
+  });
+  await filter.click();
+  await account(main).click();
+  await expect(dialog.getByLabel("本机管理码")).toBeVisible();
+  await expect(dialog).toContainText("自动继续");
+  await expect(dialog.locator("time")).toHaveAttribute("datetime", future);
+  await expect(dialog).not.toContainText("最早确认");
+  await expect(dialog).toContainText("到期不影响");
+  await expect(confirm(dialog)).toHaveCount(0);
+  await expect(dialog.getByRole("button", { name: "停止任务" })).toBeDisabled();
+  expect(calls).toEqual([]);
+});
+
+test("额度停止保留断点，恢复后需手动继续，页面不代发请求", async ({ page }) => {
+  const { main, filter, calls, dialog, session } = await dashboard(
+    page,
+    {
+      targets: [
+        { ...retryItem, run: { ...run, state: "quota", nextAt: future } },
+        post,
+      ],
+      blocked: "quota",
+      used: 3000,
+      nextAt: future,
+    },
+    { signedIn: true },
+  );
+  await expect(filter).toContainText("额度已用完");
+  await filter.click();
+  await expect(account(main)).toContainText("手动继续");
+  await account(main).click();
+  await expect(dialog).toContainText("已保存进度");
+  await expect(dialog).toContainText("已存 27 条");
+  await expect(dialog).not.toContainText("自动继续");
+  await expect(dialog.locator("time")).toHaveAttribute("datetime", future);
+  const resume = dialog.getByRole("button", { name: "继续归档" });
+  await expect(resume).toBeDisabled();
+  await page.keyboard.press("Escape");
+  Object.assign(session, { blocked: null, used: 2999, nextAt: null });
+  const refreshed = page.waitForResponse(/\/api\/crawl\?/);
+  await main.getByRole("button", { name: "刷新抓取状态" }).click();
+  await refreshed;
+  await account(main).click();
+  await expect(dialog.locator("time")).toHaveAttribute("datetime", future);
+  await expect(resume).toBeDisabled();
+  await page.keyboard.press("Escape");
+  session.targets[0].run.nextAt = "2001-01-01T00:00:00Z";
+  await main.getByRole("button", { name: "刷新抓取状态" }).click();
+  await expect(account(main)).toContainText("可手动继续");
+  await account(main).click();
+  await expect(dialog.locator("time")).toHaveCount(0);
+  await expect(resume).toBeEnabled();
+  expect(calls).toEqual([]);
+  await resume.click();
+  await expect(dialog).toContainText("已排队");
+  expect(calls).toEqual([
+    [
+      "POST",
+      "/api/private-fx/run",
+      { id: profile.id, action: "next", confirm: true },
+    ],
+  ]);
 });

@@ -35,12 +35,14 @@ const runLabels = {
   queued: "已排队",
   running: "正在归档",
   waiting: "等待中",
+  retry: "等待重试",
+  quota: "额度用尽，已停止",
   done: "已完成",
   stopped: "已停止",
-  failed: "已暂停，请重新确认",
+  failed: "需处理",
 };
 const isActive = (item) =>
-  ["queued", "running", "waiting"].includes(item.run?.state);
+  ["queued", "running", "waiting", "retry"].includes(item.run?.state);
 
 async function managerRequest(path, body, signal) {
   const response = await fetch("/api/private-fx/" + path, {
@@ -182,7 +184,7 @@ function Manager({ auth }) {
               退出登录
             </button>
           </div>
-          <p className="mt-1">退出会停止本浏览器授权的未完成任务。</p>
+          <p className="mt-1">退出会停止本次登录授权的未完成任务。</p>
         </>
       ) : account ? (
         <>
@@ -285,25 +287,29 @@ function LocalTime({ at }) {
 
 function RunProgress({ item, session, providerUntil, compact }) {
   const { run } = item;
-  const { blocked, nextAt } = cooldown(session, firstBinding(item));
-  const waiting = run.state === "queued" || run.state === "waiting";
+  const binding = firstBinding(item);
+  const { blocked, nextAt } = cooldown(session, binding);
+  const resumeAt = quotaRecovery(item, session);
+  const exhausted = !binding && (!!resumeAt || !!quotaReason(session));
   const automatic =
-    waiting &&
+    ["queued", "waiting", "retry"].includes(run.state) &&
     session.enabled &&
-    !providerUntil &&
-    (!blocked || ["interval", "quota", "busy"].includes(blocked));
-  const when =
-    Date.parse(nextAt) > (Date.parse(run.nextAt) || 0) ? nextAt : run.nextAt;
-  const tone =
-    run.state === "failed"
-      ? "text-amber-700 dark:text-amber-400"
-      : isActive(item)
-        ? "text-link"
-        : "text-content";
+    !exhausted &&
+    blocked !== "session";
+  const when = latest(run.nextAt, nextAt, providerUntil);
+  const tone = ["failed", "quota"].includes(run.state)
+    ? "text-amber-700 dark:text-amber-400"
+    : isActive(item)
+      ? "text-link"
+      : "text-content";
   return (
     <span className="block text-[13px] leading-5 tabular-nums text-secondary">
       <span className={"font-semibold " + tone}>
-        {runLabels[run.state] ?? "进度更新中"}
+        {run.state === "retry" && run.retries > 0
+          ? "等待第 " + run.retries + " 次重试"
+          : run.state === "quota" && !exhausted
+            ? "已停止"
+            : (runLabels[run.state] ?? "进度更新中")}
       </span>
       {compact && (
         <>
@@ -322,6 +328,21 @@ function RunProgress({ item, session, providerUntil, compact }) {
       {run.message && (
         <span className="block wrap-anywhere">{run.message}</span>
       )}
+      {run.state === "quota" && (
+        <span className="block">
+          已保存进度，
+          {resumeAt ? (
+            <>
+              <LocalTime at={resumeAt} /> 后手动继续
+            </>
+          ) : exhausted ? (
+            "额度恢复后手动继续"
+          ) : (
+            "可手动继续"
+          )}
+          。
+        </span>
+      )}
       {automatic && (
         <span className="block">
           {Date.parse(when) > Date.now() ? (
@@ -332,7 +353,11 @@ function RunProgress({ item, session, providerUntil, compact }) {
             "后台将"
           )}
           <span className="whitespace-nowrap">
-            {run.requests > 0 ? "自动继续" : "自动开始"}
+            {run.state === "retry"
+              ? "自动重试"
+              : run.requests > 0
+                ? "自动继续"
+                : "自动开始"}
           </span>
         </span>
       )}
@@ -384,20 +409,36 @@ function cooldown(session, binding) {
   };
 }
 
+function latest(...times) {
+  return times.reduce(
+    (at, value) => (Date.parse(value) > (Date.parse(at) || 0) ? value : at),
+    null,
+  );
+}
+
+function quotaReason(session) {
+  for (const [period, used, limit] of budgets(session).reverse()) {
+    if (!Number.isFinite(used) || !Number.isFinite(limit))
+      return "额度暂不可用";
+    if (used >= limit) return "已用完 " + period + "额度";
+  }
+  return session.blocked === "quota" ? blocks.quota : "";
+}
+
+function quotaRecovery(item, session) {
+  if (item?.run?.state !== "quota") return null;
+  const until = latest(item.run.nextAt, quotaReason(session) && session.nextAt);
+  return Date.parse(until) > Date.now() ? until : null;
+}
+
 function availability(session, providerUntil, binding = false) {
   if (!session.enabled) return "个人会话未启用";
   const { blocked, nextAt } = cooldown(session, binding);
   if (blocked === "session") return blocks.session;
   if (providerUntil) return blocks.provider;
   if (blocked && blocked !== "quota") return blocks[blocked] ?? "暂不可用";
-  if (!binding) {
-    for (const [period, used, limit] of budgets(session).reverse()) {
-      if (!Number.isFinite(used) || !Number.isFinite(limit))
-        return "额度暂不可用";
-      if (used >= limit) return "已用完 " + period + "额度";
-    }
-  }
-  if (blocked === "quota") return blocks.quota;
+  const quota = binding ? "" : quotaReason(session);
+  if (quota) return quota;
   if (Date.parse(nextAt) > Date.now()) return blocks.interval;
   return "";
 }
@@ -406,18 +447,10 @@ function Budget({ session, providerUntil, item }) {
   const binding = item && firstBinding(item);
   const block = availability(session, providerUntil, binding);
   const { blocked, nextAt } = cooldown(session, binding);
-  const until =
-    Date.parse(providerUntil) > (Date.parse(nextAt) || 0)
-      ? providerUntil
-      : nextAt;
+  const until = latest(providerUntil, nextAt);
   const running = item ? isActive(item) : !!session.activeId;
   const showReason =
-    block &&
-    !(
-      running &&
-      ["busy", "interval", "quota"].includes(blocked) &&
-      !providerUntil
-    );
+    block && (!running || blocked === "session" || blocked === "quota");
   return (
     <div className="text-[13px] leading-5 tabular-nums text-secondary">
       <div className="flex flex-wrap gap-x-4 gap-y-0.5">
@@ -442,15 +475,13 @@ function Budget({ session, providerUntil, item }) {
           {block}
           {session.enabled &&
             blocked !== "session" &&
+            !quotaRecovery(item, session) &&
             Date.parse(until) > Date.now() && (
               <>
                 {" "}
                 ·{" "}
                 <span className="inline-block">
-                  {blocked === "rate" || providerUntil
-                    ? "最早确认"
-                    : "预计恢复"}{" "}
-                  <LocalTime at={until} />
+                  预计恢复 <LocalTime at={until} />
                 </span>
               </>
             )}
@@ -466,14 +497,22 @@ function quotaLabel(session, providerUntil) {
     const active = session.targets.find((item) => item.id === session.activeId);
     return runLabels[active?.run?.state] ?? "已有任务";
   }
+  const retries = session.targets.filter(
+    (item) => item.run?.state === "retry",
+  ).length;
   if (availability(session, providerUntil)) {
-    return session.targets.some(firstBinding) &&
+    if (
+      session.targets.some(firstBinding) &&
       !availability(session, providerUntil, true)
-      ? "可首次绑定"
-      : !providerUntil && ["quota", "interval"].includes(session.blocked)
+    )
+      return "可首次绑定";
+    if (quotaReason(session)) return "额度已用完";
+    if (!retries)
+      return session.blocked === "interval" && !providerUntil
         ? "可排队等待"
         : "查询暂停";
   }
+  if (retries) return "自动重试 " + retries + " 项";
   const remaining = budgets(session).map(([, used, limit]) => limit - used);
   return "可用 " + Math.min(...remaining) + " 次";
 }
@@ -521,7 +560,7 @@ export function PrivateList({ session, providerUntil, open, auth }) {
         <h3 className="mb-1 font-bold">个人会话</h3>
         <Budget session={session} providerUntil={providerUntil} />
         <p className="mt-1 text-[13px] leading-5 text-secondary">
-          每个账号确认一次，后台自动翻页。查询结果存入全站归档，所有能访问本站的人都可查看。
+          每个账号确认一次。临时失败会自动重试，额度用尽后停止并保留进度。所有能访问本站的人都可查看归档。
         </p>
         <Manager auth={auth} />
       </div>
@@ -594,11 +633,12 @@ export function PrivateList({ session, providerUntil, open, auth }) {
 function RunReview({ session, item, auth, providerUntil }) {
   const binding = firstBinding(item);
   const other = !!session.activeId && session.activeId !== item.id;
-  const { blocked } = cooldown(session, binding);
-  const waiting = !!availability(session, providerUntil, binding);
-  const mayWait =
-    (!blocked || blocked === "interval" || blocked === "quota") &&
-    !providerUntil;
+  const quota = !!quotaReason(session) || !!quotaRecovery(item, session);
+  const blocked = availability(session, providerUntil, binding);
+  const mayWait = blocked === blocks.interval && (binding || !quota);
+  const failed = item.run?.state === "failed";
+  const resume = item.run?.state === "quota";
+  const label = resume ? "继续归档" : failed ? "处理后启动" : "确定";
   const action = ["profile", "timeline", "next", "status"].includes(
     item.action,
   );
@@ -608,36 +648,47 @@ function RunReview({ session, item, auth, providerUntil }) {
     auth.submitted ||
     other ||
     !action ||
-    (waiting && !mayWait);
+    (!binding && quota) ||
+    (!!blocked && !mayWait);
   return (
     <div className="mt-3 border-t border-line pt-3 text-sm">
       <p>
         {item.action === "status" ? (
-          "仅查询这条帖子，计入 1 次额度。"
+          "仅查询这条帖子，每次请求计入 1 次额度。"
         ) : (
           <>
             {item.action === "profile" &&
               (binding
                 ? "首次绑定不计入额度，重试计入额度。"
                 : "本次验证计入 1 次额度。")}
-            {item.action === "next" ? "从下一页继续，" : "从时间线首页开始，"}
-            后台自动翻页直到结束，每页计入 1 次额度。
+            {binding && quota ? (
+              "当前仅能绑定，时间线需在额度恢复后手动继续。"
+            ) : (
+              <>
+                {item.action === "next"
+                  ? "从下一页继续，"
+                  : "从时间线首页开始，"}
+                后台自动翻页，每页计入 1 次额度。
+              </>
+            )}
           </>
         )}
-        关闭页面不影响任务。
+        确认一次即可。关闭页面不影响任务，临时失败会自动重试，额度用尽时保存进度并停止。
       </p>
       <p className="mt-2 font-medium">
-        确定即表示你有权查看并同意存入全站归档，所有能访问本站的人都可查看。媒体进入现有下载队列。
+        启动即表示你有权查看并同意存入全站归档，所有能访问本站的人都可查看。媒体进入现有下载队列。
       </p>
       <div className="mt-3 flex items-center justify-between gap-3">
         <span className="text-[13px] text-secondary">
           {other
             ? "已有任务，请等待完成。"
-            : waiting && mayWait
-              ? "确定后排队等待，恢复后自动开始。"
-              : waiting
-                ? "恢复后请重新确认。"
-                : "全站同时只运行一个任务。"}
+            : mayWait
+              ? "提交后排队等待，恢复后自动开始。"
+              : blocked || (!binding && quota)
+                ? "请等待恢复后再启动。"
+                : failed
+                  ? "请先解决上方问题。"
+                  : "全站同时只发出一个请求。"}
         </span>
         <button
           className={primary + " shrink-0"}
@@ -652,7 +703,7 @@ function RunReview({ session, item, auth, providerUntil }) {
             })
           }
         >
-          {auth.pending === "run" || auth.submitted ? "正在提交…" : "确定"}
+          {auth.pending === "run" || auth.submitted ? "正在提交…" : label}
         </button>
       </div>
     </div>
@@ -686,7 +737,12 @@ export function PrivateDialog({ item, session, providerUntil, close, auth }) {
       {auth.supported &&
         (active ? (
           <div className="mt-3 flex items-center justify-between gap-2 border-t border-line pt-3">
-            <span className="text-sm text-secondary">关闭页面不影响任务。</span>
+            <span className="text-sm text-secondary">
+              无需再次确认。登录到期不影响任务。
+              {auth.account &&
+                !auth.account.authenticated &&
+                "停止任务需先登录。"}
+            </span>
             <button
               type="button"
               className={button + " shrink-0"}
