@@ -19,12 +19,85 @@ export function formatBytes(n) {
   );
 }
 
+const usd = new Intl.NumberFormat("zh-CN", {
+  style: "currency",
+  currency: "USD",
+  minimumFractionDigits: 2,
+  maximumFractionDigits: 4,
+});
+
+function validEstimate(cost) {
+  return (
+    cost?.currency === "USD" &&
+    cost.storageClass === "Standard" &&
+    [
+      cost.storedBytes,
+      cost.reclaimableBytes,
+      cost.reclaimableFiles,
+      cost.billableGB,
+      cost.rateUSD,
+      cost.monthlyUSD,
+    ].every((n) => Number.isFinite(n) && n >= 0)
+  );
+}
+
+function R2Estimate({ cost }) {
+  return (
+    <section
+      aria-label="R2 月存储费估算"
+      className="mb-1 space-y-1.5 border-b border-line py-3"
+    >
+      <h3 className="flex flex-wrap items-baseline justify-between gap-x-3">
+        <b>R2 Standard</b>
+        <span className="font-medium">
+          {count(cost.billableGB)} GB × {usd.format(cost.rateUSD)}/GB
+        </span>
+      </h3>
+      <dl className="space-y-1.5">
+        <div className="flex justify-between gap-3">
+          <dt className="shrink-0 text-secondary">实际占用</dt>
+          <dd
+            className="text-right font-medium"
+            title={count(cost.storedBytes) + " 字节"}
+          >
+            <span className="inline-block">
+              {formatBytes(cost.storedBytes)}
+            </span>{" "}
+            <span className="inline-block whitespace-nowrap text-secondary">
+              （
+              {(cost.storedBytes / 1_000_000_000).toLocaleString("zh-CN", {
+                maximumFractionDigits: 9,
+              })}{" "}
+              GB）
+            </span>
+          </dd>
+        </div>
+        {cost.reclaimableFiles > 0 && (
+          <div className="flex justify-between gap-3">
+            <dt className="shrink-0 text-secondary">其中待回收</dt>
+            <dd className="text-right font-medium">
+              {count(cost.reclaimableFiles)} 份 ·{" "}
+              {formatBytes(cost.reclaimableBytes)}
+            </dd>
+          </div>
+        )}
+      </dl>
+      <p className="text-[13px] leading-5 text-secondary">
+        {cost.reclaimableFiles > 0 && "待回收文件释放前仍计费。"}
+        按当前用量存满一个月估算，计费容量按 GB 向上取整（1 GB = 10 亿字节）。
+        以美元计价，未扣除免费额度，不含请求费。实际费用以 Cloudflare 账单为准。
+      </p>
+    </section>
+  );
+}
+
 export default function StorageUsage({ revision = 0 }) {
   const [refresh, setRefresh] = useState(0);
   const { data, error } = useResource("/storage", [revision, refresh]);
   // Missing statistics must not turn into a misleading zero-byte count.
   const stats =
     Number.isFinite(data?.bytes) && Number.isFinite(data?.files) ? data : null;
+  const cost = validEstimate(stats?.r2Cost) ? stats.r2Cost : null;
   return (
     <section
       aria-label="归档存储"
@@ -38,9 +111,9 @@ export default function StorageUsage({ revision = 0 }) {
             size={18}
           />
           <span className="shrink-0 font-bold">归档存储</span>
-          <span className="ml-auto min-w-0 text-right text-secondary">
+          <span className="ml-auto flex min-w-0 flex-wrap justify-end gap-x-4 gap-y-0.5 text-right text-secondary">
             {stats ? (
-              <>
+              <span>
                 {count(stats.files)} 份文件 ·{" "}
                 <b
                   className="whitespace-nowrap text-content"
@@ -48,11 +121,19 @@ export default function StorageUsage({ revision = 0 }) {
                 >
                   {formatBytes(stats.bytes)}
                 </b>
-              </>
+              </span>
             ) : error || data ? (
               "暂时不可用"
             ) : (
               "统计中…"
+            )}
+            {cost && (
+              <span>
+                R2 估算{" "}
+                <b className="whitespace-nowrap text-content">
+                  {usd.format(cost.monthlyUSD)}/月
+                </b>
+              </span>
             )}
           </span>
           <Icon
@@ -64,6 +145,7 @@ export default function StorageUsage({ revision = 0 }) {
         <div className="px-4 pb-3 text-sm">
           {stats && (
             <>
+              {cost && <R2Estimate cost={cost} />}
               <dl className="space-y-1.5 py-2">
                 {[
                   [
@@ -87,7 +169,7 @@ export default function StorageUsage({ revision = 0 }) {
                       " 份 · " +
                       formatBytes(stats.replicaBytes),
                   ],
-                  ["R2", formatBytes(stats.r2Bytes)],
+                  [cost ? "R2 已关联副本" : "R2", formatBytes(stats.r2Bytes)],
                   ["本地", formatBytes(stats.localBytes)],
                 ].map(([label, value]) => (
                   <div key={label} className="flex justify-between gap-3">
