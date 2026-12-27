@@ -18,24 +18,19 @@ const post = {
   action: "status",
   reason: "login_required",
   saved: 1,
+  postId,
+  authorId: "12345",
   observedAt: profile.observedAt,
   lastResult: "ok",
   lastAt: profile.observedAt,
 };
-const record = {
-  id: postId,
-  handle: "journal",
-  text: "仅自己可见 https://external.invalid/secret",
-  createdAt: "2026-02-14T12:30:00Z",
-  photos: 2,
-  videos: 1,
-};
-const local = {
+const archived = {
   action: "status",
   result: "ok",
   saved: 1,
   more: false,
-  posts: [record],
+  authorId: post.authorId,
+  postId,
 };
 
 async function dashboard(page, options = {}, respond) {
@@ -57,7 +52,7 @@ async function dashboard(page, options = {}, respond) {
       const call = [request.method(), url.pathname, request.postDataJSON()];
       calls.push(call);
       if (respond) return respond(route, call, session);
-      return route.fulfill({ json: local });
+      return route.fulfill({ json: archived });
     }
     if (url.pathname === "/api/crawl") {
       const jobs = [
@@ -93,8 +88,32 @@ async function dashboard(page, options = {}, respond) {
         },
       });
     }
+    const author = {
+      id: post.authorId,
+      handle: profile.target,
+      name: "Journal",
+      count: 1,
+    };
+    const saved = {
+      id: postId,
+      author,
+      text: "已归档的示例内容",
+      kind: "original",
+      media: [],
+      createdAt: profile.observedAt,
+    };
+    const pages = {
+      ["/api/accounts/" + author.id]: { account: author },
+      "/api/feed": { posts: [saved], total: 1 },
+      ["/api/posts/" + postId]: { post: saved, replies: [], versions: [] },
+    };
     return route.fulfill({
-      json: { accounts: [], targets: [], jobs: [], posts: 0 },
+      json: pages[url.pathname] ?? {
+        accounts: [],
+        targets: [],
+        jobs: [],
+        posts: 0,
+      },
     });
   });
   await page.goto("/crawl");
@@ -140,7 +159,7 @@ test("需登录筛选跨越队列分页，按账号和精确单帖标记，不�
   expect(calls).toEqual([]);
 });
 
-test("未启用会话时可手动阅读本地记录，关闭清空管理码和正文，不加载外部资源", async ({
+test("停用会话仍可直接访问普通归档，无需管理码，关闭查询窗口清空输入", async ({
   page,
 }) => {
   await page.setViewportSize({ width: 320, height: 660 });
@@ -149,22 +168,22 @@ test("未启用会话时可手动阅读本地记录，关闭清空管理码和�
   });
   await filter.click();
   const open = main.getByRole("button", { name: "查看帖子 " + postId });
+  const href = "/posts/" + postId;
+  await expect(
+    main.getByRole("link", { name: "查看归档帖子" }),
+  ).toHaveAttribute("href", href);
   await open.click();
   await expect(dialog).toContainText("未启用");
+  await expect(
+    dialog.getByRole("link", { name: "查看归档帖子" }),
+  ).toHaveAttribute("href", href);
+  await expect(
+    dialog.getByRole("button", { name: "读取本地存档" }),
+  ).toHaveCount(0);
   const input = dialog.getByLabel("本机管理码", { exact: true });
-  const read = dialog.getByRole("button", { name: "读取本地存档" });
-  await expect(read).toBeDisabled();
   await input.fill(code);
   await input.press("Enter");
   expect(calls).toEqual([]);
-  await read.click();
-  await expect(dialog).toContainText(record.text);
-  await expect(dialog).toContainText("2 张图片");
-  await expect(dialog).toContainText("1 段视频");
-  await expect(
-    dialog.locator("time[datetime='" + record.createdAt + "']"),
-  ).toBeVisible();
-  await expect(dialog.locator("img,video,a,iframe")).toHaveCount(0);
   expect(
     await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth),
   ).toBeTruthy();
@@ -172,10 +191,7 @@ test("未启用会话时可手动阅读本地记录，关闭清空管理码和�
   await expect(dialog).toHaveCount(0);
   await open.click();
   await expect(input).toHaveValue("");
-  await expect(dialog).not.toContainText(record.text);
-  expect(calls).toEqual([
-    ["POST", "/api/private-fx/read", { id: post.id, accessCode: code }],
-  ]);
+  expect(calls).toEqual([]);
   expect(
     await page.evaluate(() =>
       JSON.stringify([location.href, localStorage, sessionStorage]),
@@ -183,7 +199,7 @@ test("未启用会话时可手动阅读本地记录，关闭清空管理码和�
   ).not.toContain(code);
 });
 
-test("关闭后旧的本地请求不会覆盖下一位作者", async ({ page }) => {
+test("关闭后旧的查询结果不会覆盖下一位作者", async ({ page }) => {
   let finish;
   const pending = new Promise((resolve) => {
     finish = resolve;
@@ -193,32 +209,36 @@ test("关闭后旧的本地请求不会覆盖下一位作者", async ({ page }) 
     {},
     async (route) => {
       await pending;
-      await route.fulfill({ json: local });
+      await route.fulfill({ json: archived });
     },
   );
   await filter.click();
   await main.getByRole("button", { name: "查看帖子 " + postId }).click();
   await dialog.getByLabel("本机管理码", { exact: true }).fill(code);
-  await dialog.getByRole("button", { name: "读取本地存档" }).click();
+  await dialog.getByRole("button", { name: "查询单帖" }).click();
+  await dialog.getByRole("checkbox").check();
+  await dialog.getByRole("button", { name: "确认查询一次" }).click();
   await expect.poll(() => calls.length).toBe(1);
   await dialog.getByRole("button", { name: "关闭个人会话" }).click();
   await main.getByRole("button", { name: "查看账号 @journal" }).click();
-  const response = page.waitForResponse("**/api/private-fx/read");
+  const response = page.waitForResponse("**/api/private-fx/query");
   finish();
   await response;
   await expect(dialog).toContainText("@journal");
-  await expect(dialog).not.toContainText(record.text);
+  await expect(dialog.getByRole("link")).toHaveCount(0);
   await expect(dialog.getByLabel("本机管理码", { exact: true })).toHaveValue(
     "",
   );
 });
 
-const hourly = {
-  interval: 180,
-  limit: 24,
+const limits = {
+  interval: 3,
+  minuteLimit: 20,
+  minuteUsed: 1,
+  hourlyLimit: 240,
+  hourlyUsed: 2,
+  limit: 1200,
   used: 5,
-  hourlyLimit: 6,
-  hourlyUsed: 1,
 };
 const future = "2099-01-01T01:03:00Z";
 
@@ -228,7 +248,7 @@ test("个人会话每次查询都需再确认，验证资料后不自动读取�
   await page.setViewportSize({ width: 320, height: 700 });
   const { calls, main, dialog } = await dashboard(
     page,
-    hourly,
+    limits,
     (route, call, session) => {
       session.targets = [
         { ...profile, action: "timeline", lastResult: "ok" },
@@ -238,13 +258,15 @@ test("个人会话每次查询都需再确认，验证资料后不自动读取�
         blocked: "interval",
         nextAt: future,
         used: 6,
-        hourlyUsed: 2,
+        hourlyUsed: 3,
+        minuteUsed: 2,
       });
       return route.fulfill({
         json: {
           result: "ok",
           saved: 0,
-          posts: [],
+          authorId: post.authorId,
+          postId: null,
           more: false,
           action: "profile",
         },
@@ -256,14 +278,18 @@ test("个人会话每次查询都需再确认，验证资料后不自动读取�
     .filter({ hasText: "@Journal" })
     .getByRole("button", { name: "需登录" })
     .click();
-  await expect(dialog).toContainText("近 1 小时已用 1 / 6 次");
-  await expect(dialog).toContainText("近 24 小时已用 5 / 24 次");
-  await expect(dialog).toContainText("每次间隔 3 分钟");
+  await expect(dialog).toContainText("近 1 分钟已用 1 / 20 次");
+  await expect(dialog).toContainText("近 1 小时已用 2 / 240 次");
+  await expect(dialog).toContainText("近 24 小时已用 5 / 1200 次");
+  await expect(dialog).toContainText("每次间隔 3 秒");
+  await expect(dialog).toContainText("全站串行");
   const start = dialog.getByRole("button", { name: "验证账号" });
   await expect(start).toBeDisabled();
   await dialog.getByLabel("本机管理码", { exact: true }).fill(code);
   await start.click();
   await expect(dialog).toContainText("本次仅验证账号");
+  await expect(dialog).toContainText("所有能访问本站的人都可查看");
+  await expect(dialog).toContainText("媒体进入现有下载队列");
   const confirm = dialog.getByRole("button", { name: "确认查询一次" });
   await expect(confirm).toBeDisabled();
   await dialog.getByRole("checkbox").check();
@@ -274,6 +300,9 @@ test("个人会话每次查询都需再确认，验证资料后不自动读取�
   await dialog.getByRole("checkbox").check();
   await confirm.click();
   await expect(dialog).toContainText("账号已验证");
+  await expect(
+    dialog.getByRole("link", { name: "查看作者主页" }),
+  ).toHaveAttribute("href", "/authors/" + post.authorId);
   await expect(dialog).toContainText("查询间隔内");
   await expect(
     dialog.getByRole("button", { name: "查询时间线首页" }),
@@ -293,14 +322,17 @@ test("个人会话每次查询都需再确认，验证资料后不自动读取�
 
 for (const action of ["timeline", "next", "status"]) {
   test(action + " 只查一次，更多页面也不自动跟进", async ({ page }) => {
-    const target = action === "status" ? post : { ...profile, action };
+    const target =
+      action === "status"
+        ? { ...post, saved: 0, postId: null, authorId: null }
+        : { ...profile, action };
     const { filter, main, dialog, calls } = await dashboard(
       page,
-      { ...hourly, targets: [target, { ...post, id: "991", target: "100" }] },
+      { ...limits, targets: [target, { ...post, id: "991", target: "100" }] },
       (route, call, session) => {
         Object.assign(session, { blocked: "interval", nextAt: future });
         return route.fulfill({
-          json: { ...local, action, more: action !== "status" },
+          json: { ...archived, action, more: action !== "status" },
         });
       },
     );
@@ -322,10 +354,24 @@ for (const action of ["timeline", "next", "status"]) {
       .click();
     await dialog.getByRole("checkbox").check();
     await dialog.getByRole("button", { name: "确认查询一次" }).click();
-    await expect(dialog).toContainText(record.text);
+    await expect(dialog).toContainText("查询成功");
+    await expect(dialog).toContainText("已存 1 条");
+    await expect(dialog.getByRole("link")).toHaveAttribute(
+      "href",
+      action === "status" ? "/posts/" + postId : "/authors/" + post.authorId,
+    );
+    await expect(dialog.getByRole("article")).toHaveCount(0);
     await expect(dialog).toContainText("查询间隔内");
     if (action !== "status")
       await expect(dialog).toContainText("下一页需手动查询");
+    await dialog.getByRole("link").click();
+    await expect(dialog).toHaveCount(0);
+    await expect(main.getByText("已归档的示例内容")).toBeVisible();
+    expect(
+      await page.evaluate(() =>
+        JSON.stringify([location.href, localStorage, sessionStorage]),
+      ),
+    ).not.toContain(code);
     expect(calls).toEqual([
       [
         "POST",
@@ -336,20 +382,21 @@ for (const action of ["timeline", "next", "status"]) {
   });
 }
 
-test("按小时、按日、会话失效和全局冷却都阻止线上请求，仍能查看本地存档", async ({
+test("分钟、小时和日额度、会话失效与全局冷却都阻止查询，归档链接仍可访问", async ({
   page,
 }) => {
   const { main, filter, dialog, calls, session } = await dashboard(page, {
-    ...hourly,
+    ...limits,
     blocked: "quota",
-    hourlyUsed: 6,
+    minuteUsed: 20,
     nextAt: future,
   });
   await filter.click();
   const open = main.getByRole("button", { name: "查看帖子 " + postId });
   for (const [data, reason] of [
-    [{}, "已用完 1 小时额度"],
-    [{ hourlyUsed: 1, used: 24 }, "已用完 24 小时额度"],
+    [{}, "已用完 1 分钟额度"],
+    [{ minuteUsed: 1, hourlyUsed: 240 }, "已用完 1 小时额度"],
+    [{ hourlyUsed: 1, used: 1200 }, "已用完 24 小时额度"],
     [{ blocked: "session", used: 2 }, "重新离线加密"],
     [{ blocked: null, providerCoolingUntil: future }, "全局限流等待"],
   ]) {
@@ -364,8 +411,8 @@ test("按小时、按日、会话失效和全局冷却都阻止线上请求，�
       dialog.getByRole("button", { name: "查询单帖" }),
     ).toBeDisabled();
     await expect(
-      dialog.getByRole("button", { name: "读取本地存档" }),
-    ).toBeEnabled();
+      dialog.getByRole("link", { name: "查看归档帖子" }),
+    ).toHaveAttribute("href", "/posts/" + postId);
     await page.keyboard.press("Escape");
     await expect(dialog).toHaveCount(0);
   }
@@ -375,7 +422,7 @@ test("按小时、按日、会话失效和全局冷却都阻止线上请求，�
 test("线上请求遇到限流只刷新本地状态，不重复提交", async ({ page }) => {
   const { main, filter, dialog, calls } = await dashboard(
     page,
-    hourly,
+    limits,
     (route, call, session) => {
       Object.assign(session, { blocked: "rate", nextAt: future });
       return route.fulfill({
@@ -394,4 +441,29 @@ test("线上请求遇到限流只刷新本地状态，不重复提交", async ({
   await expect(dialog).toContainText("个人会话已限流");
   await expect(dialog.getByRole("button", { name: "查询单帖" })).toBeDisabled();
   expect(calls).toHaveLength(1);
+});
+
+test("串行等待和间隔结束只刷新看板，不会自行发起查询", async ({ page }) => {
+  const { main, filter, dialog, session, calls } = await dashboard(page, {
+    ...limits,
+    blocked: "busy",
+    targets: [{ ...profile, authorId: post.authorId }, post],
+  });
+  await filter.click();
+  await expect(
+    main.getByRole("link", { name: "查看作者主页" }),
+  ).toHaveAttribute("href", "/authors/" + post.authorId);
+  await main.getByRole("button", { name: "查看帖子 " + postId }).click();
+  await dialog.getByLabel("本机管理码", { exact: true }).fill(code);
+  const query = dialog.getByRole("button", { name: "查询单帖" });
+  await expect(query).toBeDisabled();
+  await expect(dialog).toContainText("正在处理其他查询");
+  Object.assign(session, {
+    blocked: "interval",
+    nextAt: new Date(Date.now() + 3000).toISOString(),
+  });
+  await expect(dialog).toContainText("查询间隔内", { timeout: 4000 });
+  Object.assign(session, { blocked: null, nextAt: null });
+  await expect(query).toBeEnabled({ timeout: 4000 });
+  expect(calls).toEqual([]);
 });

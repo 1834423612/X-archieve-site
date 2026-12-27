@@ -264,8 +264,15 @@ function useDashboard(filter, page) {
       let delay = 8000;
       try {
         const data = await api(path, { signal: controller.signal });
-        const wait = Date.parse(data.providerCoolingUntil) - Date.now();
-        if (wait > 0) delay = Math.min(delay, wait);
+        for (const until of [
+          data.providerCoolingUntil,
+          data.privateFx?.nextAt,
+        ]) {
+          const wait = Date.parse(until) - Date.now();
+          if (wait > 0) delay = Math.min(delay, Math.max(wait, 250));
+        }
+        if (["busy", "interval"].includes(data.privateFx?.blocked))
+          delay = Math.min(delay, 2000);
         if (!controller.signal.aborted)
           setSnapshot({ path, data, updated: new Date() });
       } catch (error) {
@@ -550,6 +557,7 @@ export function Crawl({ onChange }) {
           session={session}
           providerUntil={providerUntil}
           refresh={refresh}
+          onChange={onChange}
           close={() => setPrivateId(null)}
         />
       )}

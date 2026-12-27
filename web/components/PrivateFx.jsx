@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { useRef, useState } from "react";
 import { ArchiveDialog } from "./ArchiveDialog";
 import { dateLabel, mutate } from "./client";
@@ -27,6 +28,7 @@ const outcomes = {
 const blocks = {
   session: "会话已失效，请在本机更新会话并重新离线加密。",
   rate: "个人会话已限流",
+  busy: "个人会话正在处理其他查询，请等上一次查询完成。",
   interval: "查询间隔内",
   quota: "个人会话额度已用完",
   provider: "全局限流等待",
@@ -56,18 +58,29 @@ export function matchPrivate(items, open) {
   };
 }
 
+function budgets(session) {
+  const windows = [];
+  if (session.minuteLimit != null)
+    windows.push(["1 分钟", session.minuteUsed, session.minuteLimit]);
+  if (session.hourlyLimit != null)
+    windows.push(["1 小时", session.hourlyUsed, session.hourlyLimit]);
+  windows.push(["24 小时", session.used, session.limit]);
+  return windows;
+}
+
 function availability(session, providerUntil) {
   if (!session.enabled) return "个人会话未启用";
   if (session.blocked === "session") return blocks.session;
   if (providerUntil) return blocks.provider;
-  if (session.used >= session.limit) return "已用完 24 小时额度";
-  if (session.hourlyUsed >= session.hourlyLimit) return "已用完 1 小时额度";
-  if (session.blocked) return blocks[session.blocked] ?? "暂不可用";
-  if (
-    !(session.used < session.limit) ||
-    (session.hourlyLimit != null && !(session.hourlyUsed < session.hourlyLimit))
-  )
-    return "额度暂不可用";
+  if (session.blocked && session.blocked !== "quota")
+    return blocks[session.blocked] ?? "暂不可用";
+  const windows = budgets(session);
+  for (const [period, used, limit] of windows.reverse()) {
+    if (!Number.isFinite(used) || !Number.isFinite(limit))
+      return "额度暂不可用";
+    if (used >= limit) return "已用完 " + period + "额度";
+  }
+  if (session.blocked === "quota") return blocks.quota;
   if (Date.parse(session.nextAt) > Date.now()) return blocks.interval;
   return "";
 }
@@ -80,16 +93,15 @@ function Budget({ session, providerUntil }) {
       : session.nextAt;
   return (
     <div className="text-[13px] leading-5 tabular-nums text-secondary">
-      {session.hourlyLimit != null && (
-        <p className="font-medium text-content">
-          近 1 小时已用 {session.hourlyUsed} / {session.hourlyLimit} 次
-        </p>
-      )}
+      <div className="flex flex-wrap gap-x-4 font-medium text-content">
+        {budgets(session).map(([period, used, limit]) => (
+          <span key={period}>
+            近 {period}已用 {used} / {limit} 次
+          </span>
+        ))}
+      </div>
       <p>
-        <span className="font-medium text-content">
-          近 24 小时已用 {session.used} / {session.limit} 次
-        </span>
-        {" · "}每次间隔{" "}
+        全站串行 · 每次间隔{" "}
         {session.interval % 60 === 0
           ? session.interval / 60 + " 分钟"
           : session.interval + " 秒"}
@@ -136,15 +148,28 @@ export function PrivateFilter({ session, providerUntil, selected, toggle }) {
               ? "查询暂停"
               : "可用 " +
                 Math.min(
-                  session.limit - session.used,
-                  session.hourlyLimit == null
-                    ? Infinity
-                    : session.hourlyLimit - session.hourlyUsed,
+                  ...budgets(session).map(([, used, limit]) => limit - used),
                 ) +
                 " 次"}
       </span>
       <Icon icon={selected ? "lucide:x" : "lucide:chevron-right"} size={16} />
     </button>
+  );
+}
+
+function ArchiveLink({ item, record = item }) {
+  const status = item.kind === "status";
+  const id = status ? record.postId : record.authorId;
+  if (!id) return null;
+  return (
+    <Link
+      href={(status ? "/posts/" : "/authors/") + encodeURIComponent(id)}
+      prefetch={false}
+      className="inline-flex min-h-10 items-center gap-1 text-sm font-medium text-link hover:underline"
+    >
+      {status ? "查看归档帖子" : "查看作者主页"}
+      <Icon icon="lucide:arrow-up-right" size={15} />
+    </Link>
   );
 }
 
@@ -155,7 +180,7 @@ export function PrivateList({ session, providerUntil, open }) {
         <h3 className="mb-1 font-bold">个人会话</h3>
         <Budget session={session} providerUntil={providerUntil} />
         <p className="mt-1 text-[13px] leading-5 text-secondary">
-          仅手动查询，不会自动翻页。查看本地存档不消耗额度。
+          仅手动查询，不会自动翻页。查询结果保存到全站归档，所有能访问本站的人都可查看。
         </p>
       </div>
       {session.targets.length === 0 ? (
@@ -199,6 +224,9 @@ export function PrivateList({ session, providerUntil, open }) {
                 </span>
                 <Icon icon="lucide:chevron-right" size={16} />
               </button>
+              <div className="ml-[68px] empty:hidden">
+                <ArchiveLink item={item} />
+              </div>
             </li>
           ))}
         </ul>
@@ -207,61 +235,29 @@ export function PrivateList({ session, providerUntil, open }) {
   );
 }
 
-function Results({ data }) {
-  const profile = data.requested === "profile";
+function Results({ item, data }) {
+  const verified = data?.action === "profile" && data.result === "ok";
   return (
-    <section
-      aria-label="私有记录"
-      className="mt-4 border-t border-line pt-3 text-sm"
-    >
-      <h3 className="font-bold">
-        {data.requested
-          ? profile && data.result === "ok"
-            ? "账号已验证"
-            : (outcomes[data.result] ?? "收到查询结果")
-          : "本地存档"}{" "}
-        · 已存 {data.saved} 条
-      </h3>
-      {profile && data.result === "ok" && (
-        <p className="mt-1 text-secondary">时间线需在冷却后另行查询。</p>
-      )}
-      {data.more && (
-        <p className="mt-1 text-secondary">还有更多帖子，下一页需手动查询。</p>
-      )}
-      {!profile && !data.posts.length && (
-        <p className="mt-2 text-secondary">暂无可显示的帖子。</p>
-      )}
-      <div className="divide-y divide-line">
-        {data.posts.map((post) => (
-          <article key={post.id} className="space-y-1 py-3 wrap-anywhere">
-            <header className="flex flex-wrap items-baseline gap-x-2">
-              <b>@{post.handle}</b>
-              {post.createdAt && (
-                <time
-                  className="text-xs text-secondary"
-                  dateTime={post.createdAt}
-                >
-                  {dateLabel(post.createdAt, true)}
-                </time>
-              )}
-            </header>
-            <p className="whitespace-pre-wrap" dir="auto">
-              {post.text}
-            </p>
-            {(post.photos > 0 || post.videos > 0) && (
-              <p className="text-[13px] text-secondary">
-                {[
-                  post.photos > 0 && post.photos + " 张图片",
-                  post.videos > 0 && post.videos + " 段视频",
-                ]
-                  .filter(Boolean)
-                  .join(" · ")}
-              </p>
-            )}
-          </article>
-        ))}
+    <div role="status" className="mt-3 border-t border-line pt-3 text-sm">
+      <div className="flex flex-wrap items-center justify-between gap-x-2">
+        <span>
+          {data && (
+            <b>
+              {verified
+                ? "账号已验证"
+                : (outcomes[data.result] ?? "收到查询结果")}{" "}
+              ·{" "}
+            </b>
+          )}
+          本任务已存 {data?.saved ?? item.saved} 条
+        </span>
+        <ArchiveLink item={item} record={data ?? item} />
       </div>
-    </section>
+      {verified && <p className="text-secondary">时间线需另行手动查询。</p>}
+      {data?.more && (
+        <p className="text-secondary">还有更多帖子，下一页需手动查询。</p>
+      )}
+    </div>
   );
 }
 
@@ -282,7 +278,10 @@ function QueryReview({ item, cancel, confirm }) {
           : item.kind === "status"
             ? "本次仅查询这条帖子。"
             : "本次只查询一页，不会自动翻页。"}
-        使用个人会话，消耗 1 次额度。结果保存到私有记录。
+        使用个人会话，消耗 1 次额度。
+      </p>
+      <p className="mt-2 font-medium">
+        查询结果与全站内容存入同一归档，所有能访问本站的人都可查看。媒体进入现有下载队列。
       </p>
       <label className="mt-1 flex min-h-11 cursor-pointer items-center gap-2">
         <input
@@ -291,7 +290,7 @@ function QueryReview({ item, cancel, confirm }) {
           checked={accepted}
           onChange={(e) => setAccepted(e.target.checked)}
         />
-        我有权查看，确认使用个人会话
+        我本人有权查看，并同意在本站共享
       </label>
       <div className="mt-2 flex flex-wrap justify-end gap-2">
         <button type="button" className={button} onClick={cancel}>
@@ -316,11 +315,12 @@ export function PrivateDialog({
   providerUntil,
   close,
   refresh,
+  onChange,
 }) {
   const access = useRef(null);
   const pending = useRef(false);
   const [hasCode, setHasCode] = useState(false);
-  const [busy, setBusy] = useState(null);
+  const [busy, setBusy] = useState(false);
   const [review, setReview] = useState(null);
   const [sent, setSent] = useState(null);
   const [data, setData] = useState(null);
@@ -333,33 +333,35 @@ export function PrivateDialog({
     item.lastResult !== "running" &&
     sent !== session;
   const reviewing = canQuery && review === item.action;
-  async function request(query) {
+  async function request() {
     const accessCode = access.current.value.trim();
-    if (!accessCode || pending.current || (query ? !reviewing : !item.saved))
-      return;
+    if (!accessCode || pending.current || !reviewing) return;
     pending.current = true;
-    setBusy(query ? "query" : "read");
+    setBusy(true);
     setReview(null);
     setData(null);
     setError("");
     try {
-      const body = { id: item.id, accessCode };
-      const response = query
-        ? await mutate("/private-fx/query", "POST", {
-            ...body,
-            action: item.action,
-            confirm: true,
-          })
-        : await mutate("/private-fx/read", "POST", body);
-      setData({ ...response, requested: query ? item.action : null });
+      const { result, action, saved, more, authorId, postId } = await mutate(
+        "/private-fx/query",
+        "POST",
+        {
+          id: item.id,
+          accessCode,
+          action: item.action,
+          confirm: true,
+        },
+      );
+      setData({ result, action, saved, more, authorId, postId });
+      if (result === "ok") onChange?.();
     } catch (e) {
       setError(
         e.message.includes(accessCode) ? "请求失败，请检查管理码。" : e.message,
       );
     } finally {
       pending.current = false;
-      setBusy(null);
-      if (query) setSent(session);
+      setBusy(false);
+      setSent(session);
       refresh();
     }
   }
@@ -369,6 +371,7 @@ export function PrivateDialog({
         {name(item)} · {reason(item)}
       </p>
       <Budget session={session} providerUntil={providerUntil} />
+      <Results item={item} data={data} />
       <label className="mt-4 block text-sm font-medium">
         本机管理码
         <input
@@ -377,7 +380,7 @@ export function PrivateDialog({
           autoComplete="off"
           spellCheck={false}
           className={field}
-          disabled={!!busy || !!reviewing}
+          disabled={busy || !!reviewing}
           onChange={(e) => {
             setHasCode(!!e.target.value.trim());
             setData(null);
@@ -393,26 +396,13 @@ export function PrivateDialog({
         <code className="wrap-anywhere">
           ~/projects/X-archieve-site/.state/private-fx/access-code.txt
         </code>
-        。请勿输入 X 密码或 Cookie。关闭后清空管理码和正文。
+        。请勿输入 X 密码或 Cookie。关闭后清空管理码。
       </details>
-      <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
-        <span className="text-[13px] text-secondary">
-          已存 {item.saved} 条 · 不消耗额度
-        </span>
-        <button
-          type="button"
-          className={button}
-          disabled={!hasCode || !!busy || !!reviewing || !item.saved}
-          onClick={() => request(false)}
-        >
-          {busy === "read" ? "正在读取…" : "读取本地存档"}
-        </button>
-      </div>
       {reviewing ? (
         <QueryReview
           item={item}
           cancel={() => setReview(null)}
-          confirm={() => request(true)}
+          confirm={request}
         />
       ) : (
         <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-line pt-3">
@@ -429,7 +419,7 @@ export function PrivateDialog({
               setReview(item.action);
             }}
           >
-            {busy === "query" || item.lastResult === "running"
+            {busy || item.lastResult === "running"
               ? "正在查询…"
               : (actions[item.action] ?? "暂不可用")}
           </button>
@@ -440,7 +430,6 @@ export function PrivateDialog({
           {error}
         </p>
       )}
-      {data && <Results data={data} />}
     </ArchiveDialog>
   );
 }
