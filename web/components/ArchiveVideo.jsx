@@ -9,12 +9,14 @@ const percent = (n) => clamp(n) * 100 + "%";
 const motion = "(prefers-reduced-motion: reduce)";
 const speeds = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2];
 
-function clock(seconds) {
+function clock(seconds, padded = false) {
   const s = Math.floor(seconds || 0);
   const mm = Math.floor(s / 60) % 60;
   const two = (n) => String(n).padStart(2, "0");
   return (
-    (s >= 3600 ? Math.floor(s / 3600) + ":" + two(mm) : mm) + ":" + two(s % 60)
+    (s >= 3600 ? Math.floor(s / 3600) + ":" + two(mm) : padded ? two(mm) : mm) +
+    ":" +
+    two(s % 60)
   );
 }
 
@@ -161,7 +163,7 @@ function Control({ label, icon, filled, shortcut, className = "", ...props }) {
     <button
       type="button"
       className={
-        "relative grid size-8 shrink-0 place-items-center rounded-full transition-colors duration-200 hover:bg-white/20 focus-visible:bg-white/20 focus-visible:-outline-offset-2 focus-visible:outline-white @min-[330px]:pointer-coarse:size-9 @min-[650px]:size-10 " +
+        "relative grid size-9 shrink-0 place-items-center rounded-full hover:bg-white/15 active:bg-white/25 focus-visible:bg-white/20 focus-visible:-outline-offset-2 focus-visible:outline-white motion-safe:transition-[background-color,scale] motion-safe:duration-150 motion-safe:active:scale-95 @max-[234px]:size-8 @min-[650px]:size-10 " +
         className
       }
       aria-label={label}
@@ -172,8 +174,10 @@ function Control({ label, icon, filled, shortcut, className = "", ...props }) {
       <Icon
         icon={"lucide:" + icon}
         size={icon === "settings" ? 17 : 18}
-        className="drop-shadow-sm @min-[650px]:size-[22px]"
-        fill={filled ? "currentColor" : "none"}
+        className={
+          "drop-shadow-sm @min-[650px]:size-[22px] " +
+          (filled ? "[&_path]:fill-current [&_rect]:fill-current" : "")
+        }
       />
     </button>
   );
@@ -200,7 +204,7 @@ function Progress({ time, duration, buffered, seek, scrub }) {
     setPreview(null);
   }
   return (
-    <div className="group/seek relative z-10 mx-[5px] -mb-0.5 flex h-8 items-center rounded-md has-focus-visible:outline-2 has-focus-visible:outline-white @max-[245px]:h-6">
+    <div className="group/seek relative z-10 -mb-0.5 flex h-8 items-center rounded-md has-focus-visible:outline-2 has-focus-visible:outline-white @max-[245px]:h-6">
       {preview !== null && duration > 0 && (
         <span
           role="tooltip"
@@ -210,7 +214,7 @@ function Progress({ time, duration, buffered, seek, scrub }) {
           {clock(duration * preview)}
         </span>
       )}
-      <div className="relative h-1.5 w-full origin-center scale-y-[0.67] rounded-full bg-white/30 transition-transform duration-150 group-hover/seek:scale-y-100 group-focus-within/seek:scale-y-100 motion-reduce:transition-none">
+      <div className="relative h-[5px] w-full origin-center scale-y-[.6] rounded-full bg-white/30 transition-transform duration-150 group-hover/seek:scale-y-100 group-focus-within/seek:scale-y-100 motion-reduce:transition-none">
         {duration > 0 &&
           buffered.map(([start, end]) => (
             <span
@@ -228,7 +232,7 @@ function Progress({ time, duration, buffered, seek, scrub }) {
         />
       </div>
       <span
-        className="absolute top-1/2 size-3.5 -translate-x-1/2 -translate-y-1/2 rounded-full bg-white shadow-sm transition-transform duration-150 group-hover/seek:scale-110 group-focus-within/seek:scale-110 motion-reduce:transition-none pointer-fine:scale-75"
+        className="absolute top-1/2 size-3 -translate-x-1/2 -translate-y-1/2 rounded-full bg-white shadow-sm pointer-fine:scale-75 pointer-fine:opacity-0 group-hover/seek:scale-100 group-hover/seek:opacity-100 group-focus-within/seek:scale-100 group-focus-within/seek:opacity-100 motion-safe:transition-[opacity,scale] motion-safe:duration-150"
         style={{ left: played }}
       />
       <input
@@ -307,6 +311,7 @@ function Player({ src, item, full, compact, onExpand, suspended, playback }) {
   const video = useRef(null);
   const timer = useRef(null);
   const pointer = useRef("");
+  const touch = useRef(null);
   const adjusting = useRef(false);
   const pausedByUser = useRef(false);
   const waiting = useRef(null);
@@ -334,6 +339,10 @@ function Player({ src, item, full, compact, onExpand, suspended, playback }) {
   const silent = muted || !volume;
   const controls = visible || settings || held || previewTime !== null;
   const displayTime = previewTime ?? time;
+  const remaining = Math.max(
+    playing ? 1 : 0,
+    Math.ceil(duration - displayTime),
+  );
   const expanded = full || fullscreen;
 
   function hide() {
@@ -466,9 +475,13 @@ function Player({ src, item, full, compact, onExpand, suspended, playback }) {
     const type = event.nativeEvent.pointerType || pointer.current;
     if (type === "touch" || type === "pen") {
       // Decide on a completed tap, never on pointerdown during a scroll/swipe.
-      if (!video.current.paused) {
-        if (visible) hide();
-        else reveal();
+      if (touch.current?.moved) return;
+      if (!expanded && onExpand) return onExpand();
+      if (expanded || !video.current.paused) {
+        if (controls) {
+          setHeld(false);
+          hide();
+        } else reveal();
         return;
       }
     }
@@ -583,13 +596,26 @@ function Player({ src, item, full, compact, onExpand, suspended, playback }) {
       onClick={(e) => e.stopPropagation()}
       onKeyDown={keys}
       onPointerMove={(e) => {
-        if (e.pointerType !== "mouse") return;
+        if (e.pointerType !== "mouse") {
+          const start = touch.current;
+          if (start && Math.hypot(e.clientX - start.x, e.clientY - start.y) > 8)
+            start.moved = true;
+          return;
+        }
         pointer.current = "mouse";
         reveal();
       }}
       onPointerDown={(e) => {
         pointer.current = e.pointerType;
-        if (e.target.tagName === "VIDEO") return;
+        touch.current =
+          e.pointerType === "mouse"
+            ? null
+            : {
+                x: e.clientX,
+                y: e.clientY,
+                moved: !e.isPrimary,
+              };
+        if (e.target.closest("video,[data-preview-mute]")) return;
         adjusting.current = e.target.tagName === "INPUT";
         if (
           settings &&
@@ -609,6 +635,7 @@ function Player({ src, item, full, compact, onExpand, suspended, playback }) {
         reveal();
       }}
       onPointerCancel={() => {
+        if (touch.current) touch.current.moved = true;
         adjusting.current = false;
         hide();
       }}
@@ -738,20 +765,34 @@ function Player({ src, item, full, compact, onExpand, suspended, playback }) {
             <button
               type="button"
               aria-label={ended ? "重新播放" : "播放视频"}
-              className="absolute top-1/2 left-1/2 z-10 grid size-[60px] @max-[252px]:top-[40%] @max-[252px]:size-11 -translate-x-1/2 -translate-y-1/2 place-items-center rounded-full border-[3px] border-white bg-accent shadow-sm hover:bg-link"
+              className="absolute top-1/2 left-1/2 z-10 grid size-12 @max-[252px]:top-[40%] @max-[252px]:size-11 -translate-x-1/2 -translate-y-1/2 place-items-center rounded-full bg-black/60 shadow-sm hover:bg-black/75 active:bg-black/85 motion-safe:transition-[background-color,scale] motion-safe:duration-150 motion-safe:active:scale-95"
               onClick={toggle}
             >
               <Icon
                 icon={ended ? "lucide:rotate-ccw" : "lucide:play"}
-                fill={ended ? "none" : "currentColor"}
-                size={26}
+                className={ended ? "" : "translate-x-px [&_path]:fill-current"}
+                size={21}
               />
             </button>
+          )}
+          {onExpand && !expanded && !settings && (
+            <div
+              className={
+                "absolute top-2 right-2 z-10 rounded-full bg-black/55 has-focus-visible:pointer-events-auto has-focus-visible:opacity-100 motion-safe:transition-opacity motion-safe:duration-150 " +
+                (controls ? "opacity-100" : "pointer-events-none opacity-0")
+              }
+            >
+              <Control
+                label="展开视频"
+                icon="expand"
+                onClick={() => onExpand()}
+              />
+            </div>
           )}
           <div
             data-controls
             className={
-              "peer/controls absolute inset-x-0 bottom-0 bg-linear-to-t from-black/77 to-transparent bg-size-[100%_62px] bg-bottom bg-no-repeat px-[5px] pb-[7px] transition-opacity duration-250 ease-[ease] has-focus-visible:pointer-events-auto has-focus-visible:opacity-100 motion-reduce:transition-none @min-[650px]:bg-size-[100%_88px] @min-[650px]:px-3 @min-[650px]:pb-3 " +
+              "peer/controls absolute inset-x-0 bottom-0 bg-linear-to-t from-black/75 to-transparent px-2 pb-2.5 has-focus-visible:pointer-events-auto has-focus-visible:opacity-100 motion-safe:transition-opacity motion-safe:duration-200 motion-safe:ease-out @min-[650px]:px-3 @min-[650px]:pb-3 " +
               (controls ? "opacity-100" : "pointer-events-none opacity-0")
             }
             onClick={(e) => {
@@ -773,11 +814,23 @@ function Player({ src, item, full, compact, onExpand, suspended, playback }) {
                 filled
                 onClick={toggle}
               />
-              <span className="flex-1 min-w-0 truncate px-0.5 text-xs font-medium whitespace-nowrap tabular-nums drop-shadow-sm @min-[350px]:px-1.5 @min-[350px]:text-[13px]">
-                <span className="@max-[260px]:hidden">
-                  {clock(displayTime)} /{" "}
+              <span
+                className="min-w-0 flex-1 truncate pr-1.5 text-right text-sm font-medium whitespace-nowrap tabular-nums drop-shadow-sm @max-[234px]:text-xs"
+                aria-hidden="true"
+              >
+                <span data-clock className="@max-[340px]:hidden">
+                  {clock(displayTime, true)}
+                  <span className="text-white/50">
+                    {" "}
+                    / {clock(duration, true)}
+                  </span>
                 </span>
-                <span className="@max-[144px]:hidden">{clock(duration)}</span>
+                <span
+                  data-clock
+                  className="hidden @min-[144px]:@max-[340px]:inline"
+                >
+                  {clock(remaining, true)}
+                </span>
               </span>
               <div className="group/volume relative @max-[76px]:hidden">
                 <Control
@@ -788,7 +841,7 @@ function Player({ src, item, full, compact, onExpand, suspended, playback }) {
                   }
                   onClick={mute}
                 />
-                <div className="absolute bottom-full left-1/2 z-20 hidden -translate-x-1/2 rounded-full bg-black/85 p-2.5 shadow-lg group-hover/volume:flex group-has-focus-visible/volume:flex @max-[170px]:!hidden">
+                <div className="absolute bottom-full left-1/2 z-20 hidden -translate-x-1/2 rounded-full bg-black/85 p-2.5 shadow-lg pointer-fine:group-hover/volume:flex group-has-focus-visible/volume:flex @max-[170px]:!hidden">
                   <input
                     type="range"
                     aria-label="音量"
@@ -805,7 +858,7 @@ function Player({ src, item, full, compact, onExpand, suspended, playback }) {
                 label="播放设置"
                 icon="settings"
                 data-settings
-                className="@max-[214px]:hidden pointer-fine:@max-[650px]:size-6 aria-expanded:bg-white/20"
+                className="@max-[214px]:hidden aria-expanded:bg-white/20"
                 aria-expanded={settings}
                 onClick={() => setSettings(!settings)}
               />
@@ -816,13 +869,6 @@ function Player({ src, item, full, compact, onExpand, suspended, playback }) {
                   label={pip ? "退出画中画" : "画中画"}
                   icon="picture-in-picture-2"
                   onClick={() => display("pip")}
-                />
-              )}
-              {onExpand && !fullscreen && (
-                <Control
-                  label="展开视频"
-                  icon="expand"
-                  onClick={() => onExpand()}
                 />
               )}
               <Control
@@ -864,14 +910,35 @@ function Player({ src, item, full, compact, onExpand, suspended, playback }) {
               </div>
             )}
           </div>
-          {playing && !expanded && !controls && !buffering && duration > 0 && (
-            <span
-              data-preview-time
-              aria-hidden="true"
-              className="pointer-events-none absolute bottom-2 left-2 rounded bg-black/75 px-1 py-0.5 text-[13px] leading-4 font-bold text-white tabular-nums peer-has-focus-visible/controls:hidden motion-safe:transition-opacity motion-safe:delay-150 motion-safe:duration-100 motion-safe:starting:opacity-0"
-            >
-              {clock(Math.max(1, Math.ceil(duration - time)))}
-            </span>
+          {!expanded && !controls && !buffering && (
+            <>
+              {duration > 0 && (playing || (ready && time === 0)) && (
+                <span
+                  data-preview-time
+                  aria-hidden="true"
+                  className="pointer-events-none absolute bottom-3 left-3 rounded-md bg-black/65 px-1.5 py-0.5 text-[13px] leading-4 font-bold text-white tabular-nums peer-has-focus-visible/controls:hidden motion-safe:transition-opacity motion-safe:delay-100 motion-safe:duration-100 motion-safe:starting:opacity-0"
+                >
+                  {clock(remaining)}
+                </span>
+              )}
+              {playing && (
+                <button
+                  type="button"
+                  data-preview-mute
+                  tabIndex={-1}
+                  aria-label={silent ? "开启声音" : "关闭声音"}
+                  className="absolute right-0.5 bottom-0.5 hidden size-11 place-items-center rounded-full pointer-coarse:grid peer-has-focus-visible/controls:hidden"
+                  onClick={mute}
+                >
+                  <span className="grid size-6 place-items-center rounded-full bg-black/65">
+                    <Icon
+                      icon={silent ? "lucide:volume-x" : "lucide:volume-2"}
+                      size={15}
+                    />
+                  </span>
+                </button>
+              )}
+            </>
           )}
         </>
       )}

@@ -1,10 +1,5 @@
 import { expect, test } from "@playwright/test";
-
-// In-memory PyAV fixture, 15 silent grey frames at 1 fps. Exercise the real media element.
-const clip = Buffer.from(
-  "GkXfo59ChoEBQveBAULygQRC84EIQoKEd2VibUKHgQJChYECGFOAZwEAAAAAAANgEU2bdLpNu4tTq4QVSalmU6yBoU27i1OrhBZUrmtTrIHGTbuMU6uEElTDZ1OsggEYTbuMU6uEHFO7a1OsggMm7AEAAAAAAABZAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAVSalmoCrXsYMPQkBNgIRMYXZmV0GETGF2ZkSJiEDNTAAAAAAAFlSua82uAQAAAAAAAETXgQFzxYgAAAAAAAAAAZyBACK1nIN1bmSIgQCGhVZfVlA4g4EBI+ODhDuaygDghrCBILqBElXugQDsAQAAAAAAAAIAABJUw2e1c3OyY8CLY8WIAAAAAAAAAAFnyKFFo4hEVVJBVElPTkSHkzAwOjAwOjE1LjAwMDAwMDAwMAAfQ7Z1QLvngQCjo4EAAIAwAgCdASogABIAAEcIhYWImYSIAgIAB5DzycD++sGAo5mBA+gA0QEABRCsABgAHlf0DAAPmAD+6MQAo5qBB9AA0QEABRCsABgAKlf0DAAEsAD+6DNFgKOagQu4ANEBAAUQrAAYACpX9AwABLAA/ueFjACjmYEPoADRAQAFEKwAGAAeV/QMAA+YAP7ndQCjo4ETiIAwAgCdASogABIAAEcIhYWImYSIAgIAB5DzycD++TOgH0O2dUCx54IXcKOZgQAAANEBAAUQrAAYAB5X9AwAD5gA/uXdAKOZgQPoANEBAAUQrAAYAB5X9AwAD5gA/uTqAKOagQfQANEBAAUQrAAYACpX9AwABLAA/uP3nACjmYELuADRAQAFEKwAGAAeV/QMAA+YAP7j3gCjo4EPoIAwAgCdASogABIAAEcIhYWImYSIAgIAB5DzycD+9rkAo5mBE4gA0QEABRCsABgAHlf0DAAPmAD+4aQAH0O2ddfngi7go5mBAAAA0QEABRCsABgAHlf0DAAPmAD+4JQAo5qBA+gA0QEABRCsABgAKlf0DAAEsAD+33UcAKOagQfQANEBAAUQrAAYACpX9AwABLAA/t4D2gAcU7trtbuPs4EAt4r3gQHxggFS8IEDu5CzghOIt4r3gQHxggFS8IGWu5CzgicQt4r3gQHxggIT8IFx",
-  "base64",
-);
+import { clip } from "./clip";
 
 async function feed(page, withPhoto = false, carousel = false) {
   const author = { id: "7", handle: "reader", name: "读书人" };
@@ -102,8 +97,10 @@ test("自动预览只在左下角显示剩余时间，鼠标和键盘唤出底�
   await expect(badge).toHaveCSS("pointer-events", "none");
   const frame = await player.boundingBox();
   const bounds = await badge.boundingBox();
-  expect(bounds.x - frame.x).toBeCloseTo(8, 0);
-  expect(frame.y + frame.height - bounds.y - bounds.height).toBeCloseTo(8, 0);
+  expect(bounds.x - frame.x).toBeCloseTo(12, 0);
+  expect(frame.y + frame.height - bounds.y - bounds.height).toBeCloseTo(12, 0);
+  await expect(badge).toHaveCSS("border-radius", "6px");
+  await expect(player.locator("[data-preview-mute]")).toBeHidden();
   await player.hover();
   await expect(controls).toHaveCSS("opacity", "1");
   await expect(badge).toBeHidden();
@@ -206,7 +203,7 @@ test.describe("触屏自动播放", () => {
     await cdp.detach();
   });
 
-  test("轻触画面只切换控件，拖动不触发播放暂停，点明确的按钮再暂停", async ({
+  test("预览音量快键独立操作，拖动不展开，轻触进入大屏后单击切换控件", async ({
     page,
   }) => {
     const player = (await feed(page)).first();
@@ -216,6 +213,22 @@ test.describe("触屏自动播放", () => {
     await expect(controls).toHaveCSS("opacity", "0", { timeout: 900 });
     const badge = player.locator("[data-preview-time]");
     await expect(badge).toBeVisible();
+    const sound = player.locator("[data-preview-mute]");
+    const target = await sound.boundingBox();
+    expect(target.width).toBeGreaterThanOrEqual(44);
+    const circle = await sound.locator("span").boundingBox();
+    expect(circle.width).toBe(24);
+    const frame = await player.boundingBox();
+    expect(frame.x + frame.width - circle.x - circle.width).toBeCloseTo(12, 0);
+    expect(frame.y + frame.height - circle.y - circle.height).toBeCloseTo(
+      12,
+      0,
+    );
+    await sound.tap();
+    await expect(video).toHaveJSProperty("muted", false);
+    await expect(badge).toBeVisible();
+    await sound.tap();
+    await expect(video).toHaveJSProperty("muted", true);
     await video.dispatchEvent("pointerdown", {
       pointerType: "touch",
       pointerId: 5,
@@ -230,20 +243,29 @@ test.describe("触屏自动播放", () => {
       pointerId: 5,
     });
     await expect(controls).toHaveCSS("pointer-events", "none");
+    const viewer = page.getByRole("dialog", { name: "媒体查看器" });
+    await expect(viewer).toBeHidden();
     await video.tap({ position: { x: 100, y: 40 } });
-    await expect(controls).toHaveCSS("opacity", "1");
-    await expect(badge).toBeHidden();
-    await expect(video).toHaveJSProperty("paused", false);
-    await video.tap({ position: { x: 100, y: 40 } });
-    await expect(controls).toHaveCSS("opacity", "0", { timeout: 1000 });
-    await expect(badge).toBeVisible();
-    await expect(video).toHaveJSProperty("paused", false);
-    await video.tap({ position: { x: 100, y: 40 } });
-    await player.getByRole("button", { name: "暂停", exact: true }).tap();
+    const full = viewer.getByRole("group", { name: "视频播放器" });
+    const clip = full.locator("video");
+    const bar = full.locator("[data-controls]");
     await expect(video).toHaveJSProperty("paused", true);
-    await player.getByRole("button", { name: "播放", exact: true }).tap();
-    await expect(video).toHaveJSProperty("paused", false);
-    await expect(controls).toHaveCSS("opacity", "0", { timeout: 4000 });
+    await expect(clip).toHaveJSProperty("paused", false);
+    await expect(clip).toHaveJSProperty("muted", true);
+    await expect(bar).toHaveCSS("opacity", "0");
+    await clip.tap();
+    await expect(bar).toHaveCSS("opacity", "1");
+    await expect(clip).toHaveJSProperty("paused", false);
+    await clip.tap();
+    await expect(bar).toHaveCSS("opacity", "0", { timeout: 1000 });
+    await expect(clip).toHaveJSProperty("paused", false);
+    await clip.tap();
+    await full.getByRole("button", { name: "暂停", exact: true }).tap();
+    await expect(clip).toHaveJSProperty("paused", true);
+    await full.getByRole("button", { name: "播放", exact: true }).tap();
+    await expect(clip).toHaveJSProperty("paused", false);
+    await expect(bar).toHaveCSS("opacity", "0", { timeout: 4000 });
+    await viewer.getByRole("button", { name: "关闭媒体" }).tap();
     await expect(page).toHaveURL(/\/$/);
   });
 });
@@ -305,17 +327,41 @@ test("单个可见视频静音自动播放，手动暂停和键盘操作不会�
   await expect.poll(playing).toEqual([true]);
   await player.hover();
   const pause = player.getByRole("button", { name: "暂停", exact: true });
+  await expect(pause.locator("svg rect").first()).toHaveCSS(
+    "fill",
+    "rgb(255, 255, 255)",
+  );
   const frame = await player.boundingBox();
   const button = await pause.boundingBox();
   const bar = await player
     .getByRole("slider", { name: "播放进度" })
     .boundingBox();
-  expect(button.width).toBe(32);
-  expect(button.height).toBe(32);
-  expect(button.x - frame.x).toBeCloseTo(5, 0);
-  expect(frame.y + frame.height - button.y - button.height).toBeCloseTo(7, 0);
-  expect(frame.y + frame.height - bar.y - bar.height / 2).toBeCloseTo(53, 0);
-  expect(bar.x - frame.x).toBeCloseTo(10, 0);
+  expect(button.width).toBe(36);
+  expect(button.height).toBe(36);
+  expect(button.x - frame.x + button.width / 2).toBeCloseTo(26, 0);
+  expect(frame.y + frame.height - button.y - button.height / 2).toBeCloseTo(
+    28,
+    0,
+  );
+  expect(frame.y + frame.height - bar.y - bar.height / 2).toBeCloseTo(60, 0);
+  expect(bar.x - frame.x).toBeCloseTo(8, 0);
+  expect(bar.width).toBeCloseTo(frame.width - 16, 0);
+  await expect(player.locator("[data-clock]:visible")).toHaveText(
+    /^00:\d\d \/ 00:15$/,
+  );
+  const right = player.locator("[data-controls]").getByRole("button");
+  const centers = await right.evaluateAll(
+    (buttons, edge) =>
+      buttons
+        .slice(1)
+        .reverse()
+        .map((button) => {
+          const box = button.getBoundingClientRect();
+          return Math.round(edge - box.x - box.width / 2);
+        }),
+    frame.x + frame.width,
+  );
+  expect(centers).toEqual([26, 62, 98, 134].slice(0, centers.length));
   await pause.click();
   await expect(video).toHaveJSProperty("paused", true);
   await player.press("m");
@@ -365,8 +411,17 @@ test.describe("手机视频", () => {
     const video = player.locator("video");
     await expect(video).toHaveJSProperty("duration", 15);
     await expect(video).toHaveJSProperty("paused", true);
-    await player.getByRole("button", { name: "播放视频", exact: true }).tap();
+    const play = player.getByRole("button", { name: "播放视频", exact: true });
+    await expect(play).toHaveCSS("width", "48px");
+    await expect(play.locator("svg path")).toHaveCSS(
+      "fill",
+      "rgb(255, 255, 255)",
+    );
+    await play.tap();
     await expect(video).toHaveJSProperty("paused", false);
+    await expect(player.locator("[data-clock]:visible")).toHaveText(
+      /^00:\d\d$/,
+    );
     await player.getByRole("button", { name: "取消静音" }).tap();
     await expect(video).toHaveJSProperty("muted", false);
     await player.getByRole("button", { name: "展开视频" }).tap();
