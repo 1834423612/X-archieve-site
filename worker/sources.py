@@ -6,8 +6,10 @@ import os
 import re
 import threading
 import time
+from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from urllib.parse import urlencode, urlsplit
 
@@ -68,6 +70,8 @@ PARSE_ERRORS = (ValueError, TypeError, KeyError, AttributeError, OverflowError, 
 _next_request = {}
 _pace_lock = threading.Lock()
 _host_locks = {}
+_dispatch_locks = {}
+_client = ContextVar("public_api_pool", default=None)
 _pause_until = 0
 OFFICIAL = "https://api.fxtwitter.com"
 
@@ -81,6 +85,29 @@ def secondary_origin():
     return origin
 
 
+def public_interval(official):
+    """A configured rate is a ceiling, never a target or a concurrency grant."""
+    base = max(1, int(os.getenv("ARCHIVE_PAGE_INTERVAL", "6")))
+    if not official:
+        return max(1, int(os.getenv("ARCHIVE_MIRROR_INTERVAL", str(base))))
+    rpm = os.getenv("ARCHIVE_FXEMBED_RPM", "")
+    if not rpm.isdecimal() or len(rpm) > 6 or not int(rpm):
+        return base
+    # FxEmbed v2 publishes 1,000 requests/minute/IP. Allow for timer rounding.
+    return 60 / min(990, int(rpm))
+
+
+@contextmanager
+def public_client():
+    # Public queue only. No cookies, account sessions, uploads or media.
+    with urllib3.PoolManager(timeout=urllib3.Timeout(connect=10, read=35)) as pool:
+        token = _client.set(pool)
+        try:
+            yield
+        finally:
+            _client.reset(token)
+
+
 def pace(endpoint):
     host = urlsplit(endpoint).hostname
     with _pace_lock:
@@ -88,9 +115,24 @@ def pace(endpoint):
     # A waiting fallback must not block the independent host.
     with gate:
         delay = _next_request.get(host, 0) - time.monotonic()
+        if delay > 12 and _client.get() is not None:
+            # A long remaining-budget interval must not hold a lease or
+            # block graceful shutdown. The queue refunds an unsent request.
+            raise provider_limit.Waiting(datetime.now(timezone.utc) + timedelta(seconds=delay))
         if delay > 0:
             time.sleep(delay)
-        _next_request[host] = time.monotonic() + max(1, int(os.getenv("ARCHIVE_PAGE_INTERVAL", "6")))
+        _next_request[host] = time.monotonic() + public_interval(endpoint.startswith(OFFICIAL + "/"))
+
+
+def _observe_budget(endpoint, headers):
+    interval = provider_limit.budget_interval(headers)
+    if not interval:
+        return
+    host = urlsplit(endpoint).hostname
+    with _pace_lock:
+        gate = _host_locks.setdefault(host, threading.Lock())
+    with gate:
+        _next_request[host] = max(_next_request.get(host, 0), time.monotonic() + interval)
 
 
 def _access_reason(row):
@@ -193,20 +235,17 @@ def check_visibility(endpoint, data):
         raise SourceError("Post unavailable at source", "post_unavailable")
 
 
-def _check_body_delay(attempt, data, status=None):
-    """Honor a provider cooldown even when only the JSON error carries it."""
-    if not isinstance(data, dict):
-        return
-    delay = provider_limit.retry_after(data.get("retry_after", data.get("retryAfter", "")))
-    if not delay:
-        return
-    attempt.pause(delay)
-    code = status or response_code(data)
-    if 400 <= code <= 599:
-        raise UpstreamError(code, delay)
-
-
 def request_json(endpoint, params, headers):
+    # Reserve through receipt of headers, so a second lane cannot race a
+    # newly reported 429 / exhausted window. Different hosts stay independent.
+    host = urlsplit(endpoint).hostname
+    with _pace_lock:
+        gate = _dispatch_locks.setdefault(host, threading.RLock())
+    with gate:
+        return _dispatch(endpoint, params, headers)
+
+
+def _dispatch(endpoint, params, headers):
     global _pause_until
     pace(endpoint)
     official = endpoint.startswith(OFFICIAL + "/")
@@ -225,7 +264,6 @@ def request_json(endpoint, params, headers):
         with attempt:
             data = _request_json(endpoint, params, headers, attempt)
             attempt.body(data)
-            _check_body_delay(attempt, data)
             return data
     finally:
         if not attempt.durable and attempt.delay:
@@ -235,7 +273,13 @@ def request_json(endpoint, params, headers):
 
 def _request_json(endpoint, params, headers, attempt=None):
     url = endpoint + "?" + urlencode({k: v for k, v in params.items() if v is not None})
-    with urllib3.PoolManager(timeout=urllib3.Timeout(connect=10, read=35)) as pool:
+    existing = _client.get() if attempt else None
+    client = (
+        nullcontext(existing)
+        if existing
+        else urllib3.PoolManager(timeout=urllib3.Timeout(connect=10, read=35))
+    )
+    with client as pool:
         with pool.request(
             "GET",
             url,
@@ -246,18 +290,23 @@ def _request_json(endpoint, params, headers, attempt=None):
         ) as response:
             if attempt:
                 attempt.headers(response.status, response.headers)
+                if not attempt.delay:
+                    _observe_budget(endpoint, response.headers)
             if response.status == 204:
                 return {"code": 204, "results": []}
             if response.status != 200:
-                if attempt and not attempt.delay:
+                if attempt:
                     try:
                         reason = json.loads(response.read(16384))
-                    except (ValueError, RecursionError):
+                    except (TypeError, ValueError, RecursionError):
                         reason = None
-                    if provider_limit.limited_body(reason):
+                    if isinstance(reason, dict):
                         attempt.body(reason)
-                    _check_body_delay(attempt, reason, response.status)
-                    if response.status in (401, 403, 404, 410) and not params.get("cursor"):
+                    if (
+                        not attempt.delay
+                        and response.status in (401, 403, 404, 410)
+                        and not params.get("cursor")
+                    ):
                         check_visibility(endpoint, reason)
                 raise UpstreamError(
                     response.status, provider_limit.retry_after(response.headers.get("Retry-After", ""))

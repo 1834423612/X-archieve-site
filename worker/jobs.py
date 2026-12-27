@@ -32,6 +32,7 @@ from .sources import (
     anchored_page,
     can_try_alternative,
     fetch_page,
+    public_client,
     public_profile,
     resolve_account,
     resolve_anchor,
@@ -77,11 +78,15 @@ _LANES = {
 }
 
 
+def source_workers():
+    return max(1, min(2, int(os.getenv("ARCHIVE_SOURCE_WORKERS", "1"))))
+
+
 def claim(db, *, lane="all"):
     jobs = _LANES[lane]
     if lane == "mirror" and not secondary_origin():
         return None
-    if lane in ("mirror", "source", "archive", "all") and secondary_origin():
+    if lane in ("mirror", "source", "archive", "all") and (secondary_origin() or source_workers() > 1):
         guard(db)
         jobs += sql.SQL(""" AND NOT EXISTS (
             SELECT FROM jobs busy WHERE busy.job_id<>jobs.job_id
@@ -201,9 +206,10 @@ def schedule(db):
         WITH recovered AS (
             UPDATE jobs j SET state='ready', updated_at=now(),
                 max_attempts=CASE WHEN j.max_attempts=5 AND j.attempts=5 THEN 12 ELSE j.max_attempts END,
-                run_after=greatest(j.run_after, greatest(now(),
+                run_after=CASE WHEN j.last_error_code='http_429' THEN j.run_after
+                    ELSE greatest(j.run_after, greatest(now(),
                      CASE WHEN j.attempts>=5 THEN j.updated_at+interval '15 min' END)
-                     + make_interval(secs=>mod(j.job_id,60)))
+                     + make_interval(secs=>mod(j.job_id,60))) END
             WHERE j.job_type IN ('timeline','status') AND j.payload->>'source'='fxembed'
               AND j.state IN ('paused','dead_letter') AND j.attempts>0
               AND ((j.max_attempts=5 AND j.attempts=5 AND (
@@ -999,7 +1005,7 @@ def process_mirror(db, j):
             items = owned_timeline(rows, uid, with_replies=False)
     except UpstreamError as exc:
         if exc.status == 429 or exc.retry_after:
-            cooldown = max(30, exc.retry_after)
+            cooldown = exc.retry_after or provider_limit.DELAYS[0]
             state = "limited"
             if getattr(exc, "limit_recorded", False):
                 cooldown = None
@@ -1172,7 +1178,8 @@ def handle_failure(db, j, exc):
                RETURNING endpoint IS NOT NULL AS saved""",
             (scope, p["id"], error),
         ).fetchone()["saved"]
-    delay = max(min(3600, 15 * 2 ** min(j["attempts"], 8)), getattr(exc, "retry_after", 0))
+    explicit_wait = getattr(exc, "retry_after", 0)
+    delay = explicit_wait or min(3600, 15 * 2 ** min(j["attempts"], 8))
     if (
         (status == 429 or getattr(exc, "retry_after", 0))
         and j["payload"].get("source")
@@ -1196,16 +1203,16 @@ def handle_failure(db, j, exc):
         not status and can_try_alternative(exc)
     )
     if (
-        (transient or status == 429)
+        not explicit_wait
+        and (transient or status == 429)
         and p.get("source") == "fxembed"
         and j["job_type"] in ("timeline", "status")
         and j["attempts"] >= 5
     ):
-        # Per-page delays grow from 15 minutes to 8 hours. This never raises
-        # the provider-wide cooldown or reduces Retry-After.
+        # Apply long per-page backoff only to failures without a provider hint.
         delay = max(delay, 900 * 2 ** min(j["attempts"] - 5, 5) + j["job_id"] % 60)
-    if timeline and transient and (p.get("anchorUserId") or p.get("userId")):
-        if j["attempts"] >= 2 and not getattr(exc, "retry_after", 0):
+    if timeline and transient and not explicit_wait and (p.get("anchorUserId") or p.get("userId")):
+        if j["attempts"] >= 2:
             schedule_sweeps(db, j, p)
         if (j["attempts"] == 5 or exhausted) and not p.get("recoveryRoute"):
             scope = p.get("scope", str(j["job_id"])) + ":fxembed"
@@ -1344,6 +1351,13 @@ def tick(*, lane="all", stopped=None):
 
 
 def run_queue(lane, stopped):
+    if lane in ("mirror", "source", "archive", "all"):
+        with public_client():
+            return _run_queue(lane, stopped)
+    return _run_queue(lane, stopped)
+
+
+def _run_queue(lane, stopped):
     # A database outage affects this lane's next poll, never the API or peers.
     delay = 1
     pending = None
@@ -1373,8 +1387,12 @@ def run_queue(lane, stopped):
 
 def queue_lanes():
     count = max(0, min(4, int(os.getenv("ARCHIVE_MEDIA_WORKERS", "0"))))
-    return (["source" if count else "archive", "export"] + ["download"] * count
-            + (["mirror"] if secondary_origin() else []))
+    return (
+        (["source"] * source_workers() if count else ["archive"])
+        + ["export"]
+        + ["download"] * count
+        + (["mirror"] if secondary_origin() else [])
+    )
 
 
 def main():

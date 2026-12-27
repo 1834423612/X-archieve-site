@@ -79,6 +79,20 @@ class AutomaticRetry(TestCase):
         self.assertGreaterEqual((job["run_after"] - job["updated_at"]).total_seconds(), 900)
         self.assertIsNone(self.db.execute("select 1 from remote_accounts").fetchone())
 
+    def test_real_retry_hint_is_not_multiplied_by_the_job_attempt_counter(self):
+        self.timeline()
+        self.db.execute("UPDATE jobs SET attempts=4,max_attempts=12")
+        handle_failure(self.db, self.take(), UpstreamError(429, 17))
+        schedule(self.db)
+        row = self.current()
+        self.assertEqual(row["state"], "ready")
+        self.assertAlmostEqual((row["run_after"] - row["updated_at"]).total_seconds(), 17, delta=1)
+        self.assertIsNone(claim(self.db))
+        self.db.execute("DELETE FROM provider_cooldowns")
+        handle_failure(self.db, self.take(), UpstreamError(503, 12))
+        row = self.current()
+        self.assertAlmostEqual((row["run_after"] - row["updated_at"]).total_seconds(), 12, delta=1)
+
     def test_429_rejoins_queue_without_bypassing_cooldown_and_can_still_be_paused(self):
         self.timeline()
         handle_failure(self.db, self.take(), UpstreamError(429, 900))
