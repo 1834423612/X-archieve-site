@@ -246,6 +246,37 @@ def pause(jid):
         return {"paused": str(jid)}
 
 
+@app.get("/api/storage")
+def storage_summary():
+    # Count each digest once, regardless of how many URLs and storage replicas
+    # point to it. Profile assets and older snapshots are media variants too.
+    with connect() as db:
+        row = db.execute("""
+            WITH links AS (
+                SELECT object_sha256, count(*) AS refs FROM media_variants
+                WHERE state='verified' GROUP BY object_sha256
+            ), copies AS (
+                SELECT object_sha256,count(*) AS n,
+                       count(*) FILTER(WHERE backend='r2') AS cloud,
+                       count(*) FILTER(WHERE backend='local') AS disk
+                FROM object_replicas WHERE state='verified' AND NOT retired
+                GROUP BY object_sha256
+            )
+            SELECT count(*) files,coalesce(sum(size_bytes),0)::bigint bytes,
+                   coalesce(sum(refs),0)::bigint AS "references",
+                   count(*) FILTER(WHERE refs>1) AS "sharedFiles",
+                   coalesce(sum(size_bytes*(refs-1)),0)::bigint AS "savedBytes",
+                   count(*) FILTER(WHERE content_type LIKE 'image/%') images,
+                   count(*) FILTER(WHERE content_type LIKE 'video/%') videos,
+                   coalesce(sum(n),0)::bigint replicas,
+                   coalesce(sum(size_bytes*n),0)::bigint AS "replicaBytes",
+                   coalesce(sum(size_bytes*cloud),0)::bigint AS "r2Bytes",
+                   coalesce(sum(size_bytes*disk),0)::bigint AS "localBytes"
+            FROM links JOIN copies USING(object_sha256)
+            JOIN objects ON objects.sha256=links.object_sha256""").fetchone()
+        return row
+
+
 @app.get("/api/status")
 def status():
     with connect() as db:
