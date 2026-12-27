@@ -86,7 +86,7 @@ async function feed(page, withPhoto = false, carousel = false) {
   return page.getByRole("group", { name: "视频播放器" });
 }
 
-test("自动播放和重新进入视口时保持画面干净，鼠标与键盘可唤出底栏", async ({
+test("自动预览只在左下角显示剩余时间，鼠标和键盘唤出底栏后隐藏角标", async ({
   page,
 }) => {
   const players = await feed(page);
@@ -97,24 +97,60 @@ test("自动播放和重新进入视口时保持画面干净，鼠标与键盘�
   await expect(video).toHaveJSProperty("readyState", 4);
   await expect(controls).toHaveCSS("opacity", "0", { timeout: 900 });
   await expect(controls).toHaveCSS("pointer-events", "none");
-  await expect(
-    player.locator(":scope > span").filter({ hasText: /\d+:\d\d/ }),
-  ).toHaveCount(0);
+  const badge = player.locator("[data-preview-time]");
+  await expect(badge).toHaveText(/^0:1\d$/);
+  await expect(badge).toHaveCSS("pointer-events", "none");
+  const frame = await player.boundingBox();
+  const bounds = await badge.boundingBox();
+  expect(bounds.x - frame.x).toBeCloseTo(8, 0);
+  expect(frame.y + frame.height - bounds.y - bounds.height).toBeCloseTo(8, 0);
   await player.hover();
   await expect(controls).toHaveCSS("opacity", "1");
+  await expect(badge).toBeHidden();
   await page.mouse.move(1, 1);
   await expect(controls).toHaveCSS("opacity", "0");
+  await expect(badge).toBeVisible();
   await players.last().scrollIntoViewIfNeeded();
   await expect(video).toHaveJSProperty("paused", true);
+  await expect(badge).toBeHidden();
   await player.scrollIntoViewIfNeeded();
   await expect(video).toHaveJSProperty("paused", false);
   await expect(controls).toHaveCSS("opacity", "0", { timeout: 900 });
+  await expect(badge).toBeVisible();
   await player.press("k");
   await expect(video).toHaveJSProperty("paused", true);
   await expect(controls).toHaveCSS("opacity", "1");
+  await expect(badge).toBeHidden();
   await expect(
     player.getByRole("button", { name: "播放视频", exact: true }),
   ).toHaveCount(0);
+});
+
+test("连续跨过两次真实片尾，剩余时间重置且不弹出重播键", async ({ page }) => {
+  const player = (await feed(page)).first();
+  const video = player.locator("video");
+  const badge = player.locator("[data-preview-time]");
+  await expect(video).toHaveJSProperty("duration", 15);
+  await expect(video).toHaveJSProperty("loop", true);
+  // Let both laps run naturally. Seeking past the last frame of a 1 fps
+  // clip can cause the decoder to wrap immediately.
+  await video.evaluate((v) => {
+    v.playbackRate = 4;
+  });
+  const watch = { intervals: [100], timeout: 6500 };
+  for (let pass = 0; pass < 2; pass++) {
+    await expect.poll(() => badge.textContent(), watch).toMatch(/^0:0[1-5]$/);
+    await expect
+      .poll(() => video.evaluate((v) => v.currentTime), watch)
+      .toBeLessThan(3);
+    await expect(badge).toHaveText(/^0:1[2345]$/);
+    await expect(video).toHaveJSProperty("paused", false);
+    await expect(video).toHaveJSProperty("muted", true);
+    await expect(player.locator("[data-controls]")).toHaveCSS("opacity", "0");
+    await expect(player.getByRole("button", { name: "重新播放" })).toHaveCount(
+      0,
+    );
+  }
 });
 
 test.describe("触屏自动播放", () => {
@@ -132,6 +168,8 @@ test.describe("触屏自动播放", () => {
     const controls = player.locator("[data-controls]");
     await expect(video).toHaveJSProperty("paused", false);
     await expect(controls).toHaveCSS("opacity", "0", { timeout: 900 });
+    const badge = player.locator("[data-preview-time]");
+    await expect(badge).toBeVisible();
     await video.dispatchEvent("pointerdown", {
       pointerType: "touch",
       pointerId: 5,
@@ -148,9 +186,11 @@ test.describe("触屏自动播放", () => {
     await expect(controls).toHaveCSS("pointer-events", "none");
     await video.tap({ position: { x: 100, y: 40 } });
     await expect(controls).toHaveCSS("opacity", "1");
+    await expect(badge).toBeHidden();
     await expect(video).toHaveJSProperty("paused", false);
     await video.tap({ position: { x: 100, y: 40 } });
     await expect(controls).toHaveCSS("opacity", "0", { timeout: 1000 });
+    await expect(badge).toBeVisible();
     await expect(video).toHaveJSProperty("paused", false);
     await video.tap({ position: { x: 100, y: 40 } });
     await player.getByRole("button", { name: "暂停", exact: true }).tap();
@@ -195,6 +235,7 @@ test("系统减少动态效果实时生效，保留手动播放和暂停", async
   await expect(video).toHaveJSProperty("paused", true);
   await player.press("k");
   await expect(video).toHaveJSProperty("paused", false);
+  await expect(video).toHaveJSProperty("loop", false);
   await player.press("k");
   await page.emulateMedia({ reducedMotion: "no-preference" });
   await expect(video).toHaveJSProperty("paused", true);
@@ -388,6 +429,8 @@ test("多视频轮播适应窄屏，单次播放一个视频，切换后可以�
   await post.getByRole("button", { name: "向右滚动媒体" }).click();
   await expect(second).toHaveJSProperty("paused", false);
   await expect(first).toHaveJSProperty("paused", true);
+  await expect(second).toHaveJSProperty("loop", true);
+  await expect(clips.first().locator("[data-preview-time]")).toBeHidden();
   await expect(second).toHaveJSProperty("muted", true);
   await clips.last().hover();
   const expand = clips.last().getByRole("button", { name: "展开视频" });

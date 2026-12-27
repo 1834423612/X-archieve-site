@@ -90,7 +90,7 @@ export function Settings({ close }) {
         <span>
           <b>静音自动播放视频</b>
           <span className="block text-sm text-secondary">
-            默认静音播放画面中最完整的一段视频。系统开启「减少动态效果」时需手动播放。
+            默认静音循环播放画面中最完整的一段视频。系统开启「减少动态效果」时需手动播放。
           </span>
         </span>
         <input

@@ -22,11 +22,20 @@ function clock(seconds) {
 const players = new Map();
 let observer, dialogs, active, reducedMotion;
 
+function autoplayEnabled() {
+  return (
+    document.documentElement.dataset.autoplay !== "0" && !reducedMotion.matches
+  );
+}
+
 function play(video, manual = false) {
   if (active !== video) active?.pause();
   active = video;
   if (!video) return;
   players.get(video).manual = manual;
+  // Let the media element wrap without requesting playback again on ended.
+  // A manual pause or losing the viewport must always win over replay.
+  video.loop = autoplayEnabled();
   if (!manual) video.muted = true;
   // Autoplay may be blocked. Leave the visible play button usable.
   video.play().catch(() => players.get(video)?.ready());
@@ -36,8 +45,8 @@ function choosePlayer() {
   if (document.pictureInPictureElement || !players.size) return;
   const modal = document.querySelector("dialog:modal");
   const fullscreen = document.fullscreenElement;
-  const allowAuto =
-    document.documentElement.dataset.autoplay !== "0" && !reducedMotion.matches;
+  const allowAuto = autoplayEnabled();
+  if (active && active.loop !== allowAuto) active.loop = allowAuto;
   let next;
   let best = 0;
   if (!document.hidden) {
@@ -581,6 +590,8 @@ function Player({ src, item, full, compact, onExpand, suspended, playback }) {
         onClick={pressSurface}
         onLoadedMetadata={({ currentTarget: v }) => {
           if (v.videoHeight) setRatio(v.videoWidth / v.videoHeight);
+        }}
+        onDurationChange={({ currentTarget: v }) => {
           if (Number.isFinite(v.duration)) setDuration(v.duration);
         }}
         onTimeUpdate={(e) => setTime(e.currentTarget.currentTime)}
@@ -677,7 +688,7 @@ function Player({ src, item, full, compact, onExpand, suspended, playback }) {
           <div
             data-controls
             className={
-              "absolute inset-x-0 bottom-0 bg-linear-to-t from-black/77 to-transparent bg-size-[100%_62px] bg-bottom bg-no-repeat px-[5px] pb-[7px] transition-opacity duration-250 ease-[ease] has-focus-visible:pointer-events-auto has-focus-visible:opacity-100 motion-reduce:transition-none @min-[650px]:bg-size-[100%_88px] @min-[650px]:px-3 @min-[650px]:pb-3 " +
+              "peer/controls absolute inset-x-0 bottom-0 bg-linear-to-t from-black/77 to-transparent bg-size-[100%_62px] bg-bottom bg-no-repeat px-[5px] pb-[7px] transition-opacity duration-250 ease-[ease] has-focus-visible:pointer-events-auto has-focus-visible:opacity-100 motion-reduce:transition-none @min-[650px]:bg-size-[100%_88px] @min-[650px]:px-3 @min-[650px]:pb-3 " +
               (controls ? "opacity-100" : "pointer-events-none opacity-0")
             }
             onClick={(e) => {
@@ -786,6 +797,15 @@ function Player({ src, item, full, compact, onExpand, suspended, playback }) {
               </div>
             )}
           </div>
+          {playing && !expanded && !controls && !buffering && duration > 0 && (
+            <span
+              data-preview-time
+              aria-hidden="true"
+              className="pointer-events-none absolute bottom-2 left-2 rounded bg-black/75 px-1 py-0.5 text-[13px] leading-4 font-bold text-white tabular-nums peer-has-focus-visible/controls:hidden motion-safe:transition-opacity motion-safe:delay-150 motion-safe:duration-100 motion-safe:starting:opacity-0"
+            >
+              {clock(Math.max(1, Math.ceil(duration - time)))}
+            </span>
+          )}
         </>
       )}
     </div>
