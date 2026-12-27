@@ -1,6 +1,6 @@
 import argparse
 import json
-from datetime import date, datetime, time, timezone
+from datetime import UTC, date, datetime, time
 from pathlib import Path
 
 from .backup import export_bundle, recover_exclusions, restore_bundle
@@ -31,12 +31,33 @@ def main():
     reading.add_argument("--account", help="Stable account ID or handle; export its timeline")
     commands.add_parser("verify-backup").add_argument("path", type=Path)
     commands.add_parser("verify-reader").add_argument("path", type=Path)
+    commands.add_parser(
+        "audit-r2",
+        help="Compare R2 listings with the archive, read-only",
+        description=(
+            "Compare the configured R2 bucket with two read-only archive snapshots. "
+            "Only object listings are requested. Duplicate hashes come from paths, "
+            "and unknown objects are counted without being deleted."
+        ),
+    )
     commands.add_parser("reparse-failures")
     search = commands.add_parser("backfill")
     search.add_argument("handle")
     search.add_argument("since", type=date.fromisoformat)
     search.add_argument("until", type=date.fromisoformat)
     args = cli.parse_args()
+    if args.command == "audit-r2":
+        from .r2_audit import audit_r2
+
+        try:
+            report = audit_r2()
+        except Exception:  # noqa: BLE001 - keep SDK and driver details off the console
+            raise SystemExit(
+                "R2 audit incomplete. Check ARCHIVE_STORAGE=r2, R2_BUCKET, database migrations "
+                "and bucket list access."
+            ) from None
+        print(json.dumps(report))
+        return
     if args.command == "verify-reader":
         print(json.dumps(verify_reader(args.path)))
         return
@@ -92,7 +113,7 @@ def main():
             target = handle(args.handle.lstrip("@"))
             key = f"{target}:{args.since}:{args.until}"
             window = [
-                int(datetime.combine(d, time.min, timezone.utc).timestamp())
+                int(datetime.combine(d, time.min, UTC).timestamp())
                 for d in (args.since, args.until)
             ]
             queue(
