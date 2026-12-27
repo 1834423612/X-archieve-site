@@ -2,6 +2,7 @@
 
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { localMedia } from "./client";
+import { mediaStatusLabel } from "./useMediaAvailability";
 import Icon from "./Icon";
 
 const clamp = (n, max = 1) => Math.min(max, Math.max(0, n));
@@ -297,7 +298,7 @@ export default function ArchiveVideo({
   playback,
 }) {
   const src = localMedia(item.url);
-  if (!src) return <span>媒体尚未保存</span>;
+  if (!src) return <span>{mediaStatusLabel(item)}</span>;
   return (
     <Player
       key={src}
