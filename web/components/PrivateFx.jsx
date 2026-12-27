@@ -5,6 +5,7 @@ import { useEffect, useRef, useState } from "react";
 import { ArchiveDialog } from "./ArchiveDialog";
 import { dateLabel } from "./client";
 import Icon from "./Icon";
+import { AuthorName, Avatar } from "./Shared";
 import { button, field, primary } from "./styles";
 
 const outcomes = {
@@ -33,7 +34,7 @@ const reason = (item) => (item.reason === "protected" ? "受保护" : "需登录
 const runLabels = {
   queued: "已排队",
   running: "正在归档",
-  waiting: "等待恢复",
+  waiting: "等待中",
   done: "已完成",
   stopped: "已停止",
   failed: "已暂停，请重新确认",
@@ -241,23 +242,103 @@ function Manager({ auth }) {
   );
 }
 
-function RunProgress({ run }) {
+function TargetIdentity({ item, children }) {
+  const { author } = item;
+  const post = item.kind === "status";
+  const handle = author?.handle || (!post && item.target);
+  const username = handle ? "@" + handle : "";
+  const title = author?.name || username || name(item);
+  return (
+    <>
+      {author || !post ? (
+        <Avatar author={author ?? { handle }} />
+      ) : (
+        <span className="grid size-10 shrink-0 place-items-center rounded-full bg-surface text-content">
+          <Icon icon="lucide:message-square" size={19} />
+        </span>
+      )}
+      <span className="min-w-0 flex-1 text-[13px] leading-5 wrap-anywhere text-secondary">
+        <span className="flex flex-wrap items-baseline gap-x-1.5 text-[15px]">
+          <b className="min-w-0 truncate text-content" title={title}>
+            <AuthorName author={author}>{title}</AuthorName>
+          </b>
+          {username && username !== title && <span>{username}</span>}
+        </span>
+        {post && title !== name(item) && (
+          <span className="block">{name(item)}</span>
+        )}
+        {children}
+      </span>
+    </>
+  );
+}
+
+function LocalTime({ at }) {
+  const date = new Date(at);
+  return (
+    <time
+      className="whitespace-nowrap"
+      dateTime={at}
+      title={date.toLocaleString("zh-CN", { hour12: false })}
+    >
+      {date.toDateString() !== new Date().toDateString() &&
+        date.toLocaleDateString("zh-CN") + " "}
+      {date.toLocaleTimeString("zh-CN", { hour12: false })}
+    </time>
+  );
+}
+
+function RunProgress({ item, session, providerUntil, compact }) {
+  const { run } = item;
+  const { blocked, nextAt } = cooldown(session, firstBinding(item));
+  const waiting = run.state === "queued" || run.state === "waiting";
+  const automatic =
+    waiting &&
+    session.enabled &&
+    !providerUntil &&
+    (!blocked || ["interval", "quota", "busy"].includes(blocked));
+  const when =
+    Date.parse(nextAt) > (Date.parse(run.nextAt) || 0) ? nextAt : run.nextAt;
+  const tone =
+    run.state === "failed"
+      ? "text-amber-700 dark:text-amber-400"
+      : isActive(item)
+        ? "text-link"
+        : "text-content";
   return (
     <span className="block text-[13px] leading-5 tabular-nums text-secondary">
-      <span className="font-medium text-content">
+      <span className={"font-semibold " + tone}>
         {runLabels[run.state] ?? "进度更新中"}
       </span>
+      {compact && (
+        <>
+          {" "}
+          · <span className="whitespace-nowrap">已存 {item.saved} 条</span>
+        </>
+      )}
       {" · "}
-      {run.requests} 次请求 · {run.pages} 页
+      <span className="whitespace-nowrap">{run.requests} 次请求</span>
+      {item.kind !== "status" && (
+        <>
+          {" "}
+          · <span className="whitespace-nowrap">{run.pages} 页</span>
+        </>
+      )}
       {run.message && (
         <span className="block wrap-anywhere">{run.message}</span>
       )}
-      {run.nextAt && (
+      {automatic && (
         <span className="block">
-          预计恢复{" "}
-          <time dateTime={run.nextAt}>
-            {new Date(run.nextAt).toLocaleString("zh-CN", { hour12: false })}
-          </time>
+          {Date.parse(when) > Date.now() ? (
+            <>
+              <LocalTime at={when} />{" "}
+            </>
+          ) : (
+            "后台将"
+          )}
+          <span className="whitespace-nowrap">
+            {run.requests > 0 ? "自动继续" : "自动开始"}
+          </span>
         </span>
       )}
     </span>
@@ -326,19 +407,32 @@ function availability(session, providerUntil, binding = false) {
   return "";
 }
 
-function Budget({ session, providerUntil, binding = false }) {
+function Budget({ session, providerUntil, item }) {
+  const binding = item && firstBinding(item);
   const block = availability(session, providerUntil, binding);
   const { blocked, nextAt } = cooldown(session, binding);
   const until =
     Date.parse(providerUntil) > (Date.parse(nextAt) || 0)
       ? providerUntil
       : nextAt;
+  const running = item ? isActive(item) : !!session.activeId;
+  const showReason =
+    block &&
+    !(
+      running &&
+      ["busy", "interval", "quota"].includes(blocked) &&
+      !providerUntil
+    );
   return (
     <div className="text-[13px] leading-5 tabular-nums text-secondary">
-      <div className="flex flex-wrap gap-x-4 font-medium text-content">
+      <div className="flex flex-wrap gap-x-4 gap-y-0.5">
         {budgets(session).map(([period, used, limit]) => (
           <span key={period}>
-            近 {period}已用 {used} / {limit} 次
+            近 {period}已用{" "}
+            <b className="font-semibold text-content">
+              {used} / {limit}
+            </b>{" "}
+            次
           </span>
         ))}
       </div>
@@ -348,18 +442,21 @@ function Budget({ session, providerUntil, binding = false }) {
           ? session.interval / 60 + " 分钟"
           : session.interval + " 秒"}
       </p>
-      {block && (
-        <p className="mt-1 text-amber-700 dark:text-amber-400">
+      {showReason && (
+        <p className="mt-1 font-medium text-amber-700 dark:text-amber-400">
           {block}
           {session.enabled &&
             blocked !== "session" &&
             Date.parse(until) > Date.now() && (
               <>
                 {" "}
-                · 最早{" "}
-                <time dateTime={until}>
-                  {new Date(until).toLocaleString("zh-CN", { hour12: false })}
-                </time>
+                ·{" "}
+                <span className="inline-block">
+                  {blocked === "rate" || providerUntil
+                    ? "最早确认"
+                    : "预计恢复"}{" "}
+                  <LocalTime at={until} />
+                </span>
               </>
             )}
         </p>
@@ -370,12 +467,17 @@ function Budget({ session, providerUntil, binding = false }) {
 
 function quotaLabel(session, providerUntil) {
   if (!session.enabled) return "个人会话未启用";
-  if (session.activeId) return "已有任务";
+  if (session.activeId) {
+    const active = session.targets.find((item) => item.id === session.activeId);
+    return runLabels[active?.run?.state] ?? "已有任务";
+  }
   if (availability(session, providerUntil)) {
     return session.targets.some(firstBinding) &&
       !availability(session, providerUntil, true)
       ? "可首次绑定"
-      : "查询暂停";
+      : !providerUntil && ["quota", "interval"].includes(session.blocked)
+        ? "可排队等待"
+        : "查询暂停";
   }
   const remaining = budgets(session).map(([, used, limit]) => limit - used);
   return "可用 " + Math.min(...remaining) + " 次";
@@ -401,9 +503,9 @@ export function PrivateFilter({ session, providerUntil, selected, toggle }) {
   );
 }
 
-function ArchiveLink({ item, record = item }) {
+function ArchiveLink({ item }) {
   const status = item.kind === "status";
-  const id = status ? record.postId : record.authorId;
+  const id = status ? item.postId : (item.authorId ?? item.author?.id);
   if (!id) return null;
   return (
     <Link
@@ -438,45 +540,44 @@ export function PrivateList({ session, providerUntil, open, auth }) {
             <li key={item.id} className="border-b border-line">
               <button
                 type="button"
-                className="flex w-full items-center gap-3 px-4 py-3 text-left hover:bg-hover"
+                className="flex w-full items-start gap-3 px-4 pt-3 pb-1 text-left hover:bg-hover"
                 aria-label={
                   "查看" +
                   (item.kind === "timeline" ? "账号 " : "") +
                   name(item)
                 }
+                aria-description={item.author?.name}
                 aria-haspopup="dialog"
                 onClick={() => open(item.id)}
               >
-                <span className="grid size-10 shrink-0 place-items-center rounded-full bg-surface">
-                  <Icon
-                    icon={
-                      item.kind === "timeline"
-                        ? "lucide:user-round"
-                        : "lucide:message-square"
-                    }
-                    size={19}
-                  />
-                </span>
-                <span className="min-w-0 flex-1 text-[13px] leading-5 wrap-anywhere text-secondary">
-                  <b className="block text-[15px] text-content">{name(item)}</b>
-                  <span>
-                    {reason(item)} · 已存 {item.saved} 条
-                  </span>
+                <TargetIdentity item={item}>
+                  {!item.run && (
+                    <span>
+                      {!item.author && reason(item) + " · "}已存 {item.saved} 条
+                    </span>
+                  )}
                   {firstBinding(item) && (
                     <span className="block text-link">首次绑定不计入额度</span>
                   )}
                   {item.run ? (
-                    <RunProgress run={item.run} />
+                    <RunProgress
+                      compact
+                      item={item}
+                      session={session}
+                      providerUntil={providerUntil}
+                    />
                   ) : (
                     <span className="block">
                       {outcomes[item.lastResult] ?? "发现于"} ·{" "}
                       {dateLabel(item.lastAt ?? item.observedAt, true)}
                     </span>
                   )}
+                </TargetIdentity>
+                <span className="mt-2 shrink-0 text-secondary">
+                  <Icon icon="lucide:chevron-right" size={16} />
                 </span>
-                <Icon icon="lucide:chevron-right" size={16} />
               </button>
-              <div className="ml-[68px] empty:hidden">
+              <div className="ml-[68px] empty:h-2">
                 <ArchiveLink item={item} />
               </div>
             </li>
@@ -559,20 +660,24 @@ export function PrivateDialog({ item, session, providerUntil, close, auth }) {
   const active = session.activeId === item.id || isActive(item);
   return (
     <ArchiveDialog name="个人会话" close={close}>
-      <p className="mb-1 font-bold wrap-anywhere">
-        {name(item)} · {reason(item)}
-      </p>
-      <Budget
-        session={session}
-        providerUntil={providerUntil}
-        binding={firstBinding(item)}
-      />
+      <div className="mb-3 flex items-center gap-3">
+        <TargetIdentity item={item}>
+          {!item.author && <span>{reason(item)}</span>}
+        </TargetIdentity>
+      </div>
+      <Budget session={session} providerUntil={providerUntil} item={item} />
       <div role="status" className="mt-3 border-t border-line pt-3 text-sm">
         <div className="flex flex-wrap items-center justify-between gap-x-2">
           <span>本任务已存 {item.saved} 条</span>
           <ArchiveLink item={item} />
         </div>
-        {item.run && <RunProgress run={item.run} />}
+        {item.run && (
+          <RunProgress
+            item={item}
+            session={session}
+            providerUntil={providerUntil}
+          />
+        )}
       </div>
       <Manager auth={auth} />
       {auth.supported &&

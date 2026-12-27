@@ -25,6 +25,14 @@ const post = {
   lastAt: profile.observedAt,
 };
 
+const boundAuthor = {
+  id: post.authorId,
+  name: "林间日记",
+  handle: "journal",
+  protected: true,
+  avatar: "/api/media/journal-avatar",
+};
+
 const limits = {
   interval: 2.4,
   minuteLimit: 25,
@@ -119,6 +127,11 @@ async function dashboard(page, options = {}, control = {}) {
       }
       return route.fulfill({ status: 404, json: { error: "未预期的请求" } });
     }
+    if (url.pathname === boundAuthor.avatar)
+      return route.fulfill({
+        contentType: "image/svg+xml",
+        body: '<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40"><circle fill="blue" cx="20" cy="20" r="20"/></svg>',
+      });
     if (url.pathname === "/api/crawl") {
       const jobs = [
         { ...profile, id: "999", target: "Journal" },
@@ -300,6 +313,7 @@ test("只在登录时提交管理码，刷新保留登录，每个账号一次�
   await expect(dialog.getByLabel("本机管理码")).toHaveCount(0);
   await expect(dialog.getByRole("checkbox")).toHaveCount(0);
   await expect(dialog).toContainText("首次绑定不计入额度");
+  await expect(dialog.locator("img")).toHaveCount(0);
   await expect(dialog).toContainText("每页");
   await expect(dialog).toContainText("所有能访问本站的人都可查看");
   await expect(dialog).toContainText("媒体进入现有下载队列");
@@ -314,6 +328,7 @@ test("只在登录时提交管理码，刷新保留登录，每个账号一次�
     {
       ...profile,
       authorId: post.authorId,
+      author: boundAuthor,
       saved: 37,
       action: "next",
       run: {
@@ -329,6 +344,22 @@ test("只在登录时提交管理码，刷新保留登录，每个账号一次�
   ];
   await expect(dialog).toContainText("等待额度恢复", { timeout: 4500 });
   await expect(dialog).toContainText("4 次请求");
+  await expect(dialog).toContainText("自动继续");
+  for (const scope of [dialog, account(main)]) {
+    await expect(scope).toContainText(boundAuthor.name);
+    await expect(scope).toContainText("@journal");
+    await expect(
+      scope.getByRole("img", { name: "受保护账号", includeHidden: true }),
+    ).toHaveCount(1);
+    await expect(scope.locator("img")).toHaveAttribute(
+      "src",
+      boundAuthor.avatar,
+    );
+    await expect(scope.locator("img")).toHaveJSProperty("naturalWidth", 40);
+  }
+  await expect(dialog.locator("time[datetime='" + future + "']")).toHaveCount(
+    1,
+  );
   await expect(dialog).toContainText("3 页");
   await expect(dialog).toContainText("已存 37 条");
   await expect(
@@ -467,6 +498,7 @@ test("额度耗尽仍可首次绑定，其余查询等待额度或间隔恢复",
     await status(main).click();
     await expect(dialog).toContainText(reason);
     await expect(dialog).toContainText("排队等待");
+    await expect(dialog).toContainText("自动开始");
     await expect(confirm(dialog)).toBeEnabled();
     await page.keyboard.press("Escape");
   }
@@ -635,4 +667,120 @@ test("检查状态返回 401 时显示重新登录，恢复前台只检查状态
   await expect(dialog.getByLabel("本机管理码")).toBeVisible({ timeout: 2000 });
   await expect(confirm(dialog)).toBeDisabled();
   expect(calls).toEqual([]);
+});
+
+test("已绑定的账号和单帖区分作者和帖子编号，外部头像显示占位，窄屏保留受保护标记", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 320, height: 760 });
+  const nickname = "万水千山".repeat(20);
+  const { main, filter, calls, dialog } = await dashboard(
+    page,
+    {
+      targets: [
+        {
+          ...profile,
+          action: "timeline",
+          author: {
+            ...boundAuthor,
+            name: nickname,
+            avatar: "https://external.invalid/private",
+          },
+          run: {
+            ...run,
+            state: "failed",
+            nextAt: future,
+            message: "接口拒绝访问。",
+          },
+        },
+        {
+          ...post,
+          author: {
+            ...boundAuthor,
+            name: "普通作者",
+            protected: false,
+            handle: "owner",
+          },
+          run: { ...run, state: "done", nextAt: future },
+        },
+      ],
+    },
+    { signedIn: true },
+  );
+  await filter.click();
+  const row = account(main);
+  await expect(row).toContainText(nickname);
+  await expect(row).toContainText("@journal");
+  await expect(row).toContainText("请重新确认");
+  await expect(row.locator("img")).toHaveCount(0);
+  await expect(row.getByRole("img", { name: "受保护账号" })).toBeVisible();
+  await expect(row.locator("time")).toHaveCount(0);
+  await expect(row).not.toContainText("自动继续");
+  await row.click();
+  await expect(dialog).toContainText(nickname);
+  await expect(dialog.getByRole("img", { name: "受保护账号" })).toHaveCount(1);
+  await expect(dialog).toContainText("接口拒绝访问");
+  await expect(dialog).toContainText("请重新确认");
+  await expect(dialog.locator("time")).toHaveCount(0);
+  expect(
+    await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth),
+  ).toBeTruthy();
+  await page.keyboard.press("Escape");
+  await status(main).click();
+  for (const scope of [dialog, status(main)]) {
+    await expect(scope).toContainText("普通作者");
+    await expect(scope).toContainText("@owner");
+    await expect(scope).toContainText("帖子 " + postId);
+    await expect(scope).toContainText("已完成");
+    await expect(scope.locator("time")).toHaveCount(0);
+    await expect(scope.locator("img")).toHaveAttribute(
+      "src",
+      boundAuthor.avatar,
+    );
+    await expect(scope.locator('[aria-label="受保护账号"]')).toHaveCount(0);
+  }
+  expect(
+    await page.evaluate(() => document.documentElement.scrollWidth),
+  ).toBeLessThanOrEqual(320);
+  expect(calls).toEqual([]);
+});
+
+test("排队和运行显示下一步，停止后没有自动恢复承诺", async ({ page }) => {
+  const { main, filter, calls, dialog, session } = await dashboard(
+    page,
+    {
+      activeId: profile.id,
+      blocked: "interval",
+      nextAt: future,
+      targets: [
+        {
+          ...profile,
+          action: "next",
+          author: boundAuthor,
+          run: { ...run, state: "queued", nextAt: future },
+        },
+        post,
+      ],
+    },
+    { signedIn: true },
+  );
+  await filter.click();
+  await account(main).click();
+  await expect(dialog).toContainText("已排队");
+  await expect(dialog).toContainText("自动继续");
+  await expect(dialog.locator("time[datetime='" + future + "']")).toHaveCount(
+    1,
+  );
+  Object.assign(session, {
+    nextAt: null,
+    blocked: "busy",
+    targets: [{ ...session.targets[0], run }, post],
+  });
+  await expect(dialog).toContainText("正在归档", { timeout: 4500 });
+  await expect(dialog).not.toContainText("正在处理其他查询");
+  await expect(dialog.locator("time")).toHaveCount(0);
+  await dialog.getByRole("button", { name: "停止任务" }).click();
+  await expect(dialog).toContainText("已停止");
+  await expect(dialog).not.toContainText("自动继续");
+  expect(calls).toEqual([["POST", "/api/private-fx/stop", { id: profile.id }]]);
 });
