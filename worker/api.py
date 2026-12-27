@@ -13,7 +13,7 @@ from waitress import serve
 from werkzeug.exceptions import HTTPException
 from werkzeug.http import parse_range_header
 
-from . import crawl, private_fx, reader
+from . import crawl, private_fx, private_runs, reader
 from .backup import recover_exclusions
 from .database import connect, migrate
 from .deletions import remove_posts
@@ -29,6 +29,7 @@ app = Flask(__name__)
 app.register_blueprint(organize)
 app.register_blueprint(exports)
 app.register_blueprint(private_fx.private_fx)
+app.register_blueprint(private_runs.admin)
 app.config["MAX_CONTENT_LENGTH"] = 20 * 1024 * 1024
 
 
@@ -60,6 +61,11 @@ def safe_origin(value):
 def private():
     origin = request.headers.get("Origin")
     forwarded = request.headers.get("X-Forwarded-Host")
+    if request.blueprint in ("private_fx", "fx_admin") and not (
+        urlsplit(request.host_url).hostname in ("127.0.0.1", "localhost", "::1")
+        or tailnet_origin(request.host_url)
+    ):
+        abort(403)
     if (
         not safe_origin(request.host_url)
         or (origin and not safe_origin(origin))

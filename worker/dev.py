@@ -13,7 +13,7 @@ from pathlib import Path
 
 from waitress import create_server, wasyncore
 
-from . import jobs
+from . import jobs, private_runs
 from .api import app
 from .backup import recover_exclusions
 from .database import ROOT, migrate, service_connections
@@ -74,6 +74,13 @@ def serve(path, shutdown, *, root=ROOT):
         recover_exclusions()
         server = create_server(app, sockets=[sock], map=channels, clear_untrusted_proxy_headers=False)
         try:
+            # A dedicated serial lane persists per-account approvals across
+            # browser disconnects and drains a single page on code reload.
+            personal = threading.Thread(
+                target=private_runs.loop, args=(stopped,), name="fx-manual"
+            )
+            personal.start()
+            workers.append(personal)
             for lane in jobs.queue_lanes():
                 worker = threading.Thread(target=jobs.run_queue, args=(lane, stopped), name=lane)
                 worker.start()

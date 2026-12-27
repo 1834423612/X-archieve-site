@@ -402,6 +402,23 @@ def _bound_handles(db, names):
 def dashboard(db):
     items = list_targets(db)
     info = _budget(db, session_tag())
+    runs = {
+        str(r["job_id"]): r
+        for r in db.execute(
+            """
+        SELECT job_id,state,requests,pages,due_at AS "nextAt",message FROM private_fx_runs
+        WHERE job_id=ANY(%s::bigint[]) OR state IN ('running','queued','waiting')
+    """,
+            ([int(t["id"]) for t in items],),
+        )
+    }
+    info["activeId"] = next(
+        (jid for jid, r in runs.items() if r["state"] in ("running", "queued", "waiting")), None
+    )
+    for r in runs.values():
+        r.pop("job_id")
+        if r["nextAt"]:
+            r["nextAt"] = r["nextAt"].isoformat()
     if not items:
         return {**info, "targets": []}
     last = {
@@ -437,6 +454,7 @@ def dashboard(db):
         visible.append(
             {k: v for k, v in t.items() if k != "uid"}
             | {
+                "run": runs.get(t["id"]),
                 "lastResult": result,
                 "lastAt": row["started_at"].isoformat() if row else None,
                 "authorId": uid,
@@ -449,7 +467,7 @@ def dashboard(db):
     return {**info, "targets": visible}
 
 
-def _auth():
+def _body():
     if not request.headers.get("Origin") or request.headers["Origin"] != request.host_url.rstrip(
         "/"
     ):
@@ -457,7 +475,15 @@ def _auth():
     if request.args or not request.content_length or request.content_length > 1024:
         raise Refused("请求格式错误。", 400)
     data = request.get_json(silent=True)
-    fields = {"accessCode", "id", "action", "confirm"}
+    if not isinstance(data, dict):
+        raise Refused("请求格式错误。", 400)
+    return data
+
+
+def _validate_request(data, *, login):
+    fields = {"id", "action", "confirm"}
+    if login:
+        fields.add("accessCode")
     if (
         isinstance(data, dict)
         and data.get("action") == "profile"
@@ -468,6 +494,9 @@ def _auth():
         raise Refused("仅允许选择已标记的任务。", 400)
     if data["confirm"] is not True:
         raise Refused("请先确认本次手动查询。", 400)
+
+
+def _code():
     try:
         secure(STATE, True)
         codefile = STATE / "access-code.txt"
@@ -475,13 +504,24 @@ def _auth():
         expected = codefile.read_bytes().strip()
     except OSError:
         raise Refused("本机管理码不可用。", 403) from None
-    code = data.pop("accessCode")
+    return expected
+
+
+def verify_code(code):
+    expected = _code()
     if (
         not isinstance(code, str)
         or len(expected) != 32
         or not hmac.compare_digest(code.encode(), expected)
     ):
         raise Refused("管理码不正确。", 403)
+    return hashlib.sha256(expected).hexdigest()
+
+
+def _auth():
+    data = _body()
+    _validate_request(data, login=True)
+    verify_code(data.pop("accessCode"))
     return data
 
 
@@ -495,7 +535,7 @@ def _eligible(db, jid):
 @contextmanager
 def _exclusive():
     # Keep a local cross-process lock over the actual request, even if a
-    # database connection is recycled or an upstream response takes >3s.
+    # database connection is recycled or a response exceeds the interval.
     with (STATE / "access-code.txt").open("rb") as f:
         try:
             fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -504,38 +544,58 @@ def _exclusive():
         yield
 
 
+def authorize_page(db, data, *, auto=False, preview=False):
+    """With the session and ingest locks held, validate one page before reserving it."""
+    target = _eligible(db, data["id"])
+    tag = session_tag()
+    if not tag:
+        raise Refused("本机私有 FxEmbed 未就绪。", 503)
+    snap = _progress(db, target)
+    action = _action(target, snap["uid"], snap["cursor"]) if auto else data["action"]
+    payload = _payload(target, snap, action)
+    binding = None
+    if payload["kind"] == "profile":
+        name = payload["target"].lower()
+        if name not in _bound_handles(db, [name]):
+            binding = name
+        elif data.get("freeBinding"):
+            raise Refused("该账号已使用首次免计验证，请刷新后重新确认。")
+    info = _budget(db, tag)
+    blocked = info["bindingBlocked" if binding else "blocked"]
+    if blocked == "session":
+        raise Refused("会话已失效。请在本机更新凭据并重新加密。")
+    if blocked and (auto or preview) and blocked in ("quota", "interval"):
+        return (
+            None,
+            target,
+            tag,
+            payload,
+            datetime.fromisoformat(info["bindingNextAt" if binding else "nextAt"]),
+        )
+    if blocked:
+        until = datetime.fromisoformat(info["bindingNextAt" if binding else "nextAt"])
+        seconds = max(1, math.ceil((until - datetime.now(until.tzinfo)).total_seconds()))
+        raise Refused("仍在等待恢复或本期额度已用完，未发送请求。", 429, seconds)
+    if preview:
+        return None, target, tag, payload, None
+    seq = db.execute(
+        """INSERT INTO private_fx_requests(job_id,session_tag,binding_handle)
+           VALUES (%s,%s,%s) RETURNING seq""",
+        (int(target["id"]), tag, binding),
+    ).fetchone()["seq"]
+    return seq, target, tag, payload, None
+
+
 def _reserve(data):
+    # The legacy single-page endpoint may not interleave with an authorized run.
     with connect() as db:
         db.execute("SELECT pg_advisory_xact_lock(%s)", (LOCK,))
         guard(db)
-        target = _eligible(db, data["id"])
-        tag = session_tag()
-        if not tag:
-            raise Refused("本机私有 FxEmbed 未就绪。", 503)
-        snap = _progress(db, target)
-        payload = _payload(target, snap, data["action"])
-        binding = None
-        if payload["kind"] == "profile":
-            name = payload["target"].lower()
-            if name not in _bound_handles(db, [name]):
-                binding = name
-            elif data.get("freeBinding"):
-                raise Refused("该账号已使用首次免计验证，请刷新后重新确认。")
-        info = _budget(db, tag)
-        blocked = info["bindingBlocked" if binding else "blocked"]
-        if blocked == "session":
-            raise Refused("会话已失效。请在本机更新凭据并重新加密。")
-        if blocked:
-            until = datetime.fromisoformat(info["bindingNextAt" if binding else "nextAt"])
-            seconds = max(1, math.ceil((until - datetime.now(until.tzinfo)).total_seconds()))
-            raise Refused("仍在等待恢复或本期额度已用完，未发送请求。", 429, seconds)
-        seq = db.execute(
-            """INSERT INTO private_fx_requests(job_id,session_tag,binding_handle)
-               VALUES (%s,%s,%s) RETURNING seq""",
-            (int(target["id"]), tag, binding),
-        ).fetchone()["seq"]
-    # Commit the reservation before running the one-shot process. Crashes, disconnects
-    # and timeouts cannot silently refund the attempt. No database transaction over network I/O.
+        if db.execute(
+            "SELECT 1 FROM private_fx_runs WHERE state IN ('queued','waiting','running')"
+        ).fetchone():
+            raise Refused("已有账号正在归档，请等待完成。")
+        seq, target, tag, payload, _ = authorize_page(db, data)
     return seq, target, tag, payload
 
 
@@ -549,7 +609,7 @@ MESSAGES = {
 }
 
 
-def _finish(seq, target, tag, payload, data):
+def _finish(seq, target, tag, payload, data, *, on_success=None):
     code = data.get("code")
     result = {401: "session", 403: "denied", 404: "missing", 410: "missing", 429: "rate"}.get(
         code, "failed"
@@ -581,6 +641,8 @@ def _finish(seq, target, tag, payload, data):
             if _payload(target, snap, _action(target, snap["uid"], snap["cursor"])) != payload:
                 raise Refused(MESSAGES["mismatch"])
             result, uid, count, more = _archive(db, target, snap, payload, data)
+            if on_success:
+                on_success(db, uid, count, more)
             db.execute(
                 """UPDATE private_fx_requests SET result=%s,finished_at=clock_timestamp(),
                 saved=%s,identified=%s,has_more=%s WHERE seq=%s""",
