@@ -97,26 +97,62 @@ def interval():
     return max(1, int(os.getenv("ARCHIVE_PAGE_INTERVAL", "6")))
 
 
-def enqueue(db, items):
+def _tracked_aliases(db, handles):
+    """Only the latest known handle of a bound UID can alias a target."""
+    if not handles:
+        return set()
+    return {
+        row["alias"]
+        for row in db.execute(
+            """SELECT lower(current_name.handle) AS alias FROM targets t
+               JOIN LATERAL (
+                   SELECT handle FROM user_snapshots WHERE user_id=t.user_id AND handle IS NOT NULL
+                   ORDER BY snapshot_id DESC LIMIT 1
+               ) current_name ON true
+               WHERE t.user_id IS NOT NULL AND lower(current_name.handle)=ANY(%s)
+                 AND lower(current_name.handle)<>t.handle""",
+            (handles,),
+        )
+    }
+
+
+def enqueue(db, items, *, refresh=False):
+    if type(refresh) is not bool or (refresh and (len(items) != 1 or items[0][0] != "status")):
+        raise ValueError("更新快照只适用于一条帖子。")
+    # Serialize the lookup with other submitters and reply_queue.dispatch().
+    # A new UUID is a scan identifier, never the identity of an input.
     guard(db)
     summary = {"queued": 0, "added": 0, "duplicates": 0, "excluded": 0}
+    aliases = _tracked_aliases(db, [v.lower() for k, v in items if k == "handle"])
     ids = [value for kind, value in items if kind == "status"]
     blocked = {
         r["post_id"] for r in db.execute("SELECT post_id FROM exclusions WHERE post_id=ANY(%s)", (ids,))
     }
-    pending = {
+    # A timeline item or a bookmark enrichment alone does not establish that
+    # the user requested a conversation. A released exclusion leaves a stub.
+    duplicates = {
         r["id"]
         for r in db.execute(
-            """SELECT payload->>'id' AS id FROM jobs WHERE job_type='status'
-        AND state<>'succeeded' AND payload->>'id'=ANY(%s)
-        AND NOT (payload ? 'replyQueue' AND state IN ('paused','dead_letter'))""",
-            (ids,),
+            """SELECT DISTINCT j.payload->>'id' AS id FROM jobs j
+               LEFT JOIN posts p ON p.post_id=j.payload->>'id'
+               WHERE j.job_type='status' AND j.payload->>'id'=ANY(%s) AND (
+                   (j.state<>'succeeded' AND NOT (
+                       j.payload ? 'replyQueue' AND j.state IN ('paused','dead_letter')
+                       AND j.last_error_code IS DISTINCT FROM 'manual_pause'))
+                   OR (j.state='succeeded' AND NOT %s AND p.is_stub IS NOT TRUE
+                       AND NOT j.payload ? 'mark' AND NOT starts_with(j.dedupe_key,'enrich:'))
+               )""",
+            (ids, refresh),
         )
     }
     for kind, value in items:
         slots = summary["added"] // 2 if secondary_origin() else summary["added"]
         delay = (summary["queued"] + slots) * interval()
         if kind == "handle":
+            value = value.lower()
+            if value in aliases:
+                summary["duplicates"] += 1
+                continue
             inserted = db.execute(
                 """INSERT INTO targets(handle,source,next_sync)
                 VALUES (%s,'fxembed',now()+make_interval(secs=>%s))
@@ -126,7 +162,7 @@ def enqueue(db, items):
             summary["added" if inserted else "duplicates"] += 1
         elif value in blocked:
             summary["excluded"] += 1
-        elif value in pending:
+        elif value in duplicates:
             summary["duplicates"] += 1
         else:
             scope = uuid.uuid4().hex
@@ -137,7 +173,7 @@ def enqueue(db, items):
                               WHERE job_type='status' AND dedupe_key=%s""",
                     (delay, scope),
                 )
-            pending.add(value)
+            duplicates.add(value)
             summary["queued"] += 1
     return summary
 
@@ -157,12 +193,17 @@ def enqueue_anchor(db, items, pid):
     if db.execute("SELECT 1 FROM exclusions WHERE post_id=%s", (pid,)).fetchone():
         result["excluded"] = 1
         return result
+    if name in _tracked_aliases(db, [name]):
+        result["duplicates"] = 1
+        return result
     new = db.execute(
         "INSERT INTO targets(handle,source) VALUES (%s,'fxembed') ON CONFLICT DO NOTHING RETURNING handle",
         (name,),
     ).fetchone()
     target = db.execute("SELECT state,source FROM targets WHERE handle=%s FOR UPDATE", (name,)).fetchone()
-    if target["source"] != "fxembed" or target["state"] in ("disabled", "syncing"):
+    # A newly added target can still attach an identity hint before its
+    # first job starts. A completed scan must wait for sync or explicit retry.
+    if target["source"] != "fxembed" or target["state"] in ("disabled", "syncing", "waiting"):
         result["duplicates"] = 1
         return result
     if target["state"] in ("paused", "dead_letter"):

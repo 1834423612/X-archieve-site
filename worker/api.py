@@ -205,8 +205,8 @@ def target():
     data = body()
     name = handle(str(data.get("handle", "")).strip().removeprefix("@")).lower()
     with connect() as db:
-        crawl.enqueue(db, [("handle", name)])
-        return {"handle": name}, 201
+        result = crawl.enqueue(db, [("handle", name)])
+        return {"handle": name, "duplicate": bool(result["duplicates"]), **result}, 201
 
 
 @app.post("/api/capture")
@@ -218,7 +218,11 @@ def capture():
         result = crawl.enqueue(db, [(kind, pid)])
         if result["excluded"]:
             abort(409)
-        return {"queued": pid, "duplicate": bool(result["duplicates"])}, 202
+        return {
+            "queued": pid if result["queued"] else None,
+            "duplicate": bool(result["duplicates"]),
+            "duplicates": result["duplicates"],
+        }, 202
 
 
 @app.get("/api/crawl")
@@ -233,8 +237,10 @@ def crawl_batch():
     items = crawl.parse_batch(data.get("text"))
     with connect() as db:
         if "anchorPostId" in data:
+            if "refresh" in data:
+                raise ValueError("核对作者和更新帖子快照不能合并提交。")
             return crawl.enqueue_anchor(db, items, data["anchorPostId"]), 202
-        return crawl.enqueue(db, items), 202
+        return crawl.enqueue(db, items, refresh=data.get("refresh", False)), 202
 
 
 @app.post("/api/targets/<name>/<action>")

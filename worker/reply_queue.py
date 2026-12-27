@@ -73,8 +73,15 @@ def dispatch(db):
                    WHERE payload ? 'replyQueue' AND state IN ('ready','leased')) < %s
               AND NOT EXISTS (SELECT FROM provider_cooldowns
                               WHERE provider='fxembed' AND retry_at>now())
-              AND NOT EXISTS (SELECT FROM jobs j WHERE j.job_type='status'
-                    AND j.payload->>'id'=c.post_id AND j.state<>'succeeded')
+              AND NOT EXISTS (
+                  SELECT FROM jobs j LEFT JOIN source_progress p
+                    ON p.scope=coalesce(j.payload->>'scope',j.job_id::text)||':fxembed'
+                  WHERE j.job_type='status' AND j.payload->>'id'=c.post_id
+                    AND (j.state<>'succeeded' OR (
+                        NOT j.payload ?| ARRAY['mark','replyQueue']
+                        AND NOT starts_with(j.dedupe_key,'enrich:')
+                        AND (p.reported_replies>=c.reported OR j.updated_at>=c.observed_at)
+                    )))
               AND NOT EXISTS (SELECT FROM source_progress s WHERE s.target=c.post_id
                     AND s.mode='status' AND s.provider='fxembed' AND s.direct_reply_count>=c.reported)
             ORDER BY c.observed_at,c.post_id LIMIT 1 FOR UPDATE OF c SKIP LOCKED
