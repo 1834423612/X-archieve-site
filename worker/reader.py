@@ -7,10 +7,32 @@ from .ingest import identifier, timestamp
 POST_FROM = """  FROM timeline_events e JOIN posts p ON p.post_id=e.displayed_post_id JOIN post_versions v ON v.version_id=p.selected_version_id
   LEFT JOIN current_authors a ON a.id=p.author_user_id LEFT JOIN current_authors o ON o.id=e.owner_user_id LEFT JOIN marks m ON m.post_id=p.post_id"""
 
-LOCAL_ATTACHMENTS = """  coalesce((SELECT jsonb_agg(jsonb_build_object('id',mv.variant_id::text,'kind',CASE WHEN s.media_kind='animated_gif' THEN 'video' ELSE s.media_kind END,
-    'width',mv.width,'height',mv.height,'duration',mv.duration_seconds,
-    'alt',s.alt_text,'url',CASE WHEN mv.state='verified' AND EXISTS(SELECT 1 FROM object_replicas r WHERE r.object_sha256=mv.object_sha256 AND r.state='verified' AND NOT retired)
-    THEN '/api/media/'||mv.variant_id END) ORDER BY s.slot_index) FROM media_slots s JOIN media_variants mv USING(slot_id)
+# Keep the common verified path free of job lookups. A failed download can
+# already have a retry scheduled, so consult the unique job key on misses.
+MEDIA_STATUS = """jsonb_build_object('id',mv.variant_id::text,
+    'width',mv.width,'height',mv.height,'duration',mv.duration_seconds) ||
+    CASE WHEN mv.state='verified' AND EXISTS(
+        SELECT FROM object_replicas r WHERE r.object_sha256=mv.object_sha256
+            AND r.state='verified' AND NOT r.retired)
+    THEN jsonb_build_object('status','ready','url','/api/media/'||mv.variant_id)
+    ELSE jsonb_build_object('url',NULL,'status',
+        CASE WHEN mv.state='unavailable' THEN 'unavailable'
+        ELSE coalesce((
+            SELECT CASE
+                WHEN j.state='paused' THEN 'paused'
+                WHEN j.state='leased' AND j.lease_until>now() THEN 'downloading'
+                WHEN j.state IN ('ready','leased') THEN
+                    CASE WHEN j.attempts>0 OR mv.state='failed' THEN 'retrying' ELSE 'queued' END
+            END
+            FROM jobs j WHERE j.job_type='download' AND j.dedupe_key=mv.variant_id::text
+                AND j.media_variant_id=mv.variant_id
+        ), CASE WHEN mv.state IN ('verified','stored') THEN 'missing' ELSE 'failed' END)
+        END)
+    END"""
+
+LOCAL_ATTACHMENTS = f"""  coalesce((SELECT jsonb_agg({MEDIA_STATUS} ||
+    jsonb_build_object('kind',CASE WHEN s.media_kind='animated_gif' THEN 'video' ELSE s.media_kind END,
+    'alt',s.alt_text) ORDER BY s.slot_index) FROM media_slots s JOIN media_variants mv USING(slot_id)
     WHERE s.post_version_id=v.version_id AND mv.state<>'not_selected'),'[]') media
 """
 
@@ -54,6 +76,23 @@ RELATED_POSTS = (
         SELECT e2.event_id FROM timeline_events e2 WHERE e2.displayed_post_id=p.post_id
         ORDER BY (e2.event_kind='repost'),e2.event_id LIMIT 1)"""
 )
+
+
+def media_status(db, ids):
+    # A reader may be viewing a previous version. Apply the same visibility
+    # rules as linked previews and never expose profile assets or source URLs.
+    return [
+        row["media"]
+        for row in db.execute(
+            f"""SELECT {MEDIA_STATUS} AS media
+                FROM media_variants mv JOIN media_slots s USING(slot_id)
+                JOIN post_versions v ON v.version_id=s.post_version_id
+                JOIN posts p ON p.post_id=v.post_id
+                WHERE mv.variant_id=ANY(%s::bigint[]) AND mv.state<>'not_selected'
+                AND {VISIBLE_LINK} ORDER BY mv.variant_id""",
+            (ids,),
+        )
+    ]
 
 
 def iso(row):

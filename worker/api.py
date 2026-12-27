@@ -427,6 +427,18 @@ def retry(jid):
         return {"queued": str(jid)}
 
 
+@app.get("/api/media-status")
+def media_status():
+    values = request.args.getlist("ids")
+    if len(values) != 1 or not re.fullmatch(r"[1-9][0-9]{0,18}(?:,[1-9][0-9]{0,18}){0,63}", values[0]):
+        raise ValueError("请提供 1 至 64 个有效的媒体编号。")
+    ids = sorted({int(value) for value in values[0].split(",")})
+    if ids[-1] > 2**63 - 1:
+        raise ValueError("媒体编号超出范围。")
+    with connect() as db:
+        return {"media": reader.media_status(db, ids)}
+
+
 @app.get("/api/media/<int:vid>")
 def media(vid):
     with connect() as db:
