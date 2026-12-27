@@ -184,26 +184,152 @@ class AccountRuns(TestCase):
         self.assertEqual(self.summary()["run"]["state"], "failed")
         self.launch.assert_not_called()
 
-    def test_only_explicit_first_page_route_failure_may_change_listing(self):
+    def respond(self, response):
+        self.advance()
+        self.launch.return_value = response
+        runs.tick()
+        return self.launch.call_args.args[0]
+
+    def test_compatible_reply_listing_before_using_the_post_list(self):
         self.start()
         runs.tick()
-        self.advance()
-        self.launch.return_value = {"code": 404, "reason": "route_not_found"}
+        missing = {"code": 404, "reason": "route_not_found"}
+        self.respond(missing)
         runs.tick()
-        self.advance()
-        self.launch.return_value = {
-            "code": 200,
-            "results": [post()],
-            "cursor": {"bottom": "second"},
-        }
-        runs.tick()
-        self.assertEqual(self.launch.call_args.args[0]["listing"], "statuses")
-        self.advance()
-        self.launch.return_value = {"code": 404}
-        runs.tick()
-        self.assertEqual(self.launch.call_args.args[0]["listing"], "statuses")
+        self.assertEqual(self.launch.call_count, 2)  # a switch is a separate reservation
+        wire = self.respond({"code": 200, "results": [post()], "cursor": {"bottom": "b"}})
+        self.assertEqual(wire["listing"], "profile_replies")
+        self.assertNotIn("cursor", wire)
+        self.assertEqual(self.respond({"code": 404})["cursor"], "b")
         self.assertEqual(self.summary()["run"]["state"], "retry")
-        self.assertEqual(self.launch.call_count, 4)
+        wire = self.respond({"code": 200, "results": [post("12")]})
+        self.assertEqual(wire["listing"], "profile_replies")
+        self.assertEqual(self.summary()["saved"], 2)
+        self.assertEqual(self.summary()["run"]["state"], "done")
+        self.assertEqual(self.dashboard()["used"], 4)
+
+    def test_binding_handoff_preserves_handle_and_only_first_attempt_is_free(self):
+        self.start()
+        self.respond({"code": 404, "reason": "route_not_found"})
+        self.assertEqual(self.summary()["run"]["state"], "retry")
+        self.assertEqual(self.dashboard()["used"], 0)
+        profile = self.respond({"code": 200, "user": {"id": "42", "screen_name": "example"}})
+        self.assertEqual(
+            profile, {"kind": "profile", "target": "example", "listing": "profile_result"}
+        )
+        self.assertEqual(self.dashboard()["used"], 1)
+        self.assertEqual(
+            self.respond({"code": 200, "results": [post()]}),
+            {"kind": "timeline", "target": "id:42"},
+        )
+        self.assertEqual(self.dashboard()["used"], 2)
+
+    def test_blank_heads_do_not_spend_forever_or_claim_full_coverage(self):
+        self.start()
+        runs.tick()
+        for _ in range(7):
+            self.respond({"code": 200, "results": [], "pageState": "end"})
+        self.assertEqual(self.summary()["run"]["state"], "done")
+        self.assertIn("未返回", self.summary()["run"]["message"])
+        self.advance()
+        runs.tick()
+        self.assertEqual(self.launch.call_count, 8)
+
+    def test_recheck_after_posts_recovers_independent_reply_cursor_and_merges(self):
+        self.start()
+        runs.tick()
+        self.respond({"code": 200, "results": [post()], "cursor": {"bottom": "reply-p2"}})
+        self.assertEqual(self.respond({"code": 503})["cursor"], "reply-p2")
+        alt = self.respond({"code": 404, "reason": "route_not_found"})
+        self.assertNotIn("cursor", alt)
+        self.assertEqual(alt["listing"], "profile_replies")
+        posts = self.respond({"code": 200, "results": [post("12")]})
+        self.assertEqual(posts["listing"], "statuses")
+        self.assertNotIn("cursor", posts)
+        self.assertEqual(self.summary()["run"]["state"], "retry")
+        self.assertTrue(self.summary()["run"]["rechecking"])
+        resumed = self.respond({"code": 200, "results": [post("12"), post("13")]})
+        self.assertEqual(resumed, {"kind": "timeline", "target": "id:42", "cursor": "reply-p2"})
+        self.assertEqual(self.summary()["run"]["state"], "done")
+        self.assertEqual(self.summary()["saved"], 3)
+        self.assertEqual(self.dashboard()["used"], 5)
+
+    def test_degraded_scan_goes_through_media_and_articles_but_rechecks_only_once(self):
+        self.start()
+        runs.tick()
+        missing = {"code": 404, "reason": "route_not_found"}
+        for route in ("replies", "profile_replies", "statuses", "profile_statuses"):
+            self.assertEqual(self.respond(missing).get("listing", "replies"), route)
+        self.assertEqual(self.respond({"code": 200, "results": [post()]})["listing"], "media")
+        self.assertEqual(self.respond({"code": 500})["listing"], "articles")
+        self.assertEqual(
+            self.respond({"code": 200, "results": [post("12")]})["listing"], "profile_articles"
+        )
+        self.assertNotIn("listing", self.respond(missing))
+        self.assertEqual(self.respond(missing)["listing"], "profile_replies")
+        self.assertEqual(self.summary()["saved"], 2)
+        self.assertEqual(self.summary()["run"]["state"], "done")
+        self.assertIn("回复", self.summary()["run"]["message"])
+        self.advance()
+        runs.tick()
+        self.assertEqual(self.launch.call_count, 10)
+
+    def test_switch_cannot_outlive_quota_or_user_stop(self):
+        self.start()
+        runs.tick()
+        with patch.object(fx, "DAILY", 1):
+            self.respond({"code": 503})
+        self.assertEqual(self.summary()["run"]["state"], "quota")
+        self.advance()
+        runs.tick()
+        self.assertEqual(self.launch.call_count, 2)
+        self.assertEqual(
+            self.send("run", id=self.jid, action="timeline", confirm=True).status_code, 202
+        )
+
+        def cancel(_):
+            self.send("stop", id=self.jid)
+            return {"code": 503}
+
+        self.launch.side_effect = cancel
+        runs.tick()
+        self.assertEqual(self.launch.call_args.args[0]["listing"], "profile_replies")
+        self.assertEqual(self.summary()["run"]["state"], "stopped")
+        self.assertEqual(
+            self.db.execute("SELECT listing FROM private_fx_progress").fetchone()["listing"],
+            "profile_replies",
+        )
+
+    def test_retry_after_and_denial_never_switch_authenticated_routes(self):
+        self.start()
+        runs.tick()
+        self.respond({"code": 503, "retryAfter": 900})
+        self.assertEqual(self.summary()["run"]["state"], "retry")
+        self.assertEqual(self.summary()["run"]["listing"], "replies")
+        self.advance()
+        runs.tick()
+        self.assertEqual(self.launch.call_count, 2)
+        self.db.execute("UPDATE private_fx_requests SET pause_until=NULL")
+        self.respond({"code": 403, "reason": "protected"})
+        self.assertEqual(self.summary()["run"]["state"], "failed")
+        self.assertEqual(self.summary()["run"]["listing"], "replies")
+
+    def test_legacy_status_cursor_is_parked_on_fresh_grant_then_restored(self):
+        self.start()
+        runs.tick()
+        self.respond({"code": 200, "results": [post()], "cursor": {"bottom": "status-next"}})
+        self.db.execute("UPDATE private_fx_progress SET listing='statuses'")
+        self.db.execute("UPDATE private_fx_runs SET listing='statuses',state='done'")
+        self.assertEqual(
+            self.send("run", id=self.jid, action="next", confirm=True).status_code, 202
+        )
+        missing = {"code": 404, "reason": "route_not_found"}
+        self.assertNotIn("cursor", self.respond(missing))
+        self.assertNotIn("cursor", self.respond(missing))
+        wire = self.respond({"code": 200, "results": [post("12")]})
+        self.assertEqual(wire["listing"], "statuses")
+        self.assertEqual(wire["cursor"], "status-next")
+        self.assertEqual(self.summary()["saved"], 2)
 
     def test_quota_stop_requires_explicit_resume_after_recovery(self):
         self.start()
@@ -249,6 +375,26 @@ class AccountRuns(TestCase):
         runs.tick()
         self.launch.assert_called_once_with({"kind": "status", "target": "11"})
         self.assertEqual(self.summary()["run"]["state"], "done")
+
+    def test_single_post_handoffs_keep_the_granted_id(self):
+        self.login()
+        self.jid = str(
+            self.db.execute("""insert into jobs(job_type,dedupe_key,payload,state,last_error_code)
+            values ('status','special','{"id":"11","source":"fxembed"}','paused','post_protected')
+            returning job_id""").fetchone()["job_id"]
+        )
+        self.assertEqual(
+            self.send("run", id=self.jid, action="status", confirm=True).status_code, 202
+        )
+        for route in (None, "by_id", "by_rest_ids", "by_ids"):
+            wire = self.respond(
+                {"code": 503} if route != "by_ids" else {"code": 200, "status": post()}
+            )
+            self.assertEqual(wire.get("listing"), route)
+            self.assertEqual((wire["kind"], wire["target"]), ("status", "11"))
+        self.assertEqual(self.summary()["run"]["state"], "done")
+        self.assertEqual(self.summary()["saved"], 1)
+        self.assertEqual(self.dashboard()["used"], 4)
 
     def test_lost_eligibility_while_waiting_releases_the_active_slot(self):
         self.start()

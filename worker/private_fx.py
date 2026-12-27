@@ -152,7 +152,12 @@ def _progress(db, target):
     name = target["target"] if target["kind"] == "timeline" else (p or {}).get("handle")
     if uid or name:
         _check_author(db, uid, name)
-    return {"uid": uid, "cursor": p["cursor"] if p else None, "seen": p["seen"] if p else []}
+    return {
+        "uid": uid,
+        "cursor": p["cursor"] if p else None,
+        "seen": p["seen"] if p else [],
+        "listing": p["listing"] if p else "replies",
+    }
 
 
 def _action(target, identified, more):
@@ -173,6 +178,8 @@ def _payload(target, snapshot, action):
     data = {"kind": "timeline", "target": "id:" + identifier(snapshot["uid"])}
     if action == "next":
         data["cursor"] = snapshot["cursor"]
+        if snapshot.get("listing", "replies") != "replies":
+            data["listing"] = snapshot["listing"]
     return data
 
 
@@ -447,7 +454,9 @@ def dashboard(db):
         str(r["job_id"]): r
         for r in db.execute(
             """
-        SELECT job_id,state,requests,pages,retries,due_at AS "nextAt",message FROM private_fx_runs
+        SELECT job_id,state,requests,pages,retries,due_at AS "nextAt",message,
+           CASE WHEN alternate_profile THEN 'profile_result' ELSE listing END AS listing,rechecking
+        FROM private_fx_runs
         WHERE job_id=ANY(%s::bigint[]) OR state IN ('running','queued','waiting')
     """,
             ([int(t["id"]) for t in items],),
@@ -468,7 +477,10 @@ def dashboard(db):
             """SELECT j.job_id,j.started_at,j.result,p.author_uid,p.kind,p.subject,p.cursor IS NOT NULL AS more,
            j.started_at<clock_timestamp()-interval '2 minutes' AS expired,
            (SELECT count(*) FROM private_fx_items i JOIN posts USING(post_id)
-             WHERE i.job_id=j.job_id AND NOT is_stub) AS saved
+             WHERE i.job_id=j.job_id AND NOT is_stub) AS saved,
+           (SELECT count(DISTINCT i.post_id) FROM private_fx_items i
+             JOIN post_relations rel ON rel.source_post_id=i.post_id AND rel.relation_type='reply_to'
+             WHERE i.job_id=j.job_id) AS "savedReplies"
            FROM (SELECT DISTINCT ON (job_id) job_id,started_at,result FROM private_fx_requests
                  WHERE job_id=ANY(%s::bigint[]) ORDER BY job_id,seq DESC) j
            LEFT JOIN private_fx_progress p ON p.job_id=j.job_id""",
@@ -527,6 +539,7 @@ def dashboard(db):
                 "author": author,
                 "postId": t["target"] if t["kind"] == "status" and row.get("saved") else None,
                 "saved": row.get("saved", 0),
+                "savedReplies": row.get("savedReplies", 0),
                 "action": action,
                 "freeBinding": action == "profile" and t["target"].lower() not in bound,
             }

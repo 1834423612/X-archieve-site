@@ -8,7 +8,9 @@ import time
 from flask import Blueprint, jsonify, request
 
 from . import private_fx as fx
+from . import private_routing as routing
 from .ingest import guard
+from .source_policy import can_switch
 
 admin = Blueprint("fx_admin", __name__, url_prefix="/api/private-fx")
 admin.register_error_handler(fx.Refused, fx.refused)
@@ -122,16 +124,13 @@ def start():
             "SELECT 1 FROM private_fx_runs WHERE job_id=%s AND state='retry'", (jid,)
         ).fetchone():
             raise fx.Refused("该任务已获授权，将自动重试。")
-        listing = "replies"
-        if payload.get("cursor"):
-            listing = db.execute(
-                "SELECT listing FROM private_fx_progress WHERE job_id=%s", (jid,)
-            ).fetchone()["listing"]
+        listing, rechecking, fallback, alternate = routing.begin(db, target, tag, payload)
         db.execute("DELETE FROM private_fx_runs WHERE job_id=%s", (jid,))
         db.execute(
             """INSERT INTO private_fx_runs
-            (job_id,owner_hash,code_tag,session_tag,kind,subject,target_uid,observed_at,listing,state,due_at)
-            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,'queued',%s)""",
+            (job_id,owner_hash,code_tag,session_tag,kind,subject,target_uid,observed_at,listing,
+             state,due_at,rechecking,fallback_listing,alternate_profile)
+            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,'queued',%s,%s,%s,%s)""",
             (
                 jid,
                 user["token_hash"],
@@ -143,6 +142,9 @@ def start():
                 target["observedAt"],
                 listing,
                 due,
+                rechecking,
+                fallback,
+                alternate,
             ),
         )
     WAKE.set()
@@ -185,7 +187,7 @@ def _quota(db, run, until):
     )
 
 
-def _retry(db, run, message, seconds=0):
+def _retry(db, run, message, seconds=0, *, switch_profile=False):
     # An interrupted request stays charged. Only the still-current run can be
     # deferred. Neither a late failure nor a worker restart can undo a stop.
     quota = fx._budget(db, run["session_tag"])["quotaAt"]
@@ -195,9 +197,10 @@ def _retry(db, run, message, seconds=0):
     delay = max(seconds, RETRY_DELAYS[min(run["retries"], len(RETRY_DELAYS) - 1)])
     db.execute(
         """UPDATE private_fx_runs SET state='retry',message=%s,retries=retries+1,
+           alternate_profile=CASE WHEN %s THEN NOT alternate_profile ELSE alternate_profile END,
            due_at=clock_timestamp()+make_interval(secs=>%s),changed_at=clock_timestamp()
            WHERE run_id=%s AND state=%s AND changed_at=%s""",
-        (message, delay, run["run_id"], run["state"], run["changed_at"]),
+        (message, switch_profile, delay, run["run_id"], run["state"], run["changed_at"]),
     )
 
 
@@ -272,8 +275,18 @@ def _advance(db, run, payload, response, uid, more):
         state, message = "retry", "来源反复返回相同页面，稍后从断点继续。"
     if response.get("retryAfter") and state != "done":
         state, message = "retry", "来源要求暂停，已保存当前进度。"
-    if run["listing"] == "statuses" and (not message or state == "done"):
-        message = (message or "") + "已使用帖子列表，部分回复可能缺失。"
+    if timeline and not response.get("retryAfter"):
+        # A blank head gives no evidence of a completed history. Repeated
+        # empty continuations are still governed by the normal end rules.
+        blank = not payload.get("cursor") and not ids and not more and not response.get("pinned")
+        if blank or (state == "retry" and run["retries"] >= 1):
+            routing.transition(db, run, accepted=True, blank=blank)
+            return
+        if run["listing"] not in routing.REPLIES and state == "done":
+            routing.transition(db, run, accepted=True, complete=True)
+            return
+    if timeline and run["listing"] not in routing.REPLIES and state == "done":
+        message = "已保存可见内容。来源要求暂停，暂时无法核对本人回复。"
     retries = run["retries"] + 1 if state == "retry" else 0
     delay = fx.INTERVAL
     quota = None
@@ -287,7 +300,7 @@ def _advance(db, run, payload, response, uid, more):
             if response.get("retryAfter"):
                 delay = max(delay, 86400, min(int(response["retryAfter"]), 2147483647))
     if not db.execute(
-        """UPDATE private_fx_runs SET state=%s, target_uid=coalesce(target_uid,%s),
+        """UPDATE private_fx_runs SET state=%s, target_uid=coalesce(target_uid,%s),alternate_profile=false,
         pages=pages+%s, page_tag=%s,repeats=%s, message=%s,retries=%s,
         due_at=coalesce(%s::timestamptz,CASE WHEN %s THEN clock_timestamp()+make_interval(secs=>%s) END),
         changed_at=clock_timestamp()
@@ -370,12 +383,14 @@ def _next(db, run):
 def _request(run, prepared):
     seq, target, tag, payload = prepared
     wire = payload
-    if payload["kind"] == "timeline" and run["listing"] == "statuses":
-        wire = {**payload, "listing": "statuses"}
+    if payload["kind"] == "profile" and run["alternate_profile"]:
+        wire = {**payload, "listing": "profile_result"}
+    elif payload["kind"] != "profile" and run["listing"] not in ("replies", "status"):
+        wire = {**payload, "listing": run["listing"]}
     try:
         response = fx.launch(wire)
     except Exception:
-        response = {"code": 502}
+        response = {"code": 502, "reason": "transport"}
 
     def progress(db, uid, count, more):
         _advance(db, run, payload, response, uid, more)
@@ -383,28 +398,19 @@ def _request(run, prepared):
     try:
         fx._finish(seq, target, tag, payload, response, on_success=progress)
     except fx.Refused as exc:
-        if (
-            payload["kind"] == "timeline"
-            and not payload.get("cursor")
-            and run["listing"] == "replies"
-            and response.get("code") == 404
-            and response.get("reason") == "route_not_found"
-            and not response.get("retryAfter")
+        if response.get("reason") != "transport" and can_switch(
+            private=True,
+            status=response.get("code"),
+            reason=response.get("reason"),
+            retry_after=response.get("retryAfter") or exc.seconds,
         ):
-            # Each page, including the alternate route, must obtain a fresh
-            # reservation. Never move a cursor between query types.
             with fx.connect() as db:
-                quota = fx._budget(db, run["session_tag"])["quotaAt"]
-                if quota:
-                    _quota(db, run, quota)
-                    return
-                db.execute(
-                    """UPDATE private_fx_runs SET state='waiting',listing='statuses',
-                    message='回复接口不可用，等待改用帖子列表。',changed_at=clock_timestamp(),
-                    due_at=clock_timestamp()+make_interval(secs=>%s)
-                    WHERE run_id=%s AND state='running' AND changed_at=%s""",
-                    (fx.INTERVAL, run["run_id"], run["changed_at"]),
-                )
+                if payload["kind"] == "profile":
+                    _retry(
+                        db, run, "账号资料暂不可用，将换用另一种资料查询方式。", switch_profile=True
+                    )
+                else:
+                    routing.transition(db, run)
             return
         code = response.get("code")
         if (
