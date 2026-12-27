@@ -620,6 +620,10 @@ def fetch_page(
         params = {"count": 20, "cursor": cursor}
         if profile == "replies":
             params["with_replies"] = "true"
+        if secondary and profile == "media":
+            # Explicitly accept an incomplete guest media subset only for a
+            # supplement. No server-side forwarding to the official instance.
+            params["partial"] = "1"
         origin = secondary_origin() if secondary else OFFICIAL
         if not origin or (secondary and cursor):
             raise SourceError("Incompatible timeline origin", "profile_origin_invalid")
@@ -629,6 +633,8 @@ def fetch_page(
             code = response_code(data)
             if code not in (200, 204):
                 raise UpstreamError(code)
+            if data.get("partial") and not secondary:
+                raise SourceError("Incomplete primary timeline", "invalid_response", retryable=True)
             rows = data.get("results", [] if code == 204 else None)
             if not isinstance(rows, list):
                 raise SourceError("Invalid timeline results", "invalid_response", retryable=True)
@@ -638,7 +644,7 @@ def fetch_page(
                 if isinstance(r, dict) and isinstance(r.get("author"), dict)
                 and not r["author"].get("protected")
             ]
-        tokens = data.get("cursor") or {}
+        tokens = {} if data.get("partial") else data.get("cursor") or {}
         next_cursor = tokens.get("bottom") if isinstance(tokens, dict) else tokens
     elif source == "twitterapi":
         key = os.getenv("TWITTERAPI_IO_KEY")
