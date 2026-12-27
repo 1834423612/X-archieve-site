@@ -13,7 +13,7 @@ from urllib.parse import urlencode, urlsplit
 
 import urllib3
 
-from . import route_health
+from . import provider_limit, route_health
 from .evidence import is_recommendation, sanitize
 from .ingest import digest, handle, identifier, normalize
 from .media import UpstreamError
@@ -131,28 +131,31 @@ def check_visibility(endpoint, data):
 
 def request_json(endpoint, params, headers):
     global _pause_until
-    dual = secondary_origin()
-    public = dual and urlsplit(endpoint).hostname in (urlsplit(OFFICIAL).hostname, urlsplit(dual).hostname)
     pace(endpoint)
-    if public:
+    official = endpoint.startswith(OFFICIAL + "/")
+    mirror = secondary_origin() or os.getenv("FXEMBED_PROFILE_ORIGIN", "").rstrip("/")
+    if not official and not (mirror and endpoint.startswith(mirror + "/")):
+        return _request_json(endpoint, params, headers)
+    attempt = provider_limit.Request(official)
+    # Library callers outside the queue have no database transaction or lease.
+    # Workers always recheck the durable deadline after host pacing instead.
+    if not attempt.durable:
         with _pace_lock:
             remaining = math.ceil(_pause_until - time.monotonic())
         if remaining > 0:
             raise UpstreamError(429, remaining)
     try:
-        data = _request_json(endpoint, params, headers)
-        if public and str(data.get("code")) == "429":
-            raise UpstreamError(429)
-        return data
-    except UpstreamError as exc:
-        if public and (exc.status == 429 or exc.retry_after):
-            # Close the in-process gap before the DB cooldown commits.
+        with attempt:
+            data = _request_json(endpoint, params, headers, attempt)
+            attempt.body(data)
+            return data
+    finally:
+        if not attempt.durable and attempt.delay:
             with _pace_lock:
-                _pause_until = max(_pause_until, time.monotonic() + (exc.retry_after or 30))
-        raise
+                _pause_until = max(_pause_until, time.monotonic() + attempt.delay)
 
 
-def _request_json(endpoint, params, headers):
+def _request_json(endpoint, params, headers, attempt=None):
     url = endpoint + "?" + urlencode({k: v for k, v in params.items() if v is not None})
     with urllib3.PoolManager(timeout=urllib3.Timeout(connect=10, read=35)) as pool:
         with pool.request(
@@ -163,25 +166,23 @@ def _request_json(endpoint, params, headers):
             redirect=False,
             retries=False,
         ) as response:
+            if attempt:
+                attempt.headers(response.status, response.headers)
             if response.status == 204:
                 return {"code": 204, "results": []}
             if response.status != 200:
-                if response.status in (403, 404, 410) and not params.get("cursor"):
+                if attempt and not attempt.delay:
                     try:
                         reason = json.loads(response.read(16384))
                     except (ValueError, RecursionError):
                         reason = None
-                    check_visibility(endpoint, reason)
-                raw = response.headers.get("Retry-After", "0")
-                try:
-                    wait = (
-                        int(raw)
-                        if raw.isdecimal()
-                        else math.ceil(parsedate_to_datetime(raw).timestamp() - time.time())
-                    )
-                except (TypeError, ValueError, OverflowError):
-                    wait = 0
-                raise UpstreamError(response.status, max(0, wait))
+                    if provider_limit.limited_body(reason):
+                        attempt.body(reason)
+                    if response.status in (403, 404, 410) and not params.get("cursor"):
+                        check_visibility(endpoint, reason)
+                raise UpstreamError(
+                    response.status, provider_limit.retry_after(response.headers.get("Retry-After", ""))
+                )
             limit = 16 * 1024 * 1024
             data = response.read(limit + 1)
             if len(data) > limit:

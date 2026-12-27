@@ -1,0 +1,374 @@
+import json
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
+from threading import Barrier, Event
+from unittest import TestCase
+from unittest.mock import call, patch
+
+from worker import jobs, provider_limit, sources
+from worker.database import connect
+from worker.ingest import queue
+from worker.media import UpstreamError
+
+
+class ProviderLimit(TestCase):
+    def setUp(self):
+        self.db = connect()
+        self.addCleanup(self.db.close)
+        self.addCleanup(self.db.rollback)
+        self.enterContext(patch.dict("os.environ", {"FXEMBED_SECONDARY_ORIGIN": ""}))
+        self.enterContext(patch("worker.provider_limit.connect", return_value=nullcontext(self.db)))
+        self.enterContext(provider_limit.monitor())
+        self.enterContext(patch("worker.sources._pause_until", 0))
+        self.pace = self.enterContext(patch("worker.sources.pace"))
+        self.gate = self.enterContext(patch("worker.provider_limit.official_gate"))
+        self.gate.enter.return_value = 0
+        factory = self.enterContext(patch("worker.sources.urllib3.PoolManager"))
+        self.http = factory.return_value.__enter__.return_value.request
+        self.response = self.http.return_value.__enter__.return_value
+        self.respond()
+
+    def respond(self, status=200, headers=None, body=None):
+        self.response.status = status
+        self.response.headers = headers or {}
+        self.response.read.return_value = json.dumps(body or {"results": []}).encode()
+
+    def send(self, host=sources.OFFICIAL):
+        return sources.request_json(host + "/2/profile/folio", {}, {})
+
+    def remaining(self):
+        row = self.db.execute(
+            """SELECT extract(epoch FROM retry_at-clock_timestamp()) AS seconds
+               FROM provider_cooldowns WHERE provider='fxembed'"""
+        ).fetchone()
+        return float(row["seconds"]) if row else 0
+
+    def expire(self):
+        self.db.execute("UPDATE provider_cooldowns SET retry_at=now()-interval '1 second'")
+
+    def test_429_without_hint_stops_all_lanes_and_backs_off_only_once_per_probe(self):
+        self.respond(429)
+        for delay in (900, 1800, 3600, 3600):
+            with self.assertRaises(UpstreamError) as caught:
+                self.send()
+            self.assertEqual(caught.exception.status, 429)
+            self.assertAlmostEqual(self.remaining(), delay, delta=2)
+            with self.assertRaises(provider_limit.Waiting):
+                self.send()
+            self.expire()
+        self.assertEqual(self.http.call_count, 4)
+        self.assertEqual(
+            self.gate.finish.call_args_list, [call(t) for t in (900, 1800, 3600, 3600)]
+        )
+        self.respond()
+        self.send()
+        self.assertEqual(self.remaining(), 0)
+        self.gate.finish.assert_called_with(0)
+        self.assertIsNone(
+            self.db.execute(
+                "SELECT 1 FROM provider_limit_state WHERE provider='fxembed'"
+            ).fetchone()
+        )
+        self.respond(429)
+        with self.assertRaises(UpstreamError):
+            self.send()
+        self.assertAlmostEqual(self.remaining(), 900, delta=2)
+
+    def test_mirror_cannot_take_expired_probe_or_clear_official_cooldown(self):
+        self.enterContext(
+            patch.dict("os.environ", {"FXEMBED_SECONDARY_ORIGIN": "https://mirror.example.org"})
+        )
+        self.db.execute(
+            "INSERT INTO provider_cooldowns VALUES('fxembed',now()-interval '20 seconds')"
+        )
+        with self.assertRaises(provider_limit.Waiting):
+            self.send("https://mirror.example.org")
+        self.http.assert_not_called()
+        self.gate.enter.assert_not_called()
+        self.assertLess(self.remaining(), 0)
+        for code in (500, 408):
+            self.respond(code)
+            with self.assertRaises(UpstreamError):
+                self.send()
+            self.gate.finish.assert_called_with(-1)
+            self.assertGreater(self.remaining(), 0)
+            self.expire()
+        self.respond()
+        self.send()
+        self.assertEqual(self.remaining(), 0)
+        self.gate.finish.assert_called_with(0)
+
+    def test_positive_remote_wait_returns_lease_preserving_cursor_identity_error_and_attempts(self):
+        self.db.execute(
+            "INSERT INTO targets(handle,source,state,user_id) VALUES('folio','fxembed','syncing','9')"
+        )
+        payload = {
+            "scope": "one",
+            "source": "fxembed",
+            "anchorUserId": "9",
+            "handle": "folio",
+            "profileRoute": "media",
+        }
+        queue(self.db, "timeline", "one", payload)
+        self.db.execute("UPDATE jobs SET attempts=3,last_error_code='http_500'")
+        self.db.execute(
+            """INSERT INTO source_progress(scope,state,pages,cursor)
+               VALUES ('one:fxembed','in_progress',3,'opaque')"""
+        )
+        job = jobs.claim(self.db, lane="source")
+        self.gate.enter.return_value = 120
+        with self.assertRaises(provider_limit.Waiting) as caught:
+            jobs.process(self.db, job)
+        jobs.handle_failure(self.db, job, caught.exception)
+        self.http.assert_not_called()
+        self.gate.finish.assert_not_called()
+        self.assertAlmostEqual(self.remaining(), 120, delta=2)
+        current = self.db.execute("SELECT * FROM jobs WHERE dedupe_key='one'").fetchone()
+        self.assertEqual(current["payload"], payload)
+        self.assertEqual(
+            (current["attempts"], current["state"], current["last_error_code"]),
+            (3, "ready", "http_500"),
+        )
+        self.assertEqual(
+            self.db.execute(
+                "SELECT cursor FROM source_progress WHERE scope='one:fxembed'"
+            ).fetchone()["cursor"],
+            "opaque",
+        )
+        self.db.execute("UPDATE jobs SET run_after=now()")
+        self.assertIsNone(jobs.claim(self.db, lane="source"))
+
+    def test_success_with_zero_quota_saves_posts_and_cursor_but_blocks_next_page_and_mirror(self):
+        self.enterContext(
+            patch.dict("os.environ", {"FXEMBED_SECONDARY_ORIGIN": "https://mirror.example.org"})
+        )
+        self.db.execute(
+            "INSERT INTO targets(handle,source,state,user_id) VALUES('folio','fxembed','syncing','9')"
+        )
+        queue(
+            self.db,
+            "timeline",
+            "page",
+            {"scope": "page", "source": "fxembed", "handle": "folio", "anchorUserId": "9"},
+        )
+        post = {"id": "33", "author": {"id": "9", "screen_name": "folio"}, "text": "saved"}
+        self.respond(
+            200,
+            {"X-Rate-Limit-Remaining": "0", "X-Rate-Limit-Reset": "2000", "Retry-After": "5"},
+            {"results": [post], "cursor": {"bottom": "next"}},
+        )
+        with patch("worker.sources.time.time", return_value=1000):
+            jobs.process(self.db, jobs.claim(self.db, lane="source"))
+        self.assertAlmostEqual(self.remaining(), 1000, delta=2)
+        self.assertIsNotNone(self.db.execute("SELECT 1 FROM posts WHERE post_id='33'").fetchone())
+        self.assertEqual(
+            self.db.execute(
+                "SELECT cursor FROM source_progress WHERE scope='page:fxembed'"
+            ).fetchone()["cursor"],
+            "next",
+        )
+        self.gate.finish.assert_called_once_with(1000)
+        with self.assertRaises(provider_limit.Waiting):
+            self.send("https://mirror.example.org")
+        self.assertEqual(self.http.call_count, 1)
+
+    def test_queued_request_rechecks_shared_state_after_pacing(self):
+        self.pace.side_effect = lambda *args: self.db.execute(
+            "INSERT INTO provider_cooldowns VALUES('fxembed',now()+interval '40 minutes')"
+        )
+        with self.assertRaises(provider_limit.Waiting):
+            self.send()
+        self.gate.enter.assert_not_called()
+        self.http.assert_not_called()
+
+    def test_another_worker_paused_while_waiting_for_remote_permission(self):
+        def pause_elsewhere():
+            self.db.execute(
+                "INSERT INTO provider_cooldowns VALUES('fxembed',now()+interval '40 minutes')"
+            )
+            return 0
+
+        self.gate.enter.side_effect = pause_elsewhere
+        with self.assertRaises(provider_limit.Waiting):
+            self.send()
+        self.http.assert_not_called()
+        self.gate.finish.assert_called_once_with(-1)
+        self.assertAlmostEqual(self.remaining(), 2400, delta=2)
+
+    def test_blocked_alternate_after_real_failure_keeps_exactly_one_attempt(self):
+        queue(self.db, "status", "post", {"scope": "post", "id": "77", "source": "fxembed"})
+        self.respond(500)
+        self.gate.enter.side_effect = [0, 600]
+        job = jobs.claim(self.db, lane="source")
+        with self.assertRaises(provider_limit.Waiting) as caught:
+            jobs.process(self.db, job)
+        jobs.handle_failure(self.db, job, caught.exception)
+        self.assertEqual(self.http.call_count, 1)
+        self.gate.finish.assert_called_once_with(-1)
+        row = self.db.execute("SELECT * FROM jobs WHERE dedupe_key='post'").fetchone()
+        self.assertEqual(
+            (row["attempts"], row["last_error_code"], row["state"]), (1, "http_500", "ready")
+        )
+        self.assertEqual(row["payload"]["source"], "fxembed")
+        self.assertAlmostEqual(self.remaining(), 600, delta=2)
+
+    def test_successful_profile_followed_by_a_blocked_page_keeps_identity_and_budget(self):
+        self.db.execute(
+            "INSERT INTO targets(handle,source,state) VALUES('folio','fxembed','syncing')"
+        )
+        queue(
+            self.db, "timeline", "head", {"scope": "head", "source": "fxembed", "handle": "folio"}
+        )
+        self.respond(
+            200,
+            {"x-ratelimit-remaining": "0", "x-ratelimit-reset": "1200"},
+            {"profile": {"id": "9", "screen_name": "folio"}},
+        )
+        job = jobs.claim(self.db, lane="source")
+        with (
+            patch("worker.sources.time.time", return_value=900),
+            patch.object(self.db, "commit"),
+            self.assertRaises(provider_limit.Waiting) as caught,
+        ):
+            jobs.process(self.db, job, early_profile=True)
+        jobs.handle_failure(self.db, job, caught.exception)
+        self.assertEqual(self.http.call_count, 1)
+        self.gate.finish.assert_called_once_with(300)
+        row = self.db.execute("SELECT * FROM jobs WHERE dedupe_key='head'").fetchone()
+        self.assertEqual(row["payload"]["anchorUserId"], "9")
+        self.assertEqual((row["attempts"], row["state"]), (0, "ready"))
+        self.assertEqual(
+            self.db.execute("SELECT user_id FROM targets WHERE handle='folio'").fetchone()[
+                "user_id"
+            ],
+            "9",
+        )
+
+    def test_unavailable_probe_is_single_and_leaves_a_retry_deadline(self):
+        self.db.execute(
+            "INSERT INTO provider_cooldowns VALUES('fxembed',now()-interval '10 seconds')"
+        )
+
+        def while_in_flight(*args, **kwargs):
+            with self.assertRaises(provider_limit.Waiting):
+                self.send()
+            raise TimeoutError()
+
+        self.http.side_effect = while_in_flight
+        with self.assertRaises(TimeoutError):
+            self.send()
+        self.assertEqual(self.http.call_count, 1)
+        self.assertGreater(self.remaining(), 0)
+        self.gate.finish.assert_called_once_with(-1)
+
+    def test_old_success_must_not_erase_a_newer_limit(self):
+        self.db.execute(
+            "INSERT INTO provider_cooldowns VALUES('fxembed',now()-interval '10 seconds')"
+        )
+
+        def during_probe(*args, **kwargs):
+            self.db.execute(
+                "UPDATE provider_cooldowns SET retry_at=clock_timestamp()+interval '2 hours'"
+            )
+            return b'{"results":[]}'
+
+        self.response.read.side_effect = during_probe
+        self.send()
+        self.assertAlmostEqual(self.remaining(), 7200, delta=2)
+
+    def test_json_limit_or_transport_retry_after_stops_fallback_even_on_single_origin(self):
+        for status, headers, body, expected in (
+            (200, {}, {"code": "429"}, 900),
+            (200, {}, {"status": 429, "retry_after": 75}, 75),
+            (503, {}, {"error": {"code": "RATE_LIMITED"}}, 900),
+            (200, {}, {"errors": [{"code": 88, "message": "Rate limit exceeded"}]}, 900),
+            (500, {}, {"message": "Too many requests"}, 900),
+            (503, {"retry-after": "120"}, {}, 120),
+            (429, {"retry-after": "Thu, 01 Jan 1970 00:02:10 GMT"}, {}, 130),
+        ):
+            with (
+                self.subTest(status=status, body=body),
+                patch("worker.sources.time.time", return_value=0),
+            ):
+                self.db.execute("DELETE FROM provider_cooldowns")
+                self.http.reset_mock()
+                self.respond(status, headers, body)
+                with self.assertRaises(UpstreamError):
+                    sources.fetch_page("fxembed", "status", "33", None)
+                self.assertAlmostEqual(self.remaining(), expected, delta=2)
+                self.assertEqual(self.http.call_count, 1)
+
+    def test_plain_500_or_user_text_is_not_a_throttle_and_non_official_traffic_is_not_reported(
+        self,
+    ):
+        self.respond(500, {}, {"error": "unknown failure"})
+        with self.assertRaises(UpstreamError):
+            self.send()
+        self.respond(200, {}, {"status": {"id": "33", "text": "Too many requests"}})
+        self.send()
+        self.assertEqual(self.remaining(), 0)
+        self.assertEqual(self.gate.finish.call_args_list, [call(-1), call(0)])
+        self.enterContext(
+            patch.dict("os.environ", {"FXEMBED_SECONDARY_ORIGIN": "https://mirror.example.org"})
+        )
+        self.respond(429, {"Retry-After": "65"})
+        with self.assertRaises(UpstreamError):
+            self.send("https://mirror.example.org")
+        self.assertEqual(self.gate.enter.call_count, 2)
+        self.assertEqual(self.gate.finish.call_count, 2)
+        self.assertAlmostEqual(self.remaining(), 65, delta=2)
+        self.respond()
+        self.send("https://api.twitterapi.io")
+        self.assertEqual(self.gate.enter.call_count, 2)
+
+
+class RecoveryRace(TestCase):
+    def test_simultaneous_connections_get_one_probe_after_restart(self):
+        with connect() as db:
+            self.assertTrue(db.info.dbname.startswith(("xarchive_test_", "xarchive_checks_")))
+            db.execute(
+                "INSERT INTO provider_cooldowns VALUES ('fxembed',clock_timestamp()-interval '5 minutes')"
+            )
+
+        def cleanup():
+            with connect() as db:
+                db.execute("DELETE FROM provider_cooldowns WHERE provider='fxembed'")
+
+        self.addCleanup(cleanup)
+        start = Barrier(2)
+        blocked = Event()
+
+        def read():
+            with provider_limit.monitor():
+                start.wait(5)
+                try:
+                    sources.request_json(sources.OFFICIAL + "/2/profile/folio", {}, {})
+                    return "probe"
+                except provider_limit.Waiting:
+                    blocked.set()
+                    return "blocked"
+
+        def response(*args):
+            self.assertTrue(blocked.wait(5))
+            return b'{"code":200}'
+
+        with (
+            patch("worker.sources.pace"),
+            patch("worker.provider_limit.official_gate") as gate,
+            patch("worker.sources.urllib3.PoolManager") as factory,
+            ThreadPoolExecutor(2) as pool,
+        ):
+            gate.enter.return_value = 0
+            http = factory.return_value.__enter__.return_value.request
+            result = http.return_value.__enter__.return_value
+            result.status, result.headers = 200, {}
+            result.read.side_effect = response
+            futures = [pool.submit(read), pool.submit(read)]
+            self.assertCountEqual([f.result(timeout=10) for f in futures], ["probe", "blocked"])
+            gate.enter.assert_called_once_with()
+            gate.finish.assert_called_once_with(0)
+            self.assertEqual(http.call_count, 1)
+        with connect() as db:
+            self.assertIsNone(
+                db.execute("SELECT 1 FROM provider_cooldowns WHERE provider='fxembed'").fetchone()
+            )

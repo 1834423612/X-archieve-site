@@ -12,7 +12,7 @@ import urllib3
 from psycopg import OperationalError, sql
 from psycopg.types.json import Jsonb
 
-from . import route_health
+from . import provider_limit, route_health
 from .database import ROOT, connect, migrate
 from .export_jobs import build_export, reap_exports, wait_for_export
 from .ingest import digest, guard, ingest_page, queue, save_public_profile
@@ -101,6 +101,8 @@ def claim(db, *, lane="all"):
                 last_error_code='lease_expired' FROM expired WHERE jobs.job_id=expired.job_id""").format(jobs)
     )
     if lane == "mirror":
+        # A supplement must not take the first probe from the primary lane.
+        jobs += sql.SQL(" AND NOT EXISTS (SELECT FROM provider_cooldowns WHERE provider='fxembed')")
         jobs += sql.SQL(""" AND NOT EXISTS (
             SELECT FROM timeline_health h WHERE h.source='mirror' AND h.retry_at>now()
             AND NOT h.pagination AND h.route=CASE WHEN jobs.payload->>'profileRoute'='media'
@@ -944,6 +946,8 @@ def process_mirror(db, j):
         if exc.status == 429 or exc.retry_after:
             cooldown = max(30, exc.retry_after)
             state = "limited"
+            if getattr(exc, "limit_recorded", False):
+                cooldown = None
     except SourceError as exc:
         if exc.code in ("profile_protected", "profile_suspended", "profile_mismatch"):
             raise
@@ -1051,6 +1055,23 @@ def process(db, j, *, early_profile=False):
 def handle_failure(db, j, exc):
     guard(db)
     fence(db, j)
+    if isinstance(exc, provider_limit.Waiting) and exc.previous is not None:
+        # The alternative was blocked after a real failure. Keep that single
+        # attempt but do not start sweeps or switch providers during the pause.
+        until = exc.until
+        exc = exc.previous
+        exc.limit_recorded = True
+        exc.retry_after = max(1, int((until - datetime.now(until.tzinfo)).total_seconds()))
+    if isinstance(exc, provider_limit.Waiting):
+        # No page was requested. Keep the previous error and all checkpoints,
+        # and refund exactly the attempt taken by the primary lease.
+        db.execute(
+            """UPDATE jobs SET state='ready',lease_owner=NULL,lease_until=NULL,
+               attempts=greatest(attempts-%s,0),run_after=greatest(run_after,%s),
+               updated_at=clock_timestamp() WHERE job_id=%s""",
+            (int(not j.get("_mirrorLease")),exc.until,j["job_id"]),
+        )
+        return
     if isinstance(exc, route_health.Cooling):
         db.execute(
             """UPDATE jobs SET state='ready',lease_owner=NULL,lease_until=NULL,
@@ -1079,9 +1100,13 @@ def handle_failure(db, j, exc):
             (scope, p["id"], error),
         ).fetchone()["saved"]
     delay = max(min(3600, 15 * 2 ** min(j["attempts"], 8)), getattr(exc, "retry_after", 0))
-    if (status == 429 or getattr(exc, "retry_after", 0)) and j["payload"].get("source"):
+    if (
+        (status == 429 or getattr(exc, "retry_after", 0))
+        and j["payload"].get("source")
+        and not getattr(exc, "limit_recorded", False)
+    ):
         db.execute(
-            """INSERT INTO provider_cooldowns VALUES (%s,now()+make_interval(secs=>%s))
+            """INSERT INTO provider_cooldowns VALUES (%s,clock_timestamp()+make_interval(secs=>%s))
                ON CONFLICT(provider) DO UPDATE SET retry_at=greatest(provider_cooldowns.retry_at,excluded.retry_at)""",
             (j["payload"]["source"], delay),
         )
@@ -1213,7 +1238,7 @@ def tick(*, lane="all", stopped=None):
         if not job:
             return False
         try:
-            with connect() as db, route_health.monitor():
+            with connect() as db, route_health.monitor(), provider_limit.monitor():
                 if lane == "mirror":
                     process_mirror(db, job)
                 elif job.get("job_type") in ("timeline", "status") and secondary_origin():
