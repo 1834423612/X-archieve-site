@@ -1,6 +1,6 @@
 import { expect, test } from "@playwright/test";
 
-async function gallery(page) {
+async function mount(page, path = "/") {
   const author = { id: "7", handle: "reader", name: "读者" };
   const post = {
     id: "42",
@@ -24,6 +24,12 @@ async function gallery(page) {
     text: "回复 " + i,
     media: [],
   }));
+  const grid = path === "/media" || path.startsWith("/authors/");
+  const posts = Array.from({ length: grid ? 42 : 1 }, (_, i) => ({
+    ...post,
+    id: String(42 + i),
+    media: grid ? post.media.slice(0, 1) : post.media,
+  }));
   await page.route("**/api/**", (route) => {
     const { pathname } = new URL(route.request().url());
     if (pathname.startsWith("/api/media/"))
@@ -33,13 +39,23 @@ async function gallery(page) {
       });
     const data = {
       "/api/accounts": { accounts: [author] },
-      "/api/status": { posts: 1, accounts: 1, jobs: [], targets: [] },
-      "/api/feed": { posts: [post], nextCursor: null },
-      "/api/posts/42": { post, replies },
+      "/api/accounts/7": { account: author },
+      "/api/status": {
+        posts: posts.length,
+        accounts: 1,
+        jobs: [],
+        targets: [],
+      },
+      "/api/feed": { posts, nextCursor: null },
+      "/api/posts/42": { post, replies, versions: [] },
     };
     return route.fulfill({ json: data[pathname] || { targets: [], jobs: [] } });
   });
-  await page.goto("/");
+  await page.goto(path);
+}
+
+async function gallery(page) {
+  await mount(page);
   await page.getByRole("button", { name: "查看图片 1" }).click();
   const viewer = page.getByRole("dialog", { name: "媒体查看器" });
   await expect(viewer).toBeVisible();
@@ -57,6 +73,105 @@ test.describe("触屏画廊", () => {
         touchPoints: points.map(([x, y = 350], id) => ({ x, y, id })),
       });
   }
+
+  for (const path of ["/media", "/authors/7?kind=media", "/posts/42"]) {
+    test(
+      path + " 页面轻扫能滚动，预览下拉关闭后回到同一位置",
+      async ({ page }) => {
+        await mount(page, path);
+        const detail = path === "/posts/42";
+        const open = page
+          .getByRole("button", { name: "查看图片 1" })
+          .nth(detail ? 0 : 19);
+        await expect(open).toBeAttached();
+        const viewer = page.getByRole("dialog", { name: "媒体查看器" });
+        const touch = await gestures(page);
+        // Let the native fling finish before locating the tapped tile. A sample
+        // taken mid-fling isn't the opening position we expect to restore.
+        await page.evaluate(() => {
+          window.scrollFinished = new Promise((resolve) => {
+            window.addEventListener("scrollend", () => resolve(true), {
+              once: true,
+            });
+          });
+        });
+        await touch("touchStart", [192, 435]);
+        await touch("touchMove", [192, 370]);
+        await touch("touchMove", [192, 310]);
+        await touch("touchEnd");
+        await page.evaluate(() => window.scrollFinished);
+        await expect
+          .poll(() => page.evaluate(() => scrollY))
+          .toBeGreaterThan(30);
+        await expect(viewer).toBeHidden();
+        await open.evaluate((el, detail) => {
+          el.scrollIntoView({ block: "center", behavior: "instant" });
+          if (detail) window.scrollTo({ top: 85, behavior: "instant" });
+        }, detail);
+        const before = await page.evaluate(() => ({
+          url: location.href,
+          y: scrollY,
+        }));
+        expect(before.y).toBeGreaterThan(0);
+        await open.tap();
+        await expect(viewer).toBeVisible();
+        await expect(page).toHaveURL(detail ? /#media-42-1$/ : /#media-61-1$/);
+        await touch("touchStart", [190, 286]);
+        await touch("touchMove", [190, 370]);
+        await touch("touchMove", [195, 516]);
+        const photo = viewer.getByRole("img", { name: "照片1" });
+        await expect
+          .poll(async () => (await photo.boundingBox())?.y)
+          .toBeGreaterThan(150);
+        await touch("touchEnd");
+        await expect(viewer).toBeHidden();
+        await expect(page).toHaveURL(before.url);
+        await expect.poll(() => page.evaluate(() => scrollY)).toBe(before.y);
+        await expect(open).toBeInViewport();
+      },
+    );
+  }
+
+  test("下拉不足、向上滑、横向改向、双指缩放和放大平移都不会关闭", async ({
+    page,
+  }) => {
+    const viewer = await gallery(page);
+    const touch = await gestures(page);
+    const photo = viewer.getByRole("img", { name: "照片1" });
+    const y = async () => (await photo.boundingBox())?.y;
+    await touch("touchStart", [190, 310]);
+    await touch("touchMove", [190, 354]);
+    await expect.poll(y).toBeGreaterThan(20);
+    await touch("touchEnd");
+    await expect.poll(y).toBe(0);
+    await touch("touchStart", [190, 270]);
+    await touch("touchMove", [190, 510]);
+    await expect.poll(y).toBeGreaterThan(160);
+    await touch("touchCancel");
+    await expect.poll(y).toBe(0);
+    await expect(viewer).toHaveCSS("opacity", "1");
+    await touch("touchStart", [190, 554]);
+    await touch("touchMove", [190, 250]);
+    await touch("touchEnd");
+    await touch("touchStart", [190, 310]);
+    await touch("touchMove", [190, 395]);
+    await touch("touchMove", [35, 430]);
+    await touch("touchEnd");
+    await expect.poll(y).toBe(0);
+    await touch("touchStart", [190, 260]);
+    await touch("touchMove", [190, 470]);
+    await touch("touchStart", [190, 470], [270, 470]);
+    await touch("touchEnd");
+    await expect.poll(y).toBe(0);
+    await viewer.getByRole("button", { name: "放大图片" }).tap();
+    await touch("touchStart", [190, 320]);
+    await touch("touchMove", [190, 580]);
+    await touch("touchEnd");
+    await expect(
+      viewer.getByRole("button", { name: "还原图片" }),
+    ).toBeVisible();
+    await expect(page).toHaveURL(/#media-42-1$/);
+  });
 
   test("拖动时两张照片连续跟手，松开翻页，返回只关闭预览", async ({ page }) => {
     const viewer = await gallery(page);
@@ -117,6 +232,17 @@ test.describe("触屏画廊", () => {
     await touch("touchEnd");
     await expect.poll(x).toBe(0);
     await expect(page).toHaveURL(/#media-42-1$/);
+  });
+
+  test("减弱动态下松手即可关闭，不播放退出动画", async ({ page }) => {
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    const viewer = await gallery(page);
+    const touch = await gestures(page);
+    await touch("touchStart", [180, 240]);
+    await touch("touchMove", [180, 550]);
+    await touch("touchEnd");
+    expect(await viewer.isVisible()).toBe(false);
+    await expect(page).toHaveURL(/\/$/);
   });
 
   test("放大后保留平移，减弱动态时照常翻页但没有滑入动画", async ({ page }) => {

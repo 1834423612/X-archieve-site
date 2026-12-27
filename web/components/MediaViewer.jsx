@@ -219,10 +219,16 @@ function Photograph({ item, zoom, toggle, dismiss }) {
   );
 }
 
-function MediaTrack({ index, count, zoom, step, children }) {
+function MediaTrack({ index, count, zoom, step, pullToClose, children }) {
   const touch = useRef(null);
   const suppressClick = useRef(false);
   function reset(el) {
+    const dialog = touch.current?.dialog;
+    if (dialog) {
+      dialog.style.removeProperty("transition");
+      dialog.style.removeProperty("opacity");
+      el.style.removeProperty("--pull");
+    }
     touch.current = null;
     el.style.removeProperty("transition");
     el.style.removeProperty("--drag");
@@ -244,7 +250,13 @@ function MediaTrack({ index, count, zoom, step, children }) {
       return;
     }
     const { clientX: x, clientY: y } = e.touches[0];
-    touch.current = { x, y, time: e.timeStamp, index };
+    touch.current = {
+      x,
+      y,
+      time: e.timeStamp,
+      index,
+      photo: !!pullToClose && e.target.tagName === "IMG",
+    };
   }
   function move(e) {
     const drag = touch.current;
@@ -256,10 +268,26 @@ function MediaTrack({ index, count, zoom, step, children }) {
     }
     const dx = e.touches[0].clientX - drag.x;
     const dy = e.touches[0].clientY - drag.y;
-    if (!drag.width && Math.max(Math.abs(dx), Math.abs(dy)) < 8) return;
+    if (!drag.axis && Math.max(Math.abs(dx), Math.abs(dy)) < 8) return;
     suppressClick.current = true;
+    // Lock the axis once. A change of direction cancels rather than switching
+    // from paging to dismissing the viewer partway through the same gesture.
+    if (!drag.axis && drag.photo && dy > Math.abs(dx) * 1.5) {
+      drag.axis = "y";
+      drag.height = el.clientHeight;
+      drag.dialog = el.closest("dialog");
+      drag.dialog.style.transition = "none";
+      el.style.transition = "none";
+    }
+    if (drag.axis === "y") {
+      if (!pullToClose || dy <= Math.abs(dx) * 1.25) return reset(el);
+      el.style.setProperty("--pull", dy + "px");
+      drag.dialog.style.opacity = 1 - Math.min(0.65, (1.4 * dy) / drag.height);
+      return;
+    }
     if (count < 2 || Math.abs(dx) <= Math.abs(dy) * 1.25) return reset(el);
-    if (!drag.width) {
+    if (!drag.axis) {
+      drag.axis = "x";
       drag.width = el.clientWidth;
       // Catch a still-moving slide at its current position without a jump.
       drag.offset =
@@ -275,17 +303,39 @@ function MediaTrack({ index, count, zoom, step, children }) {
   }
   function end(e) {
     const drag = touch.current;
-    reset(e.currentTarget);
     if (suppressClick.current) e.stopPropagation();
     if (
-      !drag?.width ||
+      !drag?.axis ||
       e.touches.length ||
       !e.changedTouches.length ||
       zoom ||
       drag.index !== index
     )
-      return;
+      return reset(e.currentTarget);
     const dx = e.changedTouches[0].clientX - drag.x;
+    if (drag.axis === "y") {
+      const dy = e.changedTouches[0].clientY - drag.y;
+      if (
+        !pullToClose ||
+        dy < Math.min(130, drag.height * 0.2) ||
+        dy <= Math.abs(dx) * 1.25
+      )
+        return reset(e.currentTarget);
+      touch.current = null;
+      e.preventDefault();
+      const dialog = drag.dialog;
+      if (matchMedia("(prefers-reduced-motion: reduce)").matches)
+        return pullToClose();
+      const finish = dialog.animate(
+        { opacity: [dialog.style.opacity, 0], translate: ["0 0", "0 12vh"] },
+        { duration: 140, easing: "ease-out", fill: "forwards" },
+      );
+      finish.onfinish = () => {
+        if (dialog.isConnected && dialog.open) pullToClose();
+      };
+      return;
+    }
+    reset(e.currentTarget);
     const distance = Math.abs(dx);
     const flick = distance >= 36 && distance > (e.timeStamp - drag.time) * 0.5;
     if (flick || distance >= Math.min(drag.width * 0.2, 100))
@@ -293,9 +343,9 @@ function MediaTrack({ index, count, zoom, step, children }) {
   }
   return (
     <div
-      className="relative size-full motion-safe:transition-transform motion-safe:duration-220 motion-safe:ease-[cubic-bezier(.2,.8,.2,1)]"
+      className="relative size-full motion-safe:transition-transform motion-safe:duration-220 motion-safe:ease-[cubic-bezier(.2,.8,.2,1)] motion-reduce:transition-none"
       style={{
-        transform: `translate3d(calc(${-index * 100}% + var(--drag, 0px)),0,0)`,
+        transform: `translate3d(calc(${-index * 100}% + var(--drag, 0px)),var(--pull, 0px),0)`,
       }}
       onTouchStartCapture={start}
       onTouchMove={move}
@@ -369,6 +419,7 @@ export default function MediaViewer({
 }) {
   const [index, setIndex] = useState(initial);
   const [zoom, setZoom] = useState(false);
+  const [pinched, setPinched] = useState(false);
   const [desktop, setDesktop] = useState(() => matchMedia(wide).matches);
   const [collapsed, setCollapsed] = useState(false);
   const dialog = useRef(null);
@@ -381,6 +432,7 @@ export default function MediaViewer({
   const video = item.kind === "video";
   const url = localMedia(item.url);
   const panel = !!post && desktop;
+  const pullToClose = !desktop && !video && url ? dismiss : null;
   const toggle = () => setZoom((z) => !z);
   function step(delta) {
     if (!items[index + delta]) return;
@@ -388,6 +440,14 @@ export default function MediaViewer({
     setZoom(false);
     setIndex(index + delta);
   }
+  useEffect(() => {
+    const viewport = window.visualViewport;
+    if (!viewport) return;
+    const resize = () => setPinched(viewport.scale > 1.01);
+    resize();
+    viewport.addEventListener("resize", resize);
+    return () => viewport.removeEventListener("resize", resize);
+  }, []);
   useEffect(() => {
     const el = dialog.current;
     const media = matchMedia(wide);
@@ -442,7 +502,7 @@ export default function MediaViewer({
       ref={dialog}
       tabIndex={-1}
       aria-label="媒体查看器"
-      className="archive-viewer fixed inset-0 m-0 h-dvh max-h-dvh w-screen max-w-full cursor-default overflow-hidden border-0 bg-black/90 p-0 text-[15px] text-white open:flex [&::backdrop]:bg-black/40"
+      className="archive-viewer fixed inset-0 m-0 h-dvh max-h-dvh w-screen max-w-full cursor-default overflow-hidden overscroll-none border-0 bg-black/90 p-0 text-[15px] text-white motion-safe:transition-opacity motion-safe:duration-200 open:flex [&::backdrop]:bg-black/40"
       onCancel={(e) => {
         e.preventDefault();
         dismiss();
@@ -518,10 +578,17 @@ export default function MediaViewer({
         <div
           className={
             "relative flex min-h-0 flex-1 items-center justify-center overflow-hidden " +
-            (zoom ? "touch-auto" : "touch-pan-y touch-pinch-zoom")
+            (zoom || pinched
+              ? "touch-auto"
+              : pullToClose
+                ? "touch-pinch-zoom"
+                : "touch-pan-y touch-pinch-zoom")
           }
         >
-          <MediaTrack {...{ index, zoom, step }} count={items.length}>
+          <MediaTrack
+            {...{ index, zoom, step, pullToClose }}
+            count={items.length}
+          >
             {[index - 1, index, index + 1].map((i) => {
               const slide = items[i];
               if (!slide) return null;
