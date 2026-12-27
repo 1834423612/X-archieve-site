@@ -8,9 +8,9 @@ import { mutate } from "./client";
 import { button, iconButton, primary } from "./styles";
 
 export const actionIcon =
-  "inline-flex size-9 shrink-0 items-center justify-center rounded-full transition-colors duration-150 hover:bg-accent/10 hover:text-accent focus-visible:bg-accent/10 focus-visible:text-accent motion-safe:active:scale-90";
+  "inline-flex size-9 shrink-0 items-center justify-center rounded-full transition-colors duration-200 hover:bg-accent/10 hover:text-accent focus-visible:bg-accent/10 focus-visible:text-accent";
 export const menuItem =
-  "flex min-h-12 w-full items-center gap-3 px-4 py-3 text-left text-[15px] leading-5 font-bold transition-colors hover:bg-hover focus-visible:-outline-offset-2";
+  "flex min-h-12 w-full items-center gap-3 px-4 py-3 text-left text-[15px] leading-5 font-bold transition-colors duration-200 hover:bg-hover focus-visible:-outline-offset-2 sm:min-h-11";
 
 // Keep desktop menus inside the viewport. Phones use a bottom sheet instead.
 export function PostPopover({
@@ -64,7 +64,6 @@ export function PostPopover({
   useLayoutEffect(() => {
     if (!mode) return;
     const el = panel.current;
-    const anchor = target.current.getBoundingClientRect();
     if (el.open) el.close();
     if (mode === "pinned") el.showModal();
     else {
@@ -73,19 +72,36 @@ export function PostPopover({
       el.show();
       el.inert = false;
     }
-    const { offsetHeight: height, offsetWidth: width } = el;
-    const x = preview ? anchor.left - 16 : anchor.right - width;
-    const y = preview ? anchor.bottom + 6 : anchor.top;
-    const above = preview ? anchor.top - height - 6 : anchor.bottom - height;
-    const top = y + height + 8 > innerHeight && above >= 8 ? above : y;
-    el.style.setProperty(
-      "--menu-x",
-      Math.max(8, Math.min(innerWidth - width - 8, x)) + "px",
-    );
-    el.style.setProperty(
-      "--menu-y",
-      Math.max(8, Math.min(innerHeight - height - 8, top)) + "px",
-    );
+    // Clipboard fallback, retry messages and an author preview can resize an
+    // open panel. Keep the edge nearest the trigger attached to it.
+    function position() {
+      const anchor = target.current?.getBoundingClientRect();
+      if (!anchor || !el.open) return;
+      const { offsetHeight: height, offsetWidth: width } = el;
+      const x = preview ? anchor.left - 16 : anchor.right - width;
+      const y = preview ? anchor.bottom + 6 : anchor.top;
+      const above = preview ? anchor.top - height - 6 : anchor.bottom - height;
+      const up = y + height + 8 > innerHeight && above >= 8;
+      el.style.setProperty(
+        "--menu-start",
+        up ? "inset(100% 0 0)" : "inset(0 0 100%)",
+      );
+      el.style.setProperty(
+        "--menu-x",
+        Math.max(
+          8,
+          Math.min(document.documentElement.clientWidth - width - 8, x),
+        ) + "px",
+      );
+      el.style.setProperty(
+        "--menu-y",
+        Math.max(8, Math.min(innerHeight - height - 8, up ? above : y)) + "px",
+      );
+    }
+    position();
+    const resize = new ResizeObserver(position);
+    resize.observe(el);
+    return () => resize.disconnect();
   }, [mode, preview]);
   function leave() {
     clearTimeout(timer.current);
@@ -136,7 +152,12 @@ export function PostPopover({
             )
               close();
           }}
-          className="fixed inset-x-0 top-auto bottom-0 z-40 m-0 max-h-[85dvh] w-full max-w-full cursor-auto overflow-y-auto overscroll-contain rounded-t-2xl bg-canvas pb-[env(safe-area-inset-bottom)] text-left text-[15px] leading-5 font-normal text-content shadow-[0_0_15px_rgb(101_119_134/0.2),0_0_3px_rgb(101_119_134/0.25)] motion-safe:transition-[opacity,scale,translate] motion-safe:duration-150 motion-safe:ease-out sm:inset-auto sm:top-(--menu-y) sm:left-(--menu-x) sm:w-[300px] sm:origin-top-right sm:rounded-2xl sm:pb-0 sm:backdrop:bg-transparent motion-safe:starting:open:translate-y-2 motion-safe:starting:open:opacity-0 sm:motion-safe:starting:open:translate-y-0 sm:motion-safe:starting:open:scale-95"
+          className={
+            "archive-popover fixed inset-x-0 top-auto bottom-0 z-40 m-0 max-h-[85dvh] w-full max-w-full cursor-auto overflow-y-auto overscroll-contain rounded-t-2xl bg-canvas pb-[env(safe-area-inset-bottom)] text-left text-[15px] leading-5 font-normal text-content shadow-[0_0_15px_rgb(101_119_134/0.2),0_0_3px_1px_rgb(101_119_134/0.15)] sm:inset-auto sm:top-(--menu-y) sm:left-(--menu-x) sm:pb-0 sm:backdrop:bg-transparent " +
+            (preview
+              ? "sm:w-[300px] sm:rounded-2xl"
+              : "sm:w-max sm:min-w-[165px] sm:max-w-[320px] sm:rounded-xl")
+          }
         >
           <div className="flex items-center justify-between gap-3 px-4 py-2 sm:hidden">
             <h2 className="font-bold">{name}</h2>

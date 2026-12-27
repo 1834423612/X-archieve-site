@@ -87,6 +87,28 @@
   dialog.archive-viewer[open] {
     animation: archive-dim 160ms ease-out;
   }
+  dialog.archive-popover[open] {
+    animation: archive-sheet 210ms cubic-bezier(0.2, 0.75, 0.3, 1);
+  }
+  @media (min-width: 40rem) {
+    dialog.archive-popover[open] {
+      animation: archive-menu 160ms ease-out;
+    }
+  }
+  @keyframes archive-menu {
+    from {
+      clip-path: var(--menu-start);
+      opacity: 0;
+    }
+    to {
+      clip-path: inset(0);
+    }
+  }
+  @keyframes archive-sheet {
+    from {
+      transform: translateY(100%);
+    }
+  }
   .mark-like {
     animation: like-pop 410ms cubic-bezier(0.22, 0.83, 0.29, 1);
   }

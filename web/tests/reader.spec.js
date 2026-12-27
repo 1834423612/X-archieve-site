@@ -516,6 +516,49 @@ test("图片过滤只提交媒体 ID，已有图片继续展示", async ({ page 
   ).toBeVisible();
 });
 
+test("桌面分享菜单随内容向上展开且不越界，手机切换底部面板", async ({
+  page,
+}) => {
+  await archive(page);
+  await page.addInitScript(() =>
+    Object.defineProperty(navigator, "clipboard", { value: undefined }),
+  );
+  await page.setViewportSize({ width: 1024, height: 490 });
+  await page.goto("/");
+  const trigger = page
+    .getByRole("article")
+    .getByRole("button", { name: "分享帖子" });
+  const menu = page.getByRole("dialog", { name: "分享帖子" });
+  await trigger.click();
+  const copy = menu.getByRole("button", { name: "复制本地链接" });
+  await expect(copy).toHaveCSS("height", "44px");
+  const initial = await menu.boundingBox();
+  expect(initial.width).toBeLessThan(235);
+  await copy.click();
+  const field = menu.getByRole("textbox", { name: "本地链接" });
+  await expect(field).toBeInViewport({ ratio: 1 });
+  await expect
+    .poll(async () => {
+      const r = await menu.boundingBox();
+      return r.y + r.height;
+    })
+    .toBeLessThanOrEqual(483);
+  await page.keyboard.press("Escape");
+  await expect(trigger).toBeFocused();
+  await page.setViewportSize({ width: 375, height: 680 });
+  await trigger.click();
+  await expect(menu).toHaveCSS("width", "375px");
+  await expect
+    .poll(async () => {
+      const r = await menu.boundingBox();
+      return Math.round(r.y + r.height);
+    })
+    .toBe(680);
+  await menu.getByRole("button", { name: "关闭分享" }).click();
+  await expect(menu).toBeHidden();
+  await expect(page).toHaveURL(/\/$/);
+});
+
 test("首页记住媒体库，分享面板复制本地链接并切换书签", async ({
   page,
   context,
