@@ -1,4 +1,5 @@
 import { isAbsolute } from "node:path";
+import { tailnetHosts } from "./server/tailnet.mjs";
 
 const socketPath = process.env.ARCHIVE_API_SOCKET;
 if (socketPath && !isAbsolute(socketPath)) {
@@ -26,6 +27,7 @@ if (mediaOrigin && !/^https:\/\/[a-z0-9-]+(?:\.[a-z0-9-]+)+$/.test(mediaOrigin))
 const mediaSources = mediaOrigin ? "'self' " + mediaOrigin : "'self'";
 
 export default {
+  allowedDevOrigins: socketPath ? tailnetHosts() : [],
   devIndicators: false,
   poweredByHeader: false,
   async rewrites() {

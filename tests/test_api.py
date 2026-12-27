@@ -45,8 +45,47 @@ class ApiTests(TestCase):
         self.assertEqual(self.client.delete("/api/posts/912").status_code, 200)
         self.assertEqual(self.client.get("/api/posts/912").status_code, 404)
 
+    @patch.dict(
+        "os.environ",
+        {"ARCHIVE_TAILSCALE_HOSTS": "100.77.22.15,reader.example.ts.net,[fd7a:115c:a1e0::1234]"},
+    )
+    def test_tailnet_is_opt_in_for_same_origin_socket_reads_and_writes(self):
+        url = "http://100.77.22.15:3000"
+        self.assertEqual(self.client.get("/api/accounts", base_url=url).status_code, 403)
+        with patch.dict("os.environ", {"ARCHIVE_API_SOCKET": "/tmp/example.sock"}):
+            for origin in (
+                url,
+                "http://reader.example.ts.net:3000",
+                "http://[fd7a:115c:a1e0::1234]:3000",
+            ):
+                self.assertEqual(self.client.get("/api/accounts", base_url=origin).status_code, 200)
+                res = self.client.put(
+                    "/api/posts/912/marks",
+                    base_url=origin,
+                    headers={"Origin": origin},
+                    json={"liked": True},
+                )
+                self.assertEqual(res.status_code, 200)
+            for bad in (
+                "http://100.77.22.16:3000",
+                "http://reader.example.ts.net:4444",
+                "http://evil.test",
+            ):
+                self.assertEqual(self.client.get("/api/accounts", base_url=bad).status_code, 403)
+            for bad in (
+                "http://evil.test",
+                "http://localhost:3000",
+                "http://reader.example.ts.net:3000",
+            ):
+                res = self.client.get("/api/accounts", base_url=url, headers={"Origin": bad})
+                self.assertEqual(res.status_code, 403)
+            with patch.dict("os.environ", {"ARCHIVE_PASSWORD": "fixture"}):
+                self.assertEqual(self.client.get("/api/accounts", base_url=url).status_code, 401)
+
     def test_origin_and_unknown_handles(self):
-        self.assertEqual(self.client.get("/api/status", headers={"Host": "other.test"}).status_code, 403)
+        self.assertEqual(
+            self.client.get("/api/status", headers={"Host": "other.test"}).status_code, 403
+        )
         self.assertEqual(
             self.client.post(
                 "/api/targets", json={"handle": "ok"}, headers={"Origin": "https://evil.test"}

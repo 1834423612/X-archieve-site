@@ -31,12 +31,22 @@ app.register_blueprint(exports)
 app.config["MAX_CONTENT_LENGTH"] = 20 * 1024 * 1024
 
 
+def tailnet_origin(value):
+    if not os.getenv("ARCHIVE_API_SOCKET"):
+        return False
+    return any(
+        value.removesuffix("/") == f"http://{host.strip().lower()}:3000"
+        for host in os.getenv("ARCHIVE_TAILSCALE_HOSTS", "").split(",")
+        if host.strip()
+    )
+
+
 def safe_origin(value):
     try:
         u = urlsplit(value)
         if u.scheme not in ("http", "https") or u.username or u.password:
             return False
-        if u.hostname in ("127.0.0.1", "localhost", "::1"):
+        if u.hostname in ("127.0.0.1", "localhost", "::1") or tailnet_origin(value):
             return True
         return bool(
             os.getenv("ARCHIVE_PASSWORD") and value.rstrip("/") == os.getenv("ARCHIVE_PUBLIC_ORIGIN")
@@ -52,6 +62,11 @@ def private():
     if (
         not safe_origin(request.host_url)
         or (origin and not safe_origin(origin))
+        or (
+            origin
+            and (tailnet_origin(request.host_url) or tailnet_origin(origin))
+            and origin != request.host_url.removesuffix("/")
+        )
         or (
             forwarded
             and not safe_origin(

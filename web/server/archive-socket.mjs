@@ -2,6 +2,7 @@ import { request as httpRequest } from "node:http";
 import { isAbsolute } from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
+import { tailnetHosts } from "./tailnet.mjs";
 
 // Do not forward browser cookies, hop-by-hop headers or Next's internal headers.
 const requestFields = [
@@ -23,7 +24,8 @@ function allowed(headers, protocol) {
     return false;
   const origin = scheme + "://" + host;
   const local = /^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d{1,5})?$/i.test(host);
-  if (!local && origin !== process.env.ARCHIVE_PUBLIC_ORIGIN?.replace(/\/$/, ""))
+  const tailnet = tailnetHosts().some((name) => origin === "http://" + name + ":3000");
+  if (!local && !tailnet && origin !== process.env.ARCHIVE_PUBLIC_ORIGIN?.replace(/\/$/, ""))
     return false;
   return !headers.has("origin") || headers.get("origin") === origin;
 }

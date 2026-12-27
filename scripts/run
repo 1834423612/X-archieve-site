@@ -81,6 +81,7 @@ start_web() {
   cd web
   exec env -i HOME="$HOME" PATH="$PATH" LANG="${LANG:-C.UTF-8}" \
     NEXT_TELEMETRY_DISABLED=1 ARCHIVE_API_SOCKET="$ARCHIVE_API_SOCKET" \
+    ARCHIVE_TAILSCALE_HOSTS="${ARCHIVE_TAILSCALE_HOSTS:-}" \
     ARCHIVE_PUBLIC_ORIGIN="${ARCHIVE_PUBLIC_ORIGIN:-}" R2_SIGNED_ORIGIN="${R2_SIGNED_ORIGIN:-}" \
     node node_modules/next/dist/bin/next dev --hostname 127.0.0.1 --port 3000
 }

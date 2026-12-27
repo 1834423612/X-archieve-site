@@ -22,6 +22,12 @@ cp -n .env.example .env
 DATABASE_URL='postgresql://user:password@db.example.com:5432/archive?sslmode=verify-full&sslrootcert=system&connect_timeout=10'
 ```
 
+### 手机通过 Tailscale 访问
+
+如果电脑已有仅限 tailnet 的 TCP 3000 转发到 `127.0.0.1:3000`，在根目录 `.env` 设置 `ARCHIVE_TAILSCALE_HOSTS`，值为这台电脑的 Tailscale IP 和完整的 MagicDNS 名称，用英文逗号隔开。不要填写协议、端口、通配符或手机的 IP。IPv6 地址需要方括号。重启 `./scripts/run` 后，手机连入同一 tailnet，用 `http://电脑的Tailscale地址:3000` 打开。网页、API 和媒体入口共用同一个端口。
+
+默认不启用额外地址。此配置只校验主机名与请求来源，访问权限仍由 Tailscale 网络规则控制。可访问该端口的设备也能使用归档管理功能。不要把开发服务器转发到公网。
+
 ## 浏览和更新快照
 
 - 首页「为你推荐」默认按发帖时间展示本站原帖。「正在关注」只显示本站同步列表中的账号。点顶栏的加号可按日期、内容类型、作者、发帖时间或归档时间筛选。账号的「关注」会开启定期同步，暂停时保留已存的内容。

@@ -136,6 +136,35 @@ test("streaming begins before the backend finishes and cancellation closes the s
   await closed;
 });
 
+test("only configured tailnet hosts can use same-origin APIs and media on port 3000", async (t) => {
+  const hosts = ["100.77.22.15", "reader.example.ts.net", "[fd7a:115c:a1e0::1234]"];
+  const socket = await fixture(t, (req, res) => {
+    res.end(JSON.stringify([req.headers.host, req.headers.origin, req.url]));
+  });
+  const saved = process.env.ARCHIVE_TAILSCALE_HOSTS;
+  t.after(() => {
+    if (saved == null) delete process.env.ARCHIVE_TAILSCALE_HOSTS;
+    else process.env.ARCHIVE_TAILSCALE_HOSTS = saved;
+  });
+  delete process.env.ARCHIVE_TAILSCALE_HOSTS;
+  const call = (host, headers = {}) =>
+    forward(request("/api/media/8", { headers: { host, ...headers } }), socket, true);
+  assert.equal((await call(hosts[0] + ":3000")).status, 403);
+  process.env.ARCHIVE_TAILSCALE_HOSTS = hosts.join(",");
+  for (const name of hosts) {
+    const host = name + ":3000";
+    for (const headers of [{}, { origin: "http://" + host, "x-forwarded-host": host }]) {
+      const res = await call(host, headers);
+      assert.equal(res.status, 200);
+      assert.deepEqual(await res.json(), [host, headers.origin ?? null, "/api/media/8?signed=1"]);
+    }
+  }
+  for (const candidate of ["100.77.22.16:3000", "reader.example.ts.net.bad:3000", hosts[0] + ":80"])
+    assert.equal((await call(candidate)).status, 403);
+  for (const headers of [{ origin }, { "x-forwarded-host": host }, { "x-forwarded-proto": "https" }])
+    assert.equal((await call(hosts[0] + ":3000", headers)).status, 403);
+});
+
 test("unsafe requests never reach the backend and errors never disclose the socket", async (t) => {
   const socket = await fixture(t, (_req, res) => res.end("unexpected request"));
   for (const headers of [
