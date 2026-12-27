@@ -102,6 +102,7 @@ class PrivateFxTest(TestCase):
             dict(accessCode="wrong"),
             dict(confirm=1),
             dict(confirm=False),
+            dict(freeBinding=True),
             dict(action="next"),
             dict(target="victim"),
             dict(cursor="secret"),
@@ -171,23 +172,74 @@ class PrivateFxTest(TestCase):
             "user": {"id": "42", "screen_name": "example", "protected": True},
         }
         self.assertEqual(self.summary()["targets"][0]["action"], "profile")
+        self.assertTrue(self.summary()["targets"][0]["freeBinding"])
         r = self.request(action="profile")
         self.assertEqual(r.json["action"], "profile")
         self.assertEqual(self.summary()["targets"][0]["action"], "timeline")
+        self.assertFalse(self.summary()["targets"][0]["freeBinding"])
+        self.assertEqual(self.summary()["used"], 0)
         self.assertEqual(self.request().status_code, 429)
         self.launch.assert_called_once_with({"kind": "profile", "target": "example"})
+        self.advance()
+        self.launch.return_value = {"code": 200, "results": [post()]}
+        self.assertEqual(self.request().status_code, 200)
+        self.assertEqual(self.summary()["used"], 1)
+
+    def test_first_binding_is_free_even_at_quota_but_retries_count_across_jobs(self):
+        self.target["uid"] = None
+        self.db.execute(
+            """INSERT INTO private_fx_requests(job_id,session_tag,started_at,result)
+            SELECT %s,'other',clock_timestamp()-interval '16 seconds','ok'
+            FROM generate_series(1,25)""",
+            (self.jid,),
+        )
+        self.assertEqual(self.summary()["blocked"], "quota")
+        self.assertIsNone(self.summary()["bindingBlocked"])
+        self.launch.return_value = {"code": 500}
+        self.assertEqual(self.request(action="profile", freeBinding=True).status_code, 409)
+        summary = self.summary()
+        self.assertEqual([summary[k] for k in ("minuteUsed", "hourlyUsed", "used")], [25, 25, 25])
+        self.assertEqual(summary["bindingBlocked"], "interval")
+        self.assertFalse(summary["targets"][0]["freeBinding"])
+        self.target.update(id=str(int(self.jid) + 1), target="EXAMPLE")
+        self.assertFalse(self.summary()["targets"][0]["freeBinding"])
+        self.assertEqual(self.request(action="profile").status_code, 429)
+        self.advance()
+        self.assertEqual(self.request(action="profile", freeBinding=True).status_code, 409)
+        self.launch.assert_called_once()
+        self.assertEqual(self.request(action="profile").status_code, 409)
+        self.assertEqual(self.summary()["used"], 26)
+        self.assertEqual(self.launch.call_count, 2)
+
+    def test_binding_never_bypasses_provider_pause_or_rate_limits(self):
+        self.target["uid"] = None
+        self.db.execute("""INSERT INTO provider_cooldowns VALUES ('fxembed',now()+interval '10 minutes')
+          ON CONFLICT(provider) DO UPDATE SET retry_at=excluded.retry_at""")
+        self.assertEqual(self.summary()["bindingBlocked"], "provider")
+        self.assertEqual(self.request(action="profile").status_code, 429)
+        self.launch.assert_not_called()
+        self.db.execute("DELETE FROM provider_cooldowns WHERE provider='fxembed'")
+        self.launch.return_value = {"code": 429}
+        self.assertEqual(self.request(action="profile").status_code, 429)
+        self.advance()
+        self.target.update(target="another")
+        self.assertTrue(self.summary()["targets"][0]["freeBinding"])
+        self.assertEqual(self.summary()["bindingBlocked"], "rate")
+        self.assertEqual(self.request(action="profile").status_code, 429)
+        self.assertEqual(self.summary()["used"], 0)
+        self.launch.assert_called_once()
 
     def test_failed_request_is_counted_without_retry_and_quota_persists(self):
         self.launch.return_value = {"code": 500, "message": "private canary"}
         budget = self.summary()
         self.assertEqual(
             [budget[k] for k in ("interval", "minuteLimit", "hourlyLimit", "limit")],
-            [3, 20, 240, 1200],
+            [2.4, 25, 1200, 3000],
         )
         self.assertEqual(self.request().status_code, 409)
         self.assertEqual(self.request().status_code, 429)
         self.advance(1500)
-        for window, amount in (("10 seconds", 20), ("15 minutes", 240), ("4 hours", 1200)):
+        for window, amount in (("10 seconds", 25), ("15 minutes", 1200), ("4 hours", 3000)):
             self.db.execute(
                 """insert into private_fx_requests(job_id,session_tag,result,started_at)
                 select %s,'older','failed',clock_timestamp()-%s::interval from generate_series(1,%s)""",

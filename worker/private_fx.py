@@ -34,7 +34,8 @@ from .sources import convert
 
 STATE = ROOT / ".state" / "private-fx"
 FX = ROOT.parent / "FxEmbed"
-INTERVAL, MINUTE, HOURLY, DAILY = 3, 20, 240, 1200
+MINUTE, HOURLY, DAILY = 25, 1200, 3000
+INTERVAL = 60 / MINUTE
 LOCK = 735399442
 private_fx = Blueprint("private_fx", __name__, url_prefix="/api/private-fx")
 
@@ -320,11 +321,12 @@ def _budget(db, tag):
     row = db.execute(
         """
         WITH t AS (SELECT clock_timestamp() AS n),
-        recent AS (SELECT started_at,finished_at,result FROM private_fx_requests,t
-                   WHERE started_at>n-interval '24 hours')
+        attempts AS (SELECT started_at,finished_at,result,binding_handle FROM private_fx_requests,t
+                     WHERE started_at>n-interval '24 hours'),
+        recent AS (SELECT started_at FROM attempts WHERE binding_handle IS NULL)
         SELECT n,
-          (SELECT max(coalesce(finished_at,started_at)) FROM recent) AS latest,
-          (SELECT max(started_at) FROM recent WHERE result='running' AND finished_at IS NULL) AS pending,
+          (SELECT max(coalesce(finished_at,started_at)) FROM attempts) AS latest,
+          (SELECT max(started_at) FROM attempts WHERE result='running' AND finished_at IS NULL) AS pending,
           (SELECT count(*) FROM recent WHERE started_at>n-interval '1 minute') AS minute,
           (SELECT started_at FROM recent ORDER BY started_at DESC OFFSET %s LIMIT 1) AS minute_edge,
           (SELECT count(*) FROM recent) AS daily,
@@ -354,11 +356,22 @@ def _budget(db, tag):
     # personal session. Only a normal public request is allowed to lift it.
     if row["provider"]:
         waits.append((max(row["provider"], now + timedelta(seconds=1)), "provider"))
-    until, block = max(waits, default=(now, None))
-    if until <= now:
-        until, block = None, None
-    if row["locked"]:
-        until, block = None, "session"
+
+    def gate(*, binding):
+        if row["locked"]:
+            return "session", None
+        active = [
+            (deadline, reason)
+            for deadline, reason in waits
+            if deadline > now and not (binding and reason == "quota")
+        ]
+        if not active:
+            return None, None
+        deadline, reason = max(active)
+        return reason, deadline.isoformat()
+
+    block, until = gate(binding=False)
+    binding_block, binding_until = gate(binding=True)
     return {
         "enabled": bool(tag),
         "interval": INTERVAL,
@@ -369,7 +382,20 @@ def _budget(db, tag):
         "used": row["daily"],
         "hourlyUsed": row["hourly"],
         "blocked": block,
-        "nextAt": until.isoformat() if until else None,
+        "nextAt": until,
+        "bindingBlocked": binding_block,
+        "bindingNextAt": binding_until,
+    }
+
+
+def _bound_handles(db, names):
+    if not names:
+        return set()
+    return {
+        r["binding_handle"]
+        for r in db.execute(
+            "SELECT binding_handle FROM private_fx_requests WHERE binding_handle=ANY(%s)", (names,)
+        )
     }
 
 
@@ -391,6 +417,9 @@ def dashboard(db):
             ([int(t["id"]) for t in items],),
         )
     }
+    bound = _bound_handles(
+        db, [t["target"].lower() for t in items if t["kind"] == "timeline" and not t["uid"]]
+    )
     visible = []
     for t in items:
         row = last.get(t["id"], {})
@@ -404,6 +433,7 @@ def dashboard(db):
         result = row.get("result")
         if result == "running" and row["expired"]:
             result = "failed"
+        action = _action(t, t["uid"] or uid, row.get("more"))
         visible.append(
             {k: v for k, v in t.items() if k != "uid"}
             | {
@@ -412,7 +442,8 @@ def dashboard(db):
                 "authorId": uid,
                 "postId": t["target"] if t["kind"] == "status" and row.get("saved") else None,
                 "saved": row.get("saved", 0),
-                "action": _action(t, t["uid"] or uid, row.get("more")),
+                "action": action,
+                "freeBinding": action == "profile" and t["target"].lower() not in bound,
             }
         )
     return {**info, "targets": visible}
@@ -427,6 +458,12 @@ def _auth():
         raise Refused("请求格式错误。", 400)
     data = request.get_json(silent=True)
     fields = {"accessCode", "id", "action", "confirm"}
+    if (
+        isinstance(data, dict)
+        and data.get("action") == "profile"
+        and data.get("freeBinding") is True
+    ):
+        fields.add("freeBinding")
     if not isinstance(data, dict) or set(data) != fields or not isinstance(data.get("id"), str):
         raise Refused("仅允许选择已标记的任务。", 400)
     if data["confirm"] is not True:
@@ -463,7 +500,7 @@ def _exclusive():
         try:
             fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            raise Refused("已有个人会话查询，请等待完成。", 429, INTERVAL) from None
+            raise Refused("已有个人会话查询，请等待完成。", 429, math.ceil(INTERVAL)) from None
         yield
 
 
@@ -475,20 +512,29 @@ def _reserve(data):
         tag = session_tag()
         if not tag:
             raise Refused("本机私有 FxEmbed 未就绪。", 503)
-        info = _budget(db, tag)
-        if info["blocked"] == "session":
-            raise Refused("会话已失效。请在本机更新凭据并重新加密。")
-        if info["blocked"]:
-            until = datetime.fromisoformat(info["nextAt"])
-            seconds = max(1, math.ceil((until - datetime.now(until.tzinfo)).total_seconds()))
-            raise Refused("仍在等待恢复或本期额度已用完，未发送请求。", 429, seconds)
         snap = _progress(db, target)
         payload = _payload(target, snap, data["action"])
+        binding = None
+        if payload["kind"] == "profile":
+            name = payload["target"].lower()
+            if name not in _bound_handles(db, [name]):
+                binding = name
+            elif data.get("freeBinding"):
+                raise Refused("该账号已使用首次免计验证，请刷新后重新确认。")
+        info = _budget(db, tag)
+        blocked = info["bindingBlocked" if binding else "blocked"]
+        if blocked == "session":
+            raise Refused("会话已失效。请在本机更新凭据并重新加密。")
+        if blocked:
+            until = datetime.fromisoformat(info["bindingNextAt" if binding else "nextAt"])
+            seconds = max(1, math.ceil((until - datetime.now(until.tzinfo)).total_seconds()))
+            raise Refused("仍在等待恢复或本期额度已用完，未发送请求。", 429, seconds)
         seq = db.execute(
-            """INSERT INTO private_fx_requests(job_id,session_tag) VALUES (%s,%s) RETURNING seq""",
-            (int(target["id"]), tag),
+            """INSERT INTO private_fx_requests(job_id,session_tag,binding_handle)
+               VALUES (%s,%s,%s) RETURNING seq""",
+            (int(target["id"]), tag, binding),
         ).fetchone()["seq"]
-    # Commit the charge before running the one-shot process. Crashes, disconnects
+    # Commit the reservation before running the one-shot process. Crashes, disconnects
     # and timeouts cannot silently refund the attempt. No database transaction over network I/O.
     return seq, target, tag, payload
 
