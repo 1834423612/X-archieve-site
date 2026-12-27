@@ -12,14 +12,15 @@ const control =
 const wide = "(min-width: 900px)";
 const postUrl = (id) => "/posts/" + encodeURIComponent(id);
 
-function PostPanel({ post, close, actions }) {
+function PostPanel({ post, close, actions, collapsed }) {
   const { data, error } = useResource(postUrl(post.id));
   const author = post.author;
   const metrics = post.metrics || {};
   return (
     <aside
+      hidden={collapsed}
       aria-label="帖子和回复"
-      className="w-[350px] shrink-0 cursor-default overflow-y-auto overscroll-contain border-l border-line bg-canvas text-content"
+      className="w-[350px] shrink-0 cursor-default overflow-y-auto overscroll-contain border-l border-line bg-canvas text-content motion-safe:transition-[translate,opacity] motion-safe:duration-200 motion-safe:ease-out motion-safe:starting:translate-x-4 motion-safe:starting:opacity-0"
     >
       <div className="border-b border-line px-4 pt-3">
         <div className="flex items-center gap-2">
@@ -147,6 +148,28 @@ function Photograph({ item, zoom, toggle, dismiss }) {
     el.scrollLeft = (el.scrollWidth - el.clientWidth) / 2;
     el.scrollTop = (el.scrollHeight - el.clientHeight) / 2;
   }, [zoom]);
+  function dismissOutside(e) {
+    if (zoom || e.target.tagName !== "IMG" || e.detail > 1 || e.touches?.length)
+      return;
+    const img = e.target;
+    if (!img.naturalWidth || !img.naturalHeight) return;
+    const box = img.getBoundingClientRect();
+    const scale = Math.min(
+      box.width / img.naturalWidth,
+      box.height / img.naturalHeight,
+    );
+    const point = e.changedTouches?.[0] ?? e;
+    if (
+      Math.abs(point.clientX - box.left - box.width / 2) >
+        (img.naturalWidth * scale) / 2 ||
+      Math.abs(point.clientY - box.top - box.height / 2) >
+        (img.naturalHeight * scale) / 2
+    ) {
+      // A tap immediately after a flick may not generate a click.
+      e.preventDefault();
+      dismiss();
+    }
+  }
   if (!url || failed)
     return (
       <span className="grid size-full place-items-center">
@@ -174,23 +197,8 @@ function Photograph({ item, zoom, toggle, dismiss }) {
         drag.current = null;
       }}
       onDoubleClick={toggle}
-      onClick={(e) => {
-        if (zoom || e.target.tagName !== "IMG" || e.detail > 1) return;
-        const img = e.target,
-          box = img.getBoundingClientRect();
-        if (!img.naturalWidth || !img.naturalHeight) return;
-        const scale = Math.min(
-          box.width / img.naturalWidth,
-          box.height / img.naturalHeight,
-        );
-        if (
-          Math.abs(e.clientX - box.left - box.width / 2) >
-            (img.naturalWidth * scale) / 2 ||
-          Math.abs(e.clientY - box.top - box.height / 2) >
-            (img.naturalHeight * scale) / 2
-        )
-          dismiss();
-      }}
+      onClick={dismissOutside}
+      onTouchEnd={dismissOutside}
       className={
         zoom
           ? "size-full cursor-grab overflow-auto overscroll-contain [scrollbar-width:none] active:cursor-grabbing"
@@ -207,6 +215,103 @@ function Photograph({ item, zoom, toggle, dismiss }) {
           (zoom ? "h-[200%] w-[200%] max-w-none" : "size-full")
         }
       />
+    </div>
+  );
+}
+
+function MediaTrack({ index, count, zoom, step, children }) {
+  const touch = useRef(null);
+  const suppressClick = useRef(false);
+  function reset(el) {
+    touch.current = null;
+    el.style.removeProperty("transition");
+    el.style.removeProperty("--drag");
+  }
+  function start(e) {
+    if (e.touches.length !== 1) {
+      suppressClick.current = true;
+      return reset(e.currentTarget);
+    }
+    suppressClick.current = false;
+    if (
+      zoom ||
+      document.fullscreenElement ||
+      e.target.closest("button,input,a,[data-controls],[data-rates]")
+    )
+      return;
+    if (window.visualViewport?.scale > 1.01) {
+      suppressClick.current = true;
+      return;
+    }
+    const { clientX: x, clientY: y } = e.touches[0];
+    touch.current = { x, y, time: e.timeStamp, index };
+  }
+  function move(e) {
+    const drag = touch.current;
+    if (!drag) return;
+    const el = e.currentTarget;
+    if (zoom || drag.index !== index || e.touches.length !== 1) {
+      suppressClick.current = true;
+      return reset(el);
+    }
+    const dx = e.touches[0].clientX - drag.x;
+    const dy = e.touches[0].clientY - drag.y;
+    if (!drag.width && Math.max(Math.abs(dx), Math.abs(dy)) < 8) return;
+    suppressClick.current = true;
+    if (count < 2 || Math.abs(dx) <= Math.abs(dy) * 1.25) return reset(el);
+    if (!drag.width) {
+      drag.width = el.clientWidth;
+      // Catch a still-moving slide at its current position without a jump.
+      drag.offset =
+        el.getBoundingClientRect().left -
+        el.parentElement.getBoundingClientRect().left +
+        index * drag.width;
+      el.style.transition = "none";
+    }
+    const offset = drag.offset + dx;
+    const edge = offset > 0 ? index === 0 : index === count - 1;
+    const distance = edge ? offset / (3 + Math.abs(offset) / 90) : offset;
+    el.style.setProperty("--drag", distance + "px");
+  }
+  function end(e) {
+    const drag = touch.current;
+    reset(e.currentTarget);
+    if (suppressClick.current) e.stopPropagation();
+    if (
+      !drag?.width ||
+      e.touches.length ||
+      !e.changedTouches.length ||
+      zoom ||
+      drag.index !== index
+    )
+      return;
+    const dx = e.changedTouches[0].clientX - drag.x;
+    const distance = Math.abs(dx);
+    const flick = distance >= 36 && distance > (e.timeStamp - drag.time) * 0.5;
+    if (flick || distance >= Math.min(drag.width * 0.2, 100))
+      step(dx < 0 ? 1 : -1);
+  }
+  return (
+    <div
+      className="relative size-full motion-safe:transition-transform motion-safe:duration-220 motion-safe:ease-[cubic-bezier(.2,.8,.2,1)]"
+      style={{
+        transform: `translate3d(calc(${-index * 100}% + var(--drag, 0px)),0,0)`,
+      }}
+      onTouchStartCapture={start}
+      onTouchMove={move}
+      onTouchEndCapture={end}
+      onTouchCancelCapture={(e) => reset(e.currentTarget)}
+      onPointerDownCapture={() => {
+        suppressClick.current = false;
+      }}
+      onClickCapture={(e) => {
+        if (!suppressClick.current || !e.detail) return;
+        suppressClick.current = false;
+        e.preventDefault();
+        e.stopPropagation();
+      }}
+    >
+      {children}
     </div>
   );
 }
@@ -267,8 +372,6 @@ export default function MediaViewer({
   const [desktop, setDesktop] = useState(() => matchMedia(wide).matches);
   const [collapsed, setCollapsed] = useState(false);
   const dialog = useRef(null);
-  const touch = useRef(null);
-  const [direction, setDirection] = useState(0);
   const startUrl = useRef(null);
   const closeRef = useRef(close);
   useLayoutEffect(() => {
@@ -282,7 +385,6 @@ export default function MediaViewer({
   function step(delta) {
     if (!items[index + delta]) return;
     dialog.current.focus({ preventScroll: true });
-    setDirection(delta);
     setZoom(false);
     setIndex(index + delta);
   }
@@ -418,36 +520,37 @@ export default function MediaViewer({
             "relative flex min-h-0 flex-1 items-center justify-center overflow-hidden " +
             (zoom ? "touch-auto" : "touch-pan-y touch-pinch-zoom")
           }
-          onTouchStart={(e) => {
-            touch.current =
-              !zoom && e.touches.length === 1
-                ? [e.touches[0].clientX, e.touches[0].clientY]
-                : null;
-          }}
-          onTouchCancel={() => {
-            touch.current = null;
-          }}
-          onTouchEnd={(e) => {
-            if (!touch.current || !e.changedTouches.length) return;
-            const [x, y] = touch.current;
-            touch.current = null;
-            const dx = e.changedTouches[0].clientX - x,
-              dy = e.changedTouches[0].clientY - y;
-            if (Math.abs(dx) > 45 && Math.abs(dx) > Math.abs(dy) * 1.25)
-              step(dx < 0 ? 1 : -1);
-          }}
         >
-          <div
-            key={item.id}
-            style={{ "--slide-from": direction * 100 + "%" }}
-            className="media-frame size-full min-h-0"
-          >
-            {video ? (
-              <ArchiveVideo item={item} full playback={playback?.[index]} />
-            ) : (
-              <Photograph {...{ item, zoom, toggle, dismiss }} />
-            )}
-          </div>
+          <MediaTrack {...{ index, zoom, step }} count={items.length}>
+            {[index - 1, index, index + 1].map((i) => {
+              const slide = items[i];
+              if (!slide) return null;
+              const active = i === index;
+              return (
+                <div
+                  key={slide.id}
+                  inert={!active}
+                  aria-hidden={!active}
+                  className="absolute top-0 size-full"
+                  style={{ left: i * 100 + "%" }}
+                >
+                  {slide.kind !== "video" ? (
+                    <Photograph
+                      item={slide}
+                      zoom={active && zoom}
+                      {...{ toggle, dismiss }}
+                    />
+                  ) : active ? (
+                    <ArchiveVideo item={slide} full playback={playback?.[i]} />
+                  ) : (
+                    <div className="grid size-full place-items-center bg-black">
+                      <Icon icon="lucide:play" size={36} />
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </MediaTrack>
           {[-1, 1].map(
             (d) =>
               items[index + d] && (
@@ -486,8 +589,9 @@ export default function MediaViewer({
           )
         )}
       </div>
-      {panel && !collapsed && (
+      {panel && (
         <PostPanel
+          collapsed={collapsed}
           post={post}
           close={() => dismiss(true)}
           actions={sideActions}

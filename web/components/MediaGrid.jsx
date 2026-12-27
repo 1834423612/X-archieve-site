@@ -52,7 +52,7 @@ function Thumbnail({ item, index, open, tile, stacked, single, style }) {
       aria-label={"查看" + (video ? "视频" : "图片") + " " + (index + 1)}
       onClick={() => open(index)}
       className={
-        "relative grid shrink-0 snap-start place-items-center overflow-hidden bg-surface text-secondary focus-visible:-outline-offset-4 " +
+        "relative grid shrink-0 snap-start snap-always place-items-center overflow-hidden bg-surface text-secondary select-none focus-visible:-outline-offset-4 " +
         (tile
           ? "size-full"
           : single
@@ -80,6 +80,7 @@ function Thumbnail({ item, index, open, tile, stacked, single, style }) {
       ) : (
         <img
           alt={item.alt || "归档图片"}
+          draggable={false}
           src={url}
           loading="lazy"
           decoding="async"
@@ -170,7 +171,7 @@ function Carousel({ items, open, inset, playback, suspended }) {
             return item.kind === "video" && localMedia(item.url) ? (
               <div
                 key={item.id}
-                className="shrink-0 snap-start overflow-hidden rounded-lg bg-black"
+                className="shrink-0 snap-start snap-always overflow-hidden rounded-lg bg-black"
                 style={style}
               >
                 <ArchiveVideo
