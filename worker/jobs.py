@@ -863,13 +863,19 @@ def handle_failure(db, j, exc):
         )
 
 
-def tick(*, lane="all"):
+def tick(*, lane="all", stopped=None):
     with connect() as db:
         if lane != "download":
             schedule(db)
             reap_uploads(db)
             reap_exports(db)
+        if stopped is not None and stopped.is_set():
+            return False
         j = claim(db, lane=lane)
+        if stopped is not None and stopped.is_set():
+            # The stop may have arrived while the claim was waiting on a lock.
+            db.rollback()
+            return False
     if not j:
         return False
     try:
@@ -891,10 +897,15 @@ def run_queue(lane, stopped):
     # workers use their own DB connections and never consume provider jobs.
     try:
         while not stopped.is_set():
-            if not tick(lane=lane):
+            if not tick(lane=lane, stopped=stopped):
                 stopped.wait(3)
     finally:
         stopped.set()
+
+
+def queue_lanes():
+    count = max(0, min(4, int(os.getenv("ARCHIVE_MEDIA_WORKERS", "0"))))
+    return ["source", *(["download"] * count)] if count else ["all"]
 
 
 def main():
@@ -902,15 +913,15 @@ def main():
 
     migrate()
     recover_exclusions()
-    count = max(0, min(4, int(os.getenv("ARCHIVE_MEDIA_WORKERS", "0"))))
+    primary, *downloads = queue_lanes()
     stopped = threading.Event()
     pool = [
-        threading.Thread(target=run_queue, args=("download", stopped), daemon=True)
-        for _ in range(count)
+        threading.Thread(target=run_queue, args=(lane, stopped), daemon=True)
+        for lane in downloads
     ]
     for thread in pool:
         thread.start()
-    run_queue("source" if pool else "all", stopped)
+    run_queue(primary, stopped)
     if pool:
         raise RuntimeError("Media worker stopped unexpectedly")
 

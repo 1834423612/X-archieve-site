@@ -1,0 +1,119 @@
+import os
+import socket
+import stat
+import tempfile
+import threading
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from http.client import HTTPConnection
+from pathlib import Path
+from unittest.mock import patch
+
+from worker import dev, jobs
+
+
+class DevTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.path = self.root / "runtime" / "worker.sock"
+        (self.root / "worker").mkdir()
+        (self.root / "db").mkdir()
+        self.enterContext(
+            patch.dict(os.environ, {"ARCHIVE_PASSWORD": "", "ARCHIVE_MEDIA_WORKERS": "1"})
+        )
+        self.enterContext(patch("worker.dev.migrate"))
+        self.enterContext(patch("worker.dev.recover_exclusions"))
+
+    def test_no_default_tcp_or_relative_path(self):
+        for value in ("", "relative.local"):
+            with patch.dict(os.environ, {"ARCHIVE_API_SOCKET": value}), self.assertRaises(SystemExit):
+                dev.main()
+
+    def test_refuse_existing_file_or_running_listener_and_remove_only_owned_socket(self):
+        self.path.parent.mkdir()
+        self.path.write_text("untouched")
+        with self.assertRaises(FileExistsError), dev.listener(self.path):
+            self.fail("Replaced a file")
+        self.assertEqual(self.path.read_text(), "untouched")
+        self.path.unlink()
+        with dev.listener(self.path) as server:
+            self.assertEqual(server.family, socket.AF_UNIX)
+            self.assertEqual(stat.S_IMODE(self.path.stat().st_mode), 0o600)
+            with self.assertRaises(FileExistsError), dev.listener(self.path):
+                self.fail("Stole an active socket")
+            self.path.unlink()
+            self.path.write_text("replacement")
+        self.assertEqual(self.path.read_text(), "replacement")
+
+    def test_restart_with_stale_socket_and_watch_sql_and_python_only(self):
+        self.path.parent.mkdir()
+        with socket.socket(socket.AF_UNIX) as stale:
+            stale.bind(str(self.path))
+        with dev.listener(self.path):
+            self.assertTrue(self.path.is_socket())
+        self.assertFalse(self.path.exists())
+        old = dev.snapshot(self.root)
+        (self.root / "worker" / "ignored.log").touch()
+        self.assertEqual(dev.snapshot(self.root), old)
+        for filename in ("db/002.sql", "worker/changed.py"):
+            (self.root / filename).touch()
+            current = dev.snapshot(self.root)
+            self.assertNotEqual(current, old)
+            old = current
+
+    def request(self, host):
+        with socket.socket(socket.AF_UNIX) as sock:
+            sock.settimeout(2)
+            sock.connect(str(self.path))
+            conn = HTTPConnection(host)
+            conn.sock = sock
+            conn.request("GET", "/api/unknown", headers={"Connection": "close"})
+            with conn.getresponse() as response:
+                response.read()
+                return response.status
+
+    def test_reload_waits_for_download_while_waitress_stays_readable(self):
+        started = threading.Event()
+        draining = threading.Event()
+        completed = threading.Event()
+        shutdown = threading.Event()
+
+        def run(lane, stopped):
+            if lane == "download":
+                started.set()
+                stopped.wait(4)
+                draining.set()
+                completed.wait(4)
+            else:
+                stopped.wait(4)
+
+        with patch("worker.jobs.run_queue", side_effect=run), ThreadPoolExecutor(1) as executor:
+            task = executor.submit(dev.serve, self.path, shutdown, root=self.root)
+            try:
+                self.assertTrue(started.wait(2))
+                self.assertEqual(self.request("localhost"), 404)
+                (self.root / "worker" / "changed.py").touch()
+                self.assertTrue(draining.wait(2))
+                self.assertFalse(task.done())
+                self.assertEqual(self.request("localhost"), 404)
+                self.assertEqual(self.request("evil.example"), 403)
+            finally:
+                completed.set()
+            self.assertTrue(task.result(3))
+        self.assertFalse(self.path.exists())
+
+    def test_stop_during_claim_rolls_back_before_starting_next_job(self):
+        stopping = threading.Event()
+
+        def claim(*args, **kwargs):
+            stopping.set()
+            return {"state": "leased"}
+
+        with (
+            patch("worker.jobs.connect") as connect,
+            patch("worker.jobs.claim", side_effect=claim),
+            patch("worker.jobs.process") as run,
+        ):
+            self.assertFalse(jobs.tick(lane="download", stopped=stopping))
+            connect.return_value.__enter__.return_value.rollback.assert_called_once()
+            run.assert_not_called()
