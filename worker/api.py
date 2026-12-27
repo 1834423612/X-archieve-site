@@ -8,7 +8,7 @@ from datetime import date, datetime, time, timezone
 from urllib.parse import urlsplit
 
 from flask import Flask, Response, abort, jsonify, request
-from psycopg import DataError, IntegrityError
+from psycopg import DataError, IntegrityError, OperationalError
 from waitress import serve
 from werkzeug.exceptions import HTTPException
 from werkzeug.http import parse_range_header
@@ -89,6 +89,11 @@ def private_cache(response):
 @app.errorhandler(IntegrityError)
 def invalid(exc):
     return jsonify(error=str(exc)[:180] if isinstance(exc, ValueError) else "Invalid archive data"), 400
+
+
+@app.errorhandler(OperationalError)
+def database_unavailable(exc):
+    return jsonify(error="暂时无法连接归档数据库，请稍后重试。"), 503, {"Retry-After": "5"}
 
 
 @app.errorhandler(HTTPException)

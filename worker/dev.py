@@ -16,7 +16,7 @@ from waitress import create_server, wasyncore
 from . import jobs
 from .api import app
 from .backup import recover_exclusions
-from .database import ROOT, migrate
+from .database import ROOT, migrate, service_connections
 
 
 def snapshot(root):
@@ -119,7 +119,9 @@ def main():
     shutdown = threading.Event()
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, lambda *_: shutdown.set())
-    if serve(path, shutdown):
+    with service_connections():
+        reload_requested = serve(path, shutdown)
+    if reload_requested:
         os.execv(sys.executable, [sys.executable, "-m", "worker.dev"])
 
 
