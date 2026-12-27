@@ -390,6 +390,13 @@ class PrivateFxTest(TestCase):
             r = self.request(action="profile")
             self.assertEqual(r.status_code, 200, r.json)
             self.assertEqual(self.summary()["targets"][0]["action"], "timeline")
+            author = self.summary()["targets"][0]["author"]
+            self.assertEqual(
+                (author["id"], author["handle"], author["name"]), ("42", "Example", "Test")
+            )
+            self.assertTrue(author["protected"])
+            self.assertIn("avatar", author)
+            self.assertNotIn("twimg.com", json.dumps(author))
             self.assertEqual(self.client.get("/api/accounts/42").json["account"]["protected"], True)
             self.advance()
             self.launch.return_value = {

@@ -437,6 +437,24 @@ def dashboard(db):
     bound = _bound_handles(
         db, [t["target"].lower() for t in items if t["kind"] == "timeline" and not t["uid"]]
     )
+    # A successful binding can precede the first post. Resolve by stable UID
+    # only, so a recycled handle cannot inherit a previous author's avatar.
+    uids = {last.get(t["id"], {}).get("author_uid") or t["uid"] for t in items} - {None}
+    authors = (
+        {
+            a["id"]: a
+            for a in db.execute(
+                """
+            SELECT a.id,a.handle,coalesce(a.name,a.handle,a.id) AS name,
+                   profile_media(a.id,'avatar') AS avatar,
+                   EXISTS(SELECT FROM protected_authors p WHERE p.user_id=a.id) AS protected
+              FROM current_authors a WHERE a.id=ANY(%s)""",
+                (list(uids),),
+            )
+        }
+        if uids
+        else {}
+    )
     visible = []
     for t in items:
         row = last.get(t["id"], {})
@@ -451,13 +469,21 @@ def dashboard(db):
         if result == "running" and row["expired"]:
             result = "failed"
         action = _action(t, t["uid"] or uid, row.get("more"))
+        author = authors.get(uid or t["uid"])
+        if (
+            author
+            and t["kind"] == "timeline"
+            and (author["handle"] or "").lower() != t["target"].lower()
+        ):
+            author = None
         visible.append(
             {k: v for k, v in t.items() if k != "uid"}
             | {
                 "run": runs.get(t["id"]),
                 "lastResult": result,
                 "lastAt": row["started_at"].isoformat() if row else None,
-                "authorId": uid,
+                "authorId": author["id"] if author else uid,
+                "author": author,
                 "postId": t["target"] if t["kind"] == "status" and row.get("saved") else None,
                 "saved": row.get("saved", 0),
                 "action": action,
