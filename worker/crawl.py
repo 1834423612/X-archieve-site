@@ -9,6 +9,7 @@ from urllib.parse import urlsplit
 from psycopg.types.json import Jsonb
 
 from .ingest import guard, handle, queue
+from .sources import secondary_origin
 
 HOSTS = {"x.com", "www.x.com", "mobile.x.com", "twitter.com", "www.twitter.com", "mobile.twitter.com"}
 RESERVED = {
@@ -112,7 +113,8 @@ def enqueue(db, items):
         )
     }
     for kind, value in items:
-        delay = (summary["queued"] + summary["added"]) * interval()
+        slots = summary["added"] // 2 if secondary_origin() else summary["added"]
+        delay = (summary["queued"] + slots) * interval()
         if kind == "handle":
             inserted = db.execute(
                 """INSERT INTO targets(handle,source,next_sync)
@@ -341,7 +343,7 @@ def dashboard(db, args):
         WHERE (%s OR job_state=ANY(%s) OR (%s AND retry))
         ORDER BY updated_at DESC,job_id DESC LIMIT %s OFFSET %s)
       SELECT r.job_id::text id,r.mode,r.target,r.provider,r.job_state state,r.last_error_code error,
-             r.retry AS "autoRetry",
+             r.retry AS "autoRetry", j.payload->'mirror' AS mirror,
              r.updated_at AS "updatedAt",greatest(j.run_after,c.retry_at) AS "runAfter",j.attempts,j.max_attempts AS "maxAttempts",
              r.requested_from AS "requestedFrom",r.requested_until AS "requestedUntil",
              p.state AS progress,coalesce(p.pages,0) pages,p.observed_from AS "observedFrom",p.observed_until AS "observedUntil",
@@ -380,6 +382,7 @@ def dashboard(db, args):
         "page": page,
         "pages": pages,
         "interval": interval(),
+        "dualSource": bool(secondary_origin()),
         "syncSeconds": max(60, int(os.getenv("ARCHIVE_SYNC_SECONDS", "3600"))),
         "pageBudget": max(1, int(os.getenv("ARCHIVE_PAGES_PER_RUN", "25"))),
         "paidFallback": bool(

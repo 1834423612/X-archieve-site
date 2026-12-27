@@ -8,6 +8,7 @@ from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 
+import urllib3
 from psycopg import OperationalError, sql
 from psycopg.types.json import Jsonb
 
@@ -33,6 +34,7 @@ from .sources import (
     public_profile,
     resolve_account,
     resolve_anchor,
+    secondary_origin,
 )
 
 
@@ -61,11 +63,34 @@ _LANES = {
     "source": sql.SQL("job_type NOT IN ('download','reading_export')"),
     "download": sql.SQL("job_type='download'"),
     "export": sql.SQL("job_type='reading_export'"),
+    "mirror": sql.SQL("""job_type='timeline' AND payload->>'source'='fxembed'
+        AND state='ready' AND NOT payload ? 'anchorPostId'
+        AND EXISTS (SELECT FROM targets t WHERE t.handle=jobs.payload->>'handle'
+            AND t.state IN ('syncing','waiting','ready') AND t.source='fxembed'
+            AND ((t.user_id IS NULL AND NOT jobs.payload ? 'mirror') OR
+                t.user_id IS NOT NULL AND
+                (jobs.last_error_code ~ '^http_5[0-9]{2}$' OR jobs.last_error_code IN
+                    ('ReadTimeoutError','TimeoutError','ConnectTimeoutError','http_408'))
+                AND NOT EXISTS (SELECT FROM public_supplements s WHERE s.user_id=t.user_id
+                     AND s.checked_at>now()-interval '24 hours')))"""),
 }
 
 
 def claim(db, *, lane="all"):
     jobs = _LANES[lane]
+    if lane == "mirror" and not secondary_origin():
+        return None
+    if lane in ("mirror", "source", "archive", "all") and secondary_origin():
+        guard(db)
+        jobs += sql.SQL(""" AND NOT EXISTS (
+            SELECT FROM jobs busy WHERE busy.job_id<>jobs.job_id
+            AND busy.state='leased' AND busy.lease_until>clock_timestamp()
+            AND busy.job_type IN ('status','timeline','window') AND (
+                busy.payload->>'handle'=jobs.payload->>'handle'
+                OR busy.payload->>'id'=jobs.payload->>'id'
+                OR busy.payload->>'scope'=jobs.payload->>'scope'
+                OR coalesce(busy.payload->>'anchorUserId',busy.payload->>'userId')=
+                   coalesce(jobs.payload->>'anchorUserId',jobs.payload->>'userId')))""")
     # Expired-lease cleanup must not wait for a different lane's final commit.
     db.execute(
         sql.SQL("""WITH expired AS (
@@ -83,9 +108,9 @@ def claim(db, *, lane="all"):
         ORDER BY CASE WHEN job_type IN ('download','gc') THEN 0 ELSE 1 END,priority,run_after,job_id
         FOR UPDATE SKIP LOCKED LIMIT 1)
         UPDATE jobs j SET state='leased',lease_token=lease_token+1,lease_until=now()+interval '15 minutes',
-          lease_owner=%s,attempts=attempts+1,updated_at=now()
+          lease_owner=%s,attempts=attempts+%s,updated_at=now()
         FROM candidate c WHERE j.job_id=c.job_id RETURNING j.*""").format(jobs),
-        (uuid.uuid4().hex,),
+        (uuid.uuid4().hex, int(lane != "mirror")),
     ).fetchone()
 
 
@@ -512,7 +537,8 @@ def collect_page(db, j, *, early_profile=False):
                 uid = tracked["user_id"]
                 if p["source"] == "fxembed":
                     if not uid:
-                        profile = public_profile(target)
+                        profile = (public_profile(target, official_only=True)
+                                   if p.get("mirror") else public_profile(target))
                         uid = profile["id"]
                         guard(db)
                         fence(db, j)
@@ -547,7 +573,8 @@ def collect_page(db, j, *, early_profile=False):
         if uid:
             target = "id:" + uid
     conversation = (
-        Conversation(p.get("ranking", "likes"), previous=set(progress.get("reply_ids") or []))
+        Conversation(p.get("ranking", "likes"), previous=set(progress.get("reply_ids") or []),
+                     mirror=bool(progress.get("cursor") and p.get("mirrorCursor")))
         if mode == "status" and p["source"] == "fxembed"
         else None
     )
@@ -706,6 +733,11 @@ def collect_page(db, j, *, early_profile=False):
     signature = None
     duplicate_page = False
     if conversation:
+        if conversation.mirror:
+            p["mirror"] = {"state": "handoff", "added": 0}
+        if conversation.mirror or p.pop("mirrorCursor", None):
+            p["mirrorCursor"] = conversation.mirror
+            db.execute("UPDATE jobs SET payload=%s WHERE job_id=%s", (Jsonb(p), j["job_id"]))
         db.execute(
             "INSERT INTO source_progress(scope,state) VALUES (%s,'in_progress') ON CONFLICT DO NOTHING",
             (scope,),
@@ -817,6 +849,102 @@ def collect_page(db, j, *, early_profile=False):
             delay=max(1, int(os.getenv("ARCHIVE_PAGE_INTERVAL", "6"))),
             reset=True,
         )
+
+
+def process_mirror(db, j):
+    """Prepare an independent account or fill gaps without changing its official cursor."""
+    p = j["payload"]
+    name = p["handle"]
+    target = db.execute("SELECT user_id FROM targets WHERE handle=%s", (name,)).fetchone()
+    if not target:
+        raise SourceError("Tracked account was removed", "profile_mismatch")
+    uid = target["user_id"]
+    expected = p.get("anchorUserId") or p.get("userId")
+    profile = items = cooldown = None
+    state, added = "unavailable", 0
+    try:
+        if expected and expected != uid:
+            raise SourceError("Timeline owner changed", "profile_mismatch")
+        if not uid:
+            profile = public_profile(name, secondary_only=True)
+        else:
+            # The anonymous service can return an unordered, non-paginated
+            # popular list. Never pass it a cursor or overwrite the head scan.
+            variant = "media" if p.get("profileRoute") == "media" else "statuses"
+            rows, _ = fetch_page(
+                "fxembed", "timeline", "id:" + uid, None, profile=variant, secondary=True
+            )
+            items = owned_timeline(rows, uid, with_replies=False)
+    except UpstreamError as exc:
+        if exc.status == 429 or exc.retry_after:
+            cooldown = max(30, exc.retry_after)
+            state = "limited"
+    except SourceError as exc:
+        if exc.code in ("profile_protected", "profile_suspended", "profile_mismatch"):
+            raise
+    except (ValueError, OSError, urllib3.exceptions.HTTPError):
+        pass
+    guard(db)
+    fence(db, j)
+    current = db.execute(
+        "SELECT user_id,state FROM targets WHERE handle=%s FOR UPDATE", (name,)
+    ).fetchone()
+    if current and current["state"] != "disabled" and current["user_id"] == uid:
+        if profile:
+            save_public_profile(db, name, profile)
+            state = "profile"
+            for field, key in (("statuses", "reportedStatuses"), ("media_count", "reportedMedia")):
+                count = profile.get(field)
+                if type(count) is int and 0 <= count < 2**63:
+                    p[key] = count
+        elif uid and not cooldown:
+            db.execute(
+                """INSERT INTO public_supplements(user_id) VALUES (%s)
+                          ON CONFLICT(user_id) DO UPDATE SET checked_at=clock_timestamp()""",
+                (uid,),
+            )
+            if items:
+                # Don't overwrite a better snapshot or revive an exclusion.
+                known = {
+                    r["post_id"]
+                    for r in db.execute(
+                        """SELECT post_id FROM posts WHERE post_id=ANY(%s) AND NOT is_stub
+                       UNION SELECT post_id FROM exclusions WHERE post_id=ANY(%s)""",
+                        ([i["id"] for i in items],) * 2,
+                    )
+                }
+                fresh = []
+                include = False
+                for item in items:
+                    if not item.get("_context"):
+                        include = item["id"] not in known
+                    if include and item["id"] not in known:
+                        fresh.append(item)
+                        known.add(item["id"])
+                        added += int(not item.get("_context"))
+                if fresh:
+                    ingest_page(
+                        db,
+                        {"posts": fresh},
+                        "fxembed",
+                        endpoint="fxembed-v2-profile-" + variant,
+                        profile_ids={uid},
+                    )
+                state = "supplement"
+    if cooldown:
+        db.execute(
+            """INSERT INTO provider_cooldowns VALUES ('fxembed',clock_timestamp()+make_interval(secs=>%s))
+                     ON CONFLICT(provider) DO UPDATE SET retry_at=greatest(provider_cooldowns.retry_at,excluded.retry_at)""",
+            (cooldown,),
+        )
+    p["mirror"] = {"state": state, "added": added}
+    # The primary still owns the retry budget, timestamps, error and cursor.
+    db.execute(
+        """UPDATE jobs SET state='ready', lease_owner=NULL,lease_until=NULL,
+                    payload=%s,updated_at=now()
+                  WHERE job_id=%s""",
+        (Jsonb(p), j["job_id"]),
+    )
 
 
 def process(db, j, *, early_profile=False):
@@ -979,10 +1107,10 @@ def recover_lease(job, failure):
         # errors, download state and any newer worker's token untouched.
         db.execute(
             """UPDATE jobs SET state='ready',lease_owner=NULL,lease_until=NULL,
-                 attempts=greatest(attempts-1,0),updated_at=now()
+                 attempts=greatest(attempts-%s,0),updated_at=now()
                WHERE job_id=%s AND state='leased' AND lease_token=%s AND lease_owner=%s
                  AND lease_until>clock_timestamp()""",
-            (job["job_id"], job["lease_token"], job["lease_owner"]),
+            (int(not job.get("_mirrorLease")), job["job_id"], job["lease_token"], job["lease_owner"]),
         )
 
 
@@ -999,6 +1127,8 @@ def tick(*, lane="all", stopped=None):
             if stopped is not None and stopped.is_set():
                 return False
             job = claim(db, lane=lane)
+            if job and lane == "mirror":
+                job["_mirrorLease"] = True
             if stopped is not None and stopped.is_set():
                 # The stop may have arrived while the claim was waiting on a lock.
                 db.rollback()
@@ -1007,7 +1137,13 @@ def tick(*, lane="all", stopped=None):
             return False
         try:
             with connect() as db:
-                process(db, job, early_profile=True)
+                if lane == "mirror":
+                    process_mirror(db, job)
+                elif job.get("job_type") in ("timeline", "status") and secondary_origin():
+                    with heartbeat(job):
+                        process(db, job, early_profile=True)
+                else:
+                    process(db, job, early_profile=True)
         except (LostLease, OperationalError):
             raise
         except Exception as exc:
@@ -1055,7 +1191,8 @@ def run_queue(lane, stopped):
 
 def queue_lanes():
     count = max(0, min(4, int(os.getenv("ARCHIVE_MEDIA_WORKERS", "0"))))
-    return ["source" if count else "archive", "export"] + ["download"] * count
+    return (["source" if count else "archive", "export"] + ["download"] * count
+            + (["mirror"] if secondary_origin() else []))
 
 
 def main():

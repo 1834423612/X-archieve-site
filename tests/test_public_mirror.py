@@ -1,0 +1,280 @@
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from unittest import TestCase
+from unittest.mock import patch
+
+from worker import jobs, sources
+from worker.crawl import dashboard, enqueue, pause_job
+from worker.database import connect
+from worker.ingest import queue
+from worker.media import UpstreamError
+from worker.reader import feed
+
+PRIMARY = "https://api.fxtwitter.com"
+MIRROR = "https://mirror.example.org"
+
+
+def row(pid, uid="9"):
+    return {"id": pid, "author": {"id": uid, "screen_name": "folio"}, "text": "public"}
+
+
+class MirrorTests(TestCase):
+    def setUp(self):
+        self.db = connect()
+        self.addCleanup(self.db.close)
+        self.addCleanup(self.db.rollback)
+        self.enterContext(
+            patch.dict(
+                "os.environ",
+                {
+                    "FXEMBED_SECONDARY_ORIGIN": MIRROR,
+                    "FXEMBED_PROFILE_ORIGIN": "",
+                    "ARCHIVE_PAGE_INTERVAL": "6",
+                },
+            )
+        )
+        self.original = sources.request_json
+        self.transport = self.enterContext(patch("worker.sources.request_json"))
+
+    def take(self):
+        job = jobs.claim(self.db, lane="mirror")
+        self.assertIsNotNone(job)
+        return job
+
+    def test_two_accounts_can_start_together_but_only_a_single_lease_per_account(self):
+        enqueue(self.db, [("handle", "folio"), ("handle", "another"), ("handle", "later")])
+        jobs.schedule(self.db)
+        first = jobs.claim(self.db, lane="source")
+        self.assertIsNotNone(first)
+        queue(self.db, "timeline", "sweep", {**first["payload"], "backlog": True}, priority=1)
+        second = self.take()
+        self.assertNotEqual(first["payload"]["handle"], second["payload"]["handle"])
+        self.assertIsNone(jobs.claim(self.db, lane="source"))
+        self.assertIsNone(jobs.claim(self.db, lane="mirror"))
+        self.assertIn("mirror", jobs.queue_lanes())
+
+    def test_mirror_profile_handoff_is_not_an_attempt_or_new_job(self):
+        enqueue(self.db, [("handle", "folio")])
+        jobs.schedule(self.db)
+        job = self.take()
+        self.transport.return_value = {"user": {"id": "9", "screen_name": "folio"}}
+        jobs.process_mirror(self.db, job)
+        self.transport.assert_called_once_with(MIRROR + "/2/profile/folio", {}, {})
+        self.assertEqual(self.db.execute("select user_id from targets").fetchone()["user_id"], "9")
+        self.assertIsNone(jobs.claim(self.db, lane="mirror"))
+        task = jobs.claim(self.db, lane="source")
+        self.assertEqual((task["job_id"], task["attempts"]), (job["job_id"], 1))
+        self.transport.return_value = {"results": [row("101")]}
+        jobs.process(self.db, task)
+        self.assertEqual(self.transport.call_args.args[0], PRIMARY + "/2/profile/id:9/statuses")
+        self.assertEqual(feed(self.db, {})["total"], 1)
+        self.assertTrue(dashboard(self.db, {})["dualSource"])
+
+    def test_self_500_returns_to_primary_without_recording_an_unavailable_post(self):
+        enqueue(self.db, [("handle", "folio")])
+        jobs.schedule(self.db)
+        self.transport.side_effect = [
+            UpstreamError(500),
+            {"user": {"id": "9", "screen_name": "folio"}},
+            {"results": [row("7")]},
+        ]
+        jobs.process_mirror(self.db, self.take())
+        jobs.process(self.db, jobs.claim(self.db, lane="source"))
+        self.assertEqual(
+            [c.args[0].split("/2/")[0] for c in self.transport.call_args_list],
+            [MIRROR, PRIMARY, PRIMARY],
+        )
+        self.assertEqual(feed(self.db, {})["total"], 1)
+        self.assertEqual(dashboard(self.db, {})["jobs"][0]["mirror"]["state"], "unavailable")
+
+    def stalled(self):
+        self.db.execute(
+            "INSERT INTO targets(handle,source,state,user_id) VALUES('folio','fxembed','syncing','9')"
+        )
+        queue(
+            self.db,
+            "timeline",
+            "abc",
+            {
+                "source": "fxembed",
+                "handle": "folio",
+                "scope": "abc",
+                "anchorUserId": "9",
+                "profileRoute": "statuses",
+            },
+        )
+        self.db.execute("UPDATE jobs SET last_error_code='http_500',attempts=3")
+        self.db.execute(
+            "INSERT INTO source_progress(scope,cursor,state,pages) VALUES('abc:fxembed','private-cursor','in_progress',4)"
+        )
+
+    def test_mirror_supplements_public_posts_without_stealing_or_discarding_the_cursor(self):
+        self.stalled()
+        self.transport.return_value = {
+            "results": [row("111"), row("222", "11"), {**row("3"), "recommended": True}],
+            "cursor": {"bottom": "other"},
+        }
+        jobs.process_mirror(self.db, self.take())
+        self.assertNotIn("private-cursor", str(self.transport.call_args))
+        self.assertEqual(self.transport.call_args.args[0], MIRROR + "/2/profile/id:9/statuses")
+        self.assertEqual([p["id"] for p in feed(self.db, {})["posts"]], ["111"])
+        self.assertEqual(
+            self.db.execute("select pages,cursor from source_progress").fetchone(),
+            {"pages": 4, "cursor": "private-cursor"},
+        )
+        self.assertEqual(
+            self.db.execute(
+                "select attempts,last_error_code from jobs where dedupe_key='abc'"
+            ).fetchone(),
+            {"attempts": 3, "last_error_code": "http_500"},
+        )
+        self.assertEqual(
+            dashboard(self.db, {})["jobs"][0]["mirror"], {"state": "supplement", "added": 1}
+        )
+        self.assertIsNone(jobs.claim(self.db, lane="mirror"))
+
+    def test_manual_pause_while_mirror_is_reading_wins(self):
+        self.stalled()
+        job = self.take()
+
+        def pause(*args):
+            pause_job(self.db, job["job_id"])
+            return {"results": [row("111")]}
+
+        self.transport.side_effect = pause
+        with self.assertRaises(jobs.LostLease):
+            jobs.process_mirror(self.db, job)
+        self.assertEqual(feed(self.db, {})["total"], 0)
+
+    def test_rate_limit_applies_to_both(self):
+        self.stalled()
+        self.transport.side_effect = UpstreamError(429, 700)
+        jobs.process_mirror(self.db, self.take())
+        self.assertIsNone(jobs.claim(self.db, lane="source"))
+        self.assertIsNone(jobs.claim(self.db, lane="mirror"))
+        self.assertEqual(self.transport.call_count, 1)
+
+    def test_exact_post_handoff_uses_no_cookies_or_recursive_fallback(self):
+        self.transport.side_effect = [UpstreamError(500), {"status": row("71"), "replies": []}]
+        queue(self.db, "status", "1", {"source": "fxembed", "id": "71"})
+        jobs.process(self.db, jobs.claim(self.db, lane="source"))
+        self.assertEqual(
+            self.transport.call_args.args,
+            (MIRROR + "/2/conversation/71", {"ranking_mode": "likes", "cursor": None}, {}),
+        )
+        self.assertEqual(dashboard(self.db, {})["jobs"][0]["mirror"]["state"], "handoff")
+        self.assertEqual(feed(self.db, {})["total"], 1)
+
+    def test_denied_requests_and_cursor_not_switched(self):
+        for exc, cursor in [
+            (UpstreamError(429), None),
+            (UpstreamError(503, 70), None),
+            (UpstreamError(403), None),
+            (UpstreamError(500), "page"),
+        ]:
+            self.transport.reset_mock()
+            self.transport.side_effect = exc
+            with self.assertRaises(UpstreamError):
+                sources.fetch_page("fxembed", "status", "22", cursor)
+            self.assertEqual(self.transport.call_count, 1)
+
+    def test_temporary_error_is_not_masked_by_guest_404(self):
+        self.transport.side_effect = [UpstreamError(500), UpstreamError(404)] * 3
+        with self.assertRaises(UpstreamError) as failure:
+            sources.fetch_page("fxembed", "status", "22", None)
+        self.assertEqual(failure.exception.status, 500)
+
+    def test_host_pacing_is_independent(self):
+        waiting, finished = threading.Event(), threading.Event()
+
+        def sleep(seconds):
+            waiting.set()
+            finished.wait(2)
+
+        with (
+            patch.object(sources, "_next_request", {}),
+            patch("worker.sources.time.sleep", side_effect=sleep),
+        ):
+            sources.pace(PRIMARY)
+            with ThreadPoolExecutor(2) as pool:
+                first = pool.submit(sources.pace, PRIMARY)
+                self.assertTrue(waiting.wait(1))
+                try:
+                    pool.submit(sources.pace, MIRROR).result(timeout=0.5)
+                finally:
+                    finished.set()
+                first.result()
+
+    def test_public_throttle_rechecks_queued_traffic_before_another_request(self):
+        with (
+            patch("worker.sources._pause_until", 0),
+            patch("worker.sources.pace"),
+            patch("worker.sources._request_json", return_value={"code": 429}) as raw,
+        ):
+            for origin in (PRIMARY, MIRROR):
+                with self.assertRaises(UpstreamError) as failure:
+                    self.original(origin + "/2/profile/folio", {}, {})
+                self.assertEqual(failure.exception.status, 429)
+            self.assertEqual(raw.call_count, 1)
+
+    def test_mirrored_reply_cursor_stays_with_its_issuer(self):
+        self.transport.side_effect = [
+            UpstreamError(500),
+            {
+                "status": {**row("71"), "replies": 1},
+                "replies": [],
+                "cursor": {"bottom": "secondary-cursor"},
+            },
+            {"status": None, "replies": [{**row("72"), "replying_to": {"status": "71"}}]},
+        ]
+        queue(self.db, "status", "post", {"source": "fxembed", "id": "71"})
+        jobs.process(self.db, jobs.claim(self.db, lane="source"))
+        self.db.execute("update jobs set run_after=now()")
+        jobs.process(self.db, jobs.claim(self.db, lane="source"))
+        self.assertEqual(self.transport.call_args.args[0], MIRROR + "/2/conversation/71")
+        self.assertEqual(self.transport.call_args.args[1]["cursor"], "secondary-cursor")
+
+    def test_primary_failure_survives_anonymous_profile_miss(self):
+        self.transport.side_effect = [UpstreamError(500), UpstreamError(404)]
+        with self.assertRaises(UpstreamError) as error:
+            sources.public_profile("folio")
+        self.assertEqual(error.exception.status, 500)
+
+    def test_mirror_skips_protected_and_unrelated_content(self):
+        self.stalled()
+        self.transport.return_value = {
+            "results": [{**row("1"), "author": {"id": "9", "protected": True}}, row("3", "72")]
+        }
+        jobs.process_mirror(self.db, self.take())
+        self.assertEqual(feed(self.db, {})["total"], 0)
+
+    def test_parallel_ticks_use_distinct_owners_and_do_not_wait_on_the_other_transport(self):
+        from uuid import uuid4
+
+        names = [uuid4().hex[:12], uuid4().hex[:12]]
+        self.assertTrue(self.db.info.dbname.startswith(("xarchive_test_", "xarchive_checks_")))
+        enqueue(self.db, [("handle", name) for name in names])
+        jobs.schedule(self.db)
+        self.db.commit()
+        try:
+            both = threading.Barrier(2)
+            started = []
+
+            def simultaneous(url, params, headers):
+                name = url.rsplit("/", 1)[1]
+                started.append((url.split("/2/")[0], name))
+                both.wait(5)
+                # Stop after proving overlap, before any profile writes.
+                raise jobs.LostLease()
+
+            self.transport.side_effect = simultaneous
+            with ThreadPoolExecutor(2) as pool:
+                work = [pool.submit(jobs.tick, lane=lane) for lane in ("source", "mirror")]
+                self.assertTrue(all(w.result(timeout=10) for w in work))
+            self.assertEqual({origin for origin, name in started}, {PRIMARY, MIRROR})
+            self.assertEqual({name for origin, name in started}, set(names))
+        finally:
+            self.db.rollback()
+            self.db.execute("DELETE FROM jobs WHERE payload->>'handle'=ANY(%s)", (names,))
+            self.db.execute("DELETE FROM targets WHERE handle=ANY(%s)", (names,))
+            self.db.commit()

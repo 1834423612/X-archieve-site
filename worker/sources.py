@@ -59,17 +59,32 @@ class Conversation:
     replies: dict[str, str] = field(default_factory=dict)
     has_replies: bool = False
     previous: set[str] = field(default_factory=set)
+    mirror: bool = False
 
 
 PARSE_ERRORS = (ValueError, TypeError, KeyError, AttributeError, OverflowError, OSError)
 _next_request = {}
 _pace_lock = threading.Lock()
+_host_locks = {}
+_pause_until = 0
+OFFICIAL = "https://api.fxtwitter.com"
+
+
+def secondary_origin():
+    origin = os.getenv("FXEMBED_SECONDARY_ORIGIN", "").rstrip("/")
+    if not origin or origin == OFFICIAL:
+        return None
+    if not re.fullmatch(r"https://[a-z0-9-]+(?:\.[a-z0-9-]+)+", origin):
+        raise SourceError("Invalid secondary public origin", "profile_origin_invalid")
+    return origin
 
 
 def pace(endpoint):
-    # One worker handles many jobs, including immediate fallbacks and profile lookups.
     host = urlsplit(endpoint).hostname
     with _pace_lock:
+        gate = _host_locks.setdefault(host, threading.Lock())
+    # A waiting fallback must not block the independent host.
+    with gate:
         delay = _next_request.get(host, 0) - time.monotonic()
         if delay > 0:
             time.sleep(delay)
@@ -114,8 +129,30 @@ def check_visibility(endpoint, data):
 
 
 def request_json(endpoint, params, headers):
-    url = endpoint + "?" + urlencode({k: v for k, v in params.items() if v is not None})
+    global _pause_until
+    dual = secondary_origin()
+    public = dual and urlsplit(endpoint).hostname in (urlsplit(OFFICIAL).hostname, urlsplit(dual).hostname)
     pace(endpoint)
+    if public:
+        with _pace_lock:
+            remaining = math.ceil(_pause_until - time.monotonic())
+        if remaining > 0:
+            raise UpstreamError(429, remaining)
+    try:
+        data = _request_json(endpoint, params, headers)
+        if public and str(data.get("code")) == "429":
+            raise UpstreamError(429)
+        return data
+    except UpstreamError as exc:
+        if public and (exc.status == 429 or exc.retry_after):
+            # Close the in-process gap before the DB cooldown commits.
+            with _pace_lock:
+                _pause_until = max(_pause_until, time.monotonic() + (exc.retry_after or 30))
+        raise
+
+
+def _request_json(endpoint, params, headers):
+    url = endpoint + "?" + urlencode({k: v for k, v in params.items() if v is not None})
     with urllib3.PoolManager(timeout=urllib3.Timeout(connect=10, read=35)) as pool:
         with pool.request(
             "GET",
@@ -294,16 +331,21 @@ def convert(row, paid, depth=0):
     return [item, *children]
 
 
-def public_profile(name):
+def public_profile(name, *, secondary_only=False, official_only=False):
     """A mirror is operator-configured, never supplied by a crawl request."""
     handle(name)
-    primary = "https://api.fxtwitter.com"
-    mirror = os.getenv("FXEMBED_PROFILE_ORIGIN", "").rstrip("/")
+    primary = OFFICIAL
+    mirror = secondary_origin() or os.getenv("FXEMBED_PROFILE_ORIGIN", "").rstrip("/")
     origins = [primary]
-    if mirror and mirror != primary:
+    if mirror and mirror != primary and not official_only:
         if not re.fullmatch(r"https://[a-z0-9-]+(?:\.[a-z0-9-]+)+", mirror):
             raise SourceError("Invalid configured profile origin", "profile_origin_invalid")
         origins.append(mirror)
+    if secondary_only:
+        origins = [secondary_origin()]
+        if not origins[0]:
+            raise SourceError("Secondary disabled", "profile_origin_invalid")
+    primary_failure = None
     for origin in origins:
         try:
             body = request_json(origin + "/2/profile/" + name, {}, {})
@@ -330,8 +372,12 @@ def public_profile(name):
                 error.remote_uid = profile["id"]
                 raise error
         except (UpstreamError, SourceError, OSError, urllib3.exceptions.HTTPError) as exc:
+            if (primary_failure and isinstance(exc, UpstreamError)
+                    and exc.status == 404 and not exc.retry_after):
+                raise primary_failure
             if origin == origins[-1] or not can_try_alternative(exc):
                 raise
+            primary_failure = exc
             continue
         return {
             **profile,
@@ -360,6 +406,51 @@ def resolve_account(source, name):
     return identifier(profile.get("id"))
 
 
+def status_request(path, target, params, conversation):
+    mirror = secondary_origin()
+    continuation = params.get("cursor")
+    if continuation and conversation.mirror and not mirror:
+        raise SourceError("Original origin disabled", "mirror_disabled")
+    origin = mirror if continuation and conversation.mirror else OFFICIAL
+    try:
+        data = request_json(origin + "/" + path + target, params, {})
+        code = response_code(data)
+        if code >= 500 or code == 408:
+            raise UpstreamError(code)
+        return data, origin != OFFICIAL
+    except (UpstreamError, OSError, urllib3.exceptions.HTTPError) as first:
+        if (
+            not mirror
+            or continuation
+            or isinstance(first, UpstreamError)
+            and (first.retry_after or not (500 <= first.status < 600 or first.status == 408))
+        ):
+            raise
+        try:
+            data = request_json(mirror + "/" + path + target, params, {})
+            code = response_code(data)
+            if code != 200:
+                raise UpstreamError(code)
+            row = data.get("tweet" if path == "status/" else "status")
+            if (
+                not isinstance(row, dict)
+                or row.get("id") != target
+                or row.get("type") == "tombstone"
+                or not isinstance(row.get("author"), dict)
+                or row["author"].get("protected")
+                or is_recommendation(row)
+            ):
+                raise first
+            return data, True
+        except UpstreamError as second:
+            if second.status in (401, 403, 429) or second.retry_after:
+                raise
+            raise first
+        except (SourceError, OSError, urllib3.exceptions.HTTPError):
+            # An anonymous miss cannot make an infrastructure failure permanent.
+            raise first
+
+
 def public_status(target, cursor, conversation):
     """A cursor belongs only to the conversation which issued it."""
     routes = (
@@ -367,13 +458,14 @@ def public_status(target, cursor, conversation):
         ("fxembed-v2-status", "2/status/", "status"),
         ("fxembed-v1-status", "status/", "tweet"),
     )
+    transient = None
     for name, path, key in routes:
         params = (
             {"ranking_mode": conversation.ranking, "cursor": cursor} if name == routes[0][0] else {}
         )
         last = bool(cursor) or conversation.ranking == "recency" or name == routes[-1][0]
         try:
-            data = request_json("https://api.fxtwitter.com/" + path + target, params, {})
+            data, mirrored = status_request(path, target, params, conversation)
             if not cursor:
                 check_visibility("/" + path + target, data)
             code = response_code(data)
@@ -399,6 +491,10 @@ def public_status(target, cursor, conversation):
                     raise SourceError("Empty provider record", "status_unavailable")
                 root["complete"] = False
         except UpstreamError as exc:
+            if secondary_origin() and exc.status >= 500:
+                transient = exc
+            if last and transient and exc.status == 404 and not exc.retry_after:
+                raise transient
             if last or not can_try_alternative(exc):
                 raise
             continue
@@ -413,6 +509,7 @@ def public_status(target, cursor, conversation):
                 ) from exc
             continue
         conversation.endpoint = name
+        conversation.mirror = mirrored
         count = row.get("replies")
         if type(count) is int and 0 <= count < 2**63:
             conversation.reported = count
@@ -481,7 +578,9 @@ def anchored_page(uid, cursor, route, *, by_handle=None):
     raise SourceError("No public timeline")
 
 
-def fetch_page(source, mode, target, cursor, window=None, *, conversation=None, profile="replies"):
+def fetch_page(
+    source, mode, target, cursor, window=None, *, conversation=None, profile="replies", secondary=False
+):
     if mode == "status":
         identifier(target)
     elif mode == "timeline" and target.startswith("id:"):
@@ -509,12 +608,21 @@ def fetch_page(source, mode, target, cursor, window=None, *, conversation=None, 
         params = {"count": 20, "cursor": cursor}
         if profile == "replies":
             params["with_replies"] = "true"
-        data = request_json("https://api.fxtwitter.com/2/" + path, params, {})
+        origin = secondary_origin() if secondary else OFFICIAL
+        if not origin or (secondary and cursor):
+            raise SourceError("Incompatible timeline origin", "profile_origin_invalid")
+        data = request_json(origin + "/2/" + path, params, {})
         check_visibility("/2/" + path, data)
         code = response_code(data)
         if code not in (200, 204):
             raise UpstreamError(code)
         rows = data.get("results", [] if code == 204 else None)
+        if secondary and isinstance(rows, list):
+            rows = [
+                r for r in rows
+                if isinstance(r, dict) and isinstance(r.get("author"), dict)
+                and not r["author"].get("protected")
+            ]
         tokens = data.get("cursor") or {}
         next_cursor = tokens.get("bottom") if isinstance(tokens, dict) else tokens
     elif source == "twitterapi":
