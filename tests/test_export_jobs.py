@@ -46,6 +46,27 @@ class ExportJobTest(unittest.TestCase):
                 self.assertEqual(self.client.get(url).status_code, 410)
             reap_exports(self.db)
 
+    def test_export_history_is_paginated_and_separate_from_live_queue(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict("os.environ", {"ARCHIVE_EXPORT_DIR": tmp}):
+            path = "/api/accounts/999/exports"
+            first = self.client.post(path, json={}).json
+            process(self.db, claim(self.db, lane="export"))
+            second = self.client.post(path, json={}).json
+            page = self.client.get("/api/exports?limit=1").json
+            self.assertEqual(page["exports"][0]["id"], second["id"])
+            self.assertEqual(page["exports"][0]["author"]["id"], "999")
+            self.assertEqual(page["nextCursor"], second["id"])
+            older = self.client.get("/api/exports?cursor=" + page["nextCursor"]).json
+            self.assertEqual(older["exports"][0]["id"], first["id"])
+            self.assertIsNone(older["nextCursor"])
+            self.assertEqual(self.client.get("/api/exports?group=history").json, older)
+            pending = self.client.get("/api/exports?group=active").json["exports"]
+            self.assertEqual([j["state"] for j in pending], ["queued"])
+            for invalid in ("limit=0", "limit=101", "cursor=x", "group=invalid"):
+                self.assertEqual(self.client.get("/api/exports?" + invalid).status_code, 400)
+            exclude(self.db, "912")
+            self.assertEqual(self.client.get("/api/exports?group=history").json["exports"][0]["state"], "revoked")
+
     def test_queued_reading_copy_is_revoked_after_exclusion(self):
         with tempfile.TemporaryDirectory() as tmp, patch.dict("os.environ", {"ARCHIVE_EXPORT_DIR": tmp}):
             path = "/api/accounts/999/exports"

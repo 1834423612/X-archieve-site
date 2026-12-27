@@ -7,7 +7,7 @@ import time
 from pathlib import Path
 from uuid import UUID, uuid4
 
-from flask import Blueprint, abort, send_file
+from flask import Blueprint, abort, request, send_file
 from psycopg.types.json import Jsonb
 
 from . import reader
@@ -136,6 +136,51 @@ def latest_export(uid):
             DETAIL + " WHERE e.account_id=%s ORDER BY e.created_at DESC LIMIT 1", (account["id"],)
         ).fetchone()
         return {"export": summary(latest) if latest else None}
+
+
+@exports.get("/api/exports")
+def export_list():
+    group = request.args.get("group", "all")
+    if group not in ("all", "active", "history"):
+        abort(400)
+    try:
+        limit = int(request.args.get("limit", "25"))
+        cursor = UUID(request.args["cursor"]) if "cursor" in request.args else None
+    except ValueError:
+        abort(400)
+    if not 1 <= limit <= 100:
+        abort(400)
+    with connect() as db:
+        rows = db.execute(
+            """SELECT e.*,j.state job_state,j.last_error_code,
+                e.expires_at<=clock_timestamp() expired,
+                a.handle,coalesce(a.name,a.handle,e.account_id) display_name,
+                profile_media(a.id,'avatar') avatar
+            FROM reading_exports e JOIN jobs j USING (job_id)
+            LEFT JOIN current_authors a ON a.id=e.account_id
+            WHERE (%s::uuid IS NULL OR (e.created_at,e.export_id) <
+                (SELECT created_at,export_id FROM reading_exports WHERE export_id=%s))
+            AND (%s OR (j.state IN ('ready','leased') AND e.revoked_at IS NULL
+                AND (e.expires_at IS NULL OR e.expires_at>now()))=%s)
+            ORDER BY e.created_at DESC,e.export_id DESC LIMIT %s""",
+            (cursor, cursor, group == "all", group == "active", limit + 1),
+        ).fetchall()
+    return {
+        "exports": [
+            {
+                **summary(row),
+                "createdAt": row["created_at"].isoformat(),
+                "author": {
+                    "id": row["account_id"],
+                    "name": row["display_name"],
+                    "handle": row["handle"],
+                    "avatar": row["avatar"],
+                },
+            }
+            for row in rows[:limit]
+        ],
+        "nextCursor": str(rows[limit - 1]["export_id"]) if len(rows) > limit else None,
+    }
 
 
 @exports.get("/api/exports/<uuid:eid>")
