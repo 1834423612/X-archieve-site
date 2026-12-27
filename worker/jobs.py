@@ -105,8 +105,8 @@ def claim(db, *, lane="all"):
         jobs += sql.SQL(" AND NOT EXISTS (SELECT FROM provider_cooldowns WHERE provider='fxembed')")
         jobs += sql.SQL(""" AND NOT EXISTS (
             SELECT FROM timeline_health h WHERE h.source='mirror' AND h.retry_at>now()
-            AND NOT h.pagination AND h.route=CASE WHEN jobs.payload->>'profileRoute'='media'
-                 THEN 'media' ELSE 'statuses' END
+            AND NOT h.pagination AND h.route=CASE WHEN jobs.payload->>'profileRoute' IN ('media','articles')
+                 THEN jobs.payload->>'profileRoute' ELSE 'statuses' END
             AND EXISTS (SELECT FROM targets t WHERE t.handle=jobs.payload->>'handle' AND t.user_id IS NOT NULL))""")
     elif lane in ("source", "archive", "all"):
         # Skip an entire failing list before the lease or attempts change.
@@ -288,15 +288,19 @@ def schedule(db):
     reply_queue.dispatch(db)
 
 
-def schedule_sweeps(db, job, payload):
+def schedule_sweeps(db, job, payload, *, articles_only=False):
     """Independently page the public listings that can fill gaps in this route."""
     if not payload.get("anchorUserId") or payload.get("recoveryRoute") or payload.get("sweepsQueued"):
         return
-    alternatives = {
-        "replies": ("statuses", "media"),
-        "statuses": ("media",),
-        "media": () if payload.get("listedStatuses") else ("statuses",),
-    }.get(payload.get("profileRoute"))
+    alternatives = (
+        ("articles",)
+        if articles_only
+        else {
+            "replies": ("statuses", "media"),
+            "statuses": ("media",),
+            "media": () if payload.get("listedStatuses") else ("statuses", "articles"),
+        }.get(payload.get("profileRoute"))
+    )
     if not alternatives:
         return
     for alternative in alternatives:
@@ -324,6 +328,7 @@ def schedule_sweeps(db, job, payload):
                 "profileRoute": alternative,
                 "recoveryRoute": alternative,
             },
+            priority=140 if alternative == "articles" else 100,
         )
     payload["sweepsQueued"] = True
     db.execute("UPDATE jobs SET payload=%s WHERE job_id=%s", (Jsonb(payload), job["job_id"]))
@@ -809,7 +814,7 @@ def collect_page(db, j, *, early_profile=False):
                 p.update(recent=False, anchors=[])
             p["headRoute"] = route
         p = {**p, "profileRoute": route}
-        if route != "media":
+        if route in ("replies", "statuses"):
             p["listedStatuses"] = True
         if anchor_items and not any(x["id"] == p["anchorPostId"] for x in items):
             # The seed is archived even when the media listing contains no text posts.
@@ -930,6 +935,8 @@ def collect_page(db, j, *, early_profile=False):
     if anchored and not p.get("recoveryRoute") and state in ("endpoint_exhausted", "recent_scan"):
         if not p.get("listedStatuses"):
             state = "media_only"
+            # Articles get their own cursor and never establish full coverage.
+            schedule_sweeps(db, j, p, articles_only=True)
         elif p.get("headRoute") == "statuses":
             state = "posts_only"
     record_progress(db, scope, p, mode, items, cursor, seen, state, pages)
@@ -984,7 +991,8 @@ def process_mirror(db, j):
         else:
             # The anonymous service can return an unordered, non-paginated
             # popular list. Never pass it a cursor or overwrite the head scan.
-            variant = "media" if p.get("profileRoute") == "media" else "statuses"
+            route = p.get("profileRoute")
+            variant = route if route in ("media","articles") else "statuses"
             rows, _ = fetch_page(
                 "fxembed", "timeline", "id:" + uid, None, profile=variant, secondary=True
             )

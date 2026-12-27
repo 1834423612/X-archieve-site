@@ -221,6 +221,22 @@ class PaginationRecovery(unittest.TestCase):
         self.assertEqual(self.job()["last_error_code"], "anchor_mismatch")
         self.assertEqual(self.job()["state"], "paused")
 
+    def test_media_only_scan_schedules_an_independent_article_supplement(self):
+        self.http.side_effect = [UpstreamError(500), UpstreamError(500), page("19")]
+        process(self.db, self.take())
+        self.assertEqual(self.progress()["state"], "media_only")
+        children = self.recoveries()
+        self.assertEqual([c["payload"]["recoveryRoute"] for c in children], ["articles"])
+        child = children[0]
+        self.assertGreater(child["priority"], self.job()["priority"])
+        url, params, _ = self.read(page("18", cursor="article-cursor"), child["job_id"])
+        self.assertTrue(url.endswith("/articles"))
+        self.assertIsNone(params["cursor"])
+        self.assertEqual(self.read(page("17"), child["job_id"])[1]["cursor"], "article-cursor")
+        self.assertEqual(self.target()["head_ids"], ["19"])
+        self.assertEqual(self.progress()["state"], "media_only")
+        self.assertEqual(self.job(child["job_id"])["state"], "succeeded")
+
     def test_media_only_rescans_always_try_replies_and_recovery_crosses_media_head(self):
         for _ in range(2):
             self.http.reset_mock()

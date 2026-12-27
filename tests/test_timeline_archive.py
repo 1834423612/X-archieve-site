@@ -63,12 +63,14 @@ class TimelineArchiveTest(unittest.TestCase):
         )
         progress = self.db.execute("SELECT state FROM source_progress").fetchone()
         self.assertEqual(progress["state"], "media_only")
-        payload = self.db.execute("SELECT payload FROM jobs WHERE job_type='timeline'").fetchone()[
-            "payload"
-        ]
+        payload = self.db.execute(
+            "SELECT payload FROM jobs WHERE job_type='timeline' AND NOT payload ? 'recoveryRoute'"
+        ).fetchone()["payload"]
         self.assertEqual(payload["reportedStatuses"], 5)
         self.assertEqual(payload["reportedMedia"], 1)
-        task = self.client.get("/api/crawl").json["jobs"][0]
+        task = next(
+            t for t in self.client.get("/api/crawl").json["jobs"] if not t.get("recoveryRoute")
+        )
         self.assertEqual(
             (task["reportedStatuses"], task["reportedMedia"], task["archivedPosts"]),
             (5, 1, 1),
@@ -177,13 +179,18 @@ class TimelineArchiveTest(unittest.TestCase):
         self.assertEqual(self.http.call_args.args[1]["cursor"], "older")
         process(self.db, self.job())
         process(self.db, self.job())
-        self.assertIsNone(self.job())
+        article = self.job()
+        self.assertEqual(article["payload"]["recoveryRoute"], "articles")
         page = self.db.execute("SELECT * FROM source_progress").fetchone()
         self.assertEqual(
             (page["pages"], page["state"], page["endpoint"]),
             (4, "media_only", "fxembed-v2-profile-media"),
         )
         self.assertIsNone(page["cursor"])
+        self.http.side_effect = [{"results": []}]
+        process(self.db, article)
+        self.assertIsNone(self.http.call_args.args[1]["cursor"])
+        self.assertIsNone(self.job())
         self.assertEqual(self.db.execute("SELECT count(*) n FROM posts").fetchone()["n"], 3)
 
     def test_pinned_subject_and_backfill_do_not_advance_when_mismatch_or_limited(self):
