@@ -18,7 +18,6 @@ WAKE = threading.Event()
 OCCUPIED = "state IN ('queued','running','waiting')"
 ACTIVE = "state IN ('queued','running','waiting','retry')"
 RETRY_DELAYS = (60, 300, 900, 3600, 21600)
-QUOTA_MESSAGE = "本期额度已用完，已保存进度并停止。"
 
 
 def _digest(value):
@@ -182,7 +181,7 @@ def _quota(db, run, until):
     db.execute(
         f"""UPDATE private_fx_runs SET state='quota',message=%s,due_at=%s,
              changed_at=clock_timestamp() WHERE run_id=%s AND changed_at=%s AND {ACTIVE}""",
-        (QUOTA_MESSAGE, until, run["run_id"], run["changed_at"]),
+        (fx.QUOTA_MESSAGE, until, run["run_id"], run["changed_at"]),
     )
 
 
@@ -282,7 +281,7 @@ def _advance(db, run, payload, response, uid, more):
         budget = fx._budget(db, run["session_tag"])
         quota = budget["quotaAt"]
         if quota:
-            state, message = "quota", QUOTA_MESSAGE
+            state, message = "quota", fx.QUOTA_MESSAGE
         elif state == "retry":
             delay = RETRY_DELAYS[min(retries - 1, len(RETRY_DELAYS) - 1)]
             if response.get("retryAfter"):

@@ -528,6 +528,29 @@ class AccountRuns(TestCase):
         self.assertEqual(self.summary()["run"]["state"], "stopped")
         self.launch.assert_called_once()
 
+    def test_quota_exhaustion_also_stops_deferred_retry_before_window_resets(self):
+        self.start()
+        self.launch.return_value = {"code": 503}
+        runs.tick()
+        other = self.ids[1]
+        self.assertEqual(
+            self.send("run", id=other, action="profile", confirm=True).status_code, 202
+        )
+        self.advance()
+        self.launch.return_value = {
+            "code": 200,
+            "user": {"id": "43", "screen_name": "second", "protected": True},
+        }
+        runs.tick()
+        self.advance()
+        self.launch.return_value = {"code": 200, "results": []}
+        with patch.object(fx, "DAILY", 1):
+            runs.tick()
+        self.assertEqual(self.summary()["run"]["state"], "quota")
+        self.advance()
+        runs.tick()
+        self.assertEqual(self.launch.call_count, 3)
+
     def test_pending_request_is_not_marked_interrupted_by_another_worker(self):
         self.start()
         self.db.execute("update private_fx_runs set state='running'")

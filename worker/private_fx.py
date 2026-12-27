@@ -37,6 +37,7 @@ FX = ROOT.parent / "FxEmbed"
 MINUTE, HOURLY, DAILY = 25, 1200, 3000
 INTERVAL = 60 / MINUTE
 LOCK = 735399442
+QUOTA_MESSAGE = "本期额度已用完，已保存进度并停止。"
 private_fx = Blueprint("private_fx", __name__, url_prefix="/api/private-fx")
 
 
@@ -633,9 +634,7 @@ def authorize_page(db, data, *, auto=False, preview=False):
     if (auto or preview) and not binding and info["quotaAt"]:
         until = datetime.fromisoformat(info["quotaAt"])
         seconds = max(1, math.ceil((until - datetime.now(until.tzinfo)).total_seconds()))
-        raise Refused(
-            "本期额度已用完，已保存进度并停止。", 429, seconds, reason="quota", until=until
-        )
+        raise Refused(QUOTA_MESSAGE, 429, seconds, reason="quota", until=until)
     if (auto or preview) and blocked == "interval":
         return (
             None,
@@ -657,6 +656,20 @@ def authorize_page(db, data, *, auto=False, preview=False):
            VALUES (%s,%s,%s) RETURNING seq""",
         (int(target["id"]), tag, binding),
     ).fetchone()["seq"]
+    # The budget belongs to the session. A sleeping grant must not miss a
+    # short exhausted window and silently restart when its retry becomes due.
+    if not binding and (
+        info["minuteUsed"] + 1 >= MINUTE
+        or info["hourlyUsed"] + 1 >= HOURLY
+        or info["used"] + 1 >= DAILY
+    ):
+        until = _budget(db, tag)["quotaAt"]
+        if until:
+            db.execute(
+                """UPDATE private_fx_runs SET state='quota',due_at=%s,message=%s,
+                   changed_at=clock_timestamp() WHERE state='retry' AND job_id<>%s""",
+                (until, QUOTA_MESSAGE, int(target["id"])),
+            )
     return seq, target, tag, payload, None
 
 
