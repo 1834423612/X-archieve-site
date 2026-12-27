@@ -851,11 +851,15 @@ test("作者离线包排队、轮询、刷新恢复和撤销后的下载检查",
   await page.goto("/authors/a1");
   const region = page.getByRole("region", { name: "作者离线阅读包" });
   await region.getByRole("button", { name: "生成离线包" }).click();
-  await expect(region.getByRole("status")).toHaveText("离线包已排队");
+  await expect(region.getByRole("status")).toHaveText(
+    "离线包已排队，可离开此页，稍后回到这里下载。",
+  );
   await expect(
     region.getByRole("button", { name: "生成离线包" }),
   ).toBeDisabled();
-  await expect(region.getByRole("status")).toHaveText("正在生成离线包");
+  await expect(region.getByRole("status")).toHaveText(
+    "正在生成离线包，可离开此页，稍后回到这里下载。",
+  );
   await page.reload();
   await expect(region.getByRole("link", { name: "下载 ZIP" })).toBeVisible();
   await Promise.all([

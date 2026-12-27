@@ -126,19 +126,34 @@ export default function AuthorExport({ accountId }) {
           onClick={request}
           disabled={loading || busy || working(job)}
         >
-          <Icon icon="lucide:package" size={16} />
+          <Icon
+            icon={
+              state === "running"
+                ? "lucide:loader-circle"
+                : state === "queued"
+                  ? "lucide:clock"
+                  : "lucide:package"
+            }
+            className={state === "running" ? "motion-safe:animate-spin" : ""}
+            size={16}
+          />
           {job && !working(job) ? "重新生成离线包" : "生成离线包"}
         </button>
       </div>
       {job && (
         <p className={muted + " mt-2"} role="status">
           {labels[state] || state}
+          {working(job) && <>，可离开此页，稍后回到这里下载。</>}
           {state === "succeeded" && (
             <>
               {" "}
               · {job.events} 条记录 · 有效至 {dateLabel(job.expiresAt, true)}
               {job.missingAttachments > 0 && (
-                <> · {job.missingAttachments} 个附件尚未归档</>
+                <>
+                  {" "}
+                  · {job.missingAttachments}{" "}
+                  个附件尚未归档，待下载完成后可重新生成。
+                </>
               )}
             </>
           )}
