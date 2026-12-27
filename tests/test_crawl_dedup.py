@@ -3,6 +3,7 @@
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
+from pathlib import Path
 from unittest import TestCase
 from unittest.mock import patch
 
@@ -43,6 +44,39 @@ class DedupTest(TestCase):
             (task["job_id"],),
         )
         return task
+
+    def test_old_empty_sweeps_coalesce_without_losing_checkpoints_or_renewing_attempts(self):
+        for key in ("older", "newer", "started", "byname", "held"):
+            queue(self.db, "timeline", key, {
+                "source": "fxembed", "handle": "reader", "anchorUserId": "7",
+                "scope": key, "profileRoute": "statuses", "recoveryRoute": "statuses",
+                "backlog": True, "byHandle": key == "byname",
+            })
+        self.db.execute("""INSERT INTO source_progress(scope,state,pages,cursor)
+                          VALUES ('started:fxembed','in_progress',4,'next-page')""")
+        self.db.execute("UPDATE jobs SET attempts=4 WHERE dedupe_key='older'")
+        self.db.execute("UPDATE jobs SET state='paused',last_error_code='manual_pause' WHERE dedupe_key='held'")
+        sql = (Path(__file__).resolve().parents[1] / "db/053_merge_empty_sweeps.sql").read_text()
+        self.db.execute(sql)
+        self.db.execute(sql)
+        rows = {r["dedupe_key"]: r for r in self.db.execute("SELECT * FROM jobs")}
+        self.assertEqual(len(rows), 5)
+        self.assertEqual({k for k, v in rows.items() if v["state"] == "ready"}, {"older","started","byname"})
+        self.assertEqual(rows["older"]["attempts"], 4)
+        self.assertEqual(rows["held"]["last_error_code"], "manual_pause")
+        self.assertEqual(rows["newer"]["payload"]["mergedInto"], rows["older"]["job_id"])
+        self.assertFalse(crawl.retry_job(self.db, rows["newer"]["job_id"]))
+        self.assertFalse(crawl.retry_job(self.db, rows["held"]["job_id"]))
+        self.assertEqual(crawl.dashboard(self.db,{})["counts"]["all"], 4)
+        self.assertEqual(self.db.execute("SELECT cursor FROM source_progress").fetchone()["cursor"],"next-page")
+
+    def test_retry_of_old_post_cannot_duplicate_a_newer_active_task(self):
+        for key in ("first", "second"):
+            queue(self.db, "status", key, {"source": "fxembed", "id": "901", "scope": key})
+        first = self.db.execute(
+            "UPDATE jobs SET state='paused' WHERE dedupe_key='first' RETURNING job_id"
+        ).fetchone()["job_id"]
+        self.assertFalse(crawl.retry_job(self.db, first))
 
     def test_ordinary_status_inputs_share_a_finished_request_even_after_ten_minutes(self):
         url = "https://twitter.com/reader/status/901?token=discard"

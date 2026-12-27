@@ -275,6 +275,20 @@ def retry_job(db, jid):
                            ELSE now() END,
              last_error_code=CASE WHEN last_error_code='manual_pause' THEN NULL ELSE last_error_code END
           WHERE job_id=%s AND state IN ('paused','dead_letter')
+          AND last_error_code IS DISTINCT FROM 'merged_sweep'
+          AND NOT EXISTS (
+              SELECT FROM jobs active WHERE active.state IN ('ready','leased')
+                AND active.job_type=jobs.job_type AND (
+                  (jobs.job_type='status' AND active.payload->>'id'=jobs.payload->>'id')
+                  OR (jobs.job_type='timeline' AND jobs.payload ? 'recoveryRoute'
+                      AND active.payload->>'anchorUserId'=jobs.payload->>'anchorUserId'
+                      AND active.payload->>'recoveryRoute'=jobs.payload->>'recoveryRoute'
+                      AND coalesce(active.payload->>'byHandle','false')=coalesce(jobs.payload->>'byHandle','false')
+                      AND active.payload->>'handle'=jobs.payload->>'handle'
+                      AND active.payload->>'source'=jobs.payload->>'source'
+                      AND NOT EXISTS (SELECT FROM source_progress s
+                          WHERE s.scope IN (coalesce(active.payload->>'scope',active.job_id::text)||':fxembed',
+                                            coalesce(jobs.payload->>'scope',jobs.job_id::text)||':fxembed')))))
           AND NOT (job_type='status' AND EXISTS (SELECT FROM exclusions e WHERE e.post_id=jobs.payload->>'id'))
           RETURNING job_type,payload""",
         (jid,),
@@ -375,7 +389,8 @@ def dashboard(db, args):
             SELECT FROM jobs j WHERE j.job_id=t.job_id AND j.attempts>0
         )) AS retry
         FROM collection_tasks t
-        WHERE NOT (t.mode='status' AND EXISTS (SELECT FROM exclusions e WHERE e.post_id=t.target)))"""
+        WHERE t.last_error_code IS DISTINCT FROM 'merged_sweep'
+          AND NOT (t.mode='status' AND EXISTS (SELECT FROM exclusions e WHERE e.post_id=t.target)))"""
     # Keep the global schedule and the rows on this page consistent with claim().
     cooldowns = """
       LEFT JOIN provider_cooldowns c ON c.provider=r.provider
