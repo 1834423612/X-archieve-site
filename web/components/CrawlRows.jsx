@@ -157,6 +157,7 @@ function MirrorResult({ mirror }) {
         ? "核对时间线，新增 " + mirror.added + " 条主帖"
         : "已核对时间线，没有新增主帖",
     handoff: "已接手单帖",
+    unconfirmed: "账号状态未核实，交由官方来源核对",
     unavailable: "未取得有效结果，交由官方来源处理",
     limited: "需等待冷却",
   }[mirror.state];

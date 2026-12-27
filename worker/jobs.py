@@ -599,11 +599,25 @@ def collect_page(db, j, *, early_profile=False):
                 uid = tracked["user_id"]
                 if p["source"] == "fxembed":
                     if not uid:
-                        options = {"official_only": True} if p.get("mirror") else {}
+                        mirror = p.get("mirror") if isinstance(p.get("mirror"), dict) else {}
+                        options = {"official_only": True} if mirror else {}
+                        if mirror.get("state") == "unconfirmed" and j["attempts"] > 1:
+                            options = {}
                         hint = tracked["prior_uid"] or p.get("profileHint")
                         if hint:
                             options["prior_uid"] = hint
-                        profile = public_profile(target, **options)
+                        try:
+                            profile = public_profile(target, **options)
+                        except UpstreamError as error:
+                            if (
+                                mirror.get("state") == "unconfirmed"
+                                and error.status == 404
+                                and not error.retry_after
+                            ):
+                                raise SourceError(
+                                    "Inconclusive public profile", "profile_unconfirmed"
+                                ) from error
+                            raise
                         uid = profile["id"]
                         guard(db)
                         fence(db, j)
@@ -958,10 +972,12 @@ def process_mirror(db, j):
             if getattr(exc, "limit_recorded", False):
                 cooldown = None
     except SourceError as exc:
-        if not uid and exc.code == "profile_unconfirmed" and getattr(exc, "remote_uid", None):
+        if not uid and exc.code == "profile_unconfirmed":
             # Let the official worker check the exact numeric profile. Never
             # bind, request a timeline by ID or infer access from a mirror hint.
-            p["profileHint"] = exc.remote_uid
+            state = "unconfirmed"
+            if getattr(exc, "remote_uid", None):
+                p["profileHint"] = exc.remote_uid
         if exc.code in ("profile_protected", "profile_login_required", "profile_mismatch"):
             raise
     except (ValueError, OSError, urllib3.exceptions.HTTPError):
@@ -1135,6 +1151,12 @@ def handle_failure(db, j, exc):
     p = j["payload"]
     timeline = j["job_type"] == "timeline" and p.get("source") == "fxembed"
     exhausted = j["attempts"] >= j["max_attempts"]
+    if timeline and error == "profile_unconfirmed" and not exhausted and j["attempts"] <= 3:
+        # Guest lookups sometimes omit the UID and return it on a later
+        # attempt. Do not infer a suspension or unlock a private query.
+        delay = max(delay, (900, 3600, 21600)[max(0, j["attempts"] - 1)] + j["job_id"] % 60)
+        release(db, j, "ready", delay, error)
+        return
     transient = bool(status and (500 <= status < 600 or status == 408)) or (
         not status and can_try_alternative(exc)
     )

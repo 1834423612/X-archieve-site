@@ -61,6 +61,7 @@ class AutomaticRetry(TestCase):
         self.assertEqual(info["counts"]["all"], 1)
         self.assertEqual(info["jobs"][0]["error"], "http_500")
         self.assertEqual(info["jobs"][0]["pages"], 7)
+
         self.assertTrue(info["jobs"][0]["autoRetry"])
         self.assertNotIn("next-7", str(info))
         with patch("worker.sources.request_json", return_value={"results": []}) as upstream:
@@ -68,6 +69,15 @@ class AutomaticRetry(TestCase):
         self.assertEqual(upstream.call_args.args[1]["cursor"], "next-7")
         self.assertEqual(self.current()["state"], "succeeded")
         self.assertEqual(dashboard(self.db, {})["retryCount"], 0)
+
+    def test_incomplete_profile_evidence_rechecks_slowly_without_marking_suspended(self):
+        self.timeline()
+        handle_failure(self.db, self.take(), SourceError("Unconfirmed", "profile_unconfirmed"))
+        job = self.current()
+        self.assertEqual(job["state"], "ready")
+        self.assertEqual(job["last_error_code"], "profile_unconfirmed")
+        self.assertGreaterEqual((job["run_after"] - job["updated_at"]).total_seconds(), 900)
+        self.assertIsNone(self.db.execute("select 1 from remote_accounts").fetchone())
 
     def test_429_rejoins_queue_without_bypassing_cooldown_and_can_still_be_paused(self):
         self.timeline()

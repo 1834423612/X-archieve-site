@@ -87,6 +87,29 @@ class MirrorTests(TestCase):
         self.assertEqual(self.transport.call_args_list[2].args[0], PRIMARY + "/2/profile/id:9")
         self.assertEqual(feed(self.db, {})["total"], 1)
 
+    def test_intermittent_missing_uid_is_rechecked_in_a_later_public_attempt(self):
+        enqueue(self.db, [("handle", "folio")])
+        jobs.schedule(self.db)
+        self.transport.side_effect = [
+            {"code": 404, "reason": "suspended"},
+            UpstreamError(404),
+            UpstreamError(404),
+            {"code": 404, "reason": "suspended", "id": "9"},
+            {"user": {"id": "9", "screen_name": "folio", "protected": False}},
+            {"results": [row("7")]},
+        ]
+        jobs.process_mirror(self.db, self.take())
+        first = jobs.claim(self.db, lane="source")
+        with self.assertRaises(sources.SourceError) as report:
+            jobs.process(self.db, first)
+        jobs.handle_failure(self.db, first, report.exception)
+        self.assertEqual(self.transport.call_count, 2)
+        self.assertIsNone(jobs.claim(self.db, lane="source"))
+        self.db.execute("update jobs set run_after=now() where job_type='timeline'")
+        jobs.process(self.db, jobs.claim(self.db, lane="source"))
+        self.assertEqual(feed(self.db, {})["total"], 1)
+        self.assertIsNone(self.db.execute("select 1 from remote_accounts").fetchone())
+
     def test_self_500_returns_to_primary_without_recording_an_unavailable_post(self):
         enqueue(self.db, [("handle", "folio")])
         jobs.schedule(self.db)
