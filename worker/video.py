@@ -256,7 +256,13 @@ def capture_hls(url, chunks, output, limit, fetch, validate):
     if master.is_variant:
         if not master.playlists:
             raise ValueError("Empty HLS master playlist")
-        rendition = max(master.playlists, key=lambda item: item.stream_info.bandwidth or 0)
+
+        def quality(item):
+            info = item.stream_info
+            width, height = info.resolution or (0, 0)
+            return width * height, info.bandwidth or 0
+
+        rendition = max(master.playlists, key=quality)
         selected = [read_playlist(rendition.absolute_uri)]
         if group := rendition.stream_info.audio:
             choices = [m for m in master.media if m.type == "AUDIO" and m.group_id == group]

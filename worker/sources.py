@@ -9,13 +9,14 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
-from urllib.parse import parse_qsl, urlencode, urlsplit
+from urllib.parse import urlencode, urlsplit
 
 import urllib3
 
 from .evidence import is_recommendation, sanitize
 from .ingest import digest, handle, identifier, normalize
 from .media import UpstreamError
+from .quality import best_video, original_photo, original_profile
 
 
 class SourceError(ValueError):
@@ -107,9 +108,7 @@ def request_json(endpoint, params, headers):
             try:
                 obj = json.loads(data)
             except (ValueError, RecursionError) as exc:
-                raise SourceError(
-                    "Invalid provider JSON", "invalid_response", retryable=True
-                ) from exc
+                raise SourceError("Invalid provider JSON", "invalid_response", retryable=True) from exc
             if not isinstance(obj, dict):
                 raise SourceError("Invalid provider page", "invalid_response", retryable=True)
             return obj
@@ -138,32 +137,7 @@ def attachments(row, paid):
         if kind not in ("gif", "video", "animated_gif", "image", "photo"):
             continue
         video = kind in ("gif", "video", "animated_gif")
-        if video:
-            variants = (m.get("video_info") or {}).get("variants") or m.get("formats") or []
-            formats = []
-            for v in variants:
-                container = str(
-                    v.get("container") or v.get("content_type") or v.get("contentType") or ""
-                ).lower()
-                rank = {
-                    "mp4": 2,
-                    "video/mp4": 2,
-                    "m3u8": 1,
-                    "application/x-mpegurl": 1,
-                    "application/vnd.apple.mpegurl": 1,
-                }.get(container)
-                if rank and v.get("url"):
-                    formats.append((rank, v.get("bitrate") or 0, v["url"]))
-            url = max(formats)[2] if formats else (None if paid else m.get("url"))
-        else:
-            url = m.get("media_url_https") or m.get("url")
-            if url:
-                parts = urlsplit(url)
-                if parts.hostname == "pbs.twimg.com" and parts.path.startswith("/media/"):
-                    params = [
-                        (k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True) if k != "name"
-                    ]
-                    url = parts._replace(query=urlencode([*params, ("name", "orig")])).geturl()
+        url = best_video(m, paid) if video else original_photo(m.get("media_url_https") or m.get("url"))
         result.append(
             {
                 "kind": "video" if video else "image",
@@ -200,8 +174,8 @@ def convert(row, paid, depth=0):
         "handle": author.get("userName") or author.get("screen_name"),
         "name": author.get("name"),
         "bio": author.get("description"),
-        "avatar": author.get("avatar_url") or author.get("profilePicture"),
-        "banner": author.get("banner_url") or author.get("coverPicture"),
+        "avatar": original_profile(author.get("avatar_url") or author.get("profilePicture")),
+        "banner": original_profile(author.get("banner_url") or author.get("coverPicture")),
     }
     original = row.get("retweeted_tweet") or row.get("reposted_status")
     if isinstance(original, dict) and depth < 2:
@@ -241,7 +215,7 @@ def convert(row, paid, depth=0):
                 "id": identifier(reposter["id"]),
                 "handle": reposter.get("screen_name"),
                 "name": reposter.get("name"),
-                "avatar": reposter.get("avatar_url"),
+                "avatar": original_profile(reposter.get("avatar_url")),
             },
             eventAt=None,
         )
@@ -305,7 +279,14 @@ def public_profile(name):
             if origin == origins[-1] or not can_try_alternative(exc):
                 raise
             continue
-        return profile
+        return {
+            **profile,
+            **{
+                key: original_profile(profile[key])
+                for key in ("avatar_url", "banner_url")
+                if isinstance(profile.get(key), str)
+            },
+        }
 
 
 def resolve_account(source, name):
@@ -457,9 +438,7 @@ def fetch_page(source, mode, target, cursor, window=None, *, conversation=None, 
             data.get("replies"), list
         ):
             if cursor:
-                raise SourceError(
-                    "Missing replies on continuation", "missing_replies", retryable=True
-                )
+                raise SourceError("Missing replies on continuation", "missing_replies", retryable=True)
             return items, None
         conversation.has_replies = True
         rows = conversation_rows(target, data["replies"], data.get("thread"), conversation.previous)
@@ -528,12 +507,7 @@ def fetch_page(source, mode, target, cursor, window=None, *, conversation=None, 
     for row in rows:
         if is_recommendation(row):
             continue
-        if (
-            mode == "status"
-            and not conversation
-            and isinstance(row, dict)
-            and row.get("id") != target
-        ):
+        if mode == "status" and not conversation and isinstance(row, dict) and row.get("id") != target:
             continue
         if conversation:
             # Ignore descendants of a rejected or unparseable row on this page.
@@ -558,9 +532,7 @@ def fetch_page(source, mode, target, cursor, window=None, *, conversation=None, 
                 if not window[0] <= stamp.timestamp() < window[1]:
                     continue
                 owner = row.get("reposted_by") or row.get("author") or {}
-                if (
-                    owner.get("userName") or owner.get("screen_name") or ""
-                ).lower() != target.lower():
+                if (owner.get("userName") or owner.get("screen_name") or "").lower() != target.lower():
                     continue
             parsed = convert(row, source == "twitterapi")
             for post in parsed:
