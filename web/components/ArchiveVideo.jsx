@@ -329,17 +329,18 @@ function Player({ src, item, full, compact, onExpand, suspended, playback }) {
     }, 600);
   }
 
-  // Layout cleanup runs before React removes the old video or pauses it for
-  // the viewer. Consume a handoff only in the opposite view of this exact URL.
+  // A handoff belongs to this clip and this viewer session. A swipe back to
+  // an earlier slide is also a handoff, even if both players are full size.
   useLayoutEffect(() => {
     if (suspended) return;
     const v = video.current;
     const previous = playback?.current;
-    const saved =
-      previous?.src === src && previous.full !== full ? previous : null;
+    const saved = previous?.src === src ? previous : null;
     if (playback) playback.current = null;
     function restorePosition() {
-      v.currentTime = saved.time;
+      v.currentTime = Number.isFinite(v.duration)
+        ? clamp(saved.time, v.duration)
+        : saved.time;
       v.playbackRate = saved.rate;
       choosePlayer();
     }
@@ -356,20 +357,23 @@ function Player({ src, item, full, compact, onExpand, suspended, playback }) {
       else
         v.addEventListener("loadedmetadata", restorePosition, { once: true });
     }
-    const stop = observe(v, full, pausedByUser, saved && !saved.paused, () =>
+    const stop = observe(v, full, pausedByUser, saved?.playing, () =>
       setReady(true),
     );
     return () => {
       v.removeEventListener("loadedmetadata", restorePosition);
       if (playback) {
+        const state = players.get(v);
+        // The browser also pauses unseen siblings. Only a deliberate pause
+        // should keep a new slide from following the autoplay preference.
         playback.current =
           saved && !v.readyState
-            ? { ...saved, full }
+            ? saved
             : {
                 src,
-                full,
                 time: v.currentTime,
-                paused: v.paused && !players.get(v).resume,
+                paused: state.paused || v.ended,
+                playing: !v.paused || !!state.resume,
                 rate: v.playbackRate,
                 muted: v.muted,
                 volume: v.volume,
@@ -584,7 +588,7 @@ function Player({ src, item, full, compact, onExpand, suspended, playback }) {
         src={src}
         muted={muted}
         playsInline
-        preload={full ? "metadata" : "none"}
+        preload={full && !suspended ? "metadata" : "none"}
         aria-label={item.alt || "归档视频"}
         className="absolute inset-0 size-full cursor-pointer object-contain"
         onClick={pressSurface}
@@ -608,9 +612,14 @@ function Player({ src, item, full, compact, onExpand, suspended, playback }) {
           setVolume(v.volume);
           setMuted(v.muted);
         }}
+        onRateChange={({ currentTarget: v }) => setRate(v.playbackRate)}
         onPlay={({ currentTarget: v }) => {
           // Native fullscreen and picture-in-picture also expose playback controls.
           if (v.paused) return;
+          const state = players.get(v);
+          if (!state) return v.pause();
+          if (active !== v || state.paused) state.manual = true;
+          state.paused = false;
           if (active !== v) {
             active?.pause();
             active = v;
@@ -624,9 +633,18 @@ function Player({ src, item, full, compact, onExpand, suspended, playback }) {
         onCanPlay={() => bufferingState(false)}
         onWaiting={() => bufferingState(true)}
         onPause={({ currentTarget: v }) => {
+          // A quick pause/play or a viewer handoff can leave a stale pause
+          // event in the media task queue. Trust the current element.
+          if (!v.paused) return;
           bufferingState(false);
           setPlaying(false);
-          if (players.get(v)?.paused) return;
+          const state = players.get(v);
+          if (state?.paused) return;
+          if (state && active === v && !v.ended && !v.error && !document.hidden) {
+            state.paused = true;
+            setHeld(true);
+            return;
+          }
           hide();
           setSettings(false);
         }}
@@ -784,7 +802,6 @@ function Player({ src, item, full, compact, onExpand, suspended, playback }) {
                     className="min-h-8 rounded-lg hover:bg-white/20 aria-pressed:bg-white aria-pressed:text-black"
                     onClick={() => {
                       video.current.playbackRate = speed;
-                      setRate(speed);
                       box.current
                         .querySelector("[data-settings]")
                         ?.focus({ preventScroll: true });

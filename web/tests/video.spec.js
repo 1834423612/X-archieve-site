@@ -377,6 +377,67 @@ test("暂停后展开，时间、静音、音量和播放速度双向同步", as
   await expect(video).toHaveJSProperty("playbackRate", 0.75);
 });
 
+test("大屏来回切换时保留本次播放记录，未看过的相邻片段正常自动预览", async ({
+  page,
+}) => {
+  const inline = (await feed(page, false, true)).first();
+  const first = inline.locator("video");
+  await expect(first).toHaveJSProperty("duration", 15);
+  await inline.press("k");
+  await first.evaluate((video) => {
+    video.currentTime = 7;
+    video.playbackRate = 1.5;
+    video.muted = false;
+  });
+  await inline.getByRole("button", { name: "展开视频" }).click();
+  const viewer = page.getByRole("dialog", { name: "媒体查看器" });
+  const original = viewer.locator('video[src="/api/media/201"]');
+  await expect(original).toHaveJSProperty("currentTime", 7);
+  await expect(original).toHaveJSProperty("paused", true);
+  await viewer.getByRole("button", { name: "下一个媒体" }).click();
+  const next = viewer.locator('video[src="/api/media/301"]');
+  await expect(next).toHaveJSProperty("paused", false);
+  await expect(next).toHaveJSProperty("muted", true);
+  await expect(next).toHaveJSProperty("playbackRate", 1);
+  await viewer.getByRole("button", { name: "上一个媒体" }).click();
+  await expect(original).toHaveJSProperty("currentTime", 7);
+  await expect(original).toHaveJSProperty("paused", true);
+  await expect(original).toHaveJSProperty("muted", false);
+  await expect(original).toHaveJSProperty("playbackRate", 1.5);
+  await viewer.getByRole("button", { name: "关闭媒体" }).click();
+  await expect(first).toHaveJSProperty("currentTime", 7);
+  await expect(first).toHaveJSProperty("paused", true);
+});
+
+test("浏览器原生倍速和暂停操作同步到控制栏，离开视野后不强制重播", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1280, height: 540 });
+  const players = await feed(page);
+  const player = players.first();
+  const video = player.locator("video");
+  await expect(video).toHaveJSProperty("paused", false);
+  await video.evaluate((v) => {
+    v.playbackRate = 1.75;
+    v.pause();
+  });
+  await player.hover();
+  await player.getByRole("button", { name: "播放设置" }).click();
+  await expect(player.getByRole("button", { name: "1.75 倍速" })).toHaveAttribute(
+    "aria-pressed",
+    "true",
+  );
+  await player.press("Escape");
+  const other = players.nth(4).locator("video");
+  await other.scrollIntoViewIfNeeded();
+  await expect(other).toHaveJSProperty("paused", false);
+  await player.scrollIntoViewIfNeeded();
+  await expect(other).toHaveJSProperty("paused", true);
+  await expect(video).toHaveJSProperty("paused", true);
+  await video.evaluate((v) => v.play());
+  await expect(player.getByRole("button", { name: "暂停" })).toBeVisible();
+});
+
 test("打开图片查看器时暂停后台视频，离开后自动播放保持静音", async ({
   page,
 }) => {
