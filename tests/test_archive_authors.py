@@ -79,6 +79,54 @@ class ArchiveAuthorsTest(unittest.TestCase):
         self.assertLess(tasks[0]["priority"], tasks[1]["priority"])
         self.assertLess(tasks[1]["priority"], 100)
 
+    def test_promote_only_legacy_default_ready_profile_jobs_for_explicit_subject(self):
+        # Simulate a pre-upgrade reply whose profile is already in a long queue.
+        author = ingest.profile_author("writer", PROFILE)
+        post = {
+            "id": "123",
+            "author": author,
+            "kind": "reply",
+            "media": [{"kind": "image", "url": "https://pbs.twimg.com/media/post.jpg"}],
+        }
+        page = {"posts": [post]}
+        ingest.ingest_page(self.db, page, "fxembed")
+        self.db.execute("UPDATE jobs SET priority=100")
+
+        def tasks():
+            return {
+                r["role"]: (r["job_id"], r["priority"], r["state"])
+                for r in self.db.execute(
+                    """SELECT role,job_id,priority,j.state FROM jobs j
+                       JOIN media_variants v ON v.variant_id=j.media_variant_id
+                       JOIN media_slots s USING(slot_id)"""
+                )
+            }
+
+        original = tasks()
+        ingest.ingest_page(self.db, page, "fxembed", profile_ids=set())
+        self.assertEqual(tasks(), original)
+        self.client.post("/api/crawl", json={"text": "@writer"})
+        ingest.save_public_profile(self.db, "writer", PROFILE)
+        self.assertEqual(
+            tasks(),
+            {
+                "avatar": (original["avatar"][0], 5, "ready"),
+                "banner": (original["banner"][0], 10, "ready"),
+                "attachment": original["attachment"],
+            },
+        )
+        self.db.execute("UPDATE jobs SET priority=100")
+        ingest.ingest_page(self.db, page, "fxembed", profile_ids={"500"})
+        self.assertEqual(tasks()["avatar"][1], 5)
+        self.db.execute(
+            "UPDATE jobs SET priority=100,state='paused' WHERE job_id=%s",
+            (original["avatar"][0],),
+        )
+        self.db.execute("UPDATE jobs SET priority=1 WHERE job_id=%s", (original["banner"][0],))
+        preserved = tasks()
+        ingest.save_public_profile(self.db, "writer", PROFILE)
+        self.assertEqual(tasks(), preserved)
+
     def test_historical_status_only_lists_its_root_and_exclusion_removes_it(self):
         ingest.queue(self.db, "status", "manual", {"id": "100", "source": "fxembed"})
         ingest.queue(

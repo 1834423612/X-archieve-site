@@ -148,10 +148,10 @@ def save_public_profile(db, name, profile):
     ).fetchone():
         raise ValueError("Tracked account unavailable or identity changed")
     rid = observation(db, "fxembed", "fxembed-v2-profile", "profile")
-    upsert_author(db, author, rid)
+    upsert_author(db, author, rid, promote=True)
 
 
-def upsert_author(db, a, rid):
+def upsert_author(db, a, rid, *, promote=False):
     uid = a["id"]
     db.execute(
         "INSERT INTO users(user_id) VALUES (%s) ON CONFLICT(user_id) DO UPDATE SET last_observed_at=now()",
@@ -170,9 +170,22 @@ def upsert_author(db, a, rid):
             continue
         if not url.startswith("https://"):
             raise ValueError("Invalid profile media URL")
+        priority = 5 if role == "avatar" else 10
+        # A previous observation as a commenter may already own this URL.
+        # Reuse that job without dropping its retry delay or reviving a lease.
         existing = db.execute(
-            "UPDATE profile_assets SET last_response_id=%s WHERE user_id=%s AND role=%s AND source_url=%s RETURNING slot_id",
-            (rid, uid, role, url),
+            """WITH matched AS (
+                   UPDATE profile_assets SET last_response_id=%s
+                   WHERE user_id=%s AND role=%s AND source_url=%s RETURNING slot_id
+               ), promoted AS (
+                   UPDATE jobs j SET priority=%s
+                   FROM matched m JOIN media_variants v USING(slot_id)
+                   WHERE %s AND v.variant_key='playback' AND v.state IN ('queued','failed')
+                     AND j.job_type='download' AND j.dedupe_key=v.variant_id::text
+                     AND j.media_variant_id=v.variant_id AND j.state='ready' AND j.priority=100
+               )
+               SELECT slot_id FROM matched""",
+            (rid, uid, role, url, priority, promote),
         ).fetchone()
         if existing:
             continue
@@ -188,9 +201,7 @@ def upsert_author(db, a, rid):
                          VALUES (%s,'playback',%s,%s,now()) RETURNING variant_id""",
             (slot, rid, url),
         ).fetchone()["variant_id"]
-        queue(
-            db, "download", str(vid), {"profile": uid}, vid, priority=5 if role == "avatar" else 10
-        )
+        queue(db, "download", str(vid), {"profile": uid}, vid, priority=priority)
     if a["handle"]:
         last = db.execute(
             "SELECT * FROM handle_history WHERE user_id=%s AND superseded_observed_at IS NULL ORDER BY history_id DESC LIMIT 1",
@@ -221,18 +232,18 @@ def queue(db, job, key, payload, variant=None, *, priority=100):
     )
 
 
-def observe_author(db, author, rid, authors):
+def observe_author(db, author, rid, authors, profile_ids):
     # Only consecutive identical observations for this user are redundant.
     # A -> B -> A must still produce three entries in handle history.
     if author and authors.get(author["id"]) != author:
-        upsert_author(db, author, rid)
+        upsert_author(db, author, rid, promote=profile_ids is not None and author["id"] in profile_ids)
         authors[author["id"]] = author
 
 
-def save_post(db, p, rid, authors, selected):
+def save_post(db, p, rid, authors, selected, profile_ids):
     pid = p["id"]
     author = p["author"]
-    observe_author(db, author, rid, authors)
+    observe_author(db, author, rid, authors, profile_ids)
     date = p["createdAt"]
     db.execute(
         """INSERT INTO posts(post_id,author_user_id,source_created_at,source_created_at_provenance,is_stub,availability)
@@ -310,7 +321,7 @@ def save_post(db, p, rid, authors, selected):
                 (pid, p[key], relation, rid),
             )
     owner = p.get("owner", author)
-    observe_author(db, owner, rid, authors)
+    observe_author(db, owner, rid, authors, profile_ids)
     repost = p["kind"] == "repost"
     event_time = p["eventAt"] if repost else (p["eventAt"] or date)
     event_id = p.get("eventId") or (None if repost else pid)
@@ -408,7 +419,7 @@ def ingest_page(db, page, source="import", *, endpoint=None, profile_ids=None):
                         author.update(bio=None, avatar=None, banner=None)
                 if item.get("_context"):
                     p["_context"] = True
-                save_post(db, p, rid, authors, selected)
+                save_post(db, p, rid, authors, selected, profile_ids)
                 db.execute(
                     "INSERT INTO captured_items VALUES (%s,%s,%s,%s)",
                     (rid, ordinal, pid, Jsonb(p)),
