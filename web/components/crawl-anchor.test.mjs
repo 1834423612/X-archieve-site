@@ -13,6 +13,7 @@ const job = {
 
 test("初次查找账号失败时允许用帖子重试，保留已有断点和限流", () => {
   assert.equal(canVerifyAuthor(job), true);
+  assert.equal(canVerifyAuthor({ ...job, error: "profile_unconfirmed" }), true);
   assert.equal(
     canVerifyAuthor({ ...job, error: "http_500", state: "dead_letter" }),
     true,

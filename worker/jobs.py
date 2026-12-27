@@ -554,7 +554,13 @@ def collect_page(db, j, *, early_profile=False):
     anchor_items = []
     route = None
     if mode == "timeline":
-        tracked = db.execute("SELECT user_id FROM targets WHERE handle=%s", (target,)).fetchone()
+        tracked = db.execute(
+            """SELECT t.user_id, r.user_id AS prior_uid FROM targets t
+               LEFT JOIN remote_accounts r ON r.handle=t.handle
+                 AND r.reason='suspended' AND r.resolved_at IS NULL
+               WHERE t.handle=%s""",
+            (target,),
+        ).fetchone()
         if anchored:
             if not tracked:
                 raise SourceError("Missing tracked account")
@@ -593,8 +599,10 @@ def collect_page(db, j, *, early_profile=False):
                 uid = tracked["user_id"]
                 if p["source"] == "fxembed":
                     if not uid:
-                        profile = (public_profile(target, official_only=True)
-                                   if p.get("mirror") else public_profile(target))
+                        options = {"official_only": True} if p.get("mirror") else {}
+                        if tracked["prior_uid"]:
+                            options["prior_uid"] = tracked["prior_uid"]
+                        profile = public_profile(target, **options)
                         uid = profile["id"]
                         guard(db)
                         fence(db, j)
@@ -950,7 +958,7 @@ def process_mirror(db, j):
                 cooldown = None
     except SourceError as exc:
         if exc.code in (
-            "profile_protected", "profile_login_required", "profile_suspended", "profile_mismatch"
+            "profile_protected", "profile_login_required", "profile_mismatch"
         ):
             raise
     except (ValueError, OSError, urllib3.exceptions.HTTPError):

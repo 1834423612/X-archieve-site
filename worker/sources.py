@@ -388,7 +388,60 @@ def convert(row, paid, depth=0, *, include_context=True):
     return [item, *children]
 
 
-def public_profile(name, *, secondary_only=False, official_only=False):
+def _read_profile(origin, name, expected=None):
+    path = "/2/profile/" + ("id:" + identifier(expected) if expected else name)
+    body = request_json(origin + path, {}, {})
+    if expected:
+        owner = body.get("profile") or body.get("user") or body
+        if (
+            not isinstance(owner, dict)
+            or owner.get("id", expected) != expected
+            or str(owner.get("screen_name", name)).lower() != name.lower()
+        ):
+            raise SourceError("Conflicting numeric profile", "profile_mismatch")
+    check_visibility(path, body)
+    code = response_code(body)
+    if code == 204:
+        raise SourceError("Empty public profile", "invalid_response", retryable=True)
+    if code != 200:
+        raise UpstreamError(code)
+    profile = body.get("profile") or body.get("user")
+    if not isinstance(profile, dict) or not profile:
+        raise SourceError("Missing public profile", "invalid_response", retryable=True)
+    if is_recommendation(profile) or str(profile.get("screen_name", "")).lower() != name.lower():
+        raise SourceError("Profile owner mismatched", "profile_mismatch")
+    try:
+        identifier(profile.get("id"))
+    except ValueError as exc:
+        raise SourceError("Invalid profile owner ID", "profile_mismatch") from exc
+    if expected and profile["id"] != expected:
+        raise SourceError("Unexpected account ID", "profile_mismatch")
+    if profile.get("protected") is True or is_recommendation(body):
+        raise SourceError("Conflicting profile evidence", "profile_mismatch")
+    return {
+        **profile,
+        **{
+            key: original_profile(profile[key])
+            for key in ("avatar_url", "banner_url")
+            if isinstance(profile.get(key), str)
+        },
+    }
+
+
+def _verify_suspension(name, uid):
+    # Anonymous handle responses sometimes label an active account suspended.
+    # A numeric lookup must confirm the same UID and handle before binding.
+    if not uid:
+        raise SourceError("Unconfirmed account status", "profile_unconfirmed")
+    try:
+        return _read_profile(OFFICIAL, name, uid)
+    except UpstreamError as exc:
+        if exc.status not in (404, 410) or exc.retry_after:
+            raise
+        raise SourceError("Sources did not agree on account status", "profile_unconfirmed") from exc
+
+
+def public_profile(name, *, secondary_only=False, official_only=False, prior_uid=None):
     """A mirror is operator-configured, never supplied by a crawl request."""
     handle(name)
     primary = OFFICIAL
@@ -405,43 +458,34 @@ def public_profile(name, *, secondary_only=False, official_only=False):
     primary_failure = None
     for origin in origins:
         try:
-            body = request_json(origin + "/2/profile/" + name, {}, {})
-            check_visibility("/2/profile/" + name, body)
-            code = response_code(body)
-            if code == 204:
-                raise SourceError("Empty public profile", "invalid_response", retryable=True)
-            if code != 200:
-                raise UpstreamError(code)
-            profile = body.get("profile") or body.get("user")
-            if not isinstance(profile, dict) or not profile:
-                raise SourceError("Missing public profile", "invalid_response", retryable=True)
-            if (
-                is_recommendation(profile)
-                or str(profile.get("screen_name", "")).lower() != name.lower()
-            ):
-                raise SourceError("Profile owner mismatched", "profile_mismatch")
-            try:
-                identifier(profile.get("id"))
-            except ValueError as exc:
-                raise SourceError("Invalid profile owner ID", "profile_mismatch") from exc
-            if profile.get("protected") is True or is_recommendation(body):
-                raise SourceError("Conflicting profile evidence", "profile_mismatch")
+            return _read_profile(origin, name)
         except (UpstreamError, SourceError, OSError, urllib3.exceptions.HTTPError) as exc:
-            if (primary_failure and isinstance(exc, UpstreamError)
-                    and exc.status == 404 and not exc.retry_after):
+            if isinstance(exc, SourceError) and exc.code == "profile_suspended":
+                # A mirror-only worker must not bypass the official lane.
+                if secondary_only:
+                    raise SourceError(
+                        "Mirror could not verify profile", "profile_unconfirmed"
+                    ) from exc
+                return _verify_suspension(name, getattr(exc, "remote_uid", None) or prior_uid)
+            if (
+                prior_uid
+                and origin == primary
+                and isinstance(exc, UpstreamError)
+                and exc.status == 404
+                and not exc.retry_after
+            ):
+                return _verify_suspension(name, prior_uid)
+            if (
+                primary_failure
+                and isinstance(exc, UpstreamError)
+                and exc.status == 404
+                and not exc.retry_after
+            ):
                 raise primary_failure
             if origin == origins[-1] or not can_try_alternative(exc):
                 raise
             primary_failure = exc
             continue
-        return {
-            **profile,
-            **{
-                key: original_profile(profile[key])
-                for key in ("avatar_url", "banner_url")
-                if isinstance(profile.get(key), str)
-            },
-        }
 
 
 def resolve_account(source, name):

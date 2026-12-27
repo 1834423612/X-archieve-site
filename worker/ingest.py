@@ -149,6 +149,15 @@ def save_public_profile(db, name, profile):
         raise ValueError("Tracked account unavailable or identity changed")
     rid = observation(db, "fxembed", "fxembed-v2-profile", "profile")
     upsert_author(db, author, rid, promote=True)
+    if profile.get("protected") is False:
+        # A verified current profile can resolve a stale denial even if the
+        # following timeline is cooling down. Keep the original observation.
+        db.execute(
+            """UPDATE remote_accounts SET resolved_at=clock_timestamp()
+               WHERE handle=%s AND reason='suspended' AND resolved_at IS NULL
+                 AND (user_id=%s OR user_id IS NULL)""",
+            (name.lower(), author["id"]),
+        )
 
 
 def upsert_author(db, a, rid, *, promote=False):
