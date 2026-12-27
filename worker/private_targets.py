@@ -14,7 +14,7 @@ WITH manual AS (
     FROM jobs
     WHERE job_type IN ('timeline','status') AND payload->>'source'='fxembed'
       AND parent_job_id IS NULL AND NOT starts_with(dedupe_key,'enrich:')
-      AND NOT payload ?| ARRAY['mark','recoveryRoute']
+      AND NOT payload ?| ARRAY['mark','recoveryRoute','replyQueue']
       AND payload->>'backlog' IS DISTINCT FROM 'true'
 ), latest AS (
     SELECT DISTINCT ON (job_type,target) * FROM manual

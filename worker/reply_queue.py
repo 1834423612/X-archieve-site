@@ -1,0 +1,106 @@
+"""Bounded public conversation work derived from verified account pages.
+
+The ordinary status reader owns I/O, cursor isolation, ranking, rate limiting
+and retry. These hints never authorize an account session or a paid lookup.
+"""
+
+import os
+
+from .evidence import is_recommendation
+
+
+def limit():
+    try:
+        return max(0, min(100, int(os.getenv("ARCHIVE_REPLY_QUEUE_LIMIT", "16"))))
+    except ValueError:
+        return 0
+
+
+def observe(db, job, uid, items):
+    """Record only rows from this public scan. Never replay the existing archive."""
+    p = job["payload"]
+    if not uid or job["job_type"] != "timeline" or p.get("source") != "fxembed" or not limit():
+        return
+    name = p["handle"].lower()
+    counts = {}
+    for item in items:
+        raw = item.get("_evidence") or {}
+        owner = raw.get("author") or {}
+        count = raw.get("replies")
+        if (
+            type(count) is not int
+            or not 0 < count < 2**63
+            or item.get("_context")
+            or item.get("kind") == "repost"
+            or item.get("owner")
+            or (item.get("author") or {}).get("id") != uid
+            or owner.get("id") != uid
+            or owner.get("protected") is True
+            or is_recommendation(raw)
+            or is_recommendation(owner)
+        ):
+            continue
+        pid = item["id"]
+        counts[pid] = max(counts.get(pid, 0), count)
+    if counts:
+        db.execute(
+            """INSERT INTO reply_candidates(post_id,author_uid,handle,parent_job_id,reported)
+               SELECT t.post_id,t.user_id,t.handle,%s,seen.n
+               FROM unnest(%s::text[],%s::bigint[]) seen(id,n)
+               JOIN public_reply_targets t ON t.post_id=seen.id
+               WHERE t.user_id=%s AND t.handle=%s
+               ON CONFLICT(post_id) DO UPDATE SET
+                 reported=excluded.reported,handle=excluded.handle,parent_job_id=excluded.parent_job_id,
+                 observed_at=clock_timestamp()
+               WHERE reply_candidates.author_uid=excluded.author_uid
+                 AND excluded.reported>reply_candidates.reported""",
+            (job["job_id"], list(counts), list(counts.values()), uid, name),
+        )
+
+
+def dispatch(db):
+    """Promote at most one hint per scheduler tick under the archive writer lock."""
+    maximum = limit()
+    if not maximum:
+        return
+    db.execute(
+        """WITH next AS (
+            SELECT c.post_id FROM reply_candidates c
+            JOIN public_reply_targets t ON t.post_id=c.post_id
+                 AND t.user_id=c.author_uid AND t.handle=c.handle
+            WHERE c.requested<c.reported
+              AND (SELECT count(*) FROM jobs
+                   WHERE payload ? 'replyQueue' AND state IN ('ready','leased')) < %s
+              AND NOT EXISTS (SELECT FROM provider_cooldowns
+                              WHERE provider='fxembed' AND retry_at>now())
+              AND NOT EXISTS (SELECT FROM jobs j WHERE j.job_type='status'
+                    AND j.payload->>'id'=c.post_id AND j.state<>'succeeded')
+              AND NOT EXISTS (SELECT FROM source_progress s WHERE s.target=c.post_id
+                    AND s.mode='status' AND s.provider='fxembed' AND s.direct_reply_count>=c.reported)
+            ORDER BY c.observed_at,c.post_id LIMIT 1 FOR UPDATE OF c SKIP LOCKED
+        ), chosen AS (
+            UPDATE reply_candidates c SET requested=reported
+            FROM next WHERE c.post_id=next.post_id
+            RETURNING c.*, 'replies:'||c.post_id||':'||c.reported AS scope
+        )
+        INSERT INTO jobs(job_type,dedupe_key,payload,parent_job_id,priority)
+        SELECT 'status',scope,jsonb_build_object(
+            'source','fxembed','id',post_id,'scope',scope,'replyQueue',true,
+            'replyHandle',handle,'userId',author_uid,'replyExpected',reported
+        ),parent_job_id,150 FROM chosen ON CONFLICT(job_type,dedupe_key) DO NOTHING""",
+        (maximum,),
+    )
+
+
+def allowed(db, payload):
+    if not payload.get("replyQueue"):
+        return True
+    return bool(
+        limit()
+        and payload.get("source") == "fxembed"
+        and db.execute(
+            """SELECT 1 FROM public_reply_targets
+               WHERE post_id=%s AND user_id=%s AND handle=%s""",
+            (payload.get("id"), payload.get("userId"), payload.get("replyHandle")),
+        ).fetchone()
+    )

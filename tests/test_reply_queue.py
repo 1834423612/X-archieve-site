@@ -1,0 +1,241 @@
+"""Anonymous, bounded comment refresh uses only verified target timelines."""
+
+from unittest import TestCase
+from unittest.mock import patch
+
+from worker import crawl, jobs
+from worker.database import connect
+from worker.ingest import exclude
+from worker.media import UpstreamError
+from worker.private_targets import list_targets
+from worker.remote_state import mark_protected
+from worker.sources import SourceError
+
+
+def row(pid="10", count=1, author="9", **extra):
+    return {
+        "id": pid,
+        "text": f"post {pid}",
+        "author": {
+            "id": author,
+            "screen_name": "reader" if author == "9" else "other",
+            "protected": False,
+        },
+        "replies": count,
+        **extra,
+    }
+
+
+class ReplyQueueTest(TestCase):
+    def setUp(self):
+        self.db = connect()
+        self.addCleanup(self.db.close)
+        self.addCleanup(self.db.rollback)
+        self.http = self.enterContext(patch("worker.sources.request_json"))
+        crawl.enqueue(self.db, [("handle", "reader")])
+
+    def publish(self, *rows):
+        self.db.execute("UPDATE targets SET next_sync=now() WHERE handle='reader'")
+        jobs.schedule(self.db)
+        task = jobs.claim(self.db, lane="source")
+        self.assertEqual(task["job_type"], "timeline")
+        if not task["payload"].get("anchorUserId"):
+            self.http.side_effect = [{"user": row()["author"]}, {"results": list(rows)}]
+        else:
+            self.http.side_effect = [{"results": list(rows)}]
+        jobs.process(self.db, task)
+        self.http.side_effect = None
+        self.http.reset_mock()
+        jobs.schedule(self.db)
+        return task["job_id"]
+
+    def children(self):
+        return self.db.execute(
+            "SELECT * FROM jobs WHERE job_type='status' AND payload ? 'replyQueue' ORDER BY job_id"
+        ).fetchall()
+
+    def lease(self):
+        job = jobs.claim(self.db, lane="source")
+        self.assertIsNotNone(job)
+        self.assertEqual(job["job_type"], "status")
+        return job
+
+    def test_only_target_posts_with_positive_counts_can_schedule(self):
+        exclude(self.db, "18")
+        parent = self.publish(
+            row(quote=row("11")),
+            row("12", 0),
+            row("13", None),
+            row("14", author="3"),
+            row("15", recommended=True),
+            row("16", reposted_by=row()["author"]),
+            row("17", True),
+            row("18"),
+            row("19", -2),
+        )
+        children = self.children()
+        self.assertEqual([j["payload"]["id"] for j in children], ["10"])
+        self.assertEqual(children[0]["parent_job_id"], parent)
+        self.assertTrue(any(j.get("replyQueue") for j in crawl.dashboard(self.db, {})["jobs"]))
+
+    def test_conversation_uses_shared_paging_with_no_recursive_queue(self):
+        self.publish(row(count=2))
+        self.http.return_value = {
+            "status": row(count=2),
+            "replies": [
+                row("12", author="8", replying_to={"status": "10"}),
+                row("13", author="7", replying_to={"status": "444"}),
+            ],
+            "cursor": {"bottom": "tail"},
+        }
+        jobs.process(self.db, self.lease())
+        self.assertTrue(self.http.call_args.args[0].endswith("/2/conversation/10"))
+        self.db.execute("UPDATE jobs SET run_after=now() WHERE job_type='status'")
+        self.http.return_value = {
+            "status": row(count=2),
+            "replies": [row("14", author="6", replying_to={"status": "10"})],
+        }
+        jobs.process(self.db, self.lease())
+        self.assertEqual(self.http.call_args.args[1]["cursor"], "tail")
+        self.assertEqual(self.children()[0]["state"], "succeeded")
+        self.assertEqual(
+            [
+                p["source_post_id"]
+                for p in self.db.execute(
+                    "SELECT source_post_id FROM post_relations WHERE target_post_id='10' ORDER BY 1"
+                )
+            ],
+            ["12", "14"],
+        )
+        self.assertFalse(self.db.execute("SELECT FROM posts WHERE post_id='13'").fetchone())
+        self.assertEqual(self.db.execute("SELECT count(*) AS n FROM targets").fetchone()["n"], 1)
+        jobs.schedule(self.db)
+        self.assertEqual(len(self.children()), 1)
+
+    def test_active_limit_priority_and_global_cooldown(self):
+        self.publish(*(row(str(i)) for i in range(100, 125)))
+        for _ in range(25):
+            jobs.schedule(self.db)
+        self.assertLess(len(self.children()), 25)
+        self.assertTrue(self.children())
+        crawl.enqueue(self.db, [("status", "88")])
+        self.db.execute(
+            "INSERT INTO provider_cooldowns VALUES ('fxembed',now()+interval '5 minutes')"
+        )
+        self.assertIsNone(jobs.claim(self.db, lane="source"))
+        self.db.execute("DELETE FROM provider_cooldowns")
+        self.assertEqual(self.lease()["payload"]["id"], "88")
+
+    def test_repeated_page_does_not_repeat_lookup_but_larger_count_can_refresh(self):
+        self.publish(row())
+        self.http.return_value = {
+            "status": row(),
+            "replies": [row("12", author="8", replying_to={"status": "10"})],
+        }
+        jobs.process(self.db, self.lease())
+        self.db.execute("UPDATE jobs SET run_after=now() WHERE job_type='timeline'")
+        self.publish(row())
+        self.assertEqual(len(self.children()), 1)
+        self.db.execute("UPDATE jobs SET run_after=now() WHERE job_type='timeline'")
+        self.publish(row(count=3))
+        self.assertEqual(len(self.children()), 2)
+
+    def test_target_stop_revokes_inflight_and_individual_pause_survives_sync(self):
+        self.publish(row(), row("20"))
+        jobs.schedule(self.db)
+        self.assertEqual(len(self.children()), 2)
+        first, second = self.children()
+        self.assertTrue(crawl.pause_job(self.db, first["job_id"]))
+        self.assertEqual(self.lease()["job_id"], second["job_id"])
+        self.assertTrue(crawl.control_target(self.db, "reader", "pause"))
+        self.assertEqual([r["state"] for r in self.children()], ["paused", "paused"])
+        self.assertTrue(crawl.control_target(self.db, "reader", "resume"))
+        self.assertEqual(self.children()[0]["state"], "paused")
+
+    def test_private_evidence_before_dispatch_or_after_lease_blocks_request(self):
+        self.publish(row(), row("20"))
+        job = self.lease()
+        mark_protected(self.db, "9", "reader")
+        jobs.process(self.db, job)
+        self.http.assert_not_called()
+        self.assertEqual(self.children()[0]["state"], "paused")
+        jobs.schedule(self.db)
+        self.assertEqual(len(self.children()), 1)
+
+    def test_status_does_not_trigger_personal_or_paid_fallback(self):
+        self.publish(row())
+        job = self.lease()
+        with patch.dict(
+            "os.environ", {"TWITTERAPI_IO_KEY": "dummy", "ARCHIVE_ENABLE_PAID_FALLBACK": "1"}
+        ):
+            jobs.handle_failure(self.db, {**job, "attempts": 2}, UpstreamError(500))
+        self.assertEqual(self.children()[0]["payload"]["source"], "fxembed")
+        self.db.execute("UPDATE jobs SET run_after=now() WHERE job_type='status'")
+        jobs.handle_failure(self.db, self.lease(), SourceError("restricted", "post_protected"))
+        self.assertEqual(list_targets(self.db), [])
+        self.assertEqual(crawl.enqueue(self.db, [("status", "10")])["queued"], 1)
+
+    def test_manual_paused_or_queued_job_is_not_replaced_by_automatic_work(self):
+        self.publish(row(count=0))
+        crawl.enqueue(self.db, [("status", "10")])
+        manual = self.db.execute("SELECT * FROM jobs WHERE job_type='status'").fetchone()
+        self.assertTrue(crawl.pause_job(self.db, manual["job_id"]))
+        self.db.execute("UPDATE jobs SET run_after=now() WHERE job_type='timeline'")
+        self.publish(row())
+        self.assertFalse(self.children())
+
+    def test_response_received_after_owner_lock_is_discarded(self):
+        self.publish(row())
+
+        def delayed(*args, **kwargs):
+            mark_protected(self.db, "9", "reader")
+            return {
+                "status": row(),
+                "replies": [row("11", author="8", replying_to={"status": "10"})],
+            }
+
+        self.http.side_effect = delayed
+        jobs.process(self.db, self.lease())
+        self.assertFalse(self.db.execute("SELECT FROM posts WHERE post_id='11'").fetchone())
+        self.assertEqual(self.children()[0]["state"], "paused")
+
+    def test_timeline_count_triggers_one_recency_supplement_when_status_omits_count(self):
+        self.publish(row(count=2))
+        self.http.return_value = {"status": row(count=None), "replies": []}
+        jobs.process(self.db, self.lease())
+        self.assertEqual(self.children()[0]["payload"].get("ranking"), "recency")
+        self.db.execute("UPDATE jobs SET run_after=now() WHERE job_type='status'")
+        jobs.process(self.db, self.lease())
+        self.assertEqual(self.http.call_args.args[1]["ranking_mode"], "recency")
+        self.assertEqual(self.children()[0]["state"], "succeeded")
+        progress = self.db.execute(
+            "SELECT reply_state,reported_replies FROM source_progress WHERE mode='status'"
+        ).fetchone()
+        self.assertEqual(progress, {"reply_state": "partial", "reported_replies": 2})
+
+    def test_personally_archived_post_is_not_used_for_a_public_supplement(self):
+        parent = self.publish(row(count=0))
+        self.db.execute(
+            "INSERT INTO private_fx_progress(job_id,kind,subject,author_uid) VALUES (%s,'timeline','reader','9')",
+            (parent,),
+        )
+        self.db.execute("INSERT INTO private_fx_items VALUES (%s,'10')", (parent,))
+        self.db.execute("UPDATE jobs SET run_after=now() WHERE job_type='timeline'")
+        self.publish(row(), row("11"))
+        self.assertEqual([j["payload"]["id"] for j in self.children()], ["11"])
+
+    def test_owner_mismatch_cannot_attach_other_accounts_conversation(self):
+        self.publish(row())
+        self.http.return_value = {
+            "status": row(author="4"),
+            "replies": [row("12", author="8", replying_to={"status": "10"})],
+        }
+        with self.assertRaises(SourceError):
+            jobs.process(self.db, self.lease())
+        self.assertFalse(self.db.execute("SELECT FROM posts WHERE post_id='12'").fetchone())
+
+    def test_zero_conversation_limit_disables_creation(self):
+        with patch.dict("os.environ", {"ARCHIVE_REPLY_QUEUE_LIMIT": "0"}):
+            self.publish(row())
+        jobs.schedule(self.db)
+        self.assertFalse(self.children())

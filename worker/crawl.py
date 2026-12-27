@@ -108,7 +108,8 @@ def enqueue(db, items):
         r["id"]
         for r in db.execute(
             """SELECT payload->>'id' AS id FROM jobs WHERE job_type='status'
-        AND state<>'succeeded' AND payload->>'id'=ANY(%s)""",
+        AND state<>'succeeded' AND payload->>'id'=ANY(%s)
+        AND NOT (payload ? 'replyQueue' AND state IN ('paused','dead_letter'))""",
             (ids,),
         )
     }
@@ -257,8 +258,10 @@ def control_target(db, name, action):
         db.execute(
             """UPDATE jobs SET state='paused',lease_owner=NULL,lease_until=NULL,
                last_error_code='manual_pause',updated_at=now()
-               WHERE job_type='timeline' AND payload->>'handle'=%s AND state IN ('ready','leased')""",
-            (name,),
+               WHERE state IN ('ready','leased') AND (
+                   (job_type='timeline' AND payload->>'handle'=%s) OR
+                   (job_type='status' AND payload ? 'replyQueue' AND payload->>'replyHandle'=%s))""",
+            (name, name),
         )
         return True
     if action == "resume" and target["state"] == "disabled":
@@ -372,6 +375,7 @@ def dashboard(db, args):
         ORDER BY updated_at DESC,job_id DESC LIMIT %s OFFSET %s)
       SELECT r.job_id::text id,r.mode,r.target,r.provider,r.job_state state,r.last_error_code error,
              r.retry AS "autoRetry", j.payload->'mirror' AS mirror,
+             j.payload ? 'replyQueue' AS "replyQueue", j.payload->'replyExpected' AS "replyExpected",
              h.retry_at AS "routeCoolingUntil",
              r.updated_at AS "updatedAt",{run_after} AS "runAfter",j.attempts,j.max_attempts AS "maxAttempts",
              r.requested_from AS "requestedFrom",r.requested_until AS "requestedUntil",

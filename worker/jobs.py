@@ -12,7 +12,7 @@ import urllib3
 from psycopg import OperationalError, sql
 from psycopg.types.json import Jsonb
 
-from . import provider_limit, route_health
+from . import provider_limit, reply_queue, route_health
 from .database import ROOT, connect, migrate
 from .export_jobs import build_export, reap_exports, wait_for_export
 from .ingest import digest, guard, ingest_page, queue, save_public_profile
@@ -285,6 +285,7 @@ def schedule(db):
                 p.update(anchorUserId=target["user_id"], headRoute=previous["route"])
         queue(db, "timeline", run, p)
         db.execute("UPDATE targets SET state='syncing' WHERE handle=%s", (target["handle"],))
+    reply_queue.dispatch(db)
 
 
 def schedule_sweeps(db, job, payload):
@@ -537,6 +538,9 @@ def collect_page(db, j, *, early_profile=False):
     scope = p.get("scope", str(j["job_id"])) + ":" + p.get("source", "fxembed")
     progress = db.execute("SELECT * FROM source_progress WHERE scope=%s", (scope,)).fetchone() or {}
     mode = j["job_type"]
+    if mode == "status" and not reply_queue.allowed(db, p):
+        release(db, j, "paused", error="reply_scope_changed")
+        return
     if (
         mode == "status"
         and db.execute("SELECT 1 FROM exclusions WHERE post_id=%s", (p["id"],)).fetchone()
@@ -652,8 +656,14 @@ def collect_page(db, j, *, early_profile=False):
         if uid:
             target = "id:" + uid
     conversation = (
-        Conversation(p.get("ranking", "likes"), previous=set(progress.get("reply_ids") or []),
-                     mirror=bool(progress.get("cursor") and p.get("mirrorCursor")))
+        Conversation(
+            p.get("ranking", "likes"),
+            # A fresh count from the conversation overrides this hint. An
+            # omitted count must not suppress the single recency supplement.
+            reported=p.get("replyExpected") if p.get("replyQueue") else None,
+            previous=set(progress.get("reply_ids") or []),
+            mirror=bool(progress.get("cursor") and p.get("mirrorCursor")),
+        )
         if mode == "status" and p["source"] == "fxembed"
         else None
     )
@@ -665,6 +675,7 @@ def collect_page(db, j, *, early_profile=False):
                 progress.get("cursor"),
                 p.get("profileRoute"),
                 by_handle=p["handle"] if p.get("byHandle") else None,
+                expect_items=bool(p.get("reportedStatuses") or p.get("anchors")),
             )
         else:
             items, cursor = fetch_page(
@@ -679,6 +690,15 @@ def collect_page(db, j, *, early_profile=False):
         items, cursor, failed, route = exc.items, exc.cursor, exc.failures, exc.profile
     guard(db)
     fence(db, j)
+    if mode == "status" and p.get("replyQueue"):
+        if not reply_queue.allowed(db, p):
+            release(db, j, "paused", error="reply_scope_changed")
+            return
+        if any(
+            item["id"] == target and (item.get("author") or {}).get("id") != uid
+            for item in items
+        ):
+            raise SourceError("Conversation owner changed", "timeline_owner_mismatch")
     if (
         mode == "status"
         and db.execute("SELECT 1 FROM exclusions WHERE post_id=%s", (target,)).fetchone()
@@ -709,7 +729,9 @@ def collect_page(db, j, *, early_profile=False):
             uid = p["userId"] = matching.pop()
             db.execute("UPDATE jobs SET payload=%s WHERE job_id=%s", (Jsonb(p), j["job_id"]))
     profile_ids = {uid} if uid else set()
-    if mode == "status" and not p.get("mark"):
+    if mode == "status" and p.get("replyQueue"):
+        profile_ids = set()
+    elif mode == "status" and not p.get("mark"):
         profile_ids = {
             item["author"]["id"] for item in items if item["id"] == target and item.get("author")
         }
@@ -852,6 +874,8 @@ def collect_page(db, j, *, early_profile=False):
         ingest_page(db, {"posts": items}, p["source"], profile_ids=profile_ids)
     if mode in ("timeline", "status"):
         record_success(db, {**j, "payload": p}, items, profile)
+    if mode == "timeline":
+        reply_queue.observe(db, j, uid, items)
     seen = [] if supplement else list(progress.get("seen", []))
     pages = progress.get("pages", 0) + 1
     cycle = bool(cursor and (cursor in seen or cursor == progress.get("cursor")))
@@ -1030,6 +1054,7 @@ def process_mirror(db, j):
                         endpoint="fxembed-v2-profile-" + variant,
                         profile_ids={uid},
                     )
+                    reply_queue.observe(db, j, uid, fresh)
                 state = "supplement"
     if cooldown:
         db.execute(
@@ -1193,6 +1218,7 @@ def handle_failure(db, j, exc):
         status
         and status >= 500
         and not saved_status
+        and not j["payload"].get("replyQueue")
         and not j["payload"].get("anchorPostId")
         and not j["payload"].get("anchorUserId")
         and not j["payload"].get("userId")
