@@ -21,6 +21,10 @@ _REASONS = (
     "upstream_5xx", "upstream_http", "upstream_network", "upstream_non_json",
     "upstream_graphql", "upstream_shape", "empty_data", "guest_activation",
 )
+_METHODS = (
+    "GuestActivate", "UserByScreenName", "UserResultByScreenName", "ProfileTimeline",
+    "UserTweets", "ProfileWithRepliesTimeline", "UserTweetsAndReplies", "UserMedia",
+)
 
 
 def observe(official, endpoint, params, status, headers, data, elapsed_ms):
@@ -36,8 +40,10 @@ def observe(official, endpoint, params, status, headers, data, elapsed_ms):
     rows = body.get("results")
     cursor = body.get("cursor")
     cache = headers.get("CF-Cache-Status", "")
-    reason = body.get("reason")
     alternate = body.get("source_route") if body.get("partial") is True else None
+    reason = body.get("source_reason" if alternate else "reason")
+    upstream = body.get("upstream_status")
+    method = body.get("upstream_method")
     limited = provider_limit.header_delay(status, headers) is not None or provider_limit.limited_body(body)
     sample = {
         "at": datetime.now(UTC).isoformat(timespec="seconds"),
@@ -48,6 +54,8 @@ def observe(official, endpoint, params, status, headers, data, elapsed_ms):
         "allowPartial": str(params.get("partial")) == "1",
         "supplement": alternate if alternate in ("media", "replies", "statuses") else None,
         "reason": reason if reason in _REASONS else None,
+        "upstreamStatus": upstream if type(upstream) is int and 400 <= upstream <= 599 else None,
+        "upstreamMethod": method if method in _METHODS else None,
         "count": 20 if params.get("count") == 20 else None,
         "http": status,
         "code": int(code) if re.fullmatch("[1-5][0-9]{2}", code) else None,

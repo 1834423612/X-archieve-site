@@ -95,13 +95,19 @@ function Deadline({ until, relative = false }) {
 export function TimelineRequests({ rows }) {
   if (!rows?.length) return null;
   const failed = rows.filter((r) => r.http >= 400 || r.code >= 400).length;
+  const partial = rows.filter((r) => r.supplement).length;
   return (
     <details className="group/log border-b border-line text-[13px] leading-5 text-secondary">
       <summary className="flex min-h-11 list-none items-center gap-2 px-4 hover:bg-hover">
         <Icon icon="lucide:activity" size={16} />
         <span className="font-medium text-content">请求记录</span>
         <span className="ml-auto tabular-nums">
-          最近 {rows.length} 次 · {failed ? failed + " 次异常" : "全部正常"}
+          最近 {rows.length} 次 ·{" "}
+          {failed
+            ? failed + " 次异常"
+            : partial
+              ? partial + " 次补抓"
+              : "全部正常"}
         </span>
         <Icon
           icon="lucide:chevron-down"
@@ -134,7 +140,12 @@ export function TimelineRequests({ rows }) {
               {requestPath(r)}
             </code>
             {r.reason && (
-              <p className="text-content">{responseReasons[r.reason]}</p>
+              <p className="text-content [overflow-wrap:anywhere]">
+                {r.supplement && "首选列表 · "}
+                {responseReasons[r.reason]}
+                {r.upstreamMethod && " · " + r.upstreamMethod}
+                {r.upstreamStatus && " · 上游 HTTP " + r.upstreamStatus}
+              </p>
             )}
             {r.supplement && (
               <p className="text-link">

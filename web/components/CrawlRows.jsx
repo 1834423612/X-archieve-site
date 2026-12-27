@@ -62,6 +62,8 @@ const states = {
   status_unavailable: "来源未返回所请求的帖子。请确认原帖仍然可见。",
   invalid_response: "来源返回的数据不完整，已保留上次有效记录。",
   missing_replies: "来源未提供这页评论，已保存的帖子仍可查看。",
+  checkpoint_scope_changed:
+    "账号状态或公开访问权限已变化，已停止补抓并保留断点。",
   reply_scope_changed:
     "账号已暂停、权限已变化或原帖不再允许补抓，评论任务已停止。",
   profile_origin_invalid: "账号资料的备用来源配置有误。",

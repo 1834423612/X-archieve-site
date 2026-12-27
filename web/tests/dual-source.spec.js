@@ -126,6 +126,21 @@ test("待补齐单列，接口记录区分空 500 和限流，窄屏保持可用
         allowPartial: true,
         elapsedMs: 1360,
         reason: "upstream_non_json",
+      },
+      {
+        at: "2026-01-10T15:59:40Z",
+        source: "mirror",
+        route: "media",
+        http: 200,
+        code: 200,
+        count: 20,
+        results: 12,
+        allowPartial: true,
+        elapsedMs: 655,
+        supplement: "statuses",
+        reason: "upstream_http",
+        upstreamMethod: "UserMedia",
+        upstreamStatus: 404,
         results: 0,
         hasNext: false,
         limitSignal: false,
@@ -144,6 +159,8 @@ test("待补齐单列，接口记录区分空 500 和限流，窄屏保持可用
   await expect(main).toContainText("0 条");
   await expect(main).toContainText("翻页");
   await expect(main).toContainText("上游返回了非 JSON 内容");
+  await expect(main).toContainText("UserMedia · 上游 HTTP 404");
+  await expect(main).toContainText("已从帖子列表补抓，覆盖不完整");
   await expect(main).toContainText(
     "GET /2/profile/id:…/statuses?count=20&partial=1",
   );

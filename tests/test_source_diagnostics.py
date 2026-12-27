@@ -58,6 +58,20 @@ class PublicDiagnostics(TestCase):
         self.assertEqual([r["supplement"] for r in rows[:2]], [None, "replies"])
         self.assertNotIn("secret", json.dumps(rows))
 
+    def test_partial_keeps_both_layers_of_failure_with_no_freeform_details(self):
+        item = {"code": 200, "partial": True, "source_code": 500,
+                "source_reason": "upstream_http", "source_route": "statuses",
+                "upstream_method": "UserMedia", "upstream_status": 404}
+        source_diagnostics.observe(False, self.uri, {}, 200, {}, item, 4)
+        row = source_diagnostics.recent()[0]
+        self.assertEqual((row["reason"], row["upstreamMethod"], row["upstreamStatus"]),
+                         ("upstream_http", "UserMedia", 404))
+        item.update(upstream_method="secret", upstream_status=123456)
+        source_diagnostics.observe(False, self.uri, {}, 200, {}, item, 4)
+        row = source_diagnostics.recent()[0]
+        self.assertIsNone(row["upstreamMethod"])
+        self.assertIsNone(row["upstreamStatus"])
+
     def test_count_is_bounded_and_private_inputs_not_observed(self):
         for i in range(145):
             source_diagnostics.observe(True, self.uri, {}, 200, {}, {}, 100)
