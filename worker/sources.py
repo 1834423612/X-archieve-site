@@ -18,6 +18,7 @@ from .evidence import is_recommendation, sanitize
 from .ingest import digest, handle, identifier, normalize
 from .media import UpstreamError
 from .quality import best_video, original_photo, original_profile
+from .source_policy import can_switch, status_routes, timeline_routes
 
 
 class SourceError(ValueError):
@@ -30,10 +31,10 @@ class SourceError(ValueError):
 def can_try_alternative(exc):
     """Only public, equivalent first-page requests can use another route."""
     if isinstance(exc, UpstreamError):
-        return not exc.retry_after and (exc.status == 404 or 500 <= exc.status < 600)
-    return isinstance(exc, (OSError, urllib3.exceptions.HTTPError)) or (
-        isinstance(exc, SourceError) and exc.retryable
-    )
+        return can_switch(status=exc.status, retry_after=exc.retry_after)
+    if isinstance(exc, SourceError):
+        return exc.retryable and can_switch(status=None, reason=exc.code)
+    return isinstance(exc, (OSError, urllib3.exceptions.HTTPError)) and can_switch(status=None)
 
 
 def response_code(body):
@@ -125,7 +126,7 @@ def check_visibility(endpoint, data):
     ):
         return
     path = urlsplit(endpoint).path
-    if match := re.fullmatch(r"/2/profile/([^/]+)(?:/statuses|/media)?", path):
+    if match := re.fullmatch(r"/2/profile/([^/]+)(?:/statuses|/media|/articles)?", path):
         target = match[1]
         owner = data.get("profile") or data.get("user") or data
         if not isinstance(owner, dict) or is_recommendation(owner):
@@ -146,19 +147,21 @@ def check_visibility(endpoint, data):
             # fields actually provided by the response, including on HTTP 4xx.
             report = _access_error("profile", "unconfirmed", reported_uid)
             report.reported_handle = owner.get("screen_name")
-            report.retryable = path.endswith(("/statuses", "/media")) and path.count("/") == 4
+            report.retryable = path.endswith(("/statuses", "/media", "/articles")) and path.count("/") == 4
             raise report
         if any(
             entry.get("reason") in ("blocked", "deleted", "restricted") for entry in (data, owner)
         ):
-            return
+            # Do not turn an explicit denial into an ordinary route miss or
+            # use it as proof that a personal session would be sufficient.
+            raise SourceError("Public profile access denied", "profile_restricted")
         access = _access_reason(data)
         if owner is not data and (target.startswith("id:") or owner.get("screen_name")):
             access = access or _access_reason(owner)
         if access:
             raise _access_error("profile", access, uid)
         return
-    match = re.fullmatch(r"/(?:2/)?(?:conversation|status)/(\d+)", path)
+    match = re.fullmatch(r"/(?:2/)?(?:conversation|status|thread)/(\d+)", path)
     if not match:
         return
     row = data.get("status") or data.get("tweet") or data
@@ -190,6 +193,19 @@ def check_visibility(endpoint, data):
         raise SourceError("Post unavailable at source", "post_unavailable")
 
 
+def _check_body_delay(attempt, data, status=None):
+    """Honor a provider cooldown even when only the JSON error carries it."""
+    if not isinstance(data, dict):
+        return
+    delay = provider_limit.retry_after(data.get("retry_after", data.get("retryAfter", "")))
+    if not delay:
+        return
+    attempt.pause(delay)
+    code = status or response_code(data)
+    if 400 <= code <= 599:
+        raise UpstreamError(code, delay)
+
+
 def request_json(endpoint, params, headers):
     global _pause_until
     pace(endpoint)
@@ -209,6 +225,7 @@ def request_json(endpoint, params, headers):
         with attempt:
             data = _request_json(endpoint, params, headers, attempt)
             attempt.body(data)
+            _check_body_delay(attempt, data)
             return data
     finally:
         if not attempt.durable and attempt.delay:
@@ -239,6 +256,7 @@ def _request_json(endpoint, params, headers, attempt=None):
                         reason = None
                     if provider_limit.limited_body(reason):
                         attempt.body(reason)
+                    _check_body_delay(attempt, reason, response.status)
                     if response.status in (401, 403, 404, 410) and not params.get("cursor"):
                         check_visibility(endpoint, reason)
                 raise UpstreamError(
@@ -528,119 +546,124 @@ def resolve_account(source, name):
     return identifier(profile.get("id"))
 
 
-def status_request(path, target, params, conversation):
-    mirror = secondary_origin()
-    continuation = params.get("cursor")
-    if continuation and conversation.mirror and not mirror:
-        raise SourceError("Original origin disabled", "mirror_disabled")
-    origin = mirror if continuation and conversation.mirror else OFFICIAL
+def _status_request(origin, path, key, target, params):
+    data = request_json(origin + "/" + path + target, params, {})
+    if not params.get("cursor"):
+        check_visibility("/" + path + target, data)
+    code = response_code(data)
+    if code == 204:
+        raise SourceError("Empty provider page", "status_unavailable", retryable=True)
+    if code != 200:
+        raise UpstreamError(code)
+    row = data.get(key)
+    if params.get("cursor") and row is None and isinstance(data.get("replies"), list):
+        # The original post was archived with the first page.
+        return data, []
+    if not isinstance(row, dict) or row.get("id") != target or is_recommendation(data):
+        raise SourceError("Requested post unavailable", "status_unavailable", retryable=True)
+    if (
+        origin != OFFICIAL
+        and isinstance(row.get("author"), dict)
+        and row["author"].get("protected")
+    ):
+        raise SourceError("Unexpected protected result", "invalid_response", retryable=True)
     try:
-        data = request_json(origin + "/" + path + target, params, {})
-        code = response_code(data)
-        if code >= 500 or code == 408:
-            raise UpstreamError(code)
-        return data, origin != OFFICIAL
-    except (UpstreamError, OSError, urllib3.exceptions.HTTPError) as first:
-        if (
-            not mirror
-            or continuation
-            or isinstance(first, UpstreamError)
-            and (first.retry_after or not (500 <= first.status < 600 or first.status == 408))
-        ):
+        items = convert(row, False)
+        for item in items:
+            normalize(item)
+    except PARSE_ERRORS as exc:
+        raise SourceError("Invalid provider record", "invalid_response", retryable=True) from exc
+    if not items:
+        raise SourceError("Requested post unavailable", "status_unavailable", retryable=True)
+    root = items[0]
+    if not ((root.get("text") or "").strip() or root.get("media") or root.get("article")):
+        if not root.get("createdAt"):
+            raise SourceError("Empty provider record", "status_unavailable", retryable=True)
+        root["complete"] = False
+    return data, items
+
+
+def _supplement_comments(mirror, path, key, target, params, original, items):
+    """A successful post may still omit the requested comment array."""
+    replies = original.get("replies")
+    if isinstance(replies, list):
+        cursor = original.get("cursor")
+        bottom = cursor.get("bottom") if isinstance(cursor, dict) else cursor
+        if replies or bottom or original.get("thread") or params["ranking_mode"] != "recency":
+            return original, OFFICIAL
+    try:
+        data, rows = _status_request(mirror, path, key, target, params)
+    except (UpstreamError, SourceError, OSError, urllib3.exceptions.HTTPError) as exc:
+        if isinstance(exc, UpstreamError) and (exc.status == 429 or exc.retry_after):
             raise
-        try:
-            data = request_json(mirror + "/" + path + target, params, {})
-            check_visibility("/" + path + target, data)
-            code = response_code(data)
-            if code != 200:
-                raise UpstreamError(code)
-            row = data.get("tweet" if path == "status/" else "status")
-            if (
-                not isinstance(row, dict)
-                or row.get("id") != target
-                or row.get("type") == "tombstone"
-                or not isinstance(row.get("author"), dict)
-                or row["author"].get("protected")
-                or is_recommendation(row)
-            ):
-                raise first
-            return data, True
-        except UpstreamError as second:
-            if second.status in (401, 403, 429) or second.retry_after:
-                raise
-            raise first
-        except (SourceError, OSError, urllib3.exceptions.HTTPError) as second:
-            if isinstance(second, SourceError) and second.code in (
-                "post_protected", "post_login_required"
-            ):
-                raise
-            # An anonymous miss cannot make an infrastructure failure permanent.
-            raise first
+        return original, OFFICIAL
+    if rows[0]["author"]["id"] != items[0]["author"]["id"] or not isinstance(
+        data.get("replies"), list
+    ):
+        return original, OFFICIAL
+    # Keep the original focal post. All comment state, including its cursor,
+    # belongs to the source that actually supplied the replies.
+    return {**data, key: original[key]}, mirror
 
 
 def public_status(target, cursor, conversation):
-    """A cursor belongs only to the conversation which issued it."""
-    routes = (
-        ("fxembed-v2-conversation", "2/conversation/", "status"),
-        ("fxembed-v2-status", "2/status/", "status"),
-        ("fxembed-v1-status", "status/", "tweet"),
-    )
-    transient = None
-    for name, path, key in routes:
+    """Try equivalent public endpoints only on page one, under one request budget."""
+    routes = status_routes()
+    mirror = secondary_origin()
+    if cursor and conversation.mirror and not mirror:
+        raise SourceError("Original origin disabled", "mirror_disabled")
+    if cursor or conversation.ranking == "recency":
+        routes = routes[:1]
+    origins = (OFFICIAL, mirror) if mirror else (OFFICIAL,)
+    if cursor:
+        origins = (mirror if conversation.mirror else OFFICIAL,)
+    transient = failure = None
+    remaining = 6  # Preserve the former three endpoint / two host ceiling.
+    for index, (name, path, key) in enumerate(routes):
         params = (
             {"ranking_mode": conversation.ranking, "cursor": cursor} if name == routes[0][0] else {}
         )
-        last = bool(cursor) or conversation.ranking == "recency" or name == routes[-1][0]
-        try:
-            data, mirrored = status_request(path, target, params, conversation)
-            if not cursor:
-                check_visibility("/" + path + target, data)
-            code = response_code(data)
-            if code == 204:
-                raise SourceError("Empty provider page", "status_unavailable")
-            if code != 200:
-                raise UpstreamError(code)
-            row = data.get(key)
-            if cursor and row is None and isinstance(data.get("replies"), list):
-                # Subsequent pages can omit the already archived focal post.
-                conversation.endpoint = name
-                return data, []
-            if not isinstance(row, dict) or row.get("id") != target:
-                raise SourceError("Requested post unavailable", "status_unavailable")
-            items = convert(row, False)
-            if not items:
-                raise SourceError("Requested post unavailable", "status_unavailable")
-            for item in items:
-                normalize(item)
-            root = items[0]
-            if not ((root.get("text") or "").strip() or root.get("media") or root.get("article")):
-                if not root.get("createdAt"):
-                    raise SourceError("Empty provider record", "status_unavailable")
-                root["complete"] = False
-        except UpstreamError as exc:
-            if secondary_origin() and exc.status >= 500:
-                transient = exc
-            if last and transient and exc.status == 404 and not exc.retry_after:
-                raise transient
-            if last or not can_try_alternative(exc):
-                raise
-            continue
-        except (*PARSE_ERRORS, urllib3.exceptions.HTTPError) as exc:
-            if isinstance(exc, SourceError) and exc.code.startswith("post_"):
-                raise
-            if last:
-                if isinstance(exc, (SourceError, OSError, urllib3.exceptions.HTTPError)):
+        for origin in origins:
+            # Reserve one attempt per remaining family before repeating a
+            # less informative route on the other host.
+            if remaining <= len(routes) - index - 1:
+                break
+            remaining -= 1
+            try:
+                data, items = _status_request(origin, path, key, target, params)
+            except (UpstreamError, SourceError, OSError, urllib3.exceptions.HTTPError) as exc:
+                if cursor or not can_try_alternative(exc):
+                    # Do not let an anonymous mirror permanently mark a post
+                    # deleted when the official service is down.
+                    if (
+                        origin != OFFICIAL
+                        and transient
+                        and isinstance(exc, SourceError)
+                        and exc.code in ("post_deleted", "post_suspended", "post_unavailable")
+                    ):
+                        raise transient from exc
                     raise
-                raise SourceError(
-                    "Invalid provider record", "invalid_response", retryable=True
-                ) from exc
-            continue
-        conversation.endpoint = name
-        conversation.mirror = mirrored
-        count = row.get("replies")
-        if type(count) is int and 0 <= count < 2**63:
-            conversation.reported = count
-        return data, items
+                failure = exc
+                if isinstance(exc, UpstreamError) and exc.status == 404:
+                    # A missing conversation may still have a reply-bearing
+                    # equivalent. A missing status can move to the next API.
+                    if name != routes[0][0]:
+                        break
+                elif not isinstance(exc, SourceError) or exc.code != "status_unavailable":
+                    transient = transient or exc
+                continue
+            if items:
+                count = data[key].get("replies")
+                if type(count) is int and 0 <= count < 2**63:
+                    conversation.reported = count
+                    if count > 0 and params and not cursor and origin == OFFICIAL and mirror:
+                        data, origin = _supplement_comments(
+                            mirror, path, key, target, params, data, items
+                        )
+            conversation.endpoint = name
+            conversation.mirror = origin != OFFICIAL
+            return data, items
+    raise transient or failure
 
 
 def conversation_rows(target, replies, thread, previous):
@@ -690,9 +713,9 @@ def resolve_anchor(name, pid, pinned_id=None):
     return uid, items
 
 
-def anchored_page(uid, cursor, route, *, by_handle=None):
+def anchored_page(uid, cursor, route, *, by_handle=None, expect_items=False):
     """Each listing owns its cursor. Switch only on an unavailable first page."""
-    candidates = [route] if route else ["replies", "statuses", "media"]
+    candidates = (route,) if route else timeline_routes()
     target = by_handle or "id:" + uid
     deferred = None
     attempted = None
@@ -700,6 +723,10 @@ def anchored_page(uid, cursor, route, *, by_handle=None):
     for variant in candidates:
         try:
             items, next_cursor = fetch_page("fxembed", "timeline", target, cursor, profile=variant)
+            # Only a contradictory, terminal first page justifies another
+            # listing. An empty page with a live cursor still belongs to it.
+            if expect_items and not (items or cursor or next_cursor) and variant != candidates[-1]:
+                raise SourceError("Empty timeline despite prior posts", "invalid_response", retryable=True)
         except route_health.Cooling as exc:
             if route or cursor:
                 raise
@@ -738,20 +765,34 @@ def fetch_page(
     if source == "fxembed" and mode == "status":
         conversation = conversation or Conversation()
         data, items = public_status(target, cursor, conversation)
-        if conversation.endpoint != "fxembed-v2-conversation" or not isinstance(
+        if conversation.endpoint == "fxembed-v2-thread":
+            # A thread can recover the author's own connected replies, not a
+            # full comment list. Never consume foreign cursors or ancestors.
+            uid = items[0]["author"]["id"]
+            thread = data.get("thread")
+            rows = conversation_rows(target, [], thread, set())
+            rows = [
+                row for row in rows
+                if isinstance(row.get("author"), dict) and row["author"].get("id") == uid
+            ]
+            next_cursor = None
+        elif conversation.endpoint == "fxembed-v2-conversation" and isinstance(
             data.get("replies"), list
         ):
+            conversation.has_replies = True
+            rows = conversation_rows(target, data["replies"], data.get("thread"), conversation.previous)
+            tokens = data.get("cursor") or {}
+            next_cursor = tokens.get("bottom") if isinstance(tokens, dict) else tokens
+        else:
             if cursor:
                 raise SourceError("Missing replies on continuation", "missing_replies", retryable=True)
             return items, None
-        conversation.has_replies = True
-        rows = conversation_rows(target, data["replies"], data.get("thread"), conversation.previous)
-        tokens = data.get("cursor") or {}
-        next_cursor = tokens.get("bottom") if isinstance(tokens, dict) else tokens
     elif source == "fxembed":
         if mode == "window":
             raise SourceError("Date search needs the configured search provider")
-        path = f"profile/{target}/" + ("media" if profile == "media" else "statuses")
+        if profile not in (*timeline_routes(), "articles"):
+            raise SourceError("Invalid public listing", "profile_origin_invalid")
+        path = f"profile/{target}/" + ("statuses" if profile == "replies" else profile)
         params = {"count": 20, "cursor": cursor}
         if profile == "replies":
             params["with_replies"] = "true"

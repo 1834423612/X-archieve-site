@@ -123,8 +123,12 @@ class ProfileIdentity(TestCase):
             "insert into remote_accounts(handle,user_id,reason) values('example','12345','suspended')"
         )
         queue(db, "timeline", "manual", {"handle": "example", "source": "fxembed"})
-        self.wire.side_effect = [UpstreamError(404), PUBLIC, {"results": []}]
+        # This profile reports 53 posts. If the replies feed is unexpectedly
+        # empty, try both remaining listings without re-checking the identity.
+        self.wire.side_effect = [UpstreamError(404), PUBLIC, *({"results": []} for _ in range(3))]
         jobs.process(db, jobs.claim(db, lane="source"))
+        self.assertEqual(self.wire.call_count, 5)
+        self.assertEqual(self.wire.call_args.args[0], sources.OFFICIAL + "/2/profile/id:12345/media")
         self.assertEqual(
             self.wire.call_args_list[1].args[0], sources.OFFICIAL + "/2/profile/id:12345"
         )
