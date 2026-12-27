@@ -6,6 +6,7 @@ and retry. These hints never authorize an account session or a paid lookup.
 
 import os
 
+from . import public_recovery
 from .evidence import is_recommendation
 
 
@@ -63,6 +64,7 @@ def dispatch(db):
     maximum = limit()
     if not maximum:
         return
+    public_recovery.recheck_conversation(db, maximum)
     db.execute(
         """WITH next AS (
             SELECT c.post_id FROM reply_candidates c
@@ -70,7 +72,7 @@ def dispatch(db):
                  AND t.user_id=c.author_uid AND t.handle=c.handle
             WHERE c.requested<c.reported
               AND (SELECT count(*) FROM jobs
-                   WHERE payload ? 'replyQueue' AND state IN ('ready','leased')) < %s
+                   WHERE payload ?| ARRAY['replyQueue','replyRechecks'] AND state IN ('ready','leased')) < %s
               AND NOT EXISTS (SELECT FROM provider_cooldowns
                               WHERE provider='fxembed' AND retry_at>now())
               AND NOT EXISTS (
@@ -99,7 +101,9 @@ def dispatch(db):
     )
 
 
-def allowed(db, payload):
+def allowed(db, payload, job_id):
+    if payload.get("replyRechecks"):
+        return bool(limit() and public_recovery.still_public(db, job_id))
     if not payload.get("replyQueue"):
         return True
     return bool(

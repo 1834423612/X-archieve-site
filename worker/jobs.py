@@ -593,7 +593,7 @@ def collect_page(db, j, *, early_profile=False):
     scope = p.get("scope", str(j["job_id"])) + ":" + p.get("source", "fxembed")
     progress = db.execute("SELECT * FROM source_progress WHERE scope=%s", (scope,)).fetchone() or {}
     mode = j["job_type"]
-    if mode == "status" and not reply_queue.allowed(db, p):
+    if mode == "status" and not reply_queue.allowed(db, p, j["job_id"]):
         release(db, j, "paused", error="reply_scope_changed")
         return
     if (
@@ -745,12 +745,12 @@ def collect_page(db, j, *, early_profile=False):
         items, cursor, failed, route = exc.items, exc.cursor, exc.failures, exc.profile
     guard(db)
     fence(db, j)
-    if mode == "status" and p.get("replyQueue"):
-        if not reply_queue.allowed(db, p):
+    if mode == "status" and (p.get("replyQueue") or p.get("replyRechecks")):
+        if not reply_queue.allowed(db, p, j["job_id"]):
             release(db, j, "paused", error="reply_scope_changed")
             return
         if any(
-            item["id"] == target and (item.get("author") or {}).get("id") != uid
+            item["id"] == target and (item.get("author") or {}).get("id") != p.get("replyOwnerId", uid)
             for item in items
         ):
             raise SourceError("Conversation owner changed", "timeline_owner_mismatch")
@@ -784,7 +784,7 @@ def collect_page(db, j, *, early_profile=False):
             uid = p["userId"] = matching.pop()
             db.execute("UPDATE jobs SET payload=%s WHERE job_id=%s", (Jsonb(p), j["job_id"]))
     profile_ids = {uid} if uid else set()
-    if mode == "status" and p.get("replyQueue"):
+    if mode == "status" and (p.get("replyQueue") or p.get("replyRechecks")):
         profile_ids = set()
     elif mode == "status" and not p.get("mark"):
         profile_ids = {
@@ -1281,6 +1281,7 @@ def handle_failure(db, j, exc):
         and status >= 500
         and not saved_status
         and not j["payload"].get("replyQueue")
+        and not j["payload"].get("replyRechecks")
         and not j["payload"].get("anchorPostId")
         and not j["payload"].get("anchorUserId")
         and not j["payload"].get("userId")

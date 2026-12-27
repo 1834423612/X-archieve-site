@@ -12,6 +12,7 @@ _PUBLIC_POST = sql.SQL("""
         SELECT FROM posts root
         WHERE root.post_id=j.payload->>'id' AND NOT root.is_stub
           AND root.selected_version_id IS NOT NULL
+          AND NOT EXISTS (SELECT FROM targets WHERE user_id=root.author_user_id AND state='disabled')
           AND NOT EXISTS (SELECT FROM exclusions WHERE post_id=root.post_id)
           AND NOT EXISTS (SELECT FROM private_fx_items WHERE post_id=root.post_id)
           AND NOT EXISTS (SELECT FROM protected_authors WHERE user_id=root.author_user_id)
@@ -67,4 +68,64 @@ def resume_checkpoints(db):
             updated_at=clock_timestamp()
         FROM due WHERE j.job_id=due.job_id
         """).format(_PUBLIC_POST)
+    )
+
+
+def still_public(db, job_id):
+    """Verify an automatic repair again before I/O and before writing it."""
+    return (
+        db.execute(
+            sql.SQL("SELECT FROM jobs j WHERE j.job_id=%s AND {}").format(_PUBLIC_POST),
+            (job_id,),
+        ).fetchone()
+        is not None
+    )
+
+
+def recheck_conversation(db, maximum):
+    """Use one spare comment slot for the latest snapshot of a proven gap.
+
+    Keep captured reply IDs across visits, resetting only the previous pass's
+    traversal. No provider promises that its advertised count is attainable.
+    """
+    if not maximum:
+        return
+    db.execute(
+        sql.SQL("""
+        WITH candidate AS (
+            SELECT j.job_id, p.scope, coalesce((j.payload->>'replyRechecks')::int,0) AS visits,
+                   root.author_user_id
+              FROM jobs j
+              JOIN posts root ON root.post_id=j.payload->>'id'
+              JOIN source_progress p ON p.scope=coalesce(j.payload->>'scope',j.job_id::text)||':fxembed'
+             WHERE j.job_type='status' AND j.state='succeeded' AND j.payload->>'source'='fxembed'
+               AND p.state='endpoint_exhausted' AND p.cursor IS NULL
+               AND p.reply_state IN ('partial','status_only')
+               AND (p.reported_replies>p.direct_reply_count OR
+                    (p.reported_replies IS NULL AND NOT j.payload ? 'replyRechecks'))
+               AND j.updated_at<=now()-CASE coalesce(j.payload->>'replyRechecks','0')
+                    WHEN '0' THEN interval '30 minutes'
+                    WHEN '1' THEN interval '6 hours'
+                    WHEN '2' THEN interval '24 hours' END
+               AND NOT EXISTS (SELECT FROM provider_cooldowns WHERE provider='fxembed')
+               AND NOT EXISTS (SELECT FROM jobs r WHERE r.job_type='status'
+                    AND r.payload ? 'replyRechecks' AND r.state IN ('ready','leased'))
+               AND (SELECT count(*) FROM jobs WHERE payload ? 'replyQueue'
+                    AND state IN ('ready','leased'))<%s
+               AND NOT EXISTS (SELECT FROM reply_candidates c WHERE c.post_id=j.payload->>'id'
+                    AND c.reported>c.requested AND c.reported>p.reported_replies AND c.observed_at>j.updated_at)
+               AND NOT EXISTS (SELECT FROM source_progress a WHERE a.target=j.payload->>'id'
+                    AND a.mode='status' AND a.provider='fxembed' AND a.direct_reply_count>=p.reported_replies)
+               AND {}
+             ORDER BY j.updated_at,j.job_id LIMIT 1 FOR UPDATE OF j SKIP LOCKED
+        ), resumed AS (
+            UPDATE jobs j SET state='ready', attempts=0, last_error_code=NULL,
+                priority=150, updated_at=now(),run_after=now(),
+                payload=(j.payload-'mirrorCursor')||jsonb_build_object(
+                    'replyRechecks', c.visits+1, 'ranking','likes','replyOwnerId',c.author_user_id)
+              FROM candidate c WHERE j.job_id=c.job_id RETURNING c.scope
+        )
+        UPDATE source_progress p SET seen=ARRAY[]::text[] FROM resumed WHERE p.scope=resumed.scope
+        """).format(_PUBLIC_POST),
+        (maximum,),
     )
