@@ -50,10 +50,12 @@ test("区分正在执行、初次排队和等待重试，时间是最早开始�
   await expect(activity).toContainText("无需手动重试");
   await expect(activity.locator("time")).toHaveAttribute("datetime", later);
   expect(filters).toContain("retry");
-  const info = main.locator("details").filter({ hasText: "接口冷却" });
+  const info = main.locator("details").filter({ hasText: "本站暂缓" });
   await info.locator("summary").click();
   await expect(info).toContainText("其他接口继续");
-  await expect(info).toContainText("最早检查");
+  await expect(info).toContainText("最早探测");
+  await expect(info).toContainText("本站设置");
+  await expect(info).not.toContainText(/HTTP|undefined|null|第 0 级/);
   expect(
     await page.evaluate(() => document.documentElement.scrollWidth),
   ).toBeLessThanOrEqual(320);
@@ -64,6 +66,7 @@ test("区分正在执行、初次排队和等待重试，时间是最早开始�
     main.getByRole("status").filter({ hasText: "全局限流等待" }),
   ).toBeVisible();
   await expect(main).not.toContainText("其他接口继续");
+  await expect(main.getByRole("status").filter({ hasText: "全局限流等待" })).toContainText("上游");
   await expect(activity).toContainText("等待来源恢复");
   await expect(activity).not.toContainText("无需手动重试");
   expect(

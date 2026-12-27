@@ -24,8 +24,14 @@ test("接口冷却按来源和翻页范围显示，任务保留原错误和独�
     runAfter: later,
   };
   let routeCooldowns = [
-    { source: "mirror", route: "media", pagination: false, until: later },
-    { source: "official", route: "replies", pagination: true, until },
+    { source: "mirror", route: "media", pagination: false, until: later,
+      level: 3, lastError: "timeout" },
+    { source: "official", route: "replies", pagination: true, until,
+      level: 2, lastError: "http_500" },
+    { source: "official", route: "replies", pagination: false, until,
+      level: 2, lastError: "http_502" },
+    { source: "mirror", route: "articles", pagination: true, until,
+      level: 4, lastError: "network" },
     { source: "official", route: "statuses", pagination: true, until: past },
   ];
   await page.route("**/api/**", (route) => {
@@ -70,12 +76,24 @@ test("接口冷却按来源和翻页范围显示，任务保留原错误和独�
   const main = page.getByRole("main");
   const panel = main
     .locator("details")
-    .filter({ has: page.locator("summary", { hasText: "接口冷却" }) });
-  await expect(panel.locator("summary")).toContainText("2");
+    .filter({ has: page.locator("summary", { hasText: "本站暂缓" }) });
+  await expect(panel.locator("summary")).toContainText("本站暂缓 4 类请求");
+  await expect(panel.locator("summary")).not.toContainText(/4 个接口|全局限流/);
   await panel.locator("summary").click();
   await expect(panel).toContainText("等待不消耗重试次数");
   await expect(panel).toContainText("已存内容不变");
   await expect(panel).toContainText("其他接口继续");
+  await expect(panel).toContainText("多个账号");
+  await expect(panel).toContainText("本站设置");
+  await expect(panel).toContainText("首页和翻页");
+  await expect(panel.locator("dt")).toHaveCount(4);
+  const groups = panel.locator("dl > div");
+  await expect(groups.nth(0)).toContainText("HTTP 500");
+  await expect(groups.nth(1)).toContainText("官方 · 帖子和回复 · 首页");
+  await expect(groups.nth(1)).toContainText("HTTP 502");
+  await expect(groups.nth(2)).toContainText("自建 · 文章 · 翻页");
+  await expect(groups.nth(2)).toContainText("网络异常");
+  await expect(groups.nth(3)).toContainText("请求超时");
   await expect(panel.locator("dt").first()).toContainText(
     "官方 · 帖子和回复 · 翻页",
   );
@@ -142,6 +160,18 @@ test("接口冷却按来源和翻页范围显示，任务保留原错误和独�
   await expect(alert).toHaveCount(0);
   await expect(panel.locator("summary")).toBeVisible();
   await expect(running).toContainText("已进入队列");
+  routeCooldowns = [
+    { ...routeCooldowns[1], probing: true },
+    { ...routeCooldowns[0], probing: false },
+  ];
+  await refresh.click();
+  await expect(panel.locator("summary time")).toHaveAttribute("datetime", later);
+  await expect(groups.first()).toContainText("探测中");
+  await expect(groups.first().locator("time")).toHaveCount(0);
+  routeCooldowns = [routeCooldowns[0]];
+  await refresh.click();
+  await expect(panel.locator("summary")).toContainText("探测中");
+  await expect(panel.locator("time")).toHaveCount(0);
   routeCooldowns = [];
   original.routeCoolingUntil = null;
   await refresh.click();

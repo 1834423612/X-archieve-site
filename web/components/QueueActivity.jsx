@@ -3,7 +3,19 @@
 import { useEffect, useState } from "react";
 import Icon from "./Icon";
 
-const routeNames = { statuses: "帖子", replies: "帖子和回复", media: "媒体" };
+const routeNames = {
+  statuses: "帖子",
+  replies: "帖子和回复",
+  media: "媒体",
+  articles: "文章",
+};
+
+function failureLabel(error) {
+  if (error === "timeout") return "请求超时";
+  if (error === "network") return "网络异常";
+  if (/^http_5\d{2}$/.test(error)) return "HTTP " + error.slice(5);
+  return "请求失败";
+}
 
 function timeLabel(iso, now) {
   const d = new Date(iso);
@@ -39,7 +51,12 @@ function Deadline({ until, relative = false }) {
       dateTime={until}
       title={new Date(until).toLocaleString("zh-CN", { hour12: false })}
     >
-      {showWait ? wait : timeLabel(until, now)}
+      {timeLabel(until, now)}
+      {showWait && (
+        <span className="hidden font-normal text-secondary sm:inline">
+          {" "}（{wait}）
+        </span>
+      )}
     </time>
   );
 }
@@ -64,7 +81,7 @@ export function Cooldowns({ until, routes }) {
             </span>
           </p>
           <p className="mt-1 text-secondary">
-            官方和自建来源都已暂停。系统确认恢复后会继续队列，无需手动重试。已存内容仍可阅读。
+            上游发出了限流或等待信号，本站已暂停官方和自建来源的请求。恢复后会继续抓取，无需手动重试。已存内容仍可阅读。
           </p>
         </div>
       </div>
@@ -73,7 +90,8 @@ export function Cooldowns({ until, routes }) {
     .filter((r) => Date.parse(r.until) > Date.now())
     .sort((a, b) => Date.parse(a.until) - Date.parse(b.until));
   if (!active.length) return null;
-  const next = active[0].until;
+  // A probe's deadline is its lease expiry, not a scheduled request.
+  const next = active.find((r) => !r.probing)?.until;
   return (
     <details className="group/cooling border-b border-line text-[13px] leading-5 text-secondary">
       <summary className="flex min-h-12 cursor-pointer list-none items-center gap-2.5 px-4 py-2 hover:bg-hover">
@@ -84,16 +102,19 @@ export function Cooldowns({ until, routes }) {
         />
         <span className="min-w-0 flex-1">
           <b className="font-semibold text-content">
-            {active.length} 个接口冷却中
+            本站暂缓 {active.length} 类请求
           </b>
-          <span className="hidden sm:inline"> · 其他接口正常调度</span>
-          <span className="block sm:hidden">仅影响以下请求</span>
+          <span className="block">多账号请求失败，其他接口继续工作</span>
         </span>
         <span className="text-right">
-          最早检查{" "}
-          <span className="block text-content sm:inline">
-            <Deadline until={next} relative />
-          </span>
+          {next ? (
+            <>
+              最早探测
+              <span className="block font-medium text-content">
+                <Deadline until={next} relative />
+              </span>
+            </>
+          ) : "探测中"}
         </span>
         <Icon
           icon="lucide:chevron-down"
@@ -103,25 +124,38 @@ export function Cooldowns({ until, routes }) {
       </summary>
       <div className="px-4 pb-3">
         <p>
-          以下请求连续失败，系统会按表中时间自动检查。等待不消耗重试次数，其他接口继续工作，已存内容不变。
+          多个账号访问同一类列表时连续失败，等待时间由本站设置。当前未收到上游全局限流信号。首页和翻页分别计时，等待不消耗重试次数，已存内容不变。
         </p>
         <dl className="mt-2 divide-y divide-line">
-          {active.map(({ source, route, pagination, until }) => (
+          {active.map(({ source, route, pagination, until, probing, lastError, level }) => (
             <div
               key={[source, route, pagination].join("-")}
               className="flex flex-wrap items-baseline justify-between gap-x-3 py-2"
             >
-              <dt className="font-medium text-content">
-                {source === "mirror" ? "自建" : "官方"} ·{" "}
-                {routeNames[route] ?? "时间线"} · {pagination ? "翻页" : "首页"}
+              <dt>
+                <span className="block font-medium text-content">
+                  {source === "mirror" ? "自建" : "官方"} ·{" "}
+                  {routeNames[route] ?? "时间线"} · {pagination ? "翻页" : "首页"}
+                </span>
+                {failureLabel(lastError)}
+                {level > 1 && !probing && " · 等待已延长"}
               </dt>
-              <dd>
-                <Deadline until={until} />
+              <dd className="ml-auto text-right">
+                {probing ? (
+                  <span className="text-link">探测中</span>
+                ) : (
+                  <>
+                    预计探测
+                    <span className="block font-medium text-content">
+                      <Deadline until={until} />
+                    </span>
+                  </>
+                )}
               </dd>
             </div>
           ))}
         </dl>
-        <p>任务还要按队列顺序执行，具体时间见每条任务。</p>
+        <p>到时会先尝试一次请求，成功后恢复调度。实际执行时间还取决于队列顺序。</p>
       </div>
     </details>
   );
