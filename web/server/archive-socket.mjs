@@ -4,7 +4,8 @@ import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { tailnetHosts } from "./tailnet.mjs";
 
-// Do not forward browser cookies, hop-by-hop headers or Next's internal headers.
+// Cookies never enter the generic header lists. The local admin session is
+// filtered separately in both directions.
 const requestFields = [
   "accept", "authorization", "content-length", "content-type", "host",
   "idempotency-key", "if-modified-since", "if-none-match", "if-range",
@@ -16,7 +17,39 @@ const responseFields = [
   "location", "retry-after", "www-authenticate",
 ];
 
-function allowed(headers, protocol) {
+const adminName = /^xarchive_fx_admin(?:\s*=|$)/;
+const adminPair = /^xarchive_fx_admin=[A-Za-z0-9_-]{43}$/;
+
+function adminCookie(header) {
+  if (!header || header.includes(",")) return;
+  const matches = header.split(";").map((part) => part.trim()).filter((pair) => adminName.test(pair));
+  if (matches.length === 1 && adminPair.test(matches[0])) return matches[0];
+}
+
+function sessionUpdate(cookies = [], action) {
+  if (action !== "login" && action !== "logout") return;
+  // Node keeps Set-Cookie lines separate, including the comma in Expires.
+  const matches = cookies.filter((line) => adminName.test(line));
+  if (matches.length !== 1) return;
+  const [pair, ...attributes] = matches[0].split(";").map((part) => part.trim());
+  if (action === "login" ? !adminPair.test(pair) : pair !== "xarchive_fx_admin=") return;
+
+  const required = new Set([
+    "HttpOnly", "Path=/api/private-fx", "SameSite=Strict",
+    action === "login" ? "Max-Age=86400" : "Max-Age=0",
+  ]);
+  const optional = new Set(["Secure", "Expires"]);
+  for (const field of attributes) {
+    if (required.delete(field)) continue;
+    if (field === "Secure" && optional.delete("Secure")) continue;
+    if (/^Expires=\w{3}, \d{2} \w{3} \d{4} \d{2}:\d{2}:\d{2} GMT$/.test(field)
+        && optional.delete("Expires")) continue;
+    return; // Reject a Domain, duplicate, or otherwise unexpected attribute.
+  }
+  if (!required.size) return matches[0];
+}
+
+function allowed(headers, protocol, privatePath, method) {
   const host = headers.get("host");
   const forwarded = headers.get("x-forwarded-host");
   const scheme = headers.get("x-forwarded-proto") || protocol.slice(0, -1);
@@ -25,6 +58,11 @@ function allowed(headers, protocol) {
   const origin = scheme + "://" + host;
   const local = /^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d{1,5})?$/i.test(host);
   const tailnet = tailnetHosts().some((name) => origin === "http://" + name + ":3000");
+  if (privatePath) {
+    if (!local && !tailnet) return false;
+    if (headers.has("sec-fetch-site") && headers.get("sec-fetch-site") !== "same-origin") return false;
+    if (method === "POST" && !headers.has("origin")) return false;
+  }
   if (!local && !tailnet && origin !== process.env.ARCHIVE_PUBLIC_ORIGIN?.replace(/\/$/, ""))
     return false;
   return !headers.has("origin") || headers.get("origin") === origin;
@@ -40,7 +78,9 @@ function unavailable(status) {
 export async function forward(request, socketPath, signMedia = false) {
   if (!socketPath || !isAbsolute(socketPath)) return unavailable(503);
   const url = new URL(request.url);
-  if (!allowed(request.headers, url.protocol) || !/^\/api(?:\/|$)/.test(url.pathname))
+  const { method, signal } = request;
+  const privatePath = /^\/api\/private-fx(?:\/|$)/.test(url.pathname);
+  if (!allowed(request.headers, url.protocol, privatePath, method) || !/^\/api(?:\/|$)/.test(url.pathname))
     return unavailable(403);
   if (signMedia && /^\/api\/media\/\d+$/.test(url.pathname))
     url.searchParams.set("signed", "1");
@@ -49,10 +89,15 @@ export async function forward(request, socketPath, signMedia = false) {
   for (const field of requestFields) {
     if (request.headers.has(field)) headers[field] = request.headers.get(field);
   }
+  const match = !url.search && /^\/api\/private-fx\/(login|logout|run|stop|session)$/.exec(url.pathname);
+  const action = match && method === (match[1] === "session" ? "GET" : "POST") ? match[1] : null;
+  if (action) {
+    const cookie = adminCookie(request.headers.get("cookie"));
+    if (cookie) headers.cookie = cookie;
+  }
   // Node does not select chunked framing automatically for DELETE uploads.
   if (request.body && !headers["content-length"])
     headers["transfer-encoding"] = "chunked";
-  const { method, signal } = request;
   try {
     const incoming = await new Promise((resolve, reject) => {
       const upstream = httpRequest({
@@ -70,6 +115,8 @@ export async function forward(request, socketPath, signMedia = false) {
       const value = incoming.headers[field];
       if (value !== undefined) outgoing.set(field, value);
     }
+    const update = sessionUpdate(incoming.headers["set-cookie"], action);
+    if (update) outgoing.set("set-cookie", update);
     if (method === "HEAD" || [204, 205, 304].includes(status)) {
       incoming.resume();
       return new Response(null, { status, headers: outgoing });

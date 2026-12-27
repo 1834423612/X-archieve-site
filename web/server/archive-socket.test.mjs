@@ -179,3 +179,100 @@ test("unsafe requests never reach the backend and errors never disclose the sock
   assert.equal(failure.status, 502);
   assert.ok(!(await failure.text()).includes(socket));
 });
+
+const admin = "xarchive_fx_admin=" + "A_-".repeat(14) + "a";
+const base = "/api/private-fx";
+const attrs = "HttpOnly; Path=" + base + "; SameSite=Strict";
+const login = admin + "; Expires=Sun, 06 Nov 2033 08:49:37 GMT; Max-Age=86400; " + attrs;
+const logout = "xarchive_fx_admin=; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Max-Age=0; " + attrs;
+
+test("only the five exact admin actions receive a single valid session cookie", async (t) => {
+  const socket = await fixture(t, (req, res) => {
+    res.setHeader("Set-Cookie", ["unrelated=ignored", req.url.endsWith("logout") ? logout : login]);
+    res.end(req.headers.cookie || "");
+  });
+  const cookie = "prefs=none; " + admin + "; other=ignored";
+  for (const action of ["login", "logout", "run", "stop", "session"]) {
+    const method = action === "session" ? "GET" : "POST";
+    const headers = method === "GET" ? { cookie } : { cookie, origin };
+    const response = await forward(request(base + "/" + action, { method, headers }), socket);
+    assert.equal(await response.text(), admin);
+    assert.deepEqual(
+      response.headers.getSetCookie(),
+      action === "login" ? [login] : action === "logout" ? [logout] : [],
+    );
+    assert.equal(response.headers.get("cache-control"), "private, no-store");
+  }
+  for (const path of [
+    "/api/crawl", "/api/feed", "/api/media/10", base + "/query", base + "/run/",
+    base + "/login?test=1", base + "/login/extra", base + "/%6cogin", base + "/LOGIN",
+  ]) {
+    const result = await forward(request(path, { method: "POST", headers: { cookie, origin } }), socket);
+    assert.equal(await result.text(), "");
+    assert.equal(result.headers.has("set-cookie"), false);
+  }
+  for (const [path, method] of [["login", "GET"], ["session", "POST"], ["run", "PUT"]]) {
+    const result = await forward(request(base + "/" + path, { method, headers: { cookie, origin } }), socket);
+    assert.equal(await result.text(), "");
+    assert.equal(result.headers.has("set-cookie"), false);
+  }
+});
+
+test("invalid and duplicate admin cookies fail closed in both directions", async (t) => {
+  let reply;
+  const socket = await fixture(t, (req, res) => {
+    res.setHeader("Set-Cookie", reply);
+    res.end(req.headers.cookie || "");
+  });
+  const send = (cookie) => forward(request(base + "/login", {
+    method: "POST", headers: { origin, cookie },
+  }), socket);
+  reply = ["unrelated=1"];
+  for (const value of [
+    admin + "; " + admin, "xarchive_fx_admin=bad; " + admin, "prefix_" + admin,
+    admin.slice(0, -1), admin + "A", admin.slice(0, -1) + "=", admin + ", another=1",
+  ]) {
+    assert.equal(await (await send(value)).text(), "");
+  }
+  for (reply of [
+    [login, login], [logout], [login + "; Domain=example.test"], [login.replace("HttpOnly; ", "")],
+    [login.replace("Strict", "None")], [login.replace(base, "/")], [login + "; Path=/"],
+    [login.replace("86400", "86401")], [login.replace(admin, admin + "x")],
+    [login + ", unexpected=value"],
+  ]) {
+    const result = await send(admin);
+    assert.equal(result.headers.has("set-cookie"), false);
+    await result.text();
+  }
+});
+
+test("management sessions stay on same-origin local or configured tailnet hosts", async (t) => {
+  for (const key of ["ARCHIVE_TAILSCALE_HOSTS", "ARCHIVE_PUBLIC_ORIGIN"]) {
+    const before = process.env[key];
+    t.after(() => {
+      if (before === undefined) delete process.env[key];
+      else process.env[key] = before;
+    });
+  }
+  process.env.ARCHIVE_TAILSCALE_HOSTS = "reader.example.ts.net";
+  process.env.ARCHIVE_PUBLIC_ORIGIN = "https://public.example.test";
+  const calls = [];
+  const socket = await fixture(t, (req, res) => {
+    calls.push(req.headers.cookie);
+    res.writeHead(204, { "Set-Cookie": [logout, "irrelevant=ignore"] });
+    res.end();
+  });
+  const call = (headers, action = "logout") => forward(request(base + "/" + action, {
+    method: action === "session" ? "GET" : "POST", headers: { cookie: admin, ...headers },
+  }), socket);
+  const tailnet = "reader.example.ts.net:3000";
+  const response = await call({ host: tailnet, origin: "http://" + tailnet });
+  assert.equal(response.status, 204);
+  assert.deepEqual(response.headers.getSetCookie(), [logout]);
+  for (const headers of [
+    {}, { host: tailnet, origin }, { origin, "sec-fetch-site": "cross-site" },
+    { host: "public.example.test", origin: "https://public.example.test", "x-forwarded-proto": "https" },
+  ]) assert.equal((await call(headers)).status, 403);
+  assert.equal((await call({ "sec-fetch-site": "same-site" }, "session")).status, 403);
+  assert.deepEqual(calls, [admin]);
+});
