@@ -1,8 +1,10 @@
 import tempfile
 import unittest
 from contextlib import nullcontext
+from io import BytesIO
 from pathlib import Path
 from unittest.mock import patch
+from zipfile import ZipFile
 
 import test_api
 
@@ -19,6 +21,30 @@ class ExportJobTest(unittest.TestCase):
         substitution = patch("worker.export_jobs.connect", return_value=nullcontext(self.db))
         substitution.start()
         self.addCleanup(substitution.stop)
+
+    def test_relative_directory_serves_the_existing_zip_and_byte_ranges(self):
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch("worker.export_jobs.ROOT", Path(tmp)),
+            patch.dict("os.environ", {"ARCHIVE_EXPORT_DIR": ".state/xarchieve/exports"}),
+        ):
+            eid = self.client.post("/api/accounts/999/exports", json={}).json["id"]
+            process(self.db, claim(self.db, lane="export"))
+            url = f"/api/exports/{eid}/file"
+            saved = Path(tmp) / ".state/xarchieve/exports" / eid / "reading.zip"
+            with self.client.get(url) as result:
+                self.assertEqual(result.status_code, 200)
+                self.assertEqual(result.mimetype, "application/zip")
+                self.assertIn("attachment", result.headers["Content-Disposition"])
+                self.assertEqual(result.data, saved.read_bytes())
+                with ZipFile(BytesIO(result.data)) as archive:
+                    self.assertIsNone(archive.testzip())
+                    self.assertIn("index.html", archive.namelist())
+            with self.client.get(url, headers={"Range": "bytes=0-1"}) as part:
+                self.assertEqual((part.status_code, part.data), (206, b"PK"))
+            with patch("worker.export_jobs.send_file", side_effect=FileNotFoundError):
+                self.assertEqual(self.client.get(url).status_code, 410)
+            reap_exports(self.db)
 
     def test_queued_reading_copy_is_revoked_after_exclusion(self):
         with tempfile.TemporaryDirectory() as tmp, patch.dict("os.environ", {"ARCHIVE_EXPORT_DIR": tmp}):

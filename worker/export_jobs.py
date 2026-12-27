@@ -42,7 +42,11 @@ def ttl():
 
 
 def directory(eid):
-    return Path(os.getenv("ARCHIVE_EXPORT_DIR") or ROOT / ".state" / "exports") / str(UUID(str(eid)))
+    # Flask resolves relative send_file paths from the application package,
+    # while the builder and is_file use the working directory. Give all three
+    # the same absolute path, including when launched outside the repository.
+    base = Path(os.getenv("ARCHIVE_EXPORT_DIR") or ".state/exports")
+    return ROOT / base / str(UUID(str(eid)))
 
 
 def clean_files(eid):
@@ -154,14 +158,18 @@ def export_file(eid):
             abort(409)
         # Open before releasing the row lock. New requests cannot open the file
         # after a committed exclusion, even if maintenance has not unlinked it.
-        return send_file(
-            directory(eid) / "reading.zip",
-            mimetype="application/zip",
-            as_attachment=True,
-            download_name=f"archive-{row['account_id']}.zip",
-            etag=False,
-            max_age=0,
-        )
+        try:
+            return send_file(
+                directory(eid) / "reading.zip",
+                mimetype="application/zip",
+                as_attachment=True,
+                download_name=f"archive-{row['account_id']}.zip",
+                etag=False,
+                max_age=0,
+            )
+        except FileNotFoundError:
+            # The file can disappear between checking availability and opening.
+            abort(410)
 
 
 def build_export(db, job, validate_lease):
