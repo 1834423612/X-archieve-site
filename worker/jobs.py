@@ -10,7 +10,7 @@ from psycopg.types.json import Jsonb
 
 from .database import ROOT, connect, migrate
 from .export_jobs import build_export, reap_exports
-from .ingest import guard, ingest_page, queue
+from .ingest import digest, guard, ingest_page, queue, save_public_profile
 from .media import (
     UpstreamError,
     collect_replica,
@@ -24,6 +24,7 @@ from .sources import (
     PartialPage,
     SourceError,
     anchored_page,
+    can_try_alternative,
     fetch_page,
     public_profile,
     resolve_account,
@@ -125,6 +126,26 @@ def release(db, j, state, delay=0, error=None, reset=False):
 
 def schedule(db):
     guard(db)
+    # Older workers paused an entire target on a stalled cursor or a generic
+    # provider parse error. Retry just its latest foreground checkpoint once.
+    db.execute("""
+        WITH resumed AS (
+            UPDATE jobs j SET state='ready', attempts=0, updated_at=now(),
+                payload=j.payload || '{"resumedCheckpoint":true}'::jsonb
+            FROM targets t
+            WHERE t.source='fxembed' AND t.state='paused'
+              AND j.job_id=(
+                  SELECT job_id FROM jobs WHERE job_type='timeline'
+                  AND payload->>'handle'=t.handle AND payload->>'source'='fxembed'
+                  AND payload->>'backlog' IS DISTINCT FROM 'true'
+                  ORDER BY job_id DESC LIMIT 1)
+              AND j.state='paused' AND j.run_after<=now()
+              AND j.last_error_code IN ('repeated_cursor','page_budget','SourceError')
+              AND NOT j.payload ? 'resumedCheckpoint'
+            RETURNING t.handle
+        )
+        UPDATE targets SET state='syncing' FROM resumed WHERE targets.handle=resumed.handle
+    """)
     for target in db.execute(
         "SELECT * FROM targets WHERE state IN ('ready','waiting') AND next_sync<=now() FOR UPDATE"
     ).fetchall():
@@ -140,7 +161,8 @@ def schedule(db):
         if target["source"] == "fxembed" and target["user_id"]:
             previous = db.execute(
                 """SELECT payload->>'headRoute' AS route FROM jobs
-                   WHERE job_type='timeline' AND state='succeeded'
+                   WHERE job_type='timeline' AND payload ? 'headRoute' AND NOT payload ? 'recoveryRoute'
+                   AND (state='succeeded' OR payload->>'backlog'='true')
                    AND payload->>'handle'=%s AND payload->>'anchorUserId'=%s
                    ORDER BY job_id DESC LIMIT 1""",
                 (target["handle"], target["user_id"]),
@@ -149,6 +171,62 @@ def schedule(db):
                 p.update(anchorUserId=target["user_id"], headRoute=previous["route"])
         queue(db, "timeline", run, p)
         db.execute("UPDATE targets SET state='syncing' WHERE handle=%s", (target["handle"],))
+
+
+def schedule_sweeps(db, job, payload):
+    """Independently page the public listings that can fill gaps in this route."""
+    if not payload.get("anchorUserId") or payload.get("recoveryRoute") or payload.get("sweepsQueued"):
+        return
+    alternatives = {
+        "replies": ("statuses", "media"),
+        "statuses": ("media",),
+        "media": () if payload.get("listedStatuses") else ("statuses",),
+    }.get(payload.get("profileRoute"))
+    if not alternatives:
+        return
+    for alternative in alternatives:
+        if db.execute(
+            """SELECT FROM jobs WHERE job_type='timeline' AND payload->>'anchorUserId'=%s
+               AND payload->>'recoveryRoute'=%s AND
+               (state IN ('ready','leased') OR last_error_code='manual_pause')""",
+            (payload["anchorUserId"], alternative),
+        ).fetchone():
+            continue
+        scope = f"{payload.get('scope', job['job_id'])}:sweep:{alternative}"
+        queue(
+            db,
+            "timeline",
+            scope,
+            {
+                "handle": payload["handle"],
+                "source": "fxembed",
+                "scope": scope,
+                "anchorUserId": payload["anchorUserId"],
+                "backlog": True,
+                "profileRoute": alternative,
+                "recoveryRoute": alternative,
+            },
+        )
+    payload["sweepsQueued"] = True
+    db.execute("UPDATE jobs SET payload=%s WHERE job_id=%s", (Jsonb(payload), job["job_id"]))
+
+
+def defer_history(db, job, payload, error, *, retry, delay=300):
+    """Release the account for head scans without declaring history complete."""
+    release(db, job, "ready" if retry else "paused", delay=delay, error=error, reset=retry)
+    if not payload.get("backlog"):
+        db.execute(
+            "UPDATE jobs SET payload=%s WHERE job_id=%s",
+            (Jsonb({**payload, "backlog": True}), job["job_id"]),
+        )
+        db.execute(
+            """UPDATE targets SET state='waiting',next_sync=now()+make_interval(secs=>%s)
+               WHERE handle=%s AND state<>'disabled'""",
+            (
+                max(60, int(os.getenv("ARCHIVE_SYNC_SECONDS", "3600")), delay if not retry else 0),
+                payload["handle"],
+            ),
+        )
 
 
 def record_progress(db, scope, payload, mode, items, cursor, seen, state, pages):
@@ -192,7 +270,9 @@ def record_progress(db, scope, payload, mode, items, cursor, seen, state, pages)
     )
 
 
-def capture_replies(db, scope, target, conversation, progress, items, cursor, *, incomplete=False):
+def capture_replies(
+    db, scope, target, conversation, progress, items, cursor, *, profile_ids, incomplete=False
+):
     """Keep distinct reply IDs across pages and count only records retained locally."""
     previous = set(progress.get("reply_ids") or [])
     direct = set(progress.get("direct_reply_ids") or [])
@@ -207,7 +287,8 @@ def capture_replies(db, scope, target, conversation, progress, items, cursor, *,
     direct.update(pid for pid in new if conversation.replies[pid] == target)
     archived = previous | new
     # FxEmbed can return empty pages with an endless series of fresh cursors.
-    if progress.get("cursor") and not new and not incomplete:
+    repeated = bool(cursor and cursor in (progress.get("seen") or []))
+    if not incomplete and (repeated or (progress.get("cursor") and not new)):
         cursor = None
     # Keep the first observation of each reply and the original focal post.
     seen = previous | ({target} if progress.get("endpoint") else set())
@@ -216,13 +297,15 @@ def capture_replies(db, scope, target, conversation, progress, items, cursor, *,
         if item["id"] not in seen:
             unique.append(item)
             seen.add(item["id"])
-    ingest_page(db, {"posts": unique}, "fxembed", endpoint=conversation.endpoint)
+    ingest_page(
+        db, {"posts": unique}, "fxembed", endpoint=conversation.endpoint, profile_ids=profile_ids
+    )
     reported = progress.get("reported_replies")
     if reported is None:
         reported = conversation.reported
     if not conversation.has_replies:
         state = "status_only"
-    elif cursor or incomplete or (reported is not None and len(direct) < reported):
+    elif cursor or incomplete or repeated or (reported is not None and len(direct) < reported):
         state = "partial"
     else:
         state = "endpoint_exhausted"
@@ -243,10 +326,11 @@ def capture_replies(db, scope, target, conversation, progress, items, cursor, *,
         and conversation.ranking == "likes"
         and not cursor
         and not incomplete
-        and reported is not None
-        and len(direct) < reported
+        and (repeated or (reported is not None and len(direct) < reported))
     )
-    return cursor, supplement
+    # A repeated token after the alternate ranking is a partial checkpoint,
+    # not evidence that the conversation ended.
+    return (progress.get("cursor") if repeated and not supplement else cursor), supplement
 
 
 def mark_reply_context(items, uid):
@@ -271,8 +355,37 @@ def mark_reply_context(items, uid):
             item["_context"] = True
 
 
-def collect_page(db, j):
-    p = j["payload"]
+def owned_timeline(items, uid, *, with_replies):
+    # Each top-level event is followed by its own quoted context. Filter groups
+    # before ingestion so unrelated authors cannot create profiles or downloads.
+    groups = []
+    for item in items:
+        if not item.get("_context"):
+            groups.append([])
+        if groups:
+            groups[-1].append(item)
+    if items and not any((g[0].get("owner") or g[0]["author"])["id"] == uid for g in groups):
+        raise SourceError("Unexpected timeline owner", "timeline_owner_mismatch")
+    if with_replies:
+        mark_reply_context(items, uid)
+    return [
+        item
+        for g in groups
+        if g[0].get("_context") or (g[0].get("owner") or g[0]["author"])["id"] == uid
+        for item in g
+    ]
+
+
+def checkpoint_identity(db, j, payload):
+    # Only the standalone worker opts into committing before the next network
+    # operation. Callers which manage their own transaction retain full rollback.
+    db.execute("UPDATE jobs SET payload=%s WHERE job_id=%s", (Jsonb(payload), j["job_id"]))
+    db.commit()
+    j["payload"] = payload.copy()
+
+
+def collect_page(db, j, *, early_profile=False):
+    p = j["payload"].copy()
     scope = p.get("scope", str(j["job_id"])) + ":" + p.get("source", "fxembed")
     progress = db.execute("SELECT * FROM source_progress WHERE scope=%s", (scope,)).fetchone() or {}
     mode = j["job_type"]
@@ -300,13 +413,33 @@ def collect_page(db, j):
             uid = tracked["user_id"]
             if p.get("anchorUserId"):
                 if not uid or uid != p["anchorUserId"]:
-                    raise SourceError("Account identity changed")
+                    raise SourceError("Account identity changed", "profile_mismatch")
             else:
                 pid = p["anchorPostId"]
                 if db.execute("SELECT FROM exclusions WHERE post_id=%s", (pid,)).fetchone():
-                    raise SourceError("Excluded account anchor")
+                    raise SourceError("Excluded account anchor", "anchor_mismatch")
                 uid, anchor_items = resolve_anchor(target, pid, uid)
-                p = {**p, "anchorUserId": uid}
+                p["anchorUserId"] = uid
+                if early_profile:
+                    guard(db)
+                    fence(db, j)
+                    if db.execute("SELECT FROM exclusions WHERE post_id=%s", (pid,)).fetchone():
+                        raise SourceError("Excluded account anchor", "anchor_mismatch")
+                    if not db.execute(
+                        """UPDATE targets SET user_id=%s WHERE handle=%s AND state<>'disabled'
+                           AND (user_id IS NULL OR user_id=%s) RETURNING handle""",
+                        (uid, target, uid),
+                    ).fetchone():
+                        raise SourceError("Account identity changed", "profile_mismatch")
+                    ingest_page(
+                        db,
+                        {"posts": anchor_items},
+                        "fxembed",
+                        endpoint="fxembed-profile-anchor",
+                        profile_ids={uid},
+                    )
+                    checkpoint_identity(db, j, p)
+                    anchor_items = []
         elif tracked:
             try:
                 uid = tracked["user_id"]
@@ -314,6 +447,9 @@ def collect_page(db, j):
                     if not uid:
                         profile = public_profile(target)
                         uid = profile["id"]
+                        guard(db)
+                        fence(db, j)
+                        save_public_profile(db, target, profile)
                         for field, key in (
                             ("statuses", "reportedStatuses"),
                             ("media_count", "reportedMedia"),
@@ -324,13 +460,23 @@ def collect_page(db, j):
                     # Do not switch the endpoint that issued a continuation cursor.
                     if not progress.get("pages"):
                         anchored = True
-                        p = {**p, "anchorUserId": uid}
+                        p["anchorUserId"] = uid
+                        if early_profile and not tracked["user_id"]:
+                            checkpoint_identity(db, j, p)
                 else:
                     uid = uid or resolve_account(p["source"], target)
-            except UpstreamError as exc:
-                if p["source"] != "fxembed" or exc.status != 404 or exc.retry_after:
+            except (UpstreamError, SourceError) as exc:
+                if (
+                    p["source"] != "fxembed"
+                    or progress.get("pages")
+                    or uid
+                    or not can_try_alternative(exc)
+                ):
                     raise
+                # A missing profile can still have a public listing by handle.
+                # Keep any cursor on the exact route that issued it.
                 verify_owner = True
+                p["byHandle"] = True
         if uid:
             target = "id:" + uid
     conversation = (
@@ -340,8 +486,13 @@ def collect_page(db, j):
     )
     failed = []
     try:
-        if anchored:
-            items, cursor, route = anchored_page(uid, progress.get("cursor"), p.get("profileRoute"))
+        if anchored or verify_owner:
+            items, cursor, route = anchored_page(
+                uid,
+                progress.get("cursor"),
+                p.get("profileRoute"),
+                by_handle=p["handle"] if p.get("byHandle") else None,
+            )
         else:
             items, cursor = fetch_page(
                 p["source"],
@@ -369,16 +520,26 @@ def collect_page(db, j):
             matching = {o["id"] for o in owners if (o.get("handle") or "").lower() == target.lower()}
             if verify_owner or any(o.get("handle") for o in owners):
                 if len(matching) != 1:
-                    raise SourceError("Timeline owner could not be verified")
+                    raise SourceError("Timeline owner could not be verified", "timeline_owner_mismatch")
                 uid = matching.pop()
             elif len({o["id"] for o in owners}) > 1:
-                raise SourceError("Unexpected timeline owner")
+                raise SourceError("Unexpected timeline owner", "timeline_owner_mismatch")
         if uid:
-            if route in (None, "replies"):
-                mark_reply_context(items, uid)
-            for item in items:
-                if not item.get("_context") and (item.get("owner") or item["author"])["id"] != uid:
-                    raise SourceError("Unexpected timeline owner")
+            items = owned_timeline(items, uid, with_replies=route in (None, "replies"))
+            if verify_owner:
+                anchored = True
+                p["anchorUserId"] = uid
+    if mode == "window" and not uid:
+        owners = [item.get("owner") or item["author"] for item in items if not item.get("_context")]
+        matching = {o["id"] for o in owners if (o.get("handle") or "").lower() == p["handle"].lower()}
+        if len(matching) == 1:
+            uid = p["userId"] = matching.pop()
+            db.execute("UPDATE jobs SET payload=%s WHERE job_id=%s", (Jsonb(p), j["job_id"]))
+    profile_ids = {uid} if uid else set()
+    if mode == "status" and not p.get("mark"):
+        profile_ids = {
+            item["author"]["id"] for item in items if item["id"] == target and item.get("author")
+        }
     if conversation:
         # Exclusions may have changed while the network request was in flight.
         progress = db.execute("SELECT * FROM source_progress WHERE scope=%s", (scope,)).fetchone() or {}
@@ -387,16 +548,19 @@ def collect_page(db, j):
             anchor_items
             and db.execute("SELECT 1 FROM exclusions WHERE post_id=%s", (p["anchorPostId"],)).fetchone()
         ):
-            raise SourceError("Excluded account anchor")
+            raise SourceError("Excluded account anchor", "anchor_mismatch")
         subject = db.execute(
             "SELECT user_id FROM targets WHERE handle=%s FOR UPDATE", (p["handle"],)
         ).fetchone()
         if not subject or subject["user_id"] not in (None, uid):
-            raise SourceError("Account identity changed")
+            raise SourceError("Account identity changed", "profile_mismatch")
+    invalid_cursor = anchored and any(f[3] == "invalid_cursor" for f in failed)
     if failed:
         failures = 0
         for sha, pid, record, reason in failed:
             if pid and db.execute("SELECT 1 FROM exclusions WHERE post_id=%s", (pid,)).fetchone():
+                continue
+            if invalid_cursor and reason == "invalid_cursor":
                 continue
             failures += 1
             db.execute(
@@ -432,10 +596,11 @@ def collect_page(db, j):
                     progress,
                     items,
                     progress.get("cursor"),
+                    profile_ids=profile_ids,
                     incomplete=True,
                 )
             else:
-                ingest_page(db, {"posts": items}, p["source"])
+                ingest_page(db, {"posts": items}, p["source"], profile_ids=profile_ids)
             release(db, j, "paused", error="unparsed_records")
             return
     if anchored:
@@ -458,6 +623,7 @@ def collect_page(db, j):
                 {"posts": anchor_items},
                 "fxembed",
                 endpoint="fxembed-profile-anchor",
+                profile_ids=profile_ids,
             )
     if mode == "timeline" and uid:
         db.execute(
@@ -469,40 +635,59 @@ def collect_page(db, j):
             if item["id"] == p["id"]:
                 item[p["mark"]] = True
     supplement = False
+    events = [i.get("eventId") or i["id"] for i in items if not i.get("_context")]
+    signature = None
+    duplicate_page = False
     if conversation:
         db.execute(
             "INSERT INTO source_progress(scope,state) VALUES (%s,'in_progress') ON CONFLICT DO NOTHING",
             (scope,),
         )
-        cursor, supplement = capture_replies(db, scope, target, conversation, progress, items, cursor)
+        cursor, supplement = capture_replies(
+            db, scope, target, conversation, progress, items, cursor, profile_ids=profile_ids
+        )
         if supplement:
             p = {**p, "ranking": "recency"}
             db.execute("UPDATE jobs SET payload=%s WHERE job_id=%s", (Jsonb(p), j["job_id"]))
     elif anchored:
         endpoint = "fxembed-v2-profile-" + route
-        ingest_page(db, {"posts": items}, "fxembed", endpoint=endpoint)
-        # A cursor alone does not prove progress. Public feeds can keep issuing
-        # fresh cursors on empty tail pages. Allow one gap before stopping.
-        p["emptyPages"] = 0 if items else p.get("emptyPages", 0) + 1
-        # Some profile endpoints return an empty tail with the *same* cursor.
-        # There is nowhere to advance. A non-empty repeated page or a cycle
-        # to an earlier cursor still needs review, never claim it as the end.
-        if p["emptyPages"] >= 2 or (not items and cursor and cursor == progress.get("cursor")):
+        ingest_page(db, {"posts": items}, "fxembed", endpoint=endpoint, profile_ids=profile_ids)
+        # Empty tail cursors and rotating cursors that replay the same events
+        # must not hold up the other public feeds. Allow one gap with a new cursor.
+        p["emptyPages"] = 0 if events else p.get("emptyPages", 0) + 1
+        if p["emptyPages"] >= 2 or (not events and cursor in progress.get("seen", [])):
             cursor = None
-        if not cursor and route != "media" and not p.get("recent"):
+        if events and cursor:
+            signature = digest(sorted(set(events)))
+            duplicate_page = signature in p.get("pageHistory", [])
+        if (
+            not cursor
+            and not invalid_cursor
+            and route != "media"
+            and not p.get("recent")
+            and not p.get("recoveryRoute")
+            and not p.get("sweepsQueued")
+        ):
             supplement = True
-            p.update(profileRoute="media", emptyPages=0)
+            p.update(profileRoute="media", emptyPages=0, pageHistory=[])
     else:
-        ingest_page(db, {"posts": items}, p["source"])
+        ingest_page(db, {"posts": items}, p["source"], profile_ids=profile_ids)
     seen = [] if supplement else list(progress.get("seen", []))
     pages = progress.get("pages", 0) + 1
-    cycle = bool(cursor and cursor in seen)
-    if cursor and not cycle:
+    cycle = bool(cursor and (cursor in seen or cursor == progress.get("cursor")))
+    stalled = cycle or duplicate_page or invalid_cursor
+    if stalled:
+        # Keep the input token, never rewind to a stale output token.
+        cursor = progress.get("cursor")
+    elif cursor:
         seen.append(cursor)
+        if signature:
+            # Only remember pages that advanced. A stalled page may later be
+            # returned with a repaired cursor and must be allowed through.
+            p["pageHistory"] = [*p.get("pageHistory", [])[-31:], signature]
     budget = max(1, int(os.getenv("ARCHIVE_PAGES_PER_RUN", "25")))
     more = bool(cursor or supplement)
     at_limit = more and pages % budget == 0
-    events = [i.get("eventId") or i["id"] for i in items if not i.get("_context")]
     if mode == "timeline" and pages == 1 and events and not p.get("backlog"):
         db.execute("UPDATE targets SET head_ids=%s WHERE handle=%s", (events[:6], p["handle"]))
     remaining = set(p.get("anchors", [])) - set(events)
@@ -519,16 +704,15 @@ def collect_page(db, j):
         at_limit = False
     if mode == "timeline":
         db.execute("UPDATE jobs SET payload=%s WHERE job_id=%s", (Jsonb(p), j["job_id"]))
-    state = (
-        "repeated_cursor"
-        if cycle
-        else (
-            "page_budget"
-            if at_limit
-            else ("recent_scan" if recent_end else ("in_progress" if more else "endpoint_exhausted"))
-        )
-    )
-    if anchored and state in ("endpoint_exhausted", "recent_scan"):
+    if invalid_cursor:
+        state = "invalid_cursor"
+    elif stalled:
+        state = "repeated_cursor" if cycle else "repeated_page"
+    elif at_limit:
+        state = "page_budget"
+    else:
+        state = "recent_scan" if recent_end else ("in_progress" if more else "endpoint_exhausted")
+    if anchored and not p.get("recoveryRoute") and state in ("endpoint_exhausted", "recent_scan"):
         if not p.get("listedStatuses"):
             state = "media_only"
         elif p.get("headRoute") == "statuses":
@@ -536,17 +720,16 @@ def collect_page(db, j):
     record_progress(db, scope, p, mode, items, cursor, seen, state, pages)
     if anchored:
         db.execute("UPDATE source_progress SET endpoint=%s WHERE scope=%s", (endpoint, scope))
-    if cycle or at_limit:
+    if anchored and stalled:
+        schedule_sweeps(db, j, p)
+        retry = not (p.get("stallRetried") or p.get("recoveryRoute"))
+        p["stallRetried"] = True
+        db.execute("UPDATE jobs SET payload=%s WHERE job_id=%s", (Jsonb(p), j["job_id"]))
+        defer_history(db, j, p, state, retry=retry)
+    elif anchored and at_limit and not p.get("recoveryRoute"):
+        defer_history(db, j, p, state, retry=True)
+    elif stalled or at_limit:
         release(db, j, "paused", error=state)
-        if mode == "timeline" and at_limit and p.get("recent") and not p.get("backlog"):
-            db.execute(
-                "UPDATE jobs SET payload=%s WHERE job_id=%s",
-                (Jsonb({**p, "backlog": True}), j["job_id"]),
-            )
-            db.execute(
-                "UPDATE targets SET state='waiting',next_sync=now()+make_interval(secs=>%s) WHERE handle=%s",
-                (max(60, int(os.getenv("ARCHIVE_SYNC_SECONDS", "3600"))), p["handle"]),
-            )
     elif not more or recent_end:
         release(db, j, "succeeded")
         if anchored and p.get("recheckPartial") and not p.get("backlog"):
@@ -567,12 +750,12 @@ def collect_page(db, j):
         )
 
 
-def process(db, j):
+def process(db, j, *, early_profile=False):
     if j["state"] != "leased":
         raise LostLease()
     kind = j["job_type"]
     if kind in ("timeline", "status", "window"):
-        collect_page(db, j)
+        collect_page(db, j, early_profile=early_profile)
         return
     if kind == "reading_export":
         with heartbeat(j):
@@ -605,7 +788,9 @@ def handle_failure(db, j, exc):
     guard(db)
     fence(db, j)
     status = exc.status if isinstance(exc, UpstreamError) else None
-    error = f"http_{status}" if status else type(exc).__name__
+    error = (
+        f"http_{status}" if status else exc.code if isinstance(exc, SourceError) else type(exc).__name__
+    )
     saved_status = False
     if j["job_type"] == "status" and j["payload"].get("source") == "fxembed":
         p = j["payload"]
@@ -625,7 +810,26 @@ def handle_failure(db, j, exc):
                ON CONFLICT(provider) DO UPDATE SET retry_at=greatest(provider_cooldowns.retry_at,excluded.retry_at)""",
             (j["payload"]["source"], delay),
         )
-    if status in (401, 402, 403, 404, 410, 429) or isinstance(exc, (ValueError, KeyError)):
+    p = j["payload"]
+    timeline = j["job_type"] == "timeline" and p.get("source") == "fxembed"
+    exhausted = j["attempts"] >= j["max_attempts"]
+    transient = bool(status and 500 <= status < 600) or (not status and can_try_alternative(exc))
+    if timeline and transient and (p.get("anchorUserId") or p.get("userId")):
+        if j["attempts"] >= 2 and not getattr(exc, "retry_after", 0):
+            schedule_sweeps(db, j, p)
+        if exhausted and not p.get("recoveryRoute"):
+            scope = p.get("scope", str(j["job_id"])) + ":fxembed"
+            db.execute(
+                """INSERT INTO source_progress(scope,provider,target,mode,state)
+                   VALUES (%s,'fxembed',%s,'timeline','partial_scan')
+                   ON CONFLICT (scope) DO UPDATE SET state='partial_scan',updated_at=now()""",
+                (scope, p["handle"]),
+            )
+            defer_history(db, j, p, error, retry=False, delay=delay)
+            return
+    if status in (401, 402, 403, 404, 410, 429) or (
+        isinstance(exc, (ValueError, KeyError)) and not getattr(exc, "retryable", False)
+    ):
         release(db, j, "paused", delay, error)
     elif (
         status
@@ -633,6 +837,7 @@ def handle_failure(db, j, exc):
         and not saved_status
         and not j["payload"].get("anchorPostId")
         and not j["payload"].get("anchorUserId")
+        and not j["payload"].get("userId")
         and not getattr(exc, "retry_after", 0)
         and j["attempts"] >= 2
         and j["job_type"] in ("timeline", "status")
@@ -669,7 +874,7 @@ def tick(*, lane="all"):
         return False
     try:
         with connect() as db:
-            process(db, j)
+            process(db, j, early_profile=True)
     except LostLease:
         pass
     except Exception as exc:

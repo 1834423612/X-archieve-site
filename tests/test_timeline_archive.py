@@ -121,7 +121,7 @@ class TimelineArchiveTest(unittest.TestCase):
         self.assertIsNone(self.job())
         self.assertEqual(self.db.execute("SELECT count(*) n FROM posts").fetchone()["n"], 2)
 
-    def test_nonempty_self_cursor_still_pauses(self):
+    def test_nonempty_self_cursor_preserves_checkpoint_and_allows_incrementals(self):
         j = self.enqueue()
         self.http.side_effect = [
             {"status": row("100")},
@@ -130,7 +130,7 @@ class TimelineArchiveTest(unittest.TestCase):
         ]
         process(self.db, j)
         process(self.db, self.job())
-        self.assertEqual(self.target()["state"], "paused")
+        self.assertEqual(self.target()["state"], "waiting")
         self.assertEqual(
             self.db.execute("SELECT state FROM source_progress").fetchone()["state"], "repeated_cursor"
         )
@@ -212,11 +212,16 @@ class TimelineArchiveTest(unittest.TestCase):
         ]
         with patch.dict("os.environ", {"ARCHIVE_PAGES_PER_RUN": "1"}):
             process(self.db, j)
-        self.assertEqual(self.target()["state"], "paused")
-        self.db.execute("UPDATE targets SET next_sync=now()")
+        self.assertEqual(self.target()["state"], "waiting")
+        self.assertIsNone(self.target()["last_success"])
+        self.assertIsNotNone(
+            self.db.execute(
+                """SELECT FROM jobs WHERE state='ready' AND last_error_code='page_budget'
+               AND payload->>'backlog'='true' AND run_after>=now()+interval '5 minutes'"""
+            ).fetchone()
+        )
         schedule(self.db)
-        self.assertIsNone(self.job())
-        self.assertEqual(self.client.post(f"/api/jobs/{j['job_id']}/retry", json={}).status_code, 200)
+        self.assertIsNone(claim(self.db))
         process(self.db, self.job())
         self.assertEqual(self.http.call_args.args[1]["cursor"], "older")
         process(self.db, self.job())
@@ -337,15 +342,20 @@ class TimelineArchiveTest(unittest.TestCase):
         self.assertEqual(self.client.get("/api/posts/100").json["parent"]["id"], "92")
         self.assertEqual(self.target()["state"], "waiting")
 
-    def test_unrelated_row_in_a_mixed_feed_rejected_even_if_an_author_matches(self):
+    def test_mixed_feed_keeps_verified_posts_without_unrelated_quotes_or_authors(self):
         job = self.enqueue()
+        other = {**row("99", "unrelated", "73"), "quote": row("80", "outsider", "33")}
         self.http.side_effect = [
             {"status": row("100")},
-            {"results": [row("100"), row("99", "unrelated", "73")]},
+            {"results": [other, {**row("100"), "quote": row("97", "quoted", "34")}]},
         ]
-        with self.assertRaisesRegex(SourceError, "owner"):
-            process(self.db, job)
-        self.assertIsNone(self.db.execute("SELECT post_id FROM posts").fetchone())
+        process(self.db, job)
+        self.assertEqual(self.target()["head_ids"], ["100"])
+        self.assertEqual(
+            {item["user_id"] for item in self.db.execute("SELECT user_id FROM users")},
+            {"87", "34"},
+        )
+        self.assertIsNone(self.db.execute("SELECT FROM posts WHERE post_id IN ('99','80')").fetchone())
 
     def test_excluded_or_private_seed_cannot_establish_identity(self):
         self.db.execute("INSERT INTO exclusions(post_id) VALUES ('99')")
