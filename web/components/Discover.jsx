@@ -3,7 +3,14 @@
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useRef, useState } from "react";
-import { AuthorName, Avatar, ErrorBox, Loading, Empty } from "./Shared";
+import {
+  AuthorIdentity,
+  AuthorName,
+  Avatar,
+  ErrorBox,
+  Loading,
+  Empty,
+} from "./Shared";
 import { queryPath, mutate, localMedia, dateLabel } from "./client";
 import Icon from "./Icon";
 import { primary, button, iconButton } from "./styles";
@@ -99,15 +106,7 @@ export function SearchBox({ filters, accounts, scoped = false }) {
               onClick={() => setOpen(false)}
               href={authorPath(a)}
             >
-              <Avatar author={a} />
-              <span className="truncate">
-                <b>
-                  <AuthorName author={a} />
-                </b>
-                {a.handle && a.name !== "@" + a.handle && (
-                  <span className="block text-secondary">@{a.handle}</span>
-                )}
-              </span>
+              <AuthorIdentity as="span" author={a} stacked />
             </Link>
           ))}
         </div>
@@ -276,26 +275,18 @@ function AuthorSource({ a, viewing = false }) {
 
 function AuthorRow({ a }) {
   return (
-    <li className="relative flex gap-3 px-4 py-3 transition-colors duration-200 hover:bg-hover">
-      <Avatar author={a} />
-      <div className="min-w-0 flex-1">
-        <Link
-          href={authorPath(a)}
-          prefetch={false}
-          className="block leading-5 after:absolute after:inset-0 hover:[&>b]:underline"
-        >
-          <b className="block truncate">
-            <AuthorName author={a} />
-          </b>
-          {a.handle && (
-            <span className="block truncate text-secondary">@{a.handle}</span>
-          )}
-        </Link>
+    <li className="relative px-4 py-3 transition-colors duration-200 hover:bg-hover">
+      <AuthorIdentity
+        author={a}
+        href={authorPath(a)}
+        linkClassName="after:absolute after:inset-0"
+        stacked
+      >
         <AuthorSource a={a} />
         {a.bio && (
           <p className="mt-1 whitespace-pre-wrap wrap-anywhere">{a.bio}</p>
         )}
-      </div>
+      </AuthorIdentity>
     </li>
   );
 }
@@ -509,34 +500,17 @@ export function Sidebar({ section, filters, actions, accounts, open }) {
                     title={"查看 @" + target.handle + " 的本地帖子"}
                     className="flex items-center gap-3 px-4 py-3 transition-colors hover:bg-hover"
                   >
-                    <Avatar
-                      author={
-                        target.author || {
-                          id: target.handle,
-                          handle: target.handle,
-                        }
-                      }
-                    />
-                    <span className="min-w-0 flex-1 leading-5">
-                      <b className="block truncate">
-                        {target.author?.name &&
-                        target.author.name !== "@" + target.handle ? (
-                          <>
-                            <AuthorName author={target.author} /> @
-                            {target.handle}
-                          </>
-                        ) : (
-                          <AuthorName author={target.author}>
-                            @{target.handle}
-                          </AuthorName>
-                        )}
-                      </b>
-                      <span className="block truncate text-[13px] text-secondary">
+                    <AuthorIdentity
+                      as="span"
+                      author={target.author}
+                      handle={target.handle}
+                    >
+                      <span className="block truncate text-[13px] leading-5 text-secondary">
                         {target.lastSuccess
                           ? "上次同步 " + dateLabel(target.lastSuccess)
                           : "暂无成功同步记录"}
                       </span>
-                    </span>
+                    </AuthorIdentity>
                     <span className="shrink-0 text-sm text-secondary">
                       {syncLabels[target.state] || "状态未知"}
                     </span>

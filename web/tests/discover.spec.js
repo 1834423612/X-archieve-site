@@ -1,8 +1,14 @@
 import { expect, test } from "@playwright/test";
 
-async function archive(page, targets) {
+async function archive(page, targets, overrides = {}) {
   const requests = [];
-  const author = { id: "42", name: "回复作者", handle: "Visitor", count: 1 };
+  const author = {
+    id: "42",
+    name: "回复作者",
+    handle: "Visitor",
+    count: 1,
+    ...overrides,
+  };
   await page.route("**/api/**", async (route) => {
     const request = route.request();
     const path = new URL(request.url()).pathname;
@@ -22,6 +28,11 @@ async function archive(page, targets) {
         return ok({ handle: "visitor" });
       }
     }
+    if (path === "/api/media/test-avatar")
+      return route.fulfill({
+        contentType: "image/svg+xml",
+        body: '<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40"/>',
+      });
     if (path === "/api/status")
       return ok({
         posts: 1,
@@ -75,9 +86,9 @@ test("查看归档作者不会添加同步，主动加入后可暂停和恢复",
   await expect(page.getByRole("region", { name: "同步账号" })).toContainText(
     "尚未添加同步账号",
   );
-  await expect(
-    main.getByRole("button", { name: /关注|加入同步/ }),
-  ).toHaveCount(0);
+  await expect(main.getByRole("button", { name: /关注|加入同步/ })).toHaveCount(
+    0,
+  );
   await main.getByRole("link", { name: /回复作者/ }).click();
   const add = main.getByRole("button", { name: "加入同步 @Visitor" });
   await expect(add).toBeVisible();
@@ -93,4 +104,39 @@ test("查看归档作者不会添加同步，主动加入后可暂停和恢复",
     ["/api/targets/visitor/pause", {}],
     ["/api/targets/visitor/resume", {}],
   ]);
+});
+
+test("归档列表、搜索与侧栏复用作者头像、用户名和唯一保护标记", async ({
+  page,
+}) => {
+  const author = {
+    id: "42",
+    name: "@Visitor",
+    handle: "Visitor",
+    avatar: "/api/media/test-avatar",
+    protected: true,
+  };
+  const requests = await archive(
+    page,
+    [{ handle: "Visitor", author, state: "ready" }],
+    author,
+  );
+  await page.goto("/authors");
+  const main = page.getByRole("main");
+  const sidebar = page.getByRole("complementary", { name: "发现更多" });
+  await sidebar.getByRole("searchbox").fill("@vis");
+  for (const entry of [
+    main.getByRole("listitem"),
+    sidebar.getByRole("listitem"),
+    sidebar.locator('a[href="/authors/42"]'),
+  ]) {
+    await expect(entry.getByRole("img", { name: "受保护账号" })).toHaveCount(1);
+    await expect(entry.locator("img")).toHaveJSProperty("naturalWidth", 40);
+    expect((await entry.innerText()).match(/@Visitor/g)).toHaveLength(1);
+  }
+  await page.setViewportSize({ width: 320, height: 680 });
+  await expect(main.getByRole("link", { name: /@Visitor/ })).toHaveCount(1);
+  await main.getByRole("link", { name: /@Visitor/ }).click();
+  await expect(main.getByRole("heading", { name: /@Visitor/ })).toBeVisible();
+  expect(requests).toEqual([]);
 });

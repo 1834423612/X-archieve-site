@@ -784,3 +784,40 @@ test("排队和运行显示下一步，停止后没有自动恢复承诺", async
   await expect(dialog).not.toContainText("自动继续");
   expect(calls).toEqual([["POST", "/api/private-fx/stop", { id: profile.id }]]);
 });
+
+test("刚绑定但没有帖子时也显示作者资料，不误用其他同名任务的作者", async ({
+  page,
+}) => {
+  const { main, filter, calls, dialog } = await dashboard(
+    page,
+    {
+      targets: [
+        {
+          ...profile,
+          action: "timeline",
+          author: boundAuthor,
+          saved: 0,
+          authorId: null,
+          lastResult: "ok",
+        },
+        { ...post, author: null, authorId: boundAuthor.id },
+      ],
+    },
+    { signedIn: true },
+  );
+  await filter.click();
+  const row = account(main);
+  await expect(row.locator("img")).toHaveAttribute("src", boundAuthor.avatar);
+  await expect(row).toHaveAccessibleDescription(/林间日记.*受保护账号/);
+  await expect(row).toContainText("已存 0 条");
+  await expect(status(main)).not.toContainText(boundAuthor.name);
+  await expect(status(main).locator("img")).toHaveCount(0);
+  await row.click();
+  await expect(dialog).toContainText(boundAuthor.name);
+  await expect(dialog).toContainText("@journal");
+  await expect(
+    dialog.getByRole("link", { name: "查看作者主页" }),
+  ).toHaveAttribute("href", "/authors/" + boundAuthor.id);
+  await expect(dialog.getByRole("img", { name: "受保护账号" })).toHaveCount(1);
+  expect(calls).toEqual([]);
+});

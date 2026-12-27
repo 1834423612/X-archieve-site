@@ -76,6 +76,66 @@ export function Avatar({ author, small = false, large = false }) {
   );
 }
 
+export function AuthorIdentity({
+  author,
+  handle,
+  fallback,
+  fallbackAvatar,
+  href,
+  trailing,
+  stacked = false,
+  as: Container = "div",
+  linkClassName = "",
+  children,
+}) {
+  const user = (author?.handle || handle || "").replace(/^@/, "");
+  const username = user ? "@" + user : "";
+  const title = author?.name?.trim() || username || fallback || "未知作者";
+  const label = (
+    <span
+      className={stacked ? "block" : "flex flex-wrap items-baseline gap-x-1.5"}
+    >
+      <b
+        title={title}
+        className="block min-w-0 max-w-full truncate text-content"
+      >
+        <AuthorName author={author}>{title}</AuthorName>
+      </b>
+      {username && title !== username && (
+        <span className="block min-w-0 wrap-anywhere text-secondary">
+          {username}
+        </span>
+      )}
+    </span>
+  );
+  return (
+    <Container className="flex min-w-0 flex-1 items-start gap-3">
+      {author || !fallbackAvatar ? (
+        <Avatar author={author ?? { id: user, handle: user }} />
+      ) : (
+        fallbackAvatar
+      )}
+      <Container className="min-w-0 flex-1">
+        <span className="flex items-start justify-between gap-2 text-[15px] leading-5">
+          {href ? (
+            <Link
+              href={href}
+              prefetch={false}
+              className={"block min-w-0 hover:[&_b]:underline " + linkClassName}
+            >
+              {label}
+            </Link>
+          ) : (
+            <span className="min-w-0">{label}</span>
+          )}
+          {trailing}
+        </span>
+        {children}
+      </Container>
+    </Container>
+  );
+}
+
 export function Loading() {
   return (
     <p className="flex justify-center p-5 text-accent" role="status">

@@ -5,7 +5,7 @@ import { useEffect, useRef, useState } from "react";
 import { ArchiveDialog } from "./ArchiveDialog";
 import { dateLabel } from "./client";
 import Icon from "./Icon";
-import { AuthorName, Avatar } from "./Shared";
+import { AuthorIdentity } from "./Shared";
 import { button, field, primary } from "./styles";
 
 const outcomes = {
@@ -243,33 +243,28 @@ function Manager({ auth }) {
 }
 
 function TargetIdentity({ item, children }) {
-  const { author } = item;
   const post = item.kind === "status";
-  const handle = author?.handle || (!post && item.target);
-  const username = handle ? "@" + handle : "";
-  const title = author?.name || username || name(item);
   return (
-    <>
-      {author || !post ? (
-        <Avatar author={author ?? { handle }} />
-      ) : (
-        <span className="grid size-10 shrink-0 place-items-center rounded-full bg-surface text-content">
-          <Icon icon="lucide:message-square" size={19} />
-        </span>
-      )}
-      <span className="min-w-0 flex-1 text-[13px] leading-5 wrap-anywhere text-secondary">
-        <span className="flex flex-wrap items-baseline gap-x-1.5 text-[15px]">
-          <b className="min-w-0 truncate text-content" title={title}>
-            <AuthorName author={author}>{title}</AuthorName>
-          </b>
-          {username && username !== title && <span>{username}</span>}
-        </span>
-        {post && title !== name(item) && (
+    <AuthorIdentity
+      as="span"
+      author={item.author}
+      handle={post ? null : item.target}
+      fallback={name(item)}
+      fallbackAvatar={
+        post && (
+          <span className="grid size-10 shrink-0 place-items-center rounded-full bg-surface text-content">
+            <Icon icon="lucide:message-square" size={19} />
+          </span>
+        )
+      }
+    >
+      <span className="block text-[13px] leading-5 wrap-anywhere text-secondary">
+        {post && (item.author?.handle || item.author?.name) && (
           <span className="block">{name(item)}</span>
         )}
         {children}
       </span>
-    </>
+    </AuthorIdentity>
   );
 }
 
@@ -546,7 +541,15 @@ export function PrivateList({ session, providerUntil, open, auth }) {
                   (item.kind === "timeline" ? "账号 " : "") +
                   name(item)
                 }
-                aria-description={item.author?.name}
+                aria-description={
+                  [
+                    item.author?.name,
+                    item.author?.protected && "受保护账号",
+                    item.run && runLabels[item.run.state],
+                  ]
+                    .filter(Boolean)
+                    .join("，") || undefined
+                }
                 aria-haspopup="dialog"
                 onClick={() => open(item.id)}
               >
@@ -660,7 +663,7 @@ export function PrivateDialog({ item, session, providerUntil, close, auth }) {
   const active = session.activeId === item.id || isActive(item);
   return (
     <ArchiveDialog name="个人会话" close={close}>
-      <div className="mb-3 flex items-center gap-3">
+      <div className="mb-3">
         <TargetIdentity item={item}>
           {!item.author && <span>{reason(item)}</span>}
         </TargetIdentity>
