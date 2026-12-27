@@ -12,7 +12,7 @@ const control =
 const wide = "(min-width: 900px)";
 const postUrl = (id) => "/posts/" + encodeURIComponent(id);
 
-function PostPanel({ post, close }) {
+function PostPanel({ post, close, actions }) {
   const { data, error } = useResource(postUrl(post.id));
   const author = post.author;
   const metrics = post.metrics || {};
@@ -78,6 +78,16 @@ function PostPanel({ post, close }) {
           )}
         </Link>
       </div>
+      {actions && (
+        <div
+          className="mx-4 flex h-12 items-center justify-between border-b border-line text-secondary"
+          onClick={(e) => {
+            if (e.target.closest('a[href^="/posts/"]')) close();
+          }}
+        >
+          {actions}
+        </div>
+      )}
       <h2 className="border-b border-line px-4 py-3 font-bold">已归档回复</h2>
       {error ? (
         <ErrorBox text={error} />
@@ -126,7 +136,7 @@ function PostPanel({ post, close }) {
   );
 }
 
-function Photograph({ item, zoom, toggle }) {
+function Photograph({ item, zoom, toggle, dismiss }) {
   const [failed, setFailed] = useState(false);
   const panel = useRef(null);
   const drag = useRef(null);
@@ -164,10 +174,27 @@ function Photograph({ item, zoom, toggle }) {
         drag.current = null;
       }}
       onDoubleClick={toggle}
+      onClick={(e) => {
+        if (zoom || e.target.tagName !== "IMG" || e.detail > 1) return;
+        const img = e.target,
+          box = img.getBoundingClientRect();
+        if (!img.naturalWidth || !img.naturalHeight) return;
+        const scale = Math.min(
+          box.width / img.naturalWidth,
+          box.height / img.naturalHeight,
+        );
+        if (
+          Math.abs(e.clientX - box.left - box.width / 2) >
+            (img.naturalWidth * scale) / 2 ||
+          Math.abs(e.clientY - box.top - box.height / 2) >
+            (img.naturalHeight * scale) / 2
+        )
+          dismiss();
+      }}
       className={
         zoom
           ? "size-full cursor-grab overflow-auto overscroll-contain [scrollbar-width:none] active:cursor-grabbing"
-          : "size-full cursor-zoom-in"
+          : "size-full cursor-default"
       }
     >
       <img
@@ -231,6 +258,7 @@ export default function MediaViewer({
   close,
   post,
   actions,
+  sideActions,
   canBlock,
   playback,
 }) {
@@ -241,6 +269,11 @@ export default function MediaViewer({
   const dialog = useRef(null);
   const touch = useRef(null);
   const [direction, setDirection] = useState(0);
+  const startUrl = useRef(null);
+  const closeRef = useRef(close);
+  useLayoutEffect(() => {
+    closeRef.current = close;
+  }, [close]);
   const item = items[index];
   const video = item.kind === "video";
   const url = localMedia(item.url);
@@ -258,14 +291,48 @@ export default function MediaViewer({
     const media = matchMedia(wide);
     const resize = () => setDesktop(media.matches);
     media.addEventListener("change", resize);
+    startUrl.current = location.href;
+    const back = () => {
+      el.close();
+      startUrl.current = null;
+      closeRef.current();
+    };
+    if (post?.id) {
+      history.pushState(
+        null,
+        "",
+        "#media-" + encodeURIComponent(post.id) + "-" + (initial + 1),
+      );
+      window.addEventListener("popstate", back);
+    }
     el.showModal();
     return () => {
       media.removeEventListener("change", resize);
+      window.removeEventListener("popstate", back);
+      if (startUrl.current && location.hash.startsWith("#media-"))
+        history.replaceState(null, "", startUrl.current);
       el.close();
     };
-  }, []);
-  function dismiss() {
+  }, [post?.id, initial]);
+  useEffect(() => {
+    if (post?.id && startUrl.current)
+      history.replaceState(
+        null,
+        "",
+        "#media-" + encodeURIComponent(post.id) + "-" + (index + 1),
+      );
+  }, [post?.id, index]);
+  function dismiss(navigate = false) {
     dialog.current?.close();
+    if (
+      post?.id &&
+      startUrl.current &&
+      location.hash.startsWith("#media-") &&
+      navigate !== true
+    ) {
+      startUrl.current = null;
+      history.back();
+    }
     close();
   }
   return (
@@ -273,7 +340,7 @@ export default function MediaViewer({
       ref={dialog}
       tabIndex={-1}
       aria-label="媒体查看器"
-      className="fixed inset-0 m-0 h-dvh max-h-dvh w-screen max-w-full cursor-default overflow-hidden border-0 bg-black p-0 text-[15px] text-white open:flex [&::backdrop]:bg-black"
+      className="archive-viewer fixed inset-0 m-0 h-dvh max-h-dvh w-screen max-w-full cursor-default overflow-hidden border-0 bg-black/90 p-0 text-[15px] text-white open:flex [&::backdrop]:bg-black/40"
       onCancel={(e) => {
         e.preventDefault();
         dismiss();
@@ -376,9 +443,9 @@ export default function MediaViewer({
             className="media-frame size-full min-h-0"
           >
             {video ? (
-              <ArchiveVideo item={item} full playback={playback} />
+              <ArchiveVideo item={item} full playback={playback?.[index]} />
             ) : (
-              <Photograph {...{ item, zoom, toggle }} />
+              <Photograph {...{ item, zoom, toggle, dismiss }} />
             )}
           </div>
           {[-1, 1].map(
@@ -404,9 +471,9 @@ export default function MediaViewer({
         </div>
         {actions ? (
           <div
-            className="mx-auto flex h-12 w-full max-w-[600px] shrink-0 items-center justify-between px-4"
+            className="mx-auto flex h-12 w-full max-w-[576px] shrink-0 items-center justify-between px-4"
             onClick={(e) => {
-              if (e.target.closest('a[href^="/posts/"]')) dismiss();
+              if (e.target.closest('a[href^="/posts/"]')) dismiss(true);
             }}
           >
             {actions}
@@ -419,7 +486,13 @@ export default function MediaViewer({
           )
         )}
       </div>
-      {panel && !collapsed && <PostPanel post={post} close={dismiss} />}
+      {panel && !collapsed && (
+        <PostPanel
+          post={post}
+          close={() => dismiss(true)}
+          actions={sideActions}
+        />
+      )}
     </dialog>
   );
 }

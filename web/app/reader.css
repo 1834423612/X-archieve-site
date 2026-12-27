@@ -11,7 +11,7 @@
   --color-outline: #cfd9de;
   --color-accent: #1d9bf0;
   --color-link: #096da6;
-  --color-liked: #d91370;
+  --color-liked: #f91880;
   --color-danger: #bc2537;
   --color-hover: #f7f7f7;
   --color-avatar: #374151;
@@ -83,6 +83,76 @@
   }
   dialog[open]::backdrop {
     animation: archive-dim 0.18s ease-out;
+  }
+  dialog.archive-viewer[open] {
+    animation: archive-dim 160ms ease-out;
+  }
+  .mark-like {
+    animation: like-pop 410ms cubic-bezier(0.22, 0.83, 0.29, 1);
+  }
+  .mark-save {
+    animation: save-pop 320ms cubic-bezier(0.2, 0.72, 0.34, 1);
+  }
+  .mark-burst::before,
+  .mark-burst::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    border-radius: 50%;
+    animation: like-ring 380ms ease-out both;
+  }
+  .mark-burst::before {
+    border: 2px solid currentColor;
+  }
+  .mark-burst::after {
+    inset: calc(50% - 1.5px);
+    box-shadow:
+      0 -17px #ff5996,
+      13px -11px #ab6bff,
+      16px 4px #fbae36,
+      6px 16px #f91880,
+      -7px 16px #48baf8,
+      -17px 3px #f91880,
+      -13px -11px #ffb14b;
+    animation-delay: 65ms;
+  }
+  @keyframes like-ring {
+    0% {
+      transform: scale(0.2);
+      opacity: 0;
+    }
+    35% {
+      opacity: 0.9;
+    }
+    100% {
+      transform: scale(1.3);
+      opacity: 0;
+    }
+  }
+  @keyframes like-pop {
+    0% {
+      transform: scale(0.4);
+    }
+    45% {
+      transform: scale(1.3);
+    }
+    73% {
+      transform: scale(0.92);
+    }
+    100% {
+      transform: scale(1);
+    }
+  }
+  @keyframes save-pop {
+    0% {
+      transform: translateY(-3px) scale(0.7);
+    }
+    55% {
+      transform: translateY(1px) scale(1.12);
+    }
+    100% {
+      transform: translateY(0) scale(1);
+    }
   }
   .media-frame {
     animation: archive-media-slide 220ms cubic-bezier(0.2, 0.8, 0.2, 1);

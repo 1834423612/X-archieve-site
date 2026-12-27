@@ -49,7 +49,14 @@ function choosePlayer() {
       if (!allowAuto && !continuing && !item.resume) continue;
       const score =
         item.ratio + (item.full ? 2 : 0) + (item.resume || continuing ? 1 : 0);
-      if (score > best || (score === best && video === active)) {
+      // During a horizontal swipe another row can briefly become the only
+      // fully visible player. Return to the leading visible row after snapping.
+      if (
+        score > best ||
+        (score === best &&
+          next &&
+          video.getBoundingClientRect().top < next.getBoundingClientRect().top)
+      ) {
         next = video;
         best = score;
       }

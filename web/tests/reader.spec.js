@@ -304,6 +304,11 @@ test("多图与正文对齐，横向翻图，桌面预览有可收起的回复�
   const modal = page.getByRole("dialog", { name: "媒体查看器" });
   const aside = modal.getByRole("complementary", { name: "帖子和回复" });
   await expect(aside.getByText("第二篇记录")).toBeVisible();
+  await expect(page).toHaveURL(/#media-100-1$/);
+  await expect(
+    aside.getByRole("button", { name: "喜欢这条帖子" }),
+  ).toBeVisible();
+  await expect(aside.getByRole("button", { name: "加入书签" })).toBeVisible();
   await expect.poll(async () => (await aside.boundingBox()).width).toBe(350);
   const photo = modal.getByRole("img", { name: "横线笔记" });
   await expect
@@ -326,6 +331,27 @@ test("多图与正文对齐，横向翻图，桌面预览有可收起的回复�
   ).toBeLessThanOrEqual(390);
   expect(outside).toEqual([]);
   expect(calls.filter((c) => c.method !== "GET")).toEqual([]);
+});
+
+test("浏览器返回和点击图片外的空白均关闭查看器，不离开原帖", async ({
+  page,
+}) => {
+  await archive(page);
+  await page.goto("/");
+  const photo = page.getByRole("button", { name: "查看图片 1" });
+  const viewer = page.getByRole("dialog", { name: "媒体查看器" });
+  await photo.click();
+  await page.keyboard.press("ArrowRight");
+  await expect(page).toHaveURL(/#media-100-2$/);
+  await page.goBack();
+  await expect(viewer).not.toBeVisible();
+  await expect(page).toHaveURL(/\/$/);
+  await photo.click();
+  await viewer
+    .getByRole("img", { name: "横线笔记" })
+    .click({ position: { x: 25, y: 280 } });
+  await expect(viewer).not.toBeVisible();
+  await expect(page).toHaveURL(/\/$/);
 });
 
 test("详情显示回复、版本、删除确认", async ({ page }) => {

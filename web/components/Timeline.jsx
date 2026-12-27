@@ -429,41 +429,56 @@ function MarkButton({ type, active, busy, toggle, size, count }) {
     : active
       ? "移除书签"
       : "加入书签";
+  const [pulse, setPulse] = useState(0);
   return (
     <button
-      className={
-        "inline-flex h-9 min-w-9 shrink-0 items-center justify-center rounded-full transition-colors duration-200 aria-pressed:[&_svg_path]:fill-current motion-safe:active:scale-90 disabled:opacity-100 " +
-        (like
-          ? "hover:bg-liked/10 hover:text-liked focus-visible:text-liked aria-pressed:text-liked"
-          : "hover:bg-accent/10 hover:text-accent focus-visible:text-accent aria-pressed:text-accent")
-      }
       type="button"
       aria-label={label}
       title={label}
       aria-pressed={active}
       disabled={busy}
-      onClick={(event) => {
-        if (
-          !active &&
-          event.detail &&
-          !matchMedia("(prefers-reduced-motion: reduce)").matches
-        ) {
-          event.currentTarget
-            .querySelector("svg")
-            ?.animate(
-              [
-                { transform: "scale(.72)" },
-                { transform: "scale(1.25)", offset: 0.45 },
-                { transform: "scale(1)" },
-              ],
-              { duration: 260, easing: "ease-out" },
-            );
-        }
+      className={
+        "group/mark inline-flex h-9 min-w-9 shrink-0 items-center justify-center transition-colors duration-200 disabled:opacity-100 " +
+        (like
+          ? "hover:text-liked focus-visible:text-liked aria-pressed:text-liked"
+          : "hover:text-accent focus-visible:text-accent aria-pressed:text-accent")
+      }
+      onClick={() => {
+        if (!active) setPulse((n) => n + 1);
         toggle(type);
       }}
     >
-      <Icon icon={like ? "lucide:heart" : "lucide:bookmark"} size={size} />
-      <SnapshotCount value={count} label={like ? "喜欢" : "书签"} />
+      <span
+        className={
+          "relative grid size-[35px] shrink-0 place-items-center rounded-full transition-colors duration-200 " +
+          (like
+            ? "group-hover/mark:bg-liked/10 group-focus-visible/mark:bg-liked/10"
+            : "group-hover/mark:bg-accent/10 group-focus-visible/mark:bg-accent/10")
+        }
+      >
+        {active && pulse > 0 && like && (
+          <span
+            key={pulse}
+            aria-hidden="true"
+            className="mark-burst pointer-events-none absolute inset-0"
+          />
+        )}
+        <Icon
+          key={(active ? "on" : "off") + pulse}
+          icon={like ? "lucide:heart" : "lucide:bookmark"}
+          size={size}
+          strokeWidth={active ? 2 : 1.8}
+          fill={active ? "currentColor" : "none"}
+          className={
+            active && pulse > 0 ? (like ? "mark-like" : "mark-save") : ""
+          }
+        />
+      </span>
+      {count > 0 && (
+        <span className="-ml-1.5">
+          <SnapshotCount value={count} label={like ? "喜欢" : "书签"} />
+        </span>
+      )}
     </button>
   );
 }
@@ -500,7 +515,7 @@ function PostCard({
   const current = pending ? { ...post, ...pending } : post;
   const router = useRouter();
   const author = post.author;
-  const size = detail ? 21 : 18;
+  const size = detail ? 22.5 : 18.75;
   const metrics = post.metrics || {};
   const share = (
     <Share
@@ -570,59 +585,80 @@ function PostCard({
       <PostMenu id={post.id} detail={detail} />
     </header>
   );
-  const actions = (
-    <>
-      <Link
-        className={actionIcon + " -ml-2 relative !w-auto min-w-9 pl-1"}
-        aria-label="查看已归档回复"
-        title="查看已归档回复"
-        href={href + "#replies"}
-      >
-        <Icon icon="lucide:message-circle" size={size} />
-        <SnapshotCount value={metrics.replies ?? replyCount} label="回复" />
-      </Link>
-      {metrics.reposts != null && (
-        <span className="inline-flex h-9 items-center" title="抓取时的转帖数">
-          <Icon icon="lucide:repeat-2" size={size} />
-          <SnapshotCount value={metrics.reposts} label="转帖" />
-        </span>
-      )}
-      {metrics.reposts == null && (
+  function renderActions(mode) {
+    const stage = mode === "stage";
+    const panel = mode === "panel";
+    const size = stage || panel || detail ? 22.5 : 18.75;
+    return (
+      <>
         <Link
-          className={actionIcon}
-          title="查看历史版本"
-          aria-label="查看帖子历史"
-          href={href + "#versions"}
-          onClick={() => {
-            if (detail) document.getElementById("versions").open = true;
-          }}
+          className={actionIcon + " -ml-2 relative !w-auto min-w-9 pl-1"}
+          aria-label="查看已归档回复"
+          title="查看已归档回复"
+          href={href + "#replies"}
         >
-          <Icon icon="lucide:history" size={size} />
+          <Icon icon="lucide:message-circle" size={size} />
+          <SnapshotCount value={metrics.replies ?? replyCount} label="回复" />
         </Link>
-      )}
-      <MarkButton
-        type="liked"
-        count={metrics.likes}
-        size={size}
-        active={!!current.liked}
-        busy={busy}
-        toggle={toggle}
-      />
-      {!detail && metrics.views != null && (
-        <span
-          className="inline-flex h-9 items-center max-[375px]:hidden"
-          title="抓取时的浏览量"
-        >
-          <Icon icon="lucide:chart-no-axes-column" size={size} />
-          <SnapshotCount value={metrics.views} label="浏览" />
-        </span>
-      )}
-      <div className="flex items-center">
-        {bookmark}
-        {share}
-      </div>
-    </>
-  );
+        {metrics.reposts != null && (
+          <span className="inline-flex h-9 items-center" title="抓取时的转帖数">
+            <Icon icon="lucide:repeat-2" size={size} />
+            <SnapshotCount value={metrics.reposts} label="转帖" />
+          </span>
+        )}
+        {metrics.reposts == null && (
+          <Link
+            className={actionIcon}
+            title="查看历史版本"
+            aria-label="查看帖子历史"
+            href={href + "#versions"}
+            onClick={() => {
+              if (detail) document.getElementById("versions").open = true;
+            }}
+          >
+            <Icon icon="lucide:history" size={size} />
+          </Link>
+        )}
+        <MarkButton
+          type="liked"
+          count={metrics.likes}
+          size={size}
+          active={!!current.liked}
+          busy={busy}
+          toggle={toggle}
+        />
+        {(stage || (!detail && !panel)) && metrics.views != null && (
+          <span
+            className="inline-flex h-9 items-center max-[375px]:hidden"
+            title="抓取时的浏览量"
+          >
+            <Icon icon="lucide:chart-no-axes-column" size={size} />
+            <SnapshotCount value={metrics.views} label="浏览" />
+          </span>
+        )}
+        <div className="flex items-center">
+          {!stage && (
+            <MarkButton
+              type="bookmarked"
+              count={detail || panel ? metrics.bookmarks : undefined}
+              size={size}
+              active={!!current.bookmarked}
+              busy={busy}
+              toggle={toggle}
+            />
+          )}
+          <Share
+            post={current}
+            busy={busy}
+            toggle={toggle}
+            size={size}
+            error={error}
+          />
+        </div>
+      </>
+    );
+  }
+  const actions = renderActions("feed");
   const body = (
     <>
       {byline}
@@ -661,7 +697,8 @@ function PostCard({
       <MediaGrid
         items={post.media}
         post={post}
-        actions={actions}
+        actions={renderActions("stage")}
+        sideActions={renderActions("panel")}
         canBlock={Boolean(author.id)}
         inset={detail ? "detail" : "feed"}
       />
@@ -734,7 +771,8 @@ function PostCard({
           <MediaGrid
             items={post.media}
             post={post}
-            actions={actions}
+            actions={renderActions("stage")}
+            sideActions={renderActions("panel")}
             canBlock={Boolean(author.id)}
             tile
           />

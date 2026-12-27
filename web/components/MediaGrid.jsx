@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { createRef, useEffect, useMemo, useRef, useState } from "react";
 import Icon from "./Icon";
 import ArchiveVideo from "./ArchiveVideo";
 import MediaViewer from "./MediaViewer";
@@ -103,7 +103,7 @@ function Thumbnail({ item, index, open, tile, stacked, single, style }) {
   );
 }
 
-function Carousel({ items, open, inset }) {
+function Carousel({ items, open, inset, playback, suspended }) {
   const rail = useRef(null);
   const [edges, setEdges] = useState({ start: true, end: true });
   useEffect(() => {
@@ -162,16 +162,29 @@ function Carousel({ items, open, inset }) {
                 : "")
           }
         >
-          {items.map((item, index) => (
-            <Thumbnail
-              key={item.id}
-              {...{ item, index, open }}
-              style={{
-                width: height * ratio(item) + "cqw",
-                height: height + "cqw",
-              }}
-            />
-          ))}
+          {items.map((item, index) => {
+            const style = {
+              width: height * ratio(item) + "cqw",
+              height: height + "cqw",
+            };
+            return item.kind === "video" && localMedia(item.url) ? (
+              <div
+                key={item.id}
+                className="shrink-0 snap-start overflow-hidden rounded-lg bg-black"
+                style={style}
+              >
+                <ArchiveVideo
+                  item={item}
+                  compact
+                  suspended={suspended}
+                  playback={playback[index]}
+                  onExpand={() => open(index)}
+                />
+              </div>
+            ) : (
+              <Thumbnail key={item.id} {...{ item, index, open, style }} />
+            );
+          })}
         </div>
         {[-1, 1].map((dir) => {
           const prev = dir === -1;
@@ -203,10 +216,14 @@ export default function MediaGrid({
   tile = false,
   post,
   actions,
+  sideActions,
   inset,
 }) {
   const [index, open] = useState(null);
-  const playback = useRef(null);
+  const playback = useMemo(
+    () => items?.map((item) => (item.kind === "video" ? createRef() : null)),
+    [items],
+  );
   if (!items?.length) return null;
   const first = items[0];
   return (
@@ -224,11 +241,14 @@ export default function MediaGrid({
           stacked={items.length > 1}
         />
       ) : items.length > 1 ? (
-        <Carousel {...{ items, open, inset }} />
+        <Carousel
+          {...{ items, open, inset, playback }}
+          suspended={index !== null}
+        />
       ) : first.kind === "video" ? (
         <ArchiveVideo
           item={first}
-          playback={playback}
+          playback={playback[0]}
           suspended={index !== null}
           onExpand={() => open(0)}
         />
@@ -249,8 +269,8 @@ export default function MediaGrid({
       )}
       {index !== null && items[index] && (
         <MediaViewer
-          {...{ items, canBlock, post, actions }}
-          playback={items.length === 1 ? playback : undefined}
+          {...{ items, canBlock, post, actions, sideActions }}
+          playback={tile ? undefined : playback}
           initial={index}
           close={() => open(null)}
         />
