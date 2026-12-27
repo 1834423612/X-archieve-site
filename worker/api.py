@@ -4,7 +4,8 @@ import contextlib
 import hmac
 import os
 import re
-from datetime import date, datetime, time, timezone
+from datetime import UTC, date, datetime, time, timezone
+from decimal import Decimal
 from urllib.parse import urlsplit
 
 from flask import Flask, Response, abort, jsonify, request
@@ -253,34 +254,75 @@ def pause(jid):
         return {"paused": str(jid)}
 
 
+def _r2_cost(stored_bytes, reclaimable_bytes, reclaimable_files, as_of):
+    # Constant footprint for one month, before account-wide free allowances
+    # or requests. This archive's Standard subscription predates 2027.
+    # https://developers.cloudflare.com/r2/pricing/
+    rate = Decimal("0.015") if as_of < date(2027, 3, 15) else Decimal("0.0185")
+    gb = (stored_bytes + 999_999_999) // 1_000_000_000
+    return {
+        "storedBytes": stored_bytes,
+        "reclaimableBytes": reclaimable_bytes,
+        "reclaimableFiles": reclaimable_files,
+        "billableGB": gb,
+        "rateUSD": float(rate),
+        "monthlyUSD": float(rate * gb),
+        "currency": "USD",
+        "storageClass": "Standard",
+    }
+
+
 @app.get("/api/storage")
 def storage_summary():
-    # Count each digest once, regardless of how many URLs and storage replicas
-    # point to it. Profile assets and older snapshots are media variants too.
+    # Media counts readable digests once. R2 bills every physical copy until
+    # deletion, including retired generations and unreferenced uploads.
     with connect() as db:
         row = db.execute("""
             WITH links AS (
                 SELECT object_sha256, count(*) AS refs FROM media_variants
                 WHERE state='verified' GROUP BY object_sha256
             ), copies AS (
-                SELECT object_sha256,count(*) AS n,
-                       count(*) FILTER(WHERE backend='r2') AS cloud,
-                       count(*) FILTER(WHERE backend='local') AS disk
-                FROM object_replicas WHERE state='verified' AND NOT retired
+                SELECT object_sha256,count(*) FILTER(WHERE NOT retired) AS n,
+                       count(*) FILTER(WHERE backend='r2' AND NOT retired) AS cloud,
+                       count(*) FILTER(WHERE backend='r2' AND retired) AS old_cloud,
+                       count(*) FILTER(WHERE backend='local' AND NOT retired) AS disk
+                FROM object_replicas WHERE state='verified'
                 GROUP BY object_sha256
+            ), inventory AS (
+                SELECT size_bytes,content_type,refs,n,cloud,old_cloud,disk,
+                       CASE WHEN cloud+old_cloud=0 THEN 0
+                            WHEN refs IS NULL AND NOT EXISTS (
+                                SELECT 1 FROM object_references r WHERE r.sha256=c.object_sha256
+                            ) THEN cloud+old_cloud
+                            WHEN n>0 THEN old_cloud
+                            ELSE 0 END AS reclaimable
+                FROM copies c JOIN objects o ON o.sha256=c.object_sha256
+                LEFT JOIN links USING(object_sha256)
+            ), footprint AS (
+                SELECT coalesce(sum(size_bytes*(cloud+old_cloud)),0)::bigint stored_bytes,
+                       coalesce(sum(size_bytes*reclaimable),0)::bigint reclaimable_bytes,
+                       coalesce(sum(reclaimable),0)::bigint reclaimable_files
+                FROM inventory
+            ), media AS (
+                SELECT count(*) files,coalesce(sum(size_bytes),0)::bigint bytes,
+                       coalesce(sum(refs),0)::bigint AS "references",
+                       count(*) FILTER(WHERE refs>1) AS "sharedFiles",
+                       coalesce(sum(size_bytes*(refs-1)),0)::bigint AS "savedBytes",
+                       count(*) FILTER(WHERE content_type LIKE 'image/%') images,
+                       count(*) FILTER(WHERE content_type LIKE 'video/%') videos,
+                       coalesce(sum(n),0)::bigint replicas,
+                       coalesce(sum(size_bytes*n),0)::bigint AS "replicaBytes",
+                       coalesce(sum(size_bytes*cloud),0)::bigint AS "r2Bytes",
+                       coalesce(sum(size_bytes*disk),0)::bigint AS "localBytes"
+                FROM inventory WHERE refs IS NOT NULL AND n>0
             )
-            SELECT count(*) files,coalesce(sum(size_bytes),0)::bigint bytes,
-                   coalesce(sum(refs),0)::bigint AS "references",
-                   count(*) FILTER(WHERE refs>1) AS "sharedFiles",
-                   coalesce(sum(size_bytes*(refs-1)),0)::bigint AS "savedBytes",
-                   count(*) FILTER(WHERE content_type LIKE 'image/%') images,
-                   count(*) FILTER(WHERE content_type LIKE 'video/%') videos,
-                   coalesce(sum(n),0)::bigint replicas,
-                   coalesce(sum(size_bytes*n),0)::bigint AS "replicaBytes",
-                   coalesce(sum(size_bytes*cloud),0)::bigint AS "r2Bytes",
-                   coalesce(sum(size_bytes*disk),0)::bigint AS "localBytes"
-            FROM links JOIN copies USING(object_sha256)
-            JOIN objects ON objects.sha256=links.object_sha256""").fetchone()
+            SELECT * FROM footprint CROSS JOIN media""").fetchone()
+        row["r2Cost"] = _r2_cost(
+            row.pop("stored_bytes"),
+            row.pop("reclaimable_bytes"),
+            row.pop("reclaimable_files"),
+            datetime.now(UTC).date(),
+        )
         return row
 
 
