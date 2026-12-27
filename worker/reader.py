@@ -34,6 +34,22 @@ POST_SELECT = (
 )
 ORDER = " ORDER BY e.event_at DESC NULLS LAST,e.event_id DESC"
 
+# A relation may outlive its target. Do not reconstruct previews from source
+# records, stubs, or a post whose access has since been restricted.
+VISIBLE_LINK = """p.availability='available' AND NOT p.is_stub AND p.selected_version_id IS NOT NULL
+    AND NOT EXISTS (SELECT FROM exclusions x WHERE x.post_id=p.post_id)
+    AND NOT EXISTS (SELECT FROM source_records sr WHERE sr.post_id=p.post_id
+                    AND sr.body #>> '{author,protected}'='true')"""
+
+RELATED_POSTS = (
+    POST_SELECT
+    + " WHERE p.post_id=ANY(%s) AND "
+    + VISIBLE_LINK
+    + """ AND e.event_id=(
+        SELECT e2.event_id FROM timeline_events e2 WHERE e2.displayed_post_id=p.post_id
+        ORDER BY (e2.event_kind='repost'),e2.event_id LIMIT 1)"""
+)
+
 
 def iso(row):
     if "metrics" in row:
@@ -54,6 +70,33 @@ def iso(row):
         if row.get(name) is not None:
             row[name] = row[name].isoformat()
     return row
+
+
+def _attach_context(db, rows):
+    # One query for the visible page, irrespective of the number of replies
+    # or how many posts reference the same quote. Parent-only links need no
+    # text or media. A preview never expands another preview.
+    quotes = {row["quoteId"] for row in rows if row["quoteId"]}
+    linked = quotes | {row["replyTo"] for row in rows if row["replyTo"]}
+    previews = {}
+    if linked:
+        result = db.execute(
+            """SELECT p.post_id id,p.source_created_at AS "createdAt",
+                left(v.full_text,2048) AS text,left(v.rich_text->>'article',2048) AS article,
+                jsonb_build_object('id',a.id,'handle',a.handle,'name',coalesce(a.name,a.handle,a.id,'作者未知'),
+                                   'avatar',profile_media(a.id,'avatar')) author,"""
+            + LOCAL_ATTACHMENTS
+            + """ FROM posts p LEFT JOIN current_authors a ON a.id=p.author_user_id
+                LEFT JOIN post_versions v ON v.version_id=p.selected_version_id AND p.post_id=ANY(%s)
+                WHERE p.post_id=ANY(%s) AND """
+            + VISIBLE_LINK,
+            (list(quotes), list(linked)),
+        )
+        previews = {row["id"]: iso(row) for row in result}
+    for row in rows:
+        row["quote"] = previews.get(row["quoteId"])
+        parent = previews.get(row["replyTo"])
+        row["parentAuthor"] = parent["author"] if parent else None
 
 
 def feed(db, args):
@@ -151,6 +194,7 @@ def feed(db, args):
                 ]
             ).encode()
         ).decode()
+    _attach_context(db, rows)
     return {"posts": rows, "nextCursor": cursor, "total": total}
 
 
@@ -179,14 +223,7 @@ def _thread(db, pid):
     ).fetchall()
     if not ids:
         return [], False
-    rows = db.execute(
-        POST_SELECT
-        + """ WHERE p.post_id=ANY(%s) AND e.event_id=(
-            SELECT e2.event_id FROM timeline_events e2 WHERE e2.displayed_post_id=p.post_id
-            ORDER BY (e2.event_kind='repost'),e2.event_id LIMIT 1)"""
-        + ORDER,
-        ([r["id"] for r in ids[:500]],),
-    ).fetchall()
+    rows = db.execute(RELATED_POSTS + ORDER, ([r["id"] for r in ids[:500]],)).fetchall()
     children = {}
     for row in rows:
         children.setdefault(row["replyTo"], []).append(iso(row))
@@ -204,6 +241,12 @@ def detail(db, pid):
     if not post:
         return None
     replies, truncated = _thread(db, pid)
+    linked = [key for key in (post["replyTo"], post["quoteId"]) if key]
+    full = {}
+    if linked:
+        full = {r["id"]: iso(r) for r in db.execute(RELATED_POSTS, (linked,))}
+    parent = full.get(post["replyTo"])
+    _attach_context(db, [parent, *replies] if parent else replies)
     versions = db.execute(
         """SELECT v.version_id::text id, v.full_text AS text,v.rich_text->>'article' article,
            v.observed_at AS "observedAt", v.version_id=p.selected_version_id AS selected,"""
@@ -214,8 +257,8 @@ def detail(db, pid):
     ).fetchall()
     return {
         "post": post,
-        "parent": _post(db, post["replyTo"]),
-        "quote": _post(db, post["quoteId"]),
+        "parent": parent,
+        "quote": full.get(post["quoteId"]),
         "replies": replies,
         "repliesTruncated": truncated,
         "versions": list(map(iso, versions)),
