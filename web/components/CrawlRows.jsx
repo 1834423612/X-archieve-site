@@ -11,6 +11,7 @@ import { button, field, primary, textButton } from "./styles";
 const states = {
   ready: "排队中",
   retry: "等待重试",
+  cooling: "接口冷却中",
   leased: "抓取中",
   paused: "已暂停",
   dead_letter: "重试已用尽",
@@ -222,9 +223,10 @@ function JobDetails({ job }) {
           </p>
         )}
         {job.endpoint && <p>接口 {job.endpoint}</p>}
-        {job.error && job.error !== "manual_pause" && (
-          <p>上次状态码 {job.error}</p>
-        )}
+        {job.error &&
+          !["manual_pause", "route_cooling"].includes(job.error) && (
+            <p>上次状态码 {job.error}</p>
+          )}
         <p>更新于 {dateLabel(job.updatedAt, true)}</p>
       </div>
     </details>
@@ -276,7 +278,7 @@ function Identity({ author, handle, fallback, href }) {
 function State({ value, partial }) {
   const color = ["leased", "syncing", "retry"].includes(value)
     ? "text-link bg-accent/10"
-    : partial || ["paused", "dead_letter"].includes(value)
+    : partial || ["paused", "dead_letter", "cooling"].includes(value)
       ? "bg-amber-500/10 text-amber-700 dark:text-amber-400"
       : value === "succeeded"
         ? "bg-emerald-500/10 text-emerald-700 dark:text-emerald-400"
@@ -302,6 +304,8 @@ export function JobRow({ job, busy, act }) {
     ["media_only", "posts_only", "partial_scan"].includes(job.progress) ||
     ["partial", "status_only"].includes(job.replyState);
   const manual = job.error === "manual_pause";
+  const cooling =
+    job.state === "ready" && Date.parse(job.routeCoolingUntil) > Date.now();
   const canContinue = job.error === "page_budget";
   const label = active
     ? "暂停"
@@ -343,7 +347,7 @@ export function JobRow({ job, busy, act }) {
             )}
           </div>
           <State
-            value={job.autoRetry ? "retry" : job.state}
+            value={cooling ? "cooling" : job.autoRetry ? "retry" : job.state}
             partial={job.state === "succeeded" && partial}
           />
         </div>
@@ -375,7 +379,7 @@ export function JobRow({ job, busy, act }) {
         {job.state === "succeeded" &&
           !job.replyState &&
           states[job.progress] && <p>{states[job.progress]}</p>}
-        {job.error && !manual && (
+        {job.error && !manual && !cooling && job.error !== "route_cooling" && (
           <p
             className={
               "mt-1 " +
@@ -388,7 +392,14 @@ export function JobRow({ job, busy, act }) {
         {canVerifyAuthor(job) && (
           <VerifyAuthor handle={job.target} busy={busy} act={act} />
         )}
-        {job.autoRetry ? (
+        {cooling ? (
+          <p className="mt-1">
+            最早执行{" "}
+            <time dateTime={job.runAfter} className="tabular-nums">
+              {dateLabel(job.runAfter, true)}
+            </time>
+          </p>
+        ) : job.autoRetry ? (
           <p className="mt-1 font-medium text-link">
             第 {job.attempts + 1} 次尝试
             {Date.parse(job.runAfter) > Date.now() ? (

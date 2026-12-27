@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
-import { api, mutate } from "./client";
+import { api, dateLabel, mutate } from "./client";
 import { JobRow, TargetRow } from "./CrawlRows";
 import Icon from "./Icon";
 import { ErrorBox, Loading } from "./Shared";
@@ -138,6 +138,65 @@ function Intake({ data, busy, submit }) {
         </div>
       </details>
     </form>
+  );
+}
+
+const routeNames = { statuses: "帖子", replies: "帖子和回复", media: "媒体" };
+
+function RouteCooldowns({ routes }) {
+  const active = (routes ?? [])
+    .filter((route) => Date.parse(route.until) > Date.now())
+    .sort((a, b) => Date.parse(a.until) - Date.parse(b.until));
+  if (!active.length) return null;
+  const next = active[0].until;
+  return (
+    <details className="group/cooling border-b border-line text-[13px] leading-5 text-secondary">
+      <summary className="flex min-h-11 list-none flex-wrap items-center gap-1.5 px-4 hover:bg-hover">
+        <Icon icon="lucide:timer" size={16} />
+        <span className="font-medium text-content">
+          {active.length} 个接口冷却中
+        </span>
+        <span className="ml-auto">
+          最早探测{" "}
+          <time
+            dateTime={next}
+            className="tabular-nums"
+            title={dateLabel(next, true)}
+          >
+            {new Date(next).toLocaleTimeString("zh-CN", { hour12: false })}
+          </time>
+        </span>
+        <Icon
+          icon="lucide:chevron-down"
+          size={16}
+          className="motion-safe:transition-transform group-open/cooling:rotate-180"
+        />
+      </summary>
+      <div className="px-4 pb-3">
+        <p>
+          这些接口连续出错，系统会在冷却后探测是否恢复。等待不消耗重试次数，已存内容不变，其他接口继续工作。
+        </p>
+        <dl className="mt-2 space-y-1.5 border-l-2 border-line pl-3">
+          {active.map(({ source, route, pagination, until }) => (
+            <div
+              key={[source, route, pagination].join("-")}
+              className="flex flex-wrap justify-between gap-x-3"
+            >
+              <dt className="font-medium text-content">
+                {source === "mirror" ? "自建" : "官方"} · {routeNames[route]} ·{" "}
+                {pagination ? "翻页" : "首页"}
+              </dt>
+              <dd>
+                最早探测{" "}
+                <time dateTime={until} className="tabular-nums">
+                  {dateLabel(until, true)}
+                </time>
+              </dd>
+            </div>
+          ))}
+        </dl>
+      </div>
+    </details>
   );
 }
 
@@ -325,6 +384,7 @@ export function Crawl({ onChange }) {
             </button>
           ))}
         </div>
+        <RouteCooldowns routes={data?.routeCooldowns} />
         {data &&
           (retrying ||
             (retryCount > 0 && ["all", "active"].includes(filter))) && (
