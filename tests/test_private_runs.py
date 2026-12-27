@@ -305,6 +305,10 @@ class AccountRuns(TestCase):
         runs.tick()
         self.respond({"code": 503, "retryAfter": 900})
         self.assertEqual(self.summary()["run"]["state"], "retry")
+        seconds = self.db.execute(
+            "SELECT extract(epoch from due_at-clock_timestamp()) as left FROM private_fx_runs"
+        ).fetchone()["left"]
+        self.assertAlmostEqual(float(seconds), 900, delta=2)
         self.assertEqual(self.summary()["run"]["listing"], "replies")
         self.advance()
         runs.tick()

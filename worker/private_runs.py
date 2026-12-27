@@ -194,7 +194,7 @@ def _retry(db, run, message, seconds=0, *, switch_profile=False):
     if quota:
         _quota(db, run, quota)
         return
-    delay = max(seconds, RETRY_DELAYS[min(run["retries"], len(RETRY_DELAYS) - 1)])
+    delay = seconds or RETRY_DELAYS[min(run["retries"], len(RETRY_DELAYS) - 1)]
     db.execute(
         """UPDATE private_fx_runs SET state='retry',message=%s,retries=retries+1,
            alternate_profile=CASE WHEN %s THEN NOT alternate_profile ELSE alternate_profile END,
@@ -298,7 +298,7 @@ def _advance(db, run, payload, response, uid, more):
         elif state == "retry":
             delay = RETRY_DELAYS[min(retries - 1, len(RETRY_DELAYS) - 1)]
             if response.get("retryAfter"):
-                delay = max(delay, 86400, min(int(response["retryAfter"]), 2147483647))
+                delay = max(fx.INTERVAL, min(int(response["retryAfter"]), 2147483647))
     if not db.execute(
         """UPDATE private_fx_runs SET state=%s, target_uid=coalesce(target_uid,%s),alternate_profile=false,
         pages=pages+%s, page_tag=%s,repeats=%s, message=%s,retries=%s,

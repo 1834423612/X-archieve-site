@@ -718,8 +718,8 @@ def _finish(seq, target, tag, payload, data, *, on_success=None):
     )
     delay = data.get("retryAfter")
     delay = min(delay, 2147483647) if type(delay) is int and delay > 0 else 0
-    if delay or code == 429 or (code == 403 and data.get("reason") != "protected"):
-        delay = max(86400, delay)
+    if not delay and (code == 429 or (code == 403 and data.get("reason") != "protected")):
+        delay = 86400
     # Persist any provider pause before doing fallible archive writes. A crash
     # leaves the reservation charged and cannot erase an observed rate limit.
     if code != 200 or delay:
