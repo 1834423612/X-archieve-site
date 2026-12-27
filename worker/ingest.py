@@ -497,10 +497,10 @@ def retire_unused(db, hashes):
         """WITH retired AS (
             UPDATE object_replicas r SET retired=true
             WHERE r.object_sha256=ANY(%s) AND NOT retired AND state<>'pending'
-              AND NOT EXISTS (SELECT 1 FROM media_variants v WHERE v.object_sha256=r.object_sha256)
+              AND NOT EXISTS (SELECT 1 FROM object_references v WHERE v.sha256=r.object_sha256)
             RETURNING replica_id
-        ) INSERT INTO jobs(job_type,dedupe_key,payload)
-        SELECT 'gc',replica_id::text,jsonb_build_object('replica',replica_id) FROM retired
+        ) INSERT INTO jobs(job_type,dedupe_key,payload,priority)
+        SELECT 'gc',replica_id::text,jsonb_build_object('replica',replica_id),15 FROM retired
         ON CONFLICT(job_type,dedupe_key) DO NOTHING""",
         (sorted(hashes),),
     )

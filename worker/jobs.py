@@ -1060,6 +1060,8 @@ def process(db, j, *, early_profile=False):
     elif kind == "gc":
         guard(db)
         fence(db, j)
+        if str(j["payload"].get("replica")) != j["dedupe_key"]:
+            raise ValueError("Invalid cleanup target")
         collect_replica(db, j["payload"]["replica"])
     elif kind == "download":
         vid = j["media_variant_id"]

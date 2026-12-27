@@ -22,7 +22,9 @@ def objects_for(db, ids):
         WHERE pv.post_id=ANY(%s) AND mv.object_sha256 IS NOT NULL)
         SELECT o.sha256,o.size_bytes,EXISTS (
             SELECT 1 FROM media_variants mv WHERE mv.object_sha256=o.sha256 AND NOT EXISTS
-            (SELECT 1 FROM selected s WHERE s.variant_id=mv.variant_id)) AS shared
+            (SELECT 1 FROM selected s WHERE s.variant_id=mv.variant_id))
+          OR EXISTS (SELECT 1 FROM raw_responses WHERE body_object_sha256=o.sha256)
+          OR EXISTS (SELECT 1 FROM jobs WHERE object_sha256=o.sha256) AS shared
         FROM objects o WHERE o.sha256 IN (SELECT sha FROM selected)
         AND EXISTS (SELECT 1 FROM object_replicas r WHERE r.object_sha256=o.sha256
                     AND NOT retired AND r.state<>'pending')""",

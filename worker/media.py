@@ -4,6 +4,7 @@ import contextlib
 import hashlib
 import ipaddress
 import json
+import logging
 import os
 import re
 import shutil
@@ -18,10 +19,11 @@ from urllib.parse import urljoin, urlsplit
 
 import boto3
 import urllib3
+from botocore.exceptions import BotoCoreError, ClientError
 from PIL import Image
 
 from .database import ROOT
-from .ingest import guard, queue
+from .ingest import guard, queue, retire_unused
 from .video import capture_hls, probe_video
 
 CHUNK = 256 * 1024
@@ -229,23 +231,30 @@ def attach(db, vid, sha, restore_verified=False):
     data = variant_info(db, vid)
     if not data:
         return False
-    if (
+    blocked = (
         not restore_verified
         and data["post_id"]
         and db.execute(
-            "SELECT 1 FROM media_rules WHERE user_id=%s AND sha256=%s", (data["author_user_id"], sha)
+            "SELECT 1 FROM media_rules WHERE user_id=%s AND sha256=%s",
+            (data["author_user_id"], sha),
         ).fetchone()
-    ):
+    )
+    if blocked:
         db.execute(
-            "UPDATE media_variants SET state='not_selected',required_for_slot=false WHERE variant_id=%s",
+            """UPDATE media_variants SET state='not_selected',required_for_slot=false,
+               object_sha256=NULL,verified_at=NULL WHERE variant_id=%s""",
             (vid,),
         )
-        return False
-    db.execute(
-        "UPDATE media_variants SET state='verified',object_sha256=%s,verified_at=now(),last_error_code=NULL WHERE variant_id=%s",
-        (sha, vid),
-    )
-    return True
+    else:
+        db.execute(
+            """UPDATE media_variants SET state='verified',object_sha256=%s,
+               verified_at=now(),last_error_code=NULL WHERE variant_id=%s""",
+            (sha, vid),
+        )
+    previous = data["object_sha256"]
+    if previous and (blocked or previous != sha):
+        retire_unused(db, {previous})
+    return not blocked
 
 
 def plan_upload(db, vid, sha, size, mime, restore_verified=False):
@@ -257,8 +266,7 @@ def plan_upload(db, vid, sha, size, mime, restore_verified=False):
         (sha,),
     ).fetchone()
     if existing:
-        attach(db, vid, sha, restore_verified)
-        return existing, False
+        return (existing if attach(db, vid, sha, restore_verified) else None), False
     backend = os.getenv("ARCHIVE_STORAGE", "local")
     if backend not in ("local", "r2"):
         raise ValueError("Unsupported storage backend")
@@ -284,15 +292,18 @@ def finish_upload(db, vid, r, restore_verified=False):
         (r["object_sha256"], r["replica_id"]),
     ).fetchone()
     keep = attach(db, vid, r["object_sha256"], restore_verified)
-    if other or not keep:
-        db.execute("UPDATE object_replicas SET retired=true WHERE replica_id=%s", (r["replica_id"],))
-        queue(db, "gc", str(r["replica_id"]), {"replica": r["replica_id"]})
-        return other["replica_id"] if other and keep else None
+    # put() has already read the bytes back and verified their digest. Even
+    # a losing upload consumes storage until GC removes that exact key.
+    retire = other is not None or not keep
     db.execute(
-        """UPDATE object_replicas SET state='verified',verification_method=%s,stored_at=now(),verified_at=now()
+        """UPDATE object_replicas SET state='verified',retired=%s,verification_method=%s,
+                  stored_at=now(),verified_at=now()
                   WHERE replica_id=%s""",
-        ("local_sha256" if r["backend"] == "local" else "sha256_readback", r["replica_id"]),
+        (retire, "local_sha256" if r["backend"] == "local" else "sha256_readback", r["replica_id"]),
     )
+    if retire:
+        queue(db, "gc", str(r["replica_id"]), {"replica": r["replica_id"]}, priority=15)
+        return other["replica_id"] if other and keep else None
     return r["replica_id"]
 
 
@@ -356,61 +367,183 @@ def publish_file(db, vid, path, *, durable=False, validate_lease=None, restore_v
             db.commit()
 
 
+def _managed_location(r):
+    # Keys are generations, not just digests. Never delete another bucket's
+    # files or treat an unsupported backend as a path on this machine.
+    key = r["location_key"]
+    match = re.fullmatch(r"objects/([a-f0-9]{2})/([a-f0-9]{64})/([a-f0-9]{32})", key)
+    if not match or match[1] != match[2][:2] or r.get("object_sha256", match[2]) != match[2]:
+        raise ValueError("Unexpected object generation")
+    if r["backend"] == "r2":
+        if os.getenv("ARCHIVE_STORAGE") != "r2" or r["storage_name"] != os.environ.get("R2_BUCKET"):
+            raise ValueError("Unmanaged bucket")
+    elif r["backend"] == "local" and r["storage_name"] == "local":
+        dest = local_path(key)
+        root = Path(os.getenv("ARCHIVE_MEDIA_ROOT", ROOT / ".state" / "media"))
+        if dest.resolve() != root.resolve() / key:
+            raise ValueError("Unexpected local media path")
+    else:
+        raise ValueError("Unmanaged storage")
+    return match[3]
+
+
 def collect_replica(db, rid):
     guard(db)
-    r = db.execute("SELECT * FROM object_replicas WHERE replica_id=%s AND retired", (rid,)).fetchone()
+    r = db.execute(
+        "SELECT * FROM object_replicas WHERE replica_id=%s AND retired FOR UPDATE", (rid,)
+    ).fetchone()
     if not r:
         return
+    generation = _managed_location(r)
+    if not db.execute(
+        "SELECT pg_try_advisory_xact_lock(735399402,hashtext(%s)) AS ok", (r["location_key"],)
+    ).fetchone()["ok"]:
+        raise OSError("Transfer still in progress")
+    sha = r["object_sha256"]
+    # Recheck just before the physical delete, not only at preview time. New
+    # links may have been made while the job was waiting. A concurrent upload
+    # of identical bytes can also leave one redundant retired generation.
+    db.execute("SELECT 1 FROM objects WHERE sha256=%s FOR UPDATE", (sha,))
+    unsafe = db.execute(
+        """SELECT 1 WHERE EXISTS(SELECT FROM object_references WHERE sha256=%s)
+           AND NOT EXISTS(SELECT FROM object_replicas WHERE object_sha256=%s
+               AND replica_id<>%s AND state='verified' AND NOT retired)""",
+        (sha, sha, rid),
+    ).fetchone()
+    if unsafe:
+        raise ValueError("Refusing to remove last referenced replica")
     delete_object(r)
     db.execute("DELETE FROM object_replicas WHERE replica_id=%s", (rid,))
+    # A verified transfer already finished. A pending PUT may still arrive
+    # after the DELETE, so retain its intent for a delayed reconciliation.
+    if r["state"] == "verified":
+        with contextlib.suppress(OSError):
+            (intent_dir(db) / generation).unlink(missing_ok=True)
 
 
 def delete_object(r):
+    _managed_location(r)
     if r["backend"] == "r2":
         bucket_client().delete_object(Bucket=r["storage_name"], Key=r["location_key"])
     else:
         local_path(r["location_key"]).unlink(missing_ok=True)
 
 
+def _repair_gc(db):
+    # Maintenance already owns the archive guard. Do not scan all references
+    # on every poll or perform R2 LIST requests on the normal worker path.
+    if not db.execute(
+        """UPDATE object_gc_schedule SET next_scan=clock_timestamp()+interval '1 hour'
+           WHERE next_scan<=clock_timestamp() RETURNING singleton"""
+    ).fetchone():
+        return
+    backend = os.getenv("ARCHIVE_STORAGE", "local")
+    if backend not in ("local", "r2"):
+        return
+    store = os.getenv("R2_BUCKET") if backend == "r2" else "local"
+    candidates = db.execute(
+        """SELECT r.replica_id,r.object_sha256,r.retired
+           FROM object_replicas r
+           LEFT JOIN jobs j ON j.job_type='gc' AND j.dedupe_key=r.replica_id::text
+           WHERE r.backend=%s AND r.storage_name=%s
+           AND r.location_key='objects/'||left(r.object_sha256,2)||'/'||r.object_sha256||'/'||right(r.location_key,32)
+           AND right(r.location_key,32) ~ '^[0-9a-f]{32}$'
+           AND ((NOT r.retired AND r.state='verified'
+                 AND NOT EXISTS (SELECT FROM object_references v WHERE v.sha256=r.object_sha256))
+             OR (r.retired AND (j.job_id IS NULL OR j.state IN ('succeeded','dead_letter')
+                 OR (j.state='paused' AND j.last_error_code IS DISTINCT FROM 'manual_pause')
+                 OR (j.state='ready' AND j.attempts>=j.max_attempts))
+                 AND (NOT EXISTS (SELECT FROM object_references v WHERE v.sha256=r.object_sha256)
+                      OR EXISTS (SELECT FROM object_replicas c WHERE c.object_sha256=r.object_sha256
+                                  AND c.state='verified' AND NOT c.retired))))
+           ORDER BY r.replica_id LIMIT 200""",
+        (backend, store),
+    ).fetchall()
+    if not candidates:
+        return
+    ids = [r["replica_id"] for r in candidates]
+    db.execute("""UPDATE object_replicas SET retired=true WHERE replica_id=ANY(%s)""", (ids,))
+    db.execute(
+        """INSERT INTO jobs(job_type,dedupe_key,payload,priority)
+           SELECT 'gc',id::text,jsonb_build_object('replica',id),15 FROM unnest(%s::bigint[]) id
+           ON CONFLICT(job_type,dedupe_key) DO UPDATE SET
+             state='ready',payload=excluded.payload,priority=excluded.priority,
+             attempts=0,updated_at=now(),run_after=greatest(jobs.run_after,now())
+           WHERE (jobs.state NOT IN ('leased','ready') AND
+                  (jobs.state<>'paused' OR jobs.last_error_code IS DISTINCT FROM 'manual_pause')) OR
+                 (jobs.state='ready' AND jobs.attempts>=jobs.max_attempts)""",
+        (ids,),
+    )
+    if len(ids) == 200:
+        db.execute("UPDATE object_gc_schedule SET next_scan=now()+interval '1 minute'")
+
+
+def _reap_intent(db, path):
+    if path.is_symlink() or path.stat().st_mtime > time.time():
+        return
+    entry = json.loads(path.read_text())
+    if not isinstance(entry, dict) or _managed_location(entry) != path.stem:
+        raise ValueError("Mismatched transfer intent")
+    key = entry["location_key"]
+    if not db.execute(
+        "SELECT pg_try_advisory_xact_lock(735399402,hashtext(%s)) AS ok", (key,)
+    ).fetchone()["ok"]:
+        return
+    state = db.execute(
+        """SELECT state,retired FROM object_replicas
+           WHERE backend=%s AND storage_name=%s AND location_key=%s""",
+        (entry["backend"], entry["storage_name"], key),
+    ).fetchone()
+    if state:
+        if state["state"] == "verified" and not state["retired"]:
+            path.unlink(missing_ok=True)
+        return
+    # Only an archive-specific write intent proves ownership of a rolled-back
+    # PUT. Never delete based on a bucket listing alone.
+    delete_object(entry)
+    if entry["backend"] == "r2" and path.suffix != ".recheck":
+        deadline = time.time() + 86400
+        os.utime(path, (deadline, deadline))
+        path.rename(path.with_suffix(".recheck"))
+    else:
+        path.unlink(missing_ok=True)
+
+
 def reap_uploads(db):
     guard(db)
+    _repair_gc(db)
     root = intent_dir(db)
     for path in root.glob("*"):
-        if not re.fullmatch("[0-9a-f]{32}", path.name):
+        if not re.fullmatch(r"[0-9a-f]{32}(?:\.recheck)?", path.name):
             continue
-        entry = json.loads(path.read_text())
-        key = entry["location_key"]
-        if not db.execute(
-            "SELECT pg_try_advisory_xact_lock(735399402,hashtext(%s)) AS ok", (key,)
-        ).fetchone()["ok"]:
-            continue
-        state = db.execute(
-            "SELECT state,retired FROM object_replicas WHERE location_key=%s", (key,)
-        ).fetchone()
-        if state and state["state"] == "verified" and not state["retired"]:
-            path.unlink(missing_ok=True)
-        elif not state:
-            # A rolled back transfer may still have committed to object storage.
-            # Keep retrying ambiguous R2 keys, including a delayed provider write.
-            if entry["backend"] == "r2" and path.stat().st_mtime > time.time():
-                continue
-            delete_object(entry)
-            if entry["backend"] == "r2":
-                next_check = time.time() + 86400
-                os.utime(path, (next_check, next_check))
-            else:
-                path.unlink(missing_ok=True)
+        try:
+            _reap_intent(db, path)
+        except (OSError, ValueError, TypeError, KeyError, BotoCoreError, ClientError) as exc:
+            # Do not kill the capture and export workers on a single broken
+            # intent or temporary bucket error. Keep it for a later retry.
+            logging.getLogger(__name__).warning(
+                "Transfer cleanup deferred (%s)", type(exc).__name__
+            )
+            with contextlib.suppress(OSError):
+                retry = time.time() + 900
+                os.utime(path, (retry, retry), follow_symlinks=False)
     pending = db.execute(
-        "SELECT replica_id,location_key FROM object_replicas WHERE state='pending' AND NOT retired"
+        """SELECT replica_id,backend,storage_name,location_key,object_sha256
+           FROM object_replicas WHERE state='pending' AND NOT retired AND backend=%s""",
+        (os.getenv("ARCHIVE_STORAGE", "local"),),
     ).fetchall()
     for row in pending:
+        try:
+            _managed_location(row)
+        except (ValueError, OSError):
+            continue
         if db.execute(
             "SELECT pg_try_advisory_xact_lock(735399402,hashtext(%s)) AS ok", (row["location_key"],)
         ).fetchone()["ok"]:
             db.execute(
                 "UPDATE object_replicas SET retired=true WHERE replica_id=%s", (row["replica_id"],)
             )
-            queue(db, "gc", str(row["replica_id"]), {"replica": row["replica_id"]})
+            queue(db, "gc", str(row["replica_id"]), {"replica": row["replica_id"]}, priority=15)
 
 
 def readable(db, vid):
