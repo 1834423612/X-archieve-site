@@ -69,11 +69,77 @@ test("时间线能原地展开长文，提及、话题与引用均指向本地",
   await expect(page).toHaveURL(/\/posts\/100$/);
 });
 
+test("跨页引用使用内嵌预览，卡片按原站尺寸显示，不读取整条对话", async ({
+  page,
+}) => {
+  const requests = [];
+  page.on("request", (r) => {
+    if (new URL(r.url()).pathname.startsWith("/api/posts/"))
+      requests.push(r.url());
+  });
+  await page.route("**/api/feed*", (r) =>
+    r.fulfill({
+      json: {
+        posts: [
+          { ...note, quote: original, replyTo: "100", parentAuthor: author },
+          {
+            ...note,
+            id: "203",
+            quoteId: "999",
+            quote: null,
+            text: "未归档引用",
+          },
+        ],
+        nextCursor: null,
+      },
+    }),
+  );
+  await page.goto("/");
+  const q = page.getByRole("link", { name: "查看引用的帖子" });
+  await expect(q).toHaveCount(1);
+  await expect(q).toContainText(original.text);
+  await expect(q).toHaveCSS("padding", "12px");
+  await expect(q.locator("span[aria-hidden=true]").first()).toHaveCSS(
+    "width",
+    "24px",
+  );
+  await expect(q.locator("..")).toHaveCSS("border-radius", "16px");
+  await expect(page.getByText("引用的帖子不可用")).toBeVisible();
+  await expect(
+    page.getByRole("link", { name: /回复.*@reader/ }),
+  ).toHaveAttribute("href", "/posts/100");
+  expect(requests).toEqual([]);
+  await q.click();
+  await expect(page).toHaveURL(/\/posts\/100$/);
+});
+
 test("帖子详情呈现上一条消息和未折叠的回复正文", async ({ page }) => {
   await page.goto("/posts/200");
   await expect(page.getByText(original.text)).toBeVisible();
   await expect(page.getByText(/正文.*末尾/)).toBeVisible();
   await expect(page.getByRole("button", { name: "显示更多" })).toHaveCount(0);
+});
+
+test("长上文下优先定位目标回复，向上仍可阅读原帖", async ({ page }) => {
+  await page.route("**/api/posts/200", (r) =>
+    r.fulfill({
+      json: {
+        post: { ...original, id: "200", text: "目标回复", replyTo: "100" },
+        parent: { ...original, text: "原帖内容\n".repeat(16) },
+        quote: null,
+        replies: [],
+        versions: [],
+      },
+    }),
+  );
+  await page.goto("/posts/200");
+  const focus = page.locator("#focused-post");
+  await expect(focus).toContainText("目标回复");
+  await expect
+    .poll(async () => Math.round((await focus.boundingBox()).y))
+    .toBe(53);
+  await page.mouse.wheel(0, -600);
+  await expect(page.getByText(/原帖内容/)).toBeInViewport();
 });
 
 test("作者悬停、操作菜单和 Escape 都留在原帖，标记写入失败恢复原状态", async ({
@@ -168,6 +234,14 @@ test("多级回复保留父帖链接，历史版本展示文章与本地媒体",
   await page.goto("/posts/100");
   const replies = page.locator("#replies");
   await expect(replies.getByRole("article")).toHaveCount(2);
+  const direct = replies.getByRole("article").first();
+  const child = replies.getByRole("article").last();
+  await expect(direct.locator("a[aria-hidden=true]")).toHaveCount(0);
+  await expect(child.locator("a[aria-hidden=true]")).toHaveCSS("width", "2px");
+  await expect(direct.getByRole("link", { name: /回复.*@reader/ })).toHaveCSS(
+    "width",
+    "1px",
+  );
   await expect(
     replies
       .getByRole("article")

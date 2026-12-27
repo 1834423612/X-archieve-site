@@ -348,52 +348,76 @@ function Quote({ id, known }) {
   const { data, error } = useResource(
     visible && known === undefined ? postUrl(id) : null,
   );
-  const quoted = known ?? data?.post;
+  const quoted = known === undefined ? data?.post : known;
+  const unavailable = error || known === null;
+  const text = quoted?.text || quoted?.article || "";
+  const summary = previewText(text);
   return (
     <div
       ref={ref}
-      className="mt-3 overflow-hidden rounded-2xl border border-outline transition-colors hover:bg-hover"
+      className="mt-3 overflow-hidden rounded-2xl border border-outline transition-[background-color,box-shadow] duration-200 hover:bg-content/[0.03] focus-within:bg-content/[0.03]"
     >
-      <Link
-        href={postUrl(id)}
-        prefetch={false}
-        aria-label="查看引用的帖子"
-        className="block px-3 py-2.5 text-[15px] leading-5 focus-visible:-outline-offset-4"
-      >
-        {quoted ? (
-          <>
-            <div className="mb-1 flex items-center gap-1 text-secondary">
-              <span className="shrink-0 [&>span]:size-5! [&>span]:text-[11px]!">
-                <Avatar author={quoted.author} small />
-              </span>
-              <b className="min-w-0 truncate text-content">
-                {quoted.author.name}
-              </b>
-              {quoted.author.handle && (
-                <span className="min-w-0 truncate">
-                  @{quoted.author.handle}
+      {unavailable ? (
+        <p className="bg-surface p-3 text-[15px] leading-5 text-secondary">
+          {known === null ? "引用的帖子不可用" : "暂时无法读取引用的帖子"}
+        </p>
+      ) : (
+        <Link
+          href={postUrl(id)}
+          prefetch={false}
+          aria-label="查看引用的帖子"
+          className="block p-3 text-[15px] leading-5 focus-visible:-outline-offset-4"
+        >
+          {quoted ? (
+            <>
+              <div className="flex h-6 items-center gap-1 text-secondary">
+                <span className="shrink-0 [&>span]:size-6! [&>span]:text-xs!">
+                  <Avatar author={quoted.author} small />
                 </span>
+                <b className="min-w-0 truncate text-content">
+                  {quoted.author.name}
+                </b>
+                {quoted.author.handle && (
+                  <span className="min-w-0 truncate">
+                    @{quoted.author.handle}
+                  </span>
+                )}
+                <time
+                  className="shrink-0"
+                  dateTime={quoted.createdAt || undefined}
+                  title={dateLabel(quoted.createdAt, true)}
+                >
+                  · {shortDate(quoted.createdAt)}
+                </time>
+              </div>
+              {text && (
+                <p
+                  dir="auto"
+                  className="mt-1 line-clamp-5 whitespace-pre-wrap wrap-anywhere"
+                >
+                  {textParts(summary).map(({ value, href }, i) =>
+                    href ? (
+                      <span key={i} className="text-link">
+                        {value}
+                      </span>
+                    ) : (
+                      value
+                    ),
+                  )}
+                  {summary.length < text.length && "…"}
+                </p>
               )}
-              <span className="shrink-0">· {shortDate(quoted.createdAt)}</span>
-            </div>
-            <p
-              dir="auto"
-              className="line-clamp-5 whitespace-pre-wrap wrap-anywhere"
-            >
-              {previewText(quoted.text || quoted.article || "")}
-            </p>
-          </>
-        ) : (
-          <span className="flex items-center gap-2 text-secondary">
-            <Icon icon="lucide:quote" size={16} />
-            {error || known === null
-              ? "暂时无法读取引用的帖子"
-              : "查看引用的帖子"}
-          </span>
-        )}
-      </Link>
+            </>
+          ) : (
+            <span className="flex items-center gap-2 text-secondary">
+              <Icon icon="lucide:quote" size={16} />
+              查看引用的帖子
+            </span>
+          )}
+        </Link>
+      )}
       {!!quoted?.media?.length && (
-        <div className="[&>div]:mt-0! [&>div]:rounded-none! [&>div]:border-0!">
+        <div className="[&>div]:mt-0! [&>div>button]:rounded-none! [&>div>[role=group]]:rounded-none!">
           <MediaGrid
             post={quoted}
             items={quoted.media}
@@ -495,7 +519,9 @@ function PostCard({
   quote,
   tile,
   connected,
-  parent,
+  linkedAbove,
+  directReply,
+  parent = post.parentAuthor,
   replyCount,
 }) {
   const [pending, setPending] = useState(null);
@@ -667,9 +693,19 @@ function PostCard({
   const body = (
     <>
       {byline}
-      {post.replyTo && !(detail && parent) && (
+      {post.replyTo && parent === null && !directReply && (
+        <span className="block text-[15px] leading-5 text-secondary">
+          上文未归档
+        </span>
+      )}
+      {post.replyTo && parent !== null && (
         <Link
-          className="mb-1 block truncate text-[15px] leading-5 text-link hover:underline"
+          className={
+            "block truncate text-[15px] leading-5 text-link hover:underline " +
+            (linkedAbove || directReply
+              ? "sr-only focus-visible:not-sr-only"
+              : "mb-1")
+          }
           href={postUrl(post.replyTo)}
         >
           {parent?.handle ? (
@@ -681,7 +717,11 @@ function PostCard({
           )}
         </Link>
       )}
-      {post.text && <PostText text={post.text} detail={detail} />}
+      {post.text && (
+        <div className="pt-0.5">
+          <PostText text={post.text} detail={detail} />
+        </div>
+      )}
       {post.article &&
         (detail ? (
           <section className="mt-4 border-t border-line pt-3">
@@ -707,7 +747,12 @@ function PostCard({
         canBlock={Boolean(author.id)}
         inset={detail ? "detail" : "feed"}
       />
-      {post.quoteId && <Quote id={post.quoteId} known={quote} />}
+      {post.quoteId && (
+        <Quote
+          id={post.quoteId}
+          known={post.quote === undefined ? quote : post.quote}
+        />
+      )}
       {detail && (
         <Link
           className="mt-4 block w-fit text-[15px] leading-5 text-secondary hover:underline"
@@ -728,7 +773,7 @@ function PostCard({
       <footer
         className={
           "flex items-center justify-between text-secondary " +
-          (detail ? "mt-4 h-12 border-t border-line" : "mt-3 h-5")
+          (detail ? "mt-4 h-12 border-t border-line px-1" : "mt-3 h-5")
         }
       >
         {actions}
@@ -738,12 +783,13 @@ function PostCard({
   );
   return (
     <article
+      id={detail ? "focused-post" : undefined}
       className={
         tile
           ? "group/tile relative aspect-square min-w-0 bg-surface"
           : "relative min-w-0 bg-canvas px-4 pt-3 " +
             (detail
-              ? "border-b border-line"
+              ? "scroll-mt-[53px] border-b border-line"
               : "cursor-pointer pb-3 transition-colors duration-200 hover:bg-hover")
       }
       onClickCapture={(e) => {
@@ -771,6 +817,14 @@ function PostCard({
         router.push(href);
       }}
     >
+      {linkedAbove && parent && (
+        <Link
+          href={postUrl(post.replyTo)}
+          tabIndex={-1}
+          aria-hidden="true"
+          className="absolute top-0 left-[35px] h-2 w-0.5 bg-outline before:absolute before:-inset-x-3 before:inset-y-0 hover:bg-secondary"
+        />
+      )}
       {tile ? (
         <>
           <MediaGrid
@@ -822,7 +876,7 @@ function PostCard({
               <div className="flex flex-col items-center">
                 {avatar}
                 {connected && (
-                  <div className="mt-1 -mb-5 w-0.5 grow rounded-full bg-outline" />
+                  <div className="mt-1 -mb-3 w-0.5 grow bg-outline" />
                 )}
               </div>
               <div className="min-w-0">{body}</div>
@@ -1091,6 +1145,14 @@ export function PostDetail({ id, revision, retry }) {
     revision,
   );
   const parent = data?.parent ?? fallback.data?.post;
+  const positioned = useRef(false);
+  useLayoutEffect(() => {
+    if (!parent || positioned.current || window.location.hash) return;
+    positioned.current = true;
+    document
+      .getElementById("focused-post")
+      ?.scrollIntoView({ block: "start", behavior: "instant" });
+  }, [parent]);
   const thread = new Map(data?.replies.map((p) => [p.id, p]));
   if (data) thread.set(id, data.post);
   const [confirm, setConfirm] = useState(false);
@@ -1127,135 +1189,156 @@ export function PostDetail({ id, revision, retry }) {
               onMarks={onMarks}
             />
           )}
-          <PostCard
-            detail
-            post={{ ...data.post, ...marks[id] }}
-            onMarks={onMarks}
-            parent={parent?.author}
-            quote={data.quote}
-            replyCount={data.replies.length}
-          />
-          <section id="replies" className="scroll-mt-16 border-b border-line">
-            <h2 className="border-b border-line px-4 py-3 text-[15px] font-bold">
-              已归档的回复
-            </h2>
-            {data.replies.length ? (
-              data.replies.map((p, index) => {
-                const nested = p.depth > 1;
-                const next = data.replies[index + 1];
-                return (
+          <div className={parent ? "min-h-[calc(100dvh-53px)]" : undefined}>
+            <PostCard
+              detail
+              post={{ ...data.post, ...marks[id] }}
+              linkedAbove={!!parent}
+              onMarks={onMarks}
+              parent={
+                parent?.author ??
+                (data.parent === null || fallback.error ? null : undefined)
+              }
+              quote={data.quote}
+              replyCount={data.replies.length}
+            />
+            <section id="replies" className="scroll-mt-16 border-b border-line">
+              <h2 className="sr-only">已归档的回复</h2>
+              {data.replies.length ? (
+                data.replies.map((p, index) => {
+                  const followingParent =
+                    !!p.replyTo && data.replies[index - 1]?.id === p.replyTo;
+                  const next = data.replies[index + 1];
+                  return (
+                    <div
+                      key={p.eventId || p.id}
+                      className={
+                        followingParent
+                          ? ""
+                          : "border-line not-first-of-type:border-t"
+                      }
+                    >
+                      <PostCard
+                        post={{ ...p, ...marks[p.id] }}
+                        onMarks={onMarks}
+                        connected={
+                          next?.replyTo === p.id && next?.parentAuthor !== null
+                        }
+                        linkedAbove={followingParent}
+                        directReply={p.replyTo === id}
+                        parent={
+                          p.parentAuthor === undefined
+                            ? thread.get(p.replyTo)?.author
+                            : p.parentAuthor
+                        }
+                        quote={thread.get(p.quoteId)}
+                      />
+                    </div>
+                  );
+                })
+              ) : (
+                <p className={muted + " px-4 py-5"}>尚未归档回复。</p>
+              )}
+              {data.repliesTruncated && (
+                <p className={muted + " px-4 py-3"}>
+                  回复超过 500 条，当前仅显示前 500
+                  条。打开单条回复可查看后续对话。
+                </p>
+              )}
+            </section>
+            <details
+              id="versions"
+              onToggle={(event) => setHistoryOpen(event.currentTarget.open)}
+              className="group/history scroll-mt-16 border-b border-line"
+            >
+              <summary className="flex list-none items-center gap-3 px-4 py-3 font-bold transition-colors hover:bg-hover">
+                <Icon icon="lucide:history" size={18} />
+                历史版本{" "}
+                <span className="font-normal text-secondary">
+                  {data.versions.length}
+                </span>
+                <Icon
+                  icon="lucide:chevron-down"
+                  size={18}
+                  className="ml-auto text-secondary motion-safe:transition-transform group-open/history:rotate-180"
+                />
+              </summary>
+              {!historyOpen ? null : data.versions.length ? (
+                data.versions.map((v, i) => (
                   <div
-                    key={p.eventId || p.id}
-                    className={
-                      nested ? "" : "border-line not-first-of-type:border-t"
-                    }
+                    key={v.id ?? v.observedAt + ":" + i}
+                    className="border-t border-line px-4 py-3"
                   >
-                    <PostCard
-                      post={{ ...p, ...marks[p.id] }}
-                      onMarks={onMarks}
-                      connected={next?.replyTo === p.id}
-                      parent={thread.get(p.replyTo)?.author}
-                      quote={thread.get(p.quoteId)}
+                    <div className="mb-2 flex items-center gap-2 text-[13px] text-secondary">
+                      <time dateTime={v.observedAt}>
+                        {dateLabel(v.observedAt, true)}
+                      </time>
+                      {v.selected && <b className="text-link">当前版本</b>}
+                    </div>
+                    {v.text && (
+                      <p
+                        className="whitespace-pre-wrap wrap-anywhere"
+                        dir="auto"
+                      >
+                        {v.text}
+                      </p>
+                    )}
+                    {v.article && (
+                      <p
+                        className="mt-2 leading-6 whitespace-pre-wrap wrap-anywhere"
+                        dir="auto"
+                      >
+                        {v.article}
+                      </p>
+                    )}
+                    <MediaGrid
+                      items={v.media}
+                      canBlock={!!data.post.author.id}
                     />
                   </div>
-                );
-              })
-            ) : (
-              <p className={muted + " px-4 py-5"}>尚未归档回复。</p>
-            )}
-            {data.repliesTruncated && (
-              <p className={muted + " px-4 py-3"}>
-                回复超过 500 条，当前仅显示前 500
-                条。打开单条回复可查看后续对话。
-              </p>
-            )}
-          </section>
-          <details
-            id="versions"
-            onToggle={(event) => setHistoryOpen(event.currentTarget.open)}
-            className="group/history scroll-mt-16 border-b border-line"
-          >
-            <summary className="flex list-none items-center gap-3 px-4 py-3 font-bold transition-colors hover:bg-hover">
-              <Icon icon="lucide:history" size={18} />
-              历史版本{" "}
-              <span className="font-normal text-secondary">
-                {data.versions.length}
-              </span>
-              <Icon
-                icon="lucide:chevron-down"
-                size={18}
-                className="ml-auto text-secondary motion-safe:transition-transform group-open/history:rotate-180"
-              />
-            </summary>
-            {!historyOpen ? null : data.versions.length ? (
-              data.versions.map((v, i) => (
-                <div
-                  key={v.id ?? v.observedAt + ":" + i}
-                  className="border-t border-line px-4 py-3"
-                >
-                  <div className="mb-2 flex items-center gap-2 text-[13px] text-secondary">
-                    <time dateTime={v.observedAt}>
-                      {dateLabel(v.observedAt, true)}
-                    </time>
-                    {v.selected && <b className="text-link">当前版本</b>}
-                  </div>
-                  {v.text && (
-                    <p className="whitespace-pre-wrap wrap-anywhere" dir="auto">
-                      {v.text}
+                ))
+              ) : (
+                <p className={muted + " px-4 pb-4"}>尚无历史版本。</p>
+              )}
+            </details>
+            <div className="mx-4 my-6">
+              {confirm ? (
+                <div className="rounded-lg border border-danger/35 bg-canvas p-3.5 [&>p]:mb-2 [&>button+button]:ml-2">
+                  <p>确定从本地归档删除这条帖子？</p>
+                  {preview.data?.sharedObjects !== undefined && (
+                    <p className={muted}>
+                      保留 {preview.data.sharedObjects} 份共享文件，预计回收{" "}
+                      {preview.data.reclaimableObjects} 份文件（
+                      {preview.data.reclaimableBytes.toLocaleString()} 字节）。
                     </p>
                   )}
-                  {v.article && (
-                    <p
-                      className="mt-2 leading-6 whitespace-pre-wrap wrap-anywhere"
-                      dir="auto"
-                    >
-                      {v.article}
-                    </p>
-                  )}
-                  <MediaGrid items={v.media} canBlock={!!data.post.author.id} />
+                  {preview.error && <ErrorBox text={preview.error} />}
+                  <button
+                    className={button}
+                    disabled={busy}
+                    onClick={() => setConfirm(false)}
+                  >
+                    取消
+                  </button>
+                  <button
+                    className={button + " text-danger!"}
+                    disabled={busy}
+                    onClick={remove}
+                  >
+                    确认删除
+                  </button>
                 </div>
-              ))
-            ) : (
-              <p className={muted + " px-4 pb-4"}>尚无历史版本。</p>
-            )}
-          </details>
-          <div className="mx-4 my-6">
-            {confirm ? (
-              <div className="rounded-lg border border-danger/35 bg-canvas p-3.5 [&>p]:mb-2 [&>button+button]:ml-2">
-                <p>确定从本地归档删除这条帖子？</p>
-                {preview.data?.sharedObjects !== undefined && (
-                  <p className={muted}>
-                    保留 {preview.data.sharedObjects} 份共享文件，预计回收{" "}
-                    {preview.data.reclaimableObjects} 份文件（
-                    {preview.data.reclaimableBytes.toLocaleString()} 字节）。
-                  </p>
-                )}
-                {preview.error && <ErrorBox text={preview.error} />}
+              ) : (
                 <button
-                  className={button}
-                  disabled={busy}
-                  onClick={() => setConfirm(false)}
+                  className={textButton + " text-danger!"}
+                  onClick={() => setConfirm(true)}
                 >
-                  取消
+                  <Icon icon="lucide:trash-2" size={14} />
+                  从归档删除
                 </button>
-                <button
-                  className={button + " text-danger!"}
-                  disabled={busy}
-                  onClick={remove}
-                >
-                  确认删除
-                </button>
-              </div>
-            ) : (
-              <button
-                className={textButton + " text-danger!"}
-                onClick={() => setConfirm(true)}
-              >
-                <Icon icon="lucide:trash-2" size={14} />
-                从归档删除
-              </button>
-            )}
-            {removeError && <ErrorBox text={removeError} />}
+              )}
+              {removeError && <ErrorBox text={removeError} />}
+            </div>
           </div>
         </>
       )}
