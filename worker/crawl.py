@@ -344,7 +344,8 @@ def dashboard(db, args):
         ORDER BY updated_at DESC,job_id DESC LIMIT %s OFFSET %s)
       SELECT r.job_id::text id,r.mode,r.target,r.provider,r.job_state state,r.last_error_code error,
              r.retry AS "autoRetry", j.payload->'mirror' AS mirror,
-             r.updated_at AS "updatedAt",greatest(j.run_after,c.retry_at) AS "runAfter",j.attempts,j.max_attempts AS "maxAttempts",
+             h.retry_at AS "routeCoolingUntil",
+             r.updated_at AS "updatedAt",greatest(j.run_after,c.retry_at,h.retry_at) AS "runAfter",j.attempts,j.max_attempts AS "maxAttempts",
              r.requested_from AS "requestedFrom",r.requested_until AS "requestedUntil",
              p.state AS progress,coalesce(p.pages,0) pages,p.observed_from AS "observedFrom",p.observed_until AS "observedUntil",
              p.endpoint,p.reply_count AS "replyCount",p.direct_reply_count AS "directReplyCount",
@@ -359,6 +360,9 @@ def dashboard(db, args):
              root.post_id IS NOT NULL AS saved
       FROM recent r JOIN jobs j USING(job_id) LEFT JOIN source_progress p ON p.scope=r.scope
       LEFT JOIN provider_cooldowns c ON c.provider=r.provider
+      LEFT JOIN timeline_health h ON h.source='official' AND h.retry_at>now()
+          AND h.route=j.payload->>'profileRoute' AND h.pagination=(p.cursor IS NOT NULL)
+          AND r.provider='fxembed' AND r.mode='timeline' AND r.job_state='ready'
       LEFT JOIN posts root ON r.mode='status' AND root.post_id=r.target AND NOT root.is_stub
       LEFT JOIN targets t ON r.mode<>'status' AND t.handle=r.target
       LEFT JOIN current_authors a ON a.id=CASE WHEN r.mode='status' THEN root.author_user_id
@@ -383,6 +387,10 @@ def dashboard(db, args):
         "pages": pages,
         "interval": interval(),
         "dualSource": bool(secondary_origin()),
+        "routeCooldowns": timestamps(db.execute(
+            """SELECT source,route,pagination,retry_at AS "until" FROM timeline_health
+               WHERE retry_at>now() ORDER BY retry_at,source,route,pagination"""
+        ).fetchall()),
         "syncSeconds": max(60, int(os.getenv("ARCHIVE_SYNC_SECONDS", "3600"))),
         "pageBudget": max(1, int(os.getenv("ARCHIVE_PAGES_PER_RUN", "25"))),
         "paidFallback": bool(

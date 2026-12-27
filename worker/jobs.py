@@ -12,6 +12,7 @@ import urllib3
 from psycopg import OperationalError, sql
 from psycopg.types.json import Jsonb
 
+from . import route_health
 from .database import ROOT, connect, migrate
 from .export_jobs import build_export, reap_exports, wait_for_export
 from .ingest import digest, guard, ingest_page, queue, save_public_profile
@@ -99,6 +100,22 @@ def claim(db, *, lane="all"):
             UPDATE jobs SET state='dead_letter',lease_owner=NULL,lease_until=NULL,
                 last_error_code='lease_expired' FROM expired WHERE jobs.job_id=expired.job_id""").format(jobs)
     )
+    if lane == "mirror":
+        jobs += sql.SQL(""" AND NOT EXISTS (
+            SELECT FROM timeline_health h WHERE h.source='mirror' AND h.retry_at>now()
+            AND NOT h.pagination AND h.route=CASE WHEN jobs.payload->>'profileRoute'='media'
+                 THEN 'media' ELSE 'statuses' END
+            AND EXISTS (SELECT FROM targets t WHERE t.handle=jobs.payload->>'handle' AND t.user_id IS NOT NULL))""")
+    elif lane in ("source", "archive", "all"):
+        # Skip an entire failing list before the lease or attempts change.
+        # A first page with no fixed route can still use a healthy alternative.
+        jobs += sql.SQL(""" AND NOT EXISTS (
+            SELECT FROM timeline_health h WHERE h.source='official' AND h.retry_at>now()
+            AND jobs.job_type='timeline' AND jobs.payload->>'source'='fxembed'
+            AND h.route=jobs.payload->>'profileRoute'
+            AND h.pagination=EXISTS (SELECT FROM source_progress sp
+                WHERE sp.scope=coalesce(jobs.payload->>'scope',jobs.job_id::text)||':fxembed'
+                AND sp.cursor IS NOT NULL))""")
     return db.execute(
         sql.SQL("""WITH candidate AS (
         SELECT job_id FROM jobs WHERE {} AND attempts<max_attempts AND
@@ -984,6 +1001,15 @@ def process(db, j, *, early_profile=False):
 def handle_failure(db, j, exc):
     guard(db)
     fence(db, j)
+    if isinstance(exc, route_health.Cooling):
+        db.execute(
+            """UPDATE jobs SET state='ready',lease_owner=NULL,lease_until=NULL,
+               attempts=greatest(attempts-%s,0),run_after=greatest(run_after,%s),
+               last_error_code=coalesce(last_error_code,'route_cooling'),updated_at=clock_timestamp()
+               WHERE job_id=%s""",
+            (int(not j.get("_mirrorLease")),exc.until,j["job_id"]),
+        )
+        return
     if j["job_type"] in ("timeline", "status"):
         record_failure(db, j, exc)
     status = exc.status if isinstance(exc, UpstreamError) else None
@@ -1136,7 +1162,7 @@ def tick(*, lane="all", stopped=None):
         if not job:
             return False
         try:
-            with connect() as db:
+            with connect() as db, route_health.monitor():
                 if lane == "mirror":
                     process_mirror(db, job)
                 elif job.get("job_type") in ("timeline", "status") and secondary_origin():

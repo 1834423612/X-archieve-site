@@ -13,6 +13,7 @@ from urllib.parse import urlencode, urlsplit
 
 import urllib3
 
+from . import route_health
 from .evidence import is_recommendation, sanitize
 from .ingest import digest, handle, identifier, normalize
 from .media import UpstreamError
@@ -567,14 +568,25 @@ def anchored_page(uid, cursor, route, *, by_handle=None):
     """Each listing owns its cursor. Switch only on an unavailable first page."""
     candidates = [route] if route else ["replies", "statuses", "media"]
     target = by_handle or "id:" + uid
+    deferred = None
     for variant in candidates:
         try:
             items, next_cursor = fetch_page("fxembed", "timeline", target, cursor, profile=variant)
+        except route_health.Cooling as exc:
+            if route or cursor:
+                raise
+            if not deferred or exc.until < deferred.until:
+                deferred = exc
+            continue
         except (UpstreamError, SourceError, OSError, urllib3.exceptions.HTTPError) as exc:
+            if deferred and variant == "media" and can_try_alternative(exc):
+                raise deferred from exc
             if route or cursor or variant == "media" or not can_try_alternative(exc):
                 raise
             continue
         return items, next_cursor, variant
+    if deferred:
+        raise deferred
     raise SourceError("No public timeline")
 
 
@@ -611,12 +623,15 @@ def fetch_page(
         origin = secondary_origin() if secondary else OFFICIAL
         if not origin or (secondary and cursor):
             raise SourceError("Incompatible timeline origin", "profile_origin_invalid")
-        data = request_json(origin + "/2/" + path, params, {})
-        check_visibility("/2/" + path, data)
-        code = response_code(data)
-        if code not in (200, 204):
-            raise UpstreamError(code)
-        rows = data.get("results", [] if code == 204 else None)
+        with route_health.watch(secondary, profile, cursor, target):
+            data = request_json(origin + "/2/" + path, params, {})
+            check_visibility("/2/" + path, data)
+            code = response_code(data)
+            if code not in (200, 204):
+                raise UpstreamError(code)
+            rows = data.get("results", [] if code == 204 else None)
+            if not isinstance(rows, list):
+                raise SourceError("Invalid timeline results", "invalid_response", retryable=True)
         if secondary and isinstance(rows, list):
             rows = [
                 r for r in rows
