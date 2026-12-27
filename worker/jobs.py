@@ -12,7 +12,7 @@ from psycopg import OperationalError, sql
 from psycopg.types.json import Jsonb
 
 from .database import ROOT, connect, migrate
-from .export_jobs import build_export, reap_exports
+from .export_jobs import build_export, reap_exports, wait_for_export
 from .ingest import digest, guard, ingest_page, queue, save_public_profile
 from .media import (
     UpstreamError,
@@ -960,7 +960,10 @@ def run_queue(lane, stopped):
                     recover_lease(*pending)
                     pending = None
                 elif not tick(lane=lane, stopped=stopped):
-                    stopped.wait(3)
+                    if lane == "export":
+                        wait_for_export(stopped)
+                    else:
+                        stopped.wait(3)
                 delay = 1
             except OperationalError as exc:
                 if isinstance(exc, InterruptedLease):

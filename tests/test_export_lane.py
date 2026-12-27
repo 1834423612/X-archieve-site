@@ -1,12 +1,13 @@
 """Reading ZIPs must be claimable independently of provider and media workers."""
 
 import tempfile
+import threading
 import unittest
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from unittest.mock import patch
 from uuid import uuid4
 
-from worker import jobs
+from worker import export_jobs, jobs
 from worker.database import connect
 from worker.ingest import LOCK, guard, queue
 
@@ -117,3 +118,35 @@ class ExportLaneTests(unittest.TestCase):
             ],
             "succeeded",
         )
+
+    def test_new_zip_wakes_export_lane_only_after_transaction_commit(self):
+        wake = threading.Event()
+        self.db.execute("INSERT INTO users(user_id) VALUES ('999')")
+
+        @contextmanager
+        def submission():
+            yield self.db
+            self.assertFalse(wake.is_set(), "A worker could poll before the job is visible")
+
+        stopped = threading.Event()
+        polls = []
+
+        def poll(**kwargs):
+            polls.append(kwargs["lane"])
+            if len(polls) == 2:
+                stopped.set()
+                return True
+            return False
+
+        with (
+            patch.object(export_jobs, "_requested", wake, create=True),
+            patch("worker.export_jobs.reader.accounts", return_value={"id": "999"}),
+            patch("worker.export_jobs.connect", side_effect=submission),
+            patch("worker.jobs.tick", side_effect=poll),
+            patch.object(stopped, "wait", side_effect=AssertionError("Slept through a queued export")),
+        ):
+            self.assertEqual(export_jobs.request_export("999")[1], 202)
+            self.assertTrue(wake.is_set())
+            jobs.run_queue("export", stopped)
+        self.assertEqual(polls, ["export", "export"])
+        self.assertFalse(wake.is_set())

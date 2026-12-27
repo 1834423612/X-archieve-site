@@ -2,6 +2,8 @@
 
 import os
 import tempfile
+import threading
+import time
 from pathlib import Path
 from uuid import UUID, uuid4
 
@@ -17,6 +19,22 @@ from .portable import export_reader
 exports = Blueprint("reading_exports", __name__)
 DETAIL = """SELECT e.*, j.state job_state,j.last_error_code,
     e.expires_at<=clock_timestamp() expired FROM reading_exports e JOIN jobs j USING(job_id)"""
+
+
+_requested = threading.Event()
+
+
+def wait_for_export(stopped):
+    # A different API process cannot signal this event. Keep the normal
+    # three-second database poll and check for shutdown between local waits.
+    deadline = time.monotonic() + 3
+    while not stopped.is_set():
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        if _requested.wait(min(0.2, remaining)):
+            _requested.clear()
+            break
 
 
 def ttl():
@@ -98,7 +116,10 @@ def request_export(uid):
                    VALUES (%s,%s,%s)""",
             (eid, account["id"], job["job_id"]),
         )
-        return summary(db.execute(DETAIL + " WHERE e.export_id=%s", (eid,)).fetchone()), 202
+        result = summary(db.execute(DETAIL + " WHERE e.export_id=%s", (eid,)).fetchone())
+    # Only signal after commit, when the export lane can see the new job.
+    _requested.set()
+    return result, 202
 
 
 @exports.get("/api/accounts/<uid>/exports")
