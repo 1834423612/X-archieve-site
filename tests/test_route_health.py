@@ -80,6 +80,39 @@ class RouteHealthTests(TestCase):
         self.assertNotIn("with_replies", self.transport.call_args.args[1])
         self.assertEqual(self.transport.call_count, 4)
 
+    def test_all_routes_cooling_make_no_call_but_a_real_failure_counts(self):
+        self.outage("replies", None)
+        self.outage("statuses", None)
+        self.transport.reset_mock()
+        self.transport.side_effect = UpstreamError(502)
+        with self.assertRaises(UpstreamError) as err:
+            sources.anchored_page("19", None, None)
+        self.assertEqual(err.exception.status, 502)
+        self.assertEqual(self.transport.call_count, 1)
+        # The failed media request above already counts as the first owner.
+        for uid in ("20", "21"):
+            with self.assertRaises(UpstreamError):
+                self.read(uid, None, "media")
+        self.transport.reset_mock()
+        with self.assertRaises(route_health.Cooling):
+            sources.anchored_page("19", None, None)
+        self.transport.assert_not_called()
+
+    def test_cooling_final_alternative_does_not_erase_a_transient_failure(self):
+        self.outage("media", None)
+        self.transport.side_effect = [UpstreamError(500), UpstreamError(404)]
+        with self.assertRaises(UpstreamError) as err:
+            sources.anchored_page("20", None, None)
+        self.assertEqual(err.exception.status, 500)
+
+    def test_a_single_missing_route_cannot_confirm_absence_while_others_cool(self):
+        self.outage("replies", None)
+        self.outage("statuses", None)
+        self.transport.side_effect = UpstreamError(404)
+        with self.assertRaises(sources.SourceError) as err:
+            sources.anchored_page("21", None, None)
+        self.assertTrue(err.exception.retryable)
+
     def test_yield_one_probe_then_back_off_if_still_unhealthy(self):
         self.outage()
         self.db.execute("update timeline_health set retry_at=now()-interval '1 second'")

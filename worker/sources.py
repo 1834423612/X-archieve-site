@@ -569,6 +569,8 @@ def anchored_page(uid, cursor, route, *, by_handle=None):
     candidates = [route] if route else ["replies", "statuses", "media"]
     target = by_handle or "id:" + uid
     deferred = None
+    attempted = None
+    transient = None
     for variant in candidates:
         try:
             items, next_cursor = fetch_page("fxembed", "timeline", target, cursor, profile=variant)
@@ -579,12 +581,19 @@ def anchored_page(uid, cursor, route, *, by_handle=None):
                 deferred = exc
             continue
         except (UpstreamError, SourceError, OSError, urllib3.exceptions.HTTPError) as exc:
-            if deferred and variant == "media" and can_try_alternative(exc):
-                raise deferred from exc
-            if route or cursor or variant == "media" or not can_try_alternative(exc):
+            if route or cursor or not can_try_alternative(exc):
                 raise
+            attempted = exc
+            if not isinstance(exc, UpstreamError) or exc.status != 404:
+                transient = exc
             continue
         return items, next_cursor, variant
+    # Only return the attempt to the queue if we actually skipped every call.
+    # A miss on one listing says nothing about the ones we couldn't query.
+    if attempted is not None:
+        if deferred and transient is None:
+            raise SourceError("Incomplete timeline lookup", "invalid_response", retryable=True)
+        raise transient or attempted
     if deferred:
         raise deferred
     raise SourceError("No public timeline")
