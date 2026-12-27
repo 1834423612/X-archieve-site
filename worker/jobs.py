@@ -1,3 +1,4 @@
+import logging
 import os
 import tempfile
 import threading
@@ -6,6 +7,7 @@ from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 
+from psycopg import OperationalError
 from psycopg.types.json import Jsonb
 
 from .database import ROOT, connect, migrate
@@ -863,42 +865,91 @@ def handle_failure(db, j, exc):
         )
 
 
-def tick(*, lane="all", stopped=None):
+class InterruptedLease(OperationalError):
+    def __init__(self, job, failure):
+        super().__init__("Lost database connection while holding a job")
+        self.job = job
+        self.failure = failure
+
+
+def recover_lease(job, failure):
+    """A lost commit acknowledgement may mean the original transaction succeeded."""
     with connect() as db:
-        if lane != "download":
-            schedule(db)
-            reap_uploads(db)
-            reap_exports(db)
-        if stopped is not None and stopped.is_set():
-            return False
-        j = claim(db, lane=lane)
-        if stopped is not None and stopped.is_set():
-            # The stop may have arrived while the claim was waiting on a lock.
-            db.rollback()
-            return False
-    if not j:
-        return False
+        if failure is not None:
+            try:
+                handle_failure(db, job, failure)
+            except LostLease:
+                pass
+            return
+        # Return only the lease we still own. Leave durable checkpoints, provider
+        # errors, download state and any newer worker's token untouched.
+        db.execute(
+            """UPDATE jobs SET state='ready',lease_owner=NULL,lease_until=NULL,
+                 attempts=greatest(attempts-1,0),updated_at=now()
+               WHERE job_id=%s AND state='leased' AND lease_token=%s AND lease_owner=%s
+                 AND lease_until>clock_timestamp()""",
+            (job["job_id"], job["lease_token"], job["lease_owner"]),
+        )
+
+
+def tick(*, lane="all", stopped=None):
+    job = failure = None
     try:
         with connect() as db:
-            process(db, j, early_profile=True)
-    except LostLease:
-        pass
-    except Exception as exc:
+            if lane != "download":
+                schedule(db)
+                reap_uploads(db)
+                reap_exports(db)
+            if stopped is not None and stopped.is_set():
+                return False
+            job = claim(db, lane=lane)
+            if stopped is not None and stopped.is_set():
+                # The stop may have arrived while the claim was waiting on a lock.
+                db.rollback()
+                return False
+        if not job:
+            return False
         try:
             with connect() as db:
-                handle_failure(db, j, exc)
-        except LostLease:
-            pass
+                process(db, job, early_profile=True)
+        except (LostLease, OperationalError):
+            raise
+        except Exception as exc:
+            # If persisting a real failure disconnects, retry its fenced write
+            # after reconnecting (including any provider Retry-After).
+            failure = exc
+            with connect() as db:
+                handle_failure(db, job, exc)
+    except LostLease:
+        pass
+    except OperationalError as exc:
+        if job:
+            raise InterruptedLease(job, failure) from exc
+        raise
     return True
 
 
 def run_queue(lane, stopped):
-    # Only one scheduler talks to timeline providers. Independent download
-    # workers use their own DB connections and never consume provider jobs.
+    # A database outage affects this lane's next poll, never the API or peers.
+    delay = 1
+    pending = None
     try:
         while not stopped.is_set():
-            if not tick(lane=lane, stopped=stopped):
-                stopped.wait(3)
+            try:
+                if pending:
+                    recover_lease(*pending)
+                    pending = None
+                elif not tick(lane=lane, stopped=stopped):
+                    stopped.wait(3)
+                delay = 1
+            except OperationalError as exc:
+                if isinstance(exc, InterruptedLease):
+                    pending = (exc.job, exc.failure)
+                logging.getLogger(__name__).warning(
+                    "Database unavailable for %s queue. Retrying in %ds.", lane, delay
+                )
+                stopped.wait(delay)
+                delay = min(30, delay * 2)
     finally:
         stopped.set()
 
