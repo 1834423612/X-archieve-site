@@ -30,6 +30,23 @@ const titles = {
   media: "媒体库",
   search: "探索",
 };
+// A document referrer says nothing about the previous client-side route.
+function hasReaderHistory(section, id) {
+  const navigation = window.navigation;
+  if (!navigation?.currentEntry) {
+    // Some browsers (including plain HTTP) can only confirm a remembered feed.
+    return section === "posts" && history.length > 1 && cameFromFeed(id);
+  }
+  const entry = navigation.entries()[navigation.currentEntry.index - 1];
+  if (!entry?.sameDocument || !entry.url) return false;
+  const previous = new URL(entry.url);
+  const route = previous.pathname.split("/")[1];
+  return (
+    previous.origin === location.origin &&
+    (!route || Object.hasOwn(titles, route))
+  );
+}
+
 function TopBar({ section, id, filters, profile, accounts, open, drawerOpen }) {
   const router = useRouter();
   const author = profile.data?.account;
@@ -40,17 +57,10 @@ function TopBar({ section, id, filters, profile, accounts, open, drawerOpen }) {
       className={iconButton + " mr-3 text-content"}
       aria-label="返回时间线"
       href={home}
-      onClick={(e) => {
-        if (
-          !e.metaKey &&
-          !e.ctrlKey &&
-          ((section === "posts" && cameFromFeed(id)) ||
-            (document.referrer.startsWith(location.origin + "/") &&
-              history.length > 1))
-        ) {
-          e.preventDefault();
-          router.back();
-        }
+      onNavigate={(e) => {
+        if (!hasReaderHistory(section, id)) return;
+        e.preventDefault();
+        router.back();
       }}
     >
       <Icon icon="lucide:arrow-left" />

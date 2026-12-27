@@ -126,3 +126,27 @@ test.describe("移动导航", () => {
     await expect(drawer).toBeHidden();
   });
 });
+
+test("从搜索进入作者和帖子后逐层返回并保留筛选条件", async ({ page }) => {
+  const search = "/search?q=lin&kind=original";
+  await page.goto(search);
+  const back = page.getByRole("link", { name: "返回时间线" });
+  const article = page.getByRole("article").first();
+  await article.getByRole("link", { name: "查看作者主页" }).click();
+  await expect(page).toHaveURL(/\/authors\/7$/);
+  await article.click({ position: { x: 5, y: 20 } });
+  await expect(page).toHaveURL(/\/posts\/100$/);
+  await back.click();
+  await expect(page).toHaveURL(/\/authors\/7$/);
+  await back.click();
+  await expect(page).toHaveURL(search);
+  await expect(page.getByRole("searchbox")).toHaveValue("lin");
+});
+
+test("直达帖子时站内返回不跳去上一个文档", async ({ page }) => {
+  await page.goto("/manage");
+  await page.goto("/posts/100");
+  await expect(page.getByRole("article").first()).toBeVisible();
+  await page.getByRole("link", { name: "返回时间线" }).click();
+  await expect(page).toHaveURL("/?collection=all");
+});
