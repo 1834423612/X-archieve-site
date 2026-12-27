@@ -15,6 +15,7 @@ import Icon from "./Icon";
 import DeletionReview from "./DeletionReview";
 
 const limit = 100;
+const authorPageSize = 20;
 const check = "size-5 shrink-0 cursor-pointer accent-accent";
 
 function Identity({ author }) {
@@ -73,7 +74,7 @@ function PostRow({ post, checked, disabled, toggle }) {
         )}
       </label>
       <a
-        className={iconButton}
+        className={iconButton + " shrink-0"}
         href={"/posts/" + encodeURIComponent(post.id)}
         target="_blank"
         rel="noopener noreferrer"
@@ -290,6 +291,7 @@ function AuthorPosts({ author, change, refresh }) {
 function Picker({ initialId, refresh }) {
   const [id, setId] = useState(initialId);
   const [term, setTerm] = useState("");
+  const [shown, setShown] = useState(authorPageSize);
   const [revision, reload] = useState(0);
   const { error, data } = useResource("/accounts", revision);
   if (error)
@@ -309,6 +311,7 @@ function Picker({ initialId, refresh }) {
         refresh={refresh}
         change={() => {
           setTerm("");
+          setShown(authorPageSize);
           setId(null);
         }}
       />
@@ -325,7 +328,10 @@ function Picker({ initialId, refresh }) {
           aria-label="查找归档作者"
           placeholder="搜索名字、@用户名或账号 ID"
           value={term}
-          onChange={(e) => setTerm(e.target.value)}
+          onChange={(e) => {
+            setTerm(e.target.value);
+            setShown(authorPageSize);
+          }}
           className={field + " mt-0! rounded-full!"}
         />
         {id && (
@@ -333,10 +339,11 @@ function Picker({ initialId, refresh }) {
         )}
       </div>
       <ul
+        key={query}
         className="max-h-72 divide-y divide-line overflow-y-auto overscroll-contain"
         aria-label="选择作者"
       >
-        {list.map((a) => (
+        {list.slice(0, shown).map((a) => (
           <li key={a.id}>
             <button
               className="flex w-full items-center gap-3 px-4 py-2 hover:bg-hover focus-visible:-outline-offset-2"
@@ -351,6 +358,16 @@ function Picker({ initialId, refresh }) {
             </button>
           </li>
         ))}
+        {list.length > shown && (
+          <li>
+            <button
+              className={textButton + " w-full min-h-11"}
+              onClick={() => setShown((n) => n + authorPageSize)}
+            >
+              显示更多作者（剩余 {list.length - shown} 位）
+            </button>
+          </li>
+        )}
       </ul>
       {!list.length && (
         <p className={muted + " px-4 pb-3"}>没有匹配的归档作者。</p>

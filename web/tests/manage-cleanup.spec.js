@@ -55,6 +55,16 @@ async function openManage(page, { hash = "", mode = "" } = {}) {
     const url = new URL(r.request().url());
     const path = url.pathname;
     const ok = (json) => r.fulfill({ json });
+    if (path === "/api/accounts" && mode === "many") {
+      return ok({
+        accounts: Array.from({ length: 250 }, (_, index) => ({
+          id: String(index + 300),
+          name: "作者" + index,
+          handle: "library" + index,
+          avatar: "/api/media/" + index,
+        })),
+      });
+    }
     if (path === "/api/accounts")
       return ok({
         accounts: [author, nextAuthor, { id: null, name: "未识别作者" }],
@@ -81,6 +91,18 @@ async function openManage(page, { hash = "", mode = "" } = {}) {
         total: 1,
         nextCursor: null,
       });
+    if (path === "/api/accounts/1001/cleanup" && mode === "limit") {
+      const cursor = Number(url.searchParams.get("cursor") || 0);
+      return ok({
+        posts: Array.from({ length: 40 }, (_, index) => ({
+          ...posts[0],
+          id: String(cursor + index + 1),
+          text: "记录 " + (cursor + index + 1),
+        })),
+        total: 120,
+        nextCursor: cursor < 80 ? String(cursor + 40) : null,
+      });
+    }
     if (path === "/api/accounts/1001/cleanup") {
       const { q, kind, cursor } = Object.fromEntries(url.searchParams);
       queries.push({ q, kind, cursor });
@@ -148,6 +170,45 @@ async function openManage(page, { hash = "", mode = "" } = {}) {
   }
   return { panel: page.locator("#cleanup"), previews, submitted, queries };
 }
+
+test("超过百位作者时可搜索到列表末尾，避免一次渲染所有头像", async ({
+  page,
+}) => {
+  const { panel } = await openManage(page, { hash: "#cleanup", mode: "many" });
+  const list = panel.getByRole("list", { name: "选择作者" });
+  await expect(list.getByRole("button", { name: /作者0/ })).toBeVisible();
+  expect(await list.getByRole("button").count()).toBeLessThan(30);
+  await list.getByRole("button", { name: /显示更多作者/ }).click();
+  await expect(list.getByRole("button", { name: /作者30/ })).toBeVisible();
+  await panel
+    .getByRole("searchbox", { name: "查找归档作者" })
+    .fill("@library249");
+  await expect(list.getByRole("button", { name: /作者249/ })).toBeInViewport();
+  await expect(list.getByRole("button")).toHaveCount(1);
+});
+
+test("跨页选至 100 条后不可多选，取消一条后恢复选择", async ({ page }) => {
+  const { panel, submitted } = await openManage(page, { mode: "limit" });
+  const all = panel.getByRole("checkbox", { name: "全选本页" });
+  const next = panel.getByRole("button", { name: "下一页" });
+  for (let i = 0; i < 2; i++) {
+    await all.check();
+    await next.click();
+  }
+  await expect(panel.getByRole("checkbox", { name: /记录 81/ })).toBeVisible();
+  await expect(all).toBeDisabled();
+  const rows = panel
+    .getByRole("list", { name: "作者的帖子" })
+    .getByRole("checkbox");
+  for (let i = 0; i < 20; i++) await rows.nth(i).check();
+  await expect(panel.getByRole("button", { name: /预览删除/ })).toContainText(
+    "100",
+  );
+  await expect(rows.nth(20)).toBeDisabled();
+  await rows.nth(19).uncheck();
+  await expect(rows.nth(20)).toBeEnabled();
+  expect(submitted).toEqual([]);
+});
 
 test("按作者跨页清理时保留长 ID，关闭预览不提交，再次核对后才删除", async ({
   page,
