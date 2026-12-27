@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "scripts": {
-    "dev": "next dev --hostname 127.0.0.1",
+    "dev": "../scripts/run --frontend-only",
     "build": "next build",
     "start": "next start --hostname 127.0.0.1",
     "test": "npm run build && playwright test"

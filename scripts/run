@@ -1,27 +1,65 @@
 #!/usr/bin/env bash
-# Start the archive services. Only stop processes started by this invocation.
+# Local development: Next owns the only TCP listener, Waitress uses a private socket.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-case "${1:-}" in
-  "") start_web=1 ;;
-  --backend-only) start_web=0 ;;
-  *) echo "Usage: scripts/run [--backend-only]" >&2; exit 2 ;;
-esac
-if [[ -f .env ]]; then set -a; source ./.env; set +a; fi
 umask 077
-if ! command -v node >/dev/null; then
-  if [[ -s "$HOME/.nvm/nvm.sh" ]]; then
+frontend=1 backend=1
+case "${1:-}" in
+  "") ;;
+  --frontend-only) backend=0 ;;
+  --backend-only) frontend=0 ;;
+  *) echo "Usage: scripts/run [--frontend-only | --backend-only]" >&2; exit 2 ;;
+esac
+
+# A pasted PostgreSQL URL can contain &, $ or #. Treat .env values as data.
+if [[ -f .env ]]; then
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line=${line%$'\r'}
+    [[ $line =~ ^[[:space:]]*(export[[:space:]]+)?([A-Za-z_][A-Za-z_0-9]*)=(.*)$ ]] || continue
+    key=${BASH_REMATCH[2]}
+    value=${BASH_REMATCH[3]}
+    case "$key" in
+      ARCHIVE_*|R2_*|FXEMBED_*|TWITTERAPI_IO_KEY|DATABASE_URL) ;;
+      *) continue ;;
+    esac
+    if [[ "$value" == \'*\' || "$value" == \"*\" ]]; then
+      value=${value:1:-1}
+    fi
+    if [[ ! -v $key ]]; then export "$key=$value"; fi
+  done < .env
+fi
+
+mkdir -p -m 700 .runtime
+export ARCHIVE_API_SOCKET="$PWD/.runtime/archive-api.sock"
+if (( frontend )); then
+  if ! command -v node >/dev/null && [[ -s "$HOME/.nvm/nvm.sh" ]]; then
     source "$HOME/.nvm/nvm.sh"
     nvm use --silent 24 >/dev/null
   fi
+  python3 - <<'PY'
+import socket
+with socket.socket() as sock:
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    try:
+        sock.bind(("127.0.0.1", 3000))
+    except OSError:
+        raise SystemExit("localhost:3000 已被占用。未启动第二个站点或更换端口。")
+PY
+  if [[ ! -x web/node_modules/.bin/next ]]; then
+    npm --prefix web ci --no-audit --no-fund
+  fi
 fi
-if [[ -z "${DATABASE_URL:-}" ]]; then scripts/local-db start; fi
-if [[ ! -x .venv/bin/python ]]; then
-  python3 -m venv .venv
-fi
-.venv/bin/python -m pip --disable-pip-version-check install -q -r requirements.txt
-if [[ -n "${ARCHIVE_SSH_SOCKET_DIR:-}" ]]; then
-  DATABASE_URL=$(.venv/bin/python - <<'PY'
+
+if (( backend )); then
+  if [[ ! -x .venv/bin/python ]]; then python3 -m venv .venv; fi
+  if ! cmp -s requirements.txt .venv/.archive-requirements; then
+    .venv/bin/python -m pip --disable-pip-version-check install -q -r requirements.txt
+    cp requirements.txt .venv/.archive-requirements
+  fi
+  if [[ -z "${DATABASE_URL:-}" ]]; then scripts/local-db start; fi
+  # The legacy explicit SSH launcher can still supply its private DB socket.
+  if [[ -n "${ARCHIVE_SSH_SOCKET_DIR:-}" ]]; then
+    DATABASE_URL=$(.venv/bin/python - <<'PY'
 import os
 from pathlib import Path
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
@@ -35,42 +73,31 @@ d["host"] = str(folder)
 print(make_conninfo(**d))
 PY
 )
-  export DATABASE_URL ARCHIVE_API_PORT="${ARCHIVE_SSH_API_PORT:-8811}" ARCHIVE_WEB_PORT="${ARCHIVE_SSH_WEB_PORT:-38813}"
+    export DATABASE_URL
+  fi
 fi
-.venv/bin/python -m worker.database
-export ARCHIVE_API_PORT="${ARCHIVE_API_PORT:-8810}"
-export ARCHIVE_API_ORIGIN="http://127.0.0.1:$ARCHIVE_API_PORT"
-export NEXT_TELEMETRY_DISABLED=1
-if [[ "$start_web" == 1 && ! -d web/node_modules ]]; then npm --prefix web ci --no-audit --no-fund; fi
-port="${ARCHIVE_WEB_PORT:-3000}"
-ports=("$ARCHIVE_API_PORT")
-if [[ "$start_web" == 1 ]]; then ports+=("$port"); fi
-.venv/bin/python - "${ports[@]}" <<'PY'
-import socket, sys
-for value in sys.argv[1:]:
-    with socket.socket() as s:
-        try: s.bind(("127.0.0.1",int(value)))
-        except OSError: raise SystemExit(f"Port {value} is already in use")
-PY
+
+start_web() {
+  cd web
+  exec env -i HOME="$HOME" PATH="$PATH" LANG="${LANG:-C.UTF-8}" \
+    NEXT_TELEMETRY_DISABLED=1 ARCHIVE_API_SOCKET="$ARCHIVE_API_SOCKET" \
+    ARCHIVE_PUBLIC_ORIGIN="${ARCHIVE_PUBLIC_ORIGIN:-}" R2_SIGNED_ORIGIN="${R2_SIGNED_ORIGIN:-}" \
+    node node_modules/next/dist/bin/next dev --hostname 127.0.0.1 --port 3000
+}
+
+if (( ! backend )); then start_web; fi
+if (( ! frontend )); then exec .venv/bin/python -m worker.dev; fi
+
 pids=()
 stop_all() {
-  for pid in "${pids[@]}"; do kill "$pid" 2>/dev/null || true; done
+  trap - EXIT
+  trap '' INT TERM HUP
+  for pid in "${pids[@]}"; do kill -TERM "$pid" 2>/dev/null || true; done
   wait || true
 }
 trap stop_all EXIT
-trap 'exit 130' INT TERM
-.venv/bin/python -m worker.api & pids+=("$!")
-.venv/bin/python -m worker.jobs & pids+=("$!")
-if [[ "$start_web" == 1 ]]; then
-  (
-    unset DATABASE_URL R2_SIGNING_SECRET R2_ACCESS_KEY_ID R2_SECRET_ACCESS_KEY TWITTERAPI_IO_KEY ARCHIVE_PASSWORD
-    cd web
-    mode=dev
-    if [[ -n "${ARCHIVE_SSH_SOCKET_DIR:-}" ]]; then npm run build; mode=start; fi
-    exec node node_modules/next/dist/bin/next "$mode" --hostname 127.0.0.1 --port "$port"
-  ) & pids+=("$!")
-  echo "Archive reader: http://localhost:$port"
-else
-  echo "Archive API: $ARCHIVE_API_ORIGIN"
-fi
+trap 'exit 130' INT TERM HUP
+.venv/bin/python -m worker.dev & pids+=("$!")
+start_web & pids+=("$!")
+echo "备份站  http://localhost:3000"
 wait -n "${pids[@]}"

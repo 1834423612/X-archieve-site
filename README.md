@@ -12,11 +12,15 @@ cp -n .env.example .env
 ./scripts/run
 ```
 
-默认在 [localhost:3000](http://localhost:3000) 阅读。API 监听本机 8810 端口。用 Ctrl-C 停止本次启动的应用进程，独立数据库可以用 `scripts/local-db stop` 停止。端口可在 `.env` 中设置。初始档案为空，示例文件仅在手动导入时显示。
+开发时只打开 [localhost:3000](http://localhost:3000)。`./scripts/run` 同时启动 Next.js 开发服务器及一个包含 API 和抓取队列的 Python 后端。两者通过私有 Unix 套接字 `.runtime/archive-api.sock` 通信。3000 已占用时会提示并退出，不自动改端口。按 Ctrl+C 停止本次应用，等正在处理的任务写完后退出。
 
-若已经单独运行了本项目的 Next.js 开发服务器，在另一个 WSL 终端运行 `./scripts/run --backend-only` 即可启动 API 和抓取进程。两者默认使用本机 8810 端口通信。后端首次启动时自动应用数据库迁移，已有归档建议先保留数据库与对象存储的一致备份。
+也可以分两个终端启动。在项目根目录运行 `./scripts/run --backend-only`，在 `web` 目录运行 `npm run dev`。前端保存后自动刷新。后端监视 `worker/*.py` 和 `db/*.sql`，修改后会先停止接新任务，等在途任务落库再重载。新增迁移请使用新文件名。调整 `.env` 后重新启动。使用独立的本机 PostgreSQL 时，可另用 `scripts/local-db stop` 停止该数据库。
 
-如果 PostgreSQL 与 SSH 位于同一主机且没有开启数据库 TLS，可用 `./scripts/run-ssh SSH用户名`。此模式使用本机已安装的 Python 环境和 `.state/postgres.known_hosts` 中预先核验的 Ed25519 主机公钥，登录时在终端认证。它通过私有 Unix 套接字连接远端回环地址，在 8811 启动 API，生产构建完成后访问 [本机抓取管理](http://127.0.0.1:38813/crawl)。可通过 `ARCHIVE_SSH_API_PORT` 和 `ARCHIVE_SSH_WEB_PORT` 调整端口。Ctrl-C 关闭本次服务和隧道。该模式不会让普通 `./scripts/run` 自动改用隧道。
+远程数据库只需设置一条 `DATABASE_URL`。把下方示例换成实际的账号、密码、证书域名、端口和库名。密码里的保留字符需按 URL 编码。部署到另一台机器时也可直接通过环境变量提供同一链接。请使用带系统根证书的环境，保留证书和主机名校验。无需 SSH 密钥。对象存储仍单独使用 R2 环境变量。开发服务器仅监听本机，勿直接暴露给公网。
+
+```dotenv
+DATABASE_URL='postgresql://user:password@db.example.com:5432/archive?sslmode=verify-full&sslrootcert=system&connect_timeout=10'
+```
 
 ## 浏览和更新快照
 
