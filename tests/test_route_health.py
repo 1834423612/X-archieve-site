@@ -74,6 +74,16 @@ class RouteHealthTests(TestCase):
         self.db.execute("update timeline_health set retry_at=now()-interval '1 second'")
         self.assertIsNotNone(jobs.claim(self.db, lane="source"))
 
+    def test_global_deadline_is_visible_without_an_account_and_clears_on_expiry(self):
+        self.assertIsNone(dashboard(self.db, {})["providerCoolingUntil"])
+        until = self.db.execute(
+            """insert into provider_cooldowns values ('fxembed', now()+interval '12 minutes')
+               returning retry_at"""
+        ).fetchone()["retry_at"]
+        self.assertEqual(dashboard(self.db, {})["providerCoolingUntil"], until.isoformat())
+        self.db.execute("update provider_cooldowns set retry_at=now()-interval '1 second'")
+        self.assertIsNone(dashboard(self.db, {})["providerCoolingUntil"])
+
     def test_healthy_alternative_replaces_only_first_page(self):
         self.outage("replies", None)
         self.assertEqual(sources.anchored_page("18", None, None)[2], "statuses")

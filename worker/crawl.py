@@ -309,6 +309,10 @@ def targets(db):
 
 
 def dashboard(db, args):
+    global_limit = db.execute(
+        """SELECT retry_at FROM provider_cooldowns
+           WHERE provider='fxembed' AND retry_at>clock_timestamp()"""
+    ).fetchone()
     selected = args.get("filter", "all")
     if selected not in ("all", "retry") and selected not in STATES:
         raise ValueError("未知的任务筛选条件。")
@@ -387,6 +391,7 @@ def dashboard(db, args):
         "pages": pages,
         "interval": interval(),
         "dualSource": bool(secondary_origin()),
+        "providerCoolingUntil": global_limit["retry_at"].isoformat() if global_limit else None,
         "routeCooldowns": timestamps(db.execute(
             """SELECT source,route,pagination,retry_at AS "until" FROM timeline_health
                WHERE retry_at>now() ORDER BY retry_at,source,route,pagination"""
