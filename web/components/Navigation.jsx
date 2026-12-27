@@ -198,6 +198,23 @@ export function Navigation({ section, open }) {
 export function Drawer({ section, open, close }) {
   const panel = useRef(null);
   const pending = useRef(null);
+  const drag = useRef(null);
+  function endDrag(cancel = false) {
+    const el = panel.current;
+    const offset = el.style.translate;
+    drag.current = null;
+    if (!offset || pending.current) return;
+    if (!cancel && -parseFloat(offset) >= el.clientWidth / 4) {
+      dismiss();
+      return;
+    }
+    el.style.translate = "";
+    if (!matchMedia("(prefers-reduced-motion: reduce)").matches)
+      el.animate(
+        { translate: [offset, "0px"] },
+        { duration: 150, easing: "ease-out" },
+      );
+  }
   // Consume the drawer's history entry before following a link or opening a dialog.
   function dismiss(after) {
     if (pending.current) return;
@@ -218,10 +235,20 @@ export function Drawer({ section, open, close }) {
         // Reverse the existing slide and scrim, including partial entrances.
         const animations = el
           .getAnimations({ subtree: true })
-          .filter((a) =>
-            ["archive-slide", "archive-dim"].includes(a.animationName),
+          .filter(
+            (a) =>
+              a.animationName === "archive-dim" ||
+              (!el.style.translate && a.animationName === "archive-slide"),
           );
         for (const animation of animations) animation.reverse();
+        if (el.style.translate) {
+          animations.push(
+            el.animate(
+              { translate: [el.style.translate, "-100%"] },
+              { duration: 130, easing: "ease-out", fill: "forwards" },
+            ),
+          );
+        }
         await Promise.allSettled(animations.map((a) => a.finished));
       }
       if (!el.open) return;
@@ -244,6 +271,23 @@ export function Drawer({ section, open, close }) {
     <dialog
       aria-label="备份站导航"
       ref={panel}
+      onTouchStart={(e) => {
+        if (e.touches.length !== 1) return endDrag(true);
+        const point = e.touches[0];
+        if (point.clientX < e.currentTarget.clientWidth) drag.current = point;
+      }}
+      onTouchMove={(e) => {
+        if (!drag.current || pending.current) return;
+        if (e.touches.length !== 1) return endDrag(true);
+        const el = e.currentTarget;
+        const dx = e.touches[0].clientX - drag.current.clientX;
+        const dy = e.touches[0].clientY - drag.current.clientY;
+        if (Math.abs(dy) > Math.max(10, Math.abs(dx))) return endDrag(true);
+        if (dx < -8 || el.style.translate)
+          el.style.translate = Math.min(0, dx) + "px";
+      }}
+      onTouchEnd={() => endDrag()}
+      onTouchCancel={() => endDrag(true)}
       onCancel={(e) => {
         e.preventDefault();
         dismiss();
@@ -255,7 +299,7 @@ export function Drawer({ section, open, close }) {
         )
           dismiss();
       }}
-      className="archive-drawer m-0 h-dvh max-h-dvh w-[min(86vw,320px)] overflow-y-auto overscroll-contain bg-canvas px-4 pb-[max(1.5rem,env(safe-area-inset-bottom))] text-content shadow-xl [animation-fill-mode:both] backdrop:[animation-fill-mode:both]"
+      className="archive-drawer m-0 h-dvh max-h-dvh w-[min(86vw,320px)] touch-pan-y touch-pinch-zoom overflow-y-auto overscroll-contain bg-canvas px-4 pb-[max(1.5rem,env(safe-area-inset-bottom))] text-content shadow-xl [animation-fill-mode:both] backdrop:[animation-fill-mode:both]"
     >
       <div className="sticky top-0 z-10 mb-4 flex h-14 items-center justify-between bg-canvas">
         <Logo small />

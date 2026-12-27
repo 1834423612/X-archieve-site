@@ -150,3 +150,73 @@ test("直达帖子时站内返回不跳去上一个文档", async ({ page }) => 
   await page.getByRole("link", { name: "返回时间线" }).click();
   await expect(page).toHaveURL("/?collection=all");
 });
+
+test.describe("抽屉手势", () => {
+  test.use({ hasTouch: true, viewport: { width: 390, height: 580 } });
+
+  test("主页右滑打开，抽屉随手指左滑，短拖与多指取消，不误触链接", async ({
+    page,
+  }) => {
+    await page.goto("/");
+    await expect(page.getByRole("article")).toBeVisible();
+    const session = await page.context().newCDPSession(page);
+    const touch = (type, ...points) =>
+      session.send("Input.dispatchTouchEvent", {
+        type,
+        touchPoints: points.map(([x, y = 220], id) => ({ x, y, id })),
+      });
+    const drawer = page.getByRole("dialog", { name: "备份站导航" });
+    const x = async () => (await drawer.boundingBox())?.x;
+    // Vertical intent cancels the home swipe even if the finger changes course.
+    await touch("touchStart", [44, 350]);
+    await touch("touchMove", [56, 240]);
+    await touch("touchMove", [236, 345]);
+    await touch("touchEnd");
+    await expect(drawer).toBeHidden();
+    await touch("touchStart", [44, 350]);
+    await touch("touchMove", [236, 345]);
+    await touch("touchEnd");
+    await expect.poll(x).toBe(0);
+
+    await touch("touchStart", [255, 465]);
+    await touch("touchMove", [242, 280]);
+    await touch("touchEnd");
+    await expect
+      .poll(() => drawer.evaluate((el) => el.scrollTop))
+      .toBeGreaterThan(0);
+    await expect.poll(x).toBe(0);
+    await expect(
+      drawer.getByRole("button", { name: "关闭导航" }),
+    ).toBeInViewport();
+
+    await touch("touchStart", [260]);
+    await touch("touchMove", [220]);
+    await expect.poll(x).toBeCloseTo(-40, 0);
+    await touch("touchEnd");
+    await expect.poll(x).toBe(0);
+
+    await touch("touchStart", [265]);
+    await touch("touchMove", [120]);
+    await touch("touchStart", [120], [230]);
+    await touch("touchEnd");
+    await expect.poll(x).toBe(0);
+
+    await touch("touchStart", [250]);
+    await touch("touchMove", [75]);
+    await expect.poll(x).toBeCloseTo(-175, 0);
+    await touch("touchEnd");
+    await expect(drawer).toBeHidden();
+    await expect(page).toHaveURL("/");
+    await expect(page.getByRole("button", { name: "打开导航" })).toBeFocused();
+
+    await touch("touchStart", [310, 350]);
+    await touch("touchMove", [110, 340]);
+    await touch("touchEnd");
+    await expect(page).toHaveURL("/?following=1");
+    await touch("touchStart", [44, 350]);
+    await touch("touchMove", [220, 345]);
+    await touch("touchEnd");
+    await expect(page).toHaveURL("/?collection=all");
+    await expect(drawer).toBeHidden();
+  });
+});

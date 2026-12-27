@@ -47,7 +47,16 @@ function hasReaderHistory(section, id) {
   );
 }
 
-function TopBar({ section, id, filters, profile, accounts, open, drawerOpen }) {
+function TopBar({
+  section,
+  id,
+  filters,
+  profile,
+  accounts,
+  open,
+  drawerButton,
+  drawerOpen,
+}) {
   const router = useRouter();
   const author = profile.data?.account;
   const mobileButton = iconButton + " text-content min-[680px]:hidden";
@@ -72,12 +81,8 @@ function TopBar({ section, id, filters, profile, accounts, open, drawerOpen }) {
       aria-haspopup="dialog"
       aria-expanded={drawerOpen}
       className={mobileButton}
-      onClick={(e) => {
-        e.currentTarget.focus({ preventScroll: true });
-        if (!history.state?.archiveDrawer)
-          history.pushState({ ...history.state, archiveDrawer: true }, "");
-        open("drawer");
-      }}
+      ref={drawerButton}
+      onClick={() => open("drawer")}
     >
       <span className="grid size-8 place-items-center rounded-full bg-accent text-white">
         <Icon icon="lucide:layers" size={19} />
@@ -185,7 +190,14 @@ export default function Reader({ section, id, filters }) {
   const [dialog, setDialog] = useState(null);
   // Each opening owns its close callback, even if a pending capture finishes later.
   const trigger = useRef(null);
+  const drawerButton = useRef(null);
   const open = useCallback((name) => {
+    if (name === "drawer") {
+      if (!drawerButton.current?.offsetWidth) return;
+      drawerButton.current.focus({ preventScroll: true });
+      if (!history.state?.archiveDrawer)
+        history.pushState({ ...history.state, archiveDrawer: true }, "");
+    }
     trigger.current = document.activeElement;
     setDialog({ name });
   }, []);
@@ -278,7 +290,13 @@ export default function Reader({ section, id, filters }) {
   function swipe(e) {
     const start = gesture.current;
     gesture.current = null;
-    if (!start || !e.changedTouches.length) return;
+    if (
+      !start ||
+      !e.changedTouches.length ||
+      e.touches.length ||
+      window.getSelection()?.toString()
+    )
+      return;
     const end = e.changedTouches[0],
       dx = end.clientX - start.clientX;
     if (
@@ -287,6 +305,8 @@ export default function Reader({ section, id, filters }) {
     ) {
       if (dx < 0 && filters.following !== "1") router.push("/?following=1");
       if (dx > 0 && filters.following === "1") router.push(home);
+      else if (dx > 0 && start.clientX >= 20 && start.clientX <= 72)
+        open("drawer");
     }
   }
   return (
@@ -304,9 +324,20 @@ export default function Reader({ section, id, filters }) {
           gesture.current =
             !section &&
             e.touches.length === 1 &&
-            !e.target.closest("dialog,button,input,video,textarea,[data-count]")
+            !e.target.closest(
+              "dialog,button,input,video,textarea,select,[data-count],[contenteditable=true]",
+            )
               ? e.touches[0]
               : null;
+        }}
+        onTouchMove={(e) => {
+          const start = gesture.current;
+          if (
+            start &&
+            (e.touches.length !== 1 ||
+              Math.abs(e.touches[0].clientY - start.clientY) > 50)
+          )
+            gesture.current = null;
         }}
         onTouchEnd={swipe}
         onTouchCancel={() => {
@@ -315,6 +346,7 @@ export default function Reader({ section, id, filters }) {
       >
         <TopBar
           {...{ section, id, filters, profile, accounts, open }}
+          drawerButton={drawerButton}
           drawerOpen={dialog?.name === "drawer"}
         />
         <main id="reading" className="min-w-0 focus:outline-none" tabIndex={-1}>
