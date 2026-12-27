@@ -177,6 +177,20 @@ class ContextTests(unittest.TestCase):
             self.assertIsNone(result["quote"])
             self.assertIsNone(result["parent"])
 
+    def test_imported_reply_without_kind_does_not_promote_its_author(self):
+        # Historical normalized records can carry kind=original alongside a
+        # replyTo relation. A subsequent manual request is still a real root.
+        root = record("100", "1")
+        reply = record("101", "2", replyTo="100")
+        repost = record("101", "2", kind="repost", replyTo="100", owner={"id": "3"})
+        ingest_page(self.db, {"posts": [root, reply, repost]})
+        self.assertEqual({a["id"] for a in reader.accounts(self.db)}, {"1", "3"})
+        self.assertEqual(
+            reader.detail(self.db, "100")["replies"][0]["author"]["id"], "2"
+        )
+        queue(self.db, "status", "manual", {"id": "101", "source": "fxembed"})
+        self.assertEqual({a["id"] for a in reader.accounts(self.db)}, {"1", "2", "3"})
+
     def test_no_context_means_no_extra_query(self):
         self.save(record("100", "1"))
         with patch.object(self.db, "execute", wraps=self.db.execute) as execute:

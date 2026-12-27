@@ -288,6 +288,9 @@ WITH requested AS (
     WHERE (r.endpoint_name IN ('import','restore','gallery-dl')
            OR (r.endpoint_name='muse-xkit-fxembed' AND c.ordinal=0))
       AND c.body->>'kind'<>'reply' AND NOT (c.body ? '_context')
+      -- Older imports defaulted a missing kind to original even on replies.
+      -- For a repost the explicitly imported subject is its owner.
+      AND (c.body->>'replyTo' IS NULL OR c.body->>'kind'='repost')
       AND NOT EXISTS (SELECT FROM exclusions x WHERE x.post_id=c.post_id)
       -- The relation keeps its first response ID across reimports. Check the
       -- actual quoting record in this batch so an independent import still counts.
