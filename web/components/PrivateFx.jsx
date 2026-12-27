@@ -1,18 +1,11 @@
 "use client";
 
 import Link from "next/link";
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ArchiveDialog } from "./ArchiveDialog";
-import { dateLabel, mutate } from "./client";
+import { dateLabel } from "./client";
 import Icon from "./Icon";
 import { button, field, primary } from "./styles";
-
-const actions = {
-  profile: "验证账号",
-  timeline: "查询时间线首页",
-  next: "查询下一页",
-  status: "查询单帖",
-};
 
 const outcomes = {
   ok: "查询成功",
@@ -36,6 +29,240 @@ const blocks = {
 const name = (item) =>
   item.kind === "status" ? "帖子 " + item.target : "@" + item.target;
 const reason = (item) => (item.reason === "protected" ? "受保护" : "需登录");
+
+const runLabels = {
+  queued: "已排队",
+  running: "正在归档",
+  waiting: "等待恢复",
+  done: "已完成",
+  stopped: "已停止",
+  failed: "已暂停，请重新确认",
+};
+const isActive = (item) =>
+  ["queued", "running", "waiting"].includes(item.run?.state);
+
+async function managerRequest(path, body, signal) {
+  const response = await fetch("/api/private-fx/" + path, {
+    cache: "no-store",
+    redirect: "error",
+    signal,
+    ...(body
+      ? {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        }
+      : {}),
+  });
+  const data = await response.json().catch(() => null);
+  if (!response.ok || !data) {
+    const message =
+      path === "login"
+        ? "登录失败，请检查本机管理码后重试。"
+        : response.status === 401
+          ? "登录已失效，请重新登录。"
+          : typeof data?.error === "string"
+            ? data.error
+            : "管理服务暂不可用，请稍后重试。";
+    throw Object.assign(new Error(message), { status: response.status });
+  }
+  return data;
+}
+
+export function usePrivateAccess(panel, session, refresh) {
+  const [account, setAccount] = useState(null);
+  const [error, setError] = useState("");
+  const [pending, setPending] = useState("");
+  const [submitted, setSubmitted] = useState(null);
+  const [revision, setRevision] = useState(0);
+  const lock = useRef(false);
+  const checking = useRef(null);
+  const supported = session?.enabled && session.activeId !== undefined;
+  const scope = supported ? panel : null;
+  const retry = () => setRevision((n) => n + 1);
+
+  useEffect(() => {
+    setError("");
+    setAccount(null);
+    if (!scope) return;
+    const controller = new AbortController();
+    checking.current = controller;
+    if (!lock.current) {
+      managerRequest("session", undefined, controller.signal).then(
+        (data) => {
+          if (!controller.signal.aborted) setAccount(data);
+        },
+        (error) => {
+          if (controller.signal.aborted) return;
+          if (error.status === 401) setAccount({ authenticated: false });
+          setError(error.status === 401 ? error.message : "无法核对登录状态。");
+        },
+      );
+    }
+    const visible = () => {
+      if (!document.hidden && !lock.current) retry();
+    };
+    document.addEventListener("visibilitychange", visible);
+    return () => {
+      controller.abort();
+      document.removeEventListener("visibilitychange", visible);
+    };
+  }, [scope, revision]);
+
+  useEffect(() => {
+    if (!account?.authenticated || !account.expiresAt) return;
+    const timer = setTimeout(
+      () => {
+        setAccount({ authenticated: false });
+        setError("登录已过期，请重新登录。");
+      },
+      Math.min(
+        2147483647,
+        Math.max(0, Date.parse(account.expiresAt) - Date.now()),
+      ),
+    );
+    return () => clearTimeout(timer);
+  }, [account]);
+
+  async function send(path, body) {
+    if (lock.current || (path !== "login" && !account?.authenticated)) return;
+    lock.current = true;
+    const origin = checking.current;
+    origin?.abort();
+    setPending(path);
+    setError("");
+    try {
+      const result = await managerRequest(path, body);
+      if (path === "login" || path === "logout") setAccount(result);
+      else setSubmitted(session);
+    } catch (e) {
+      if (e.status === 401) setAccount({ authenticated: false });
+      setError(e.status ? e.message : "请求未确认，请先刷新查看任务状态。");
+    } finally {
+      lock.current = false;
+      setPending("");
+      if (checking.current !== origin) retry();
+      if (path !== "login") refresh();
+    }
+  }
+  return {
+    account,
+    error,
+    pending,
+    submitted: submitted === session,
+    send,
+    retry,
+    supported,
+  };
+}
+
+function Manager({ auth }) {
+  const input = useRef(null);
+  const [filled, setFilled] = useState(false);
+  if (!auth?.supported) return null;
+  const { account, pending, send, error } = auth;
+  return (
+    <div className="mt-3 border-t border-line pt-3 text-[13px] leading-5 text-secondary">
+      {account?.authenticated ? (
+        <>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span>
+              已登录
+              {account.expiresAt && (
+                <> · 有效至 {dateLabel(account.expiresAt, true)}</>
+              )}
+            </span>
+            <button
+              type="button"
+              className={button}
+              disabled={!!pending}
+              onClick={() => send("logout", {})}
+            >
+              退出登录
+            </button>
+          </div>
+          <p className="mt-1">退出会停止本浏览器授权的未完成任务。</p>
+        </>
+      ) : account ? (
+        <>
+          <label className="block font-medium text-content">
+            本机管理码
+            <input
+              ref={input}
+              type="password"
+              autoComplete="off"
+              spellCheck={false}
+              className={field}
+              disabled={!!pending}
+              onChange={(e) => setFilled(!!e.target.value.trim())}
+            />
+          </label>
+          <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
+            <span>登录后 24 小时内免输管理码</span>
+            <button
+              type="button"
+              className={button}
+              disabled={!!pending || !filled}
+              onClick={() => {
+                const accessCode = input.current.value.trim();
+                if (!accessCode) return;
+                input.current.value = "";
+                setFilled(false);
+                send("login", { accessCode });
+              }}
+            >
+              {pending === "login" ? "登录中…" : "登录"}
+            </button>
+          </div>
+          <details className="mt-1">
+            <summary className="w-fit py-1 hover:text-link">
+              在哪里查看管理码？
+            </summary>
+            在 WSL 本机查看{" "}
+            <code className="wrap-anywhere">
+              ~/projects/X-archieve-site/.state/private-fx/access-code.txt
+            </code>
+            。请勿输入 X 密码或 Cookie。
+          </details>
+        </>
+      ) : error ? (
+        <button type="button" className={button} onClick={auth.retry}>
+          重试
+        </button>
+      ) : (
+        <p>正在核对登录状态…</p>
+      )}
+      {error && (
+        <p role="alert" className="mt-2 text-sm wrap-anywhere text-danger">
+          {error}
+        </p>
+      )}
+    </div>
+  );
+}
+
+function RunProgress({ run }) {
+  return (
+    <span className="block text-[13px] leading-5 tabular-nums text-secondary">
+      <span className="font-medium text-content">
+        {runLabels[run.state] ?? "进度更新中"}
+      </span>
+      {" · "}
+      {run.requests} 次请求 · {run.pages} 页
+      {run.message && (
+        <span className="block wrap-anywhere">{run.message}</span>
+      )}
+      {run.nextAt && (
+        <span className="block">
+          预计恢复{" "}
+          <time dateTime={run.nextAt}>
+            {new Date(run.nextAt).toLocaleString("zh-CN", { hour12: false })}
+          </time>
+        </span>
+      )}
+    </span>
+  );
+}
 
 export function matchPrivate(items, open) {
   const ids = new Map();
@@ -143,6 +370,7 @@ function Budget({ session, providerUntil, binding = false }) {
 
 function quotaLabel(session, providerUntil) {
   if (!session.enabled) return "个人会话未启用";
+  if (session.activeId) return "已有任务";
   if (availability(session, providerUntil)) {
     return session.targets.some(firstBinding) &&
       !availability(session, providerUntil, true)
@@ -189,15 +417,16 @@ function ArchiveLink({ item, record = item }) {
   );
 }
 
-export function PrivateList({ session, providerUntil, open }) {
+export function PrivateList({ session, providerUntil, open, auth }) {
   return (
     <>
       <div className="border-b border-line px-4 py-3">
         <h3 className="mb-1 font-bold">个人会话</h3>
         <Budget session={session} providerUntil={providerUntil} />
         <p className="mt-1 text-[13px] leading-5 text-secondary">
-          仅手动查询，不会自动翻页。查询结果保存到全站归档，所有能访问本站的人都可查看。
+          每个账号确认一次，后台自动翻页。查询结果存入全站归档，所有能访问本站的人都可查看。
         </p>
+        <Manager auth={auth} />
       </div>
       {session.targets.length === 0 ? (
         <p className="p-6 text-center text-sm text-secondary">
@@ -236,10 +465,14 @@ export function PrivateList({ session, providerUntil, open }) {
                   {firstBinding(item) && (
                     <span className="block text-link">首次绑定不计入额度</span>
                   )}
-                  <span className="block">
-                    {outcomes[item.lastResult] ?? "发现于"} ·{" "}
-                    {dateLabel(item.lastAt ?? item.observedAt, true)}
-                  </span>
+                  {item.run ? (
+                    <RunProgress run={item.run} />
+                  ) : (
+                    <span className="block">
+                      {outcomes[item.lastResult] ?? "发现于"} ·{" "}
+                      {dateLabel(item.lastAt ?? item.observedAt, true)}
+                    </span>
+                  )}
                 </span>
                 <Icon icon="lucide:chevron-right" size={16} />
               </button>
@@ -254,141 +487,76 @@ export function PrivateList({ session, providerUntil, open }) {
   );
 }
 
-function Results({ item, data }) {
-  const verified = data?.action === "profile" && data.result === "ok";
-  return (
-    <div role="status" className="mt-3 border-t border-line pt-3 text-sm">
-      <div className="flex flex-wrap items-center justify-between gap-x-2">
-        <span>
-          {data && (
-            <b>
-              {verified
-                ? "账号已验证"
-                : (outcomes[data.result] ?? "收到查询结果")}{" "}
-              ·{" "}
-            </b>
-          )}
-          本任务已存 {data?.saved ?? item.saved} 条
-        </span>
-        <ArchiveLink item={item} record={data ?? item} />
-      </div>
-      {verified && <p className="text-secondary">时间线需另行手动查询。</p>}
-      {data?.more && (
-        <p className="text-secondary">还有更多帖子，下一页需手动查询。</p>
-      )}
-    </div>
+function RunReview({ session, item, auth, providerUntil }) {
+  const binding = firstBinding(item);
+  const other = !!session.activeId && session.activeId !== item.id;
+  const { blocked } = cooldown(session, binding);
+  const waiting = !!availability(session, providerUntil, binding);
+  const mayWait =
+    (!blocked || blocked === "interval" || blocked === "quota") &&
+    !providerUntil;
+  const action = ["profile", "timeline", "next", "status"].includes(
+    item.action,
   );
-}
-
-function QueryReview({ item, cancel, confirm }) {
-  const [accepted, setAccepted] = useState(false);
+  const disabled =
+    !auth.account?.authenticated ||
+    !!auth.pending ||
+    auth.submitted ||
+    other ||
+    !action ||
+    (waiting && !mayWait);
   return (
-    <div
-      className="mt-3 border-t border-line pt-3 text-sm"
-      role="group"
-      aria-label="确认个人会话查询"
-    >
-      <p className="font-bold wrap-anywhere">
-        {actions[item.action]} · {name(item)}
-      </p>
-      <p className="mt-1 text-secondary">
-        {item.action === "profile"
-          ? "本次仅验证账号，不读取时间线。"
-          : item.kind === "status"
-            ? "本次仅查询这条帖子。"
-            : "本次只查询一页，不会自动翻页。"}
-        {firstBinding(item)
-          ? "该账号首次绑定不计入额度。重试和翻页均计入额度。"
-          : "使用个人会话，消耗 1 次额度。"}
+    <div className="mt-3 border-t border-line pt-3 text-sm">
+      <p>
+        {item.action === "status" ? (
+          "仅查询这条帖子，计入 1 次额度。"
+        ) : (
+          <>
+            {item.action === "profile" &&
+              (binding
+                ? "首次绑定不计入额度，重试计入额度。"
+                : "本次验证计入 1 次额度。")}
+            {item.action === "next" ? "从下一页继续，" : "从时间线首页开始，"}
+            后台自动翻页直到结束，每页计入 1 次额度。
+          </>
+        )}
+        关闭页面不影响任务。
       </p>
       <p className="mt-2 font-medium">
-        查询结果与全站内容存入同一归档，所有能访问本站的人都可查看。媒体进入现有下载队列。
+        确定即表示你有权查看并同意存入全站归档，所有能访问本站的人都可查看。媒体进入现有下载队列。
       </p>
-      <label className="mt-1 flex min-h-11 cursor-pointer items-center gap-2">
-        <input
-          className="size-5 shrink-0 accent-accent"
-          type="checkbox"
-          checked={accepted}
-          onChange={(e) => setAccepted(e.target.checked)}
-        />
-        我本人有权查看，并同意在本站共享
-      </label>
-      <div className="mt-2 flex flex-wrap justify-end gap-2">
-        <button type="button" className={button} onClick={cancel}>
-          取消
-        </button>
+      <div className="mt-3 flex items-center justify-between gap-3">
+        <span className="text-[13px] text-secondary">
+          {other
+            ? "已有任务，请等待完成。"
+            : waiting && mayWait
+              ? "确定后排队等待，恢复后自动开始。"
+              : waiting
+                ? "恢复后请重新确认。"
+                : "全站同时只运行一个任务。"}
+        </span>
         <button
+          className={primary + " shrink-0"}
           type="button"
-          className={primary}
-          disabled={!accepted}
-          onClick={() => accepted && confirm()}
+          disabled={disabled}
+          onClick={() =>
+            auth.send("run", {
+              id: item.id,
+              action: item.action,
+              confirm: true,
+              ...(binding ? { freeBinding: true } : {}),
+            })
+          }
         >
-          确认查询一次
+          {auth.pending === "run" || auth.submitted ? "正在提交…" : "确定"}
         </button>
       </div>
     </div>
   );
 }
 
-export function PrivateDialog({
-  item,
-  session,
-  providerUntil,
-  close,
-  refresh,
-  onChange,
-}) {
-  const access = useRef(null);
-  const pending = useRef(false);
-  const [hasCode, setHasCode] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const [review, setReview] = useState(null);
-  const [sent, setSent] = useState(null);
-  const [data, setData] = useState(null);
-  const [error, setError] = useState("");
-  const binding = firstBinding(item);
-  const reviewKey = binding ? "firstBinding" : item.action;
-  const canQuery =
-    hasCode &&
-    !busy &&
-    actions[item.action] &&
-    !availability(session, providerUntil, binding) &&
-    item.lastResult !== "running" &&
-    sent !== session;
-  const reviewing = canQuery && review === reviewKey;
-  async function request() {
-    const accessCode = access.current.value.trim();
-    if (!accessCode || pending.current || !reviewing) return;
-    pending.current = true;
-    setBusy(true);
-    setReview(null);
-    setData(null);
-    setError("");
-    try {
-      const { result, action, saved, more, authorId, postId } = await mutate(
-        "/private-fx/query",
-        "POST",
-        {
-          id: item.id,
-          accessCode,
-          action: item.action,
-          confirm: true,
-          ...(binding ? { freeBinding: true } : {}),
-        },
-      );
-      setData({ result, action, saved, more, authorId, postId });
-      if (result === "ok") onChange?.();
-    } catch (e) {
-      setError(
-        e.message.includes(accessCode) ? "请求失败，请检查管理码。" : e.message,
-      );
-    } finally {
-      pending.current = false;
-      setBusy(false);
-      setSent(session);
-      refresh();
-    }
-  }
+export function PrivateDialog({ item, session, providerUntil, close, auth }) {
+  const active = session.activeId === item.id || isActive(item);
   return (
     <ArchiveDialog name="个人会话" close={close}>
       <p className="mb-1 font-bold wrap-anywhere">
@@ -397,67 +565,39 @@ export function PrivateDialog({
       <Budget
         session={session}
         providerUntil={providerUntil}
-        binding={binding}
+        binding={firstBinding(item)}
       />
-      <Results item={item} data={data} />
-      <label className="mt-4 block text-sm font-medium">
-        本机管理码
-        <input
-          ref={access}
-          type="password"
-          autoComplete="off"
-          spellCheck={false}
-          className={field}
-          disabled={busy || !!reviewing}
-          onChange={(e) => {
-            setHasCode(!!e.target.value.trim());
-            setData(null);
-            setError("");
-          }}
-        />
-      </label>
-      <details className="mt-1 text-[13px] leading-5 text-secondary">
-        <summary className="w-fit py-1 hover:text-link">
-          在哪里查看管理码？
-        </summary>
-        请在 WSL 本机查看{" "}
-        <code className="wrap-anywhere">
-          ~/projects/X-archieve-site/.state/private-fx/access-code.txt
-        </code>
-        。请勿输入 X 密码或 Cookie。关闭后清空管理码。
-      </details>
-      {reviewing ? (
-        <QueryReview
-          item={item}
-          cancel={() => setReview(null)}
-          confirm={request}
-        />
-      ) : (
-        <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-line pt-3">
-          <span className="text-[13px] text-secondary">
-            {binding ? "首次绑定不计入额度" : "在线查询 · 消耗 1 次额度"}
-          </span>
-          <button
-            type="button"
-            className={primary}
-            disabled={!canQuery}
-            onClick={() => {
-              setError("");
-              setData(null);
-              setReview(reviewKey);
-            }}
-          >
-            {busy || item.lastResult === "running"
-              ? "正在查询…"
-              : (actions[item.action] ?? "暂不可用")}
-          </button>
+      <div role="status" className="mt-3 border-t border-line pt-3 text-sm">
+        <div className="flex flex-wrap items-center justify-between gap-x-2">
+          <span>本任务已存 {item.saved} 条</span>
+          <ArchiveLink item={item} />
         </div>
-      )}
-      {error && (
-        <p role="alert" className="mt-3 text-sm wrap-anywhere text-danger">
-          {error}
-        </p>
-      )}
+        {item.run && <RunProgress run={item.run} />}
+      </div>
+      <Manager auth={auth} />
+      {auth.supported &&
+        (active ? (
+          <div className="mt-3 flex items-center justify-between gap-2 border-t border-line pt-3">
+            <span className="text-sm text-secondary">关闭页面不影响任务。</span>
+            <button
+              type="button"
+              className={button + " shrink-0"}
+              disabled={
+                !auth.account?.authenticated || !!auth.pending || auth.submitted
+              }
+              onClick={() => auth.send("stop", { id: item.id })}
+            >
+              停止任务
+            </button>
+          </div>
+        ) : (
+          <RunReview
+            item={item}
+            auth={auth}
+            session={session}
+            providerUntil={providerUntil}
+          />
+        ))}
     </ArchiveDialog>
   );
 }

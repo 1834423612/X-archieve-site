@@ -9,6 +9,7 @@ import {
   PrivateDialog,
   PrivateFilter,
   PrivateList,
+  usePrivateAccess,
 } from "./PrivateFx";
 import Icon from "./Icon";
 import { ErrorBox, Loading } from "./Shared";
@@ -273,6 +274,7 @@ function useDashboard(filter, page) {
           if (wait > 0) delay = Math.min(delay, Math.max(wait, 250));
         }
         if (
+          data.privateFx?.activeId ||
           [data.privateFx?.blocked, data.privateFx?.bindingBlocked].some(
             (reason) => reason === "busy" || reason === "interval",
           )
@@ -325,6 +327,18 @@ export function Crawl({ onChange }) {
   const [privateId, setPrivateId] = useState(null);
   const session = data?.privateFx;
   const selected = session?.targets.find((item) => item.id === privateId);
+  const auth = usePrivateAccess(
+    selected?.id ?? (privateOnly ? "list" : null),
+    session,
+    refresh,
+  );
+  const previousRun = useRef(null);
+  useEffect(() => {
+    if (!session) return;
+    if (previousRun.current && previousRun.current !== session.activeId)
+      onChange?.();
+    previousRun.current = session.activeId;
+  }, [session, onChange]);
   const openPrivate = matchPrivate(session?.targets, setPrivateId);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState(null);
@@ -495,6 +509,7 @@ export function Crawl({ onChange }) {
               session={session}
               providerUntil={providerUntil}
               open={setPrivateId}
+              auth={selected ? null : auth}
             />
           ) : (
             <p className="p-4 text-secondary">个人会话暂不可用。</p>
@@ -561,8 +576,7 @@ export function Crawl({ onChange }) {
           item={selected}
           session={session}
           providerUntil={providerUntil}
-          refresh={refresh}
-          onChange={onChange}
+          auth={auth}
           close={() => setPrivateId(null)}
         />
       )}
