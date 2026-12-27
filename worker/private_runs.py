@@ -124,13 +124,14 @@ def start():
             "SELECT 1 FROM private_fx_runs WHERE job_id=%s AND state='retry'", (jid,)
         ).fetchone():
             raise fx.Refused("该任务已获授权，将自动重试。")
-        listing, rechecking, fallback, alternate = routing.begin(db, target, tag, payload)
+        route = routing.begin(db, target, tag, payload)
         db.execute("DELETE FROM private_fx_runs WHERE job_id=%s", (jid,))
         db.execute(
             """INSERT INTO private_fx_runs
-            (job_id,owner_hash,code_tag,session_tag,kind,subject,target_uid,observed_at,listing,
-             state,due_at,rechecking,fallback_listing,alternate_profile)
-            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,'queued',%s,%s,%s,%s)""",
+            (job_id,owner_hash,code_tag,session_tag,kind,subject,target_uid,observed_at,
+             state,due_at,listing,rechecking,fallback_listing,alternate_profile,recovery_round,
+             empty_rounds,round_empty)
+            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,'queued',%s,%s,%s,%s,%s,%s,%s,%s)""",
             (
                 jid,
                 user["token_hash"],
@@ -140,11 +141,8 @@ def start():
                 target["target"],
                 target["uid"],
                 target["observedAt"],
-                listing,
                 due,
-                rechecking,
-                fallback,
-                alternate,
+                *route,
             ),
         )
     WAKE.set()
@@ -196,7 +194,7 @@ def _retry(db, run, message, seconds=0, *, switch_profile=False):
         return
     delay = seconds or RETRY_DELAYS[min(run["retries"], len(RETRY_DELAYS) - 1)]
     db.execute(
-        """UPDATE private_fx_runs SET state='retry',message=%s,retries=retries+1,
+        """UPDATE private_fx_runs SET state='retry',message=%s,retries=retries+1,round_empty=false,
            alternate_profile=CASE WHEN %s THEN NOT alternate_profile ELSE alternate_profile END,
            due_at=clock_timestamp()+make_interval(secs=>%s),changed_at=clock_timestamp()
            WHERE run_id=%s AND state=%s AND changed_at=%s""",
@@ -223,13 +221,16 @@ def _advance(db, run, payload, response, uid, more):
             if not ids and response.get("pageState") == "filtered"
             else None
         )
+        if skipped == "unparsed":
+            routing.transition(db, run, retry_after=response.get("retryAfter", 0))
+            return
         empty = not ids and (response.get("pageState") == "empty" or skipped == "no_posts")
         filtered = not ids and not empty
         if ids:
             page_tag = _digest(str(sorted(str(i) for i in ids)))
         elif empty:
             page_tag = "empty"
-        elif skipped in ("reposts", "excluded", "unparsed"):
+        elif skipped in ("reposts", "excluded"):
             page_tag = skipped
         else:
             page_tag = "filtered"
@@ -248,11 +249,20 @@ def _advance(db, run, payload, response, uid, more):
                 (run["job_id"], bottom),
             ).fetchone()
         )
-        db.execute(
+        updated = db.execute(
             """UPDATE private_fx_progress SET listing=%s,
-                cursor=CASE WHEN %s THEN %s ELSE cursor END WHERE job_id=%s""",
-            (run["listing"], cycle, payload.get("cursor"), run["job_id"]),
-        )
+                has_posts=%s OR (%s AND has_posts),
+                cursor=CASE WHEN %s THEN %s ELSE cursor END WHERE job_id=%s RETURNING has_posts""",
+            (
+                run["listing"],
+                bool(ids),
+                bool(payload.get("cursor")),
+                cycle,
+                payload.get("cursor"),
+                run["job_id"],
+            ),
+        ).fetchone()
+        has_posts = bool(updated and updated["has_posts"])
     state = "queued" if profile or (timeline and more) else "done"
     message = None
     if empty and repeat >= 1 and more:
@@ -265,28 +275,34 @@ def _advance(db, run, payload, response, uid, more):
         message = (
             "本页只有转帖。" if skipped == "reposts" else "本页没有目标作者的原帖。"
         ) + "继续查看更早的帖子。"
-    elif skipped == "unparsed" and more:
-        message = "本页包含暂时无法识别的记录。"
-        if repeat >= 2:
-            state, message = "retry", "连续多页包含无法识别的记录，稍后继续核对。"
     elif filtered and repeat >= 5 and more:
         state, message = "retry", "连续多页没有符合条件的帖子，稍后继续翻页。"
     elif cycle or (not empty and not filtered and repeat >= 2 and more):
         state, message = "retry", "来源反复返回相同页面，稍后从断点继续。"
     if response.get("retryAfter") and state != "done":
         state, message = "retry", "来源要求暂停，已保存当前进度。"
-    if timeline and not response.get("retryAfter"):
+    if timeline:
         # A blank head gives no evidence of a completed history. Repeated
         # empty continuations are still governed by the normal end rules.
-        blank = not payload.get("cursor") and not ids and not more and not response.get("pinned")
-        if blank or (state == "retry" and run["retries"] >= 1):
-            routing.transition(db, run, accepted=True, blank=blank)
+        # A recovery which returned only cursor placeholders or a separate
+        # pin did not actually verify the missing list.
+        blank = (
+            not ids
+            and not more
+            and (
+                (not payload.get("cursor") and not response.get("pinned"))
+                or (run["rechecking"] and not has_posts)
+            )
+        )
+        if run["rechecking"] and empty and more and repeat >= 1:
+            blank = True
+        wait = response.get("retryAfter", 0)
+        if blank or (not wait and state == "retry" and run["retries"] >= 1):
+            routing.transition(db, run, accepted=True, blank=blank, retry_after=wait)
             return
         if run["listing"] not in routing.REPLIES and state == "done":
-            routing.transition(db, run, accepted=True, complete=True)
+            routing.transition(db, run, accepted=True, complete=True, retry_after=wait)
             return
-    if timeline and run["listing"] not in routing.REPLIES and state == "done":
-        message = "已保存可见内容。来源要求暂停，暂时无法核对本人回复。"
     retries = run["retries"] + 1 if state == "retry" else 0
     delay = fx.INTERVAL
     quota = None
@@ -302,6 +318,7 @@ def _advance(db, run, payload, response, uid, more):
     if not db.execute(
         """UPDATE private_fx_runs SET state=%s, target_uid=coalesce(target_uid,%s),alternate_profile=false,
         pages=pages+%s, page_tag=%s,repeats=%s, message=%s,retries=%s,
+        round_empty=round_empty AND %s,
         due_at=coalesce(%s::timestamptz,CASE WHEN %s THEN clock_timestamp()+make_interval(secs=>%s) END),
         changed_at=clock_timestamp()
         WHERE run_id=%s AND state='running' AND changed_at=%s RETURNING run_id""",
@@ -313,6 +330,7 @@ def _advance(db, run, payload, response, uid, more):
             repeat,
             message,
             retries,
+            profile or empty,
             quota,
             state in ("queued", "retry"),
             delay,

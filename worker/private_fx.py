@@ -223,6 +223,9 @@ def _matched_posts(target, snap, data):
 
 
 def _advance(snap, data, payload):
+    if data.get("filterKind") == "unparsed" and not data.get("results"):
+        # A later token would jump over a page that has never been decoded.
+        return
     cursor = (data.get("cursor") or {}).get("bottom")
     if data.get("pageState") == "end" and not data.get("results"):
         cursor = None
@@ -455,7 +458,11 @@ def dashboard(db):
         for r in db.execute(
             """
         SELECT job_id,state,requests,pages,retries,due_at AS "nextAt",message,
-           CASE WHEN alternate_profile THEN 'profile_result' ELSE listing END AS listing,rechecking
+           CASE WHEN alternate_profile THEN 'profile_result' ELSE listing END AS listing,rechecking,
+           recovery_round AS "recoveryRound",
+           (kind='timeline' AND CASE WHEN state='done'
+                THEN listing NOT IN ('replies','profile_replies')
+                ELSE fallback_listing IS NOT NULL OR recovery_round>0 OR empty_rounds>0 END) AS partial
         FROM private_fx_runs
         WHERE job_id=ANY(%s::bigint[]) OR state IN ('running','queued','waiting')
     """,

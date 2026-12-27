@@ -229,7 +229,8 @@ class AccountRuns(TestCase):
         runs.tick()
         for _ in range(7):
             self.respond({"code": 200, "results": [], "pageState": "end"})
-        self.assertEqual(self.summary()["run"]["state"], "done")
+        self.assertEqual(self.summary()["run"]["state"], "failed")
+        self.assertTrue(self.summary()["run"]["partial"])
         self.assertIn("未返回", self.summary()["run"]["message"])
         self.advance()
         runs.tick()
@@ -254,7 +255,7 @@ class AccountRuns(TestCase):
         self.assertEqual(self.summary()["saved"], 3)
         self.assertEqual(self.dashboard()["used"], 5)
 
-    def test_degraded_scan_goes_through_media_and_articles_but_rechecks_only_once(self):
+    def test_degraded_media_and_article_scan_recovers_posts_then_only_missing_replies(self):
         self.start()
         runs.tick()
         missing = {"code": 404, "reason": "route_not_found"}
@@ -268,11 +269,164 @@ class AccountRuns(TestCase):
         self.assertNotIn("listing", self.respond(missing))
         self.assertEqual(self.respond(missing)["listing"], "profile_replies")
         self.assertEqual(self.summary()["saved"], 2)
+        self.assertEqual(self.summary()["run"]["state"], "waiting")
+        self.assertEqual(
+            self.respond({"code": 200, "results": [post("13")]})["listing"], "statuses"
+        )
+        self.assertEqual(self.summary()["run"]["state"], "retry")
+        self.assertTrue(self.summary()["run"]["partial"])
+        runs.tick()
+        self.assertEqual(self.launch.call_count, 11)
+        self.assertNotIn("listing", self.respond(missing))
+        self.assertEqual(self.respond(missing)["listing"], "profile_replies")
+        self.assertEqual(self.summary()["run"]["state"], "retry")
+        self.assertNotIn("listing", self.respond({"code": 200, "results": [post("14")]}))
         self.assertEqual(self.summary()["run"]["state"], "done")
-        self.assertIn("回复", self.summary()["run"]["message"])
+        self.assertFalse(self.summary()["run"]["partial"])
+        self.assertEqual(self.summary()["saved"], 4)
+
+    def recover_posts(self, **headers):
+        self.start()
+        runs.tick()
+        self.respond({"code": 500})
+        self.respond({"code": 502})
+        self.respond({"code": 200, "results": [post()], **headers})
+
+    def due_seconds(self):
+        return float(
+            self.db.execute(
+                "SELECT extract(epoch from due_at-clock_timestamp()) as delay FROM private_fx_runs"
+            ).fetchone()["delay"]
+        )
+
+    def test_repeated_reply_failures_back_off_and_finish_under_the_original_grant(self):
+        self.recover_posts()
+        for index, seconds in enumerate((300, 900, 3600, 21600, 21600), 1):
+            run = self.summary()["run"]
+            self.assertEqual(run["state"], "retry")
+            self.assertTrue(run["partial"])
+            self.assertEqual(run["recoveryRound"], index)
+            self.assertAlmostEqual(self.due_seconds(), seconds, delta=3)
+            self.assertIsNone(self.dashboard()["activeId"])
+            runs.tick()
+            self.assertEqual(self.launch.call_count, 2 * index + 2)
+            self.assertNotIn("listing", self.respond({"code": 500}))
+            self.assertEqual(self.respond({"code": 503})["listing"], "profile_replies")
+        self.respond({"code": 200, "results": [post("13")]})
+        self.assertEqual(self.summary()["run"]["state"], "done")
+        self.assertFalse(self.summary()["run"]["partial"])
+        self.assertEqual(self.summary()["saved"], 2)
+
+    def test_terminal_posts_with_retry_header_keep_reply_recovery_and_obey_pause(self):
+        self.recover_posts(retryAfter=1800)
+        self.assertEqual(self.summary()["run"]["state"], "retry")
+        self.assertTrue(self.summary()["run"]["partial"])
+        self.assertAlmostEqual(self.due_seconds(), 1800, delta=3)
         self.advance()
         runs.tick()
-        self.assertEqual(self.launch.call_count, 10)
+        self.assertEqual(self.launch.call_count, 4)
+        self.db.execute("UPDATE private_fx_requests SET pause_until=NULL")
+        self.respond({"code": 200, "results": [post("12")]})
+        self.assertEqual(self.summary()["run"]["state"], "done")
+
+    def test_three_consistently_blank_rounds_stop_but_an_outage_is_not_an_empty_round(self):
+        self.recover_posts()
+        empty = {"code": 200, "results": [], "pageState": "end"}
+        for cycle in range(6):
+            self.respond({"code": 500} if cycle == 2 else empty)
+            self.respond(empty)
+            run = self.summary()["run"]
+            self.assertEqual(run["state"], "failed" if cycle == 5 else "retry")
+            self.assertTrue(run["partial"])
+        self.assertIn("空", self.summary()["run"]["message"])
+        self.assertEqual(self.summary()["saved"], 1)
+        self.advance()
+        runs.tick()
+        self.assertEqual(self.launch.call_count, 16)
+
+    def test_failing_lists_followed_by_empty_article_are_not_a_complete_scan(self):
+        self.start()
+        runs.tick()
+        for _ in range(6):
+            self.respond({"code": 500})
+        self.respond({"code": 200, "results": [], "pageState": "end"})
+        self.assertEqual(self.summary()["run"]["state"], "retry")
+        self.assertTrue(self.summary()["run"]["partial"])
+        self.assertNotIn("listing", self.respond({"code": 200, "results": [post()]}))
+        self.assertEqual(self.summary()["run"]["state"], "done")
+
+    def test_recovery_quota_or_stop_never_restarts_and_legacy_done_requires_confirmation(self):
+        self.recover_posts()
+        with patch.object(fx, "DAILY", 4):
+            self.respond({"code": 503})
+        self.assertEqual(self.summary()["run"]["state"], "quota")
+        self.advance()
+        runs.tick()
+        self.assertEqual(self.launch.call_count, 5)
+        self.assertEqual(
+            self.send("run", id=self.jid, action="timeline", confirm=True).status_code, 202
+        )
+        self.assertEqual(self.respond({"code": 503})["listing"], "profile_replies")
+        self.assertEqual(self.summary()["run"]["state"], "retry")
+        self.assertEqual(self.send("stop", id=self.jid).status_code, 200)
+        self.advance()
+        runs.tick()
+        self.assertEqual(self.launch.call_count, 6)
+        self.db.execute("UPDATE private_fx_runs SET state='done', listing='statuses'")
+        self.assertTrue(self.summary()["run"]["partial"])
+        runs.tick()
+        self.assertEqual(self.launch.call_count, 6)
+
+    def test_recovery_cannot_continue_under_a_new_session_or_revoked_access(self):
+        self.recover_posts()
+        self.tag.return_value = "changed"
+        self.advance()
+        runs.tick()
+        self.assertEqual(self.summary()["run"]["state"], "failed")
+        self.assertEqual(self.launch.call_count, 4)
+
+    def test_recovery_respects_permission_denial(self):
+        self.recover_posts()
+        self.respond({"code": 403, "reason": "protected"})
+        self.assertEqual(self.summary()["run"]["state"], "failed")
+        self.assertTrue(self.summary()["run"]["partial"])
+        self.advance()
+        runs.tick()
+        self.assertEqual(self.launch.call_count, 5)
+
+    def test_placeholder_then_empty_end_cannot_close_missing_reply_scan(self):
+        self.recover_posts()
+        self.assertEqual(self.page("opaque", "empty")["state"], "queued")
+        end = self.page(None, "end")
+        self.assertEqual(end["state"], "waiting")
+        self.assertTrue(end["partial"])
+        self.assertEqual(end["listing"], "profile_replies")
+        self.assertEqual(self.page("next", "content", [post("14")])["state"], "queued")
+        self.assertEqual(self.page(None, "end")["state"], "done")
+
+    def test_unparsed_page_is_recovered_from_input_cursor_not_skipped(self):
+        self.start()
+        runs.tick()
+        self.page("p2", "content", [post()])
+        self.respond(
+            {
+                "code": 200,
+                "results": [],
+                "pageState": "filtered",
+                "filterKind": "unparsed",
+                "cursor": {"bottom": "p3"},
+            }
+        )
+        self.assertEqual(self.respond({"code": 503})["listing"], "profile_replies")
+        self.assertEqual(
+            self.respond({"code": 200, "results": [post("12")]})["listing"], "statuses"
+        )
+        resume = self.respond({"code": 200, "results": [post("13")], "cursor": {"bottom": "p3"}})
+        self.assertEqual(resume["cursor"], "p2")
+        self.assertEqual(self.summary()["run"]["state"], "queued")
+        self.assertEqual(self.respond({"code": 200, "results": []})["cursor"], "p3")
+        self.assertEqual(self.summary()["run"]["state"], "done")
+        self.assertEqual(self.summary()["saved"], 3)
 
     def test_switch_cannot_outlive_quota_or_user_stop(self):
         self.start()
