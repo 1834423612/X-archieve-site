@@ -481,7 +481,7 @@ def capture_replies(
         ),
     )
     supplement = bool(
-        conversation.has_replies
+        (conversation.has_replies or conversation.endpoint == "fxembed-v2-conversation")
         and conversation.ranking == "likes"
         and not cursor
         and not incomplete
@@ -1211,10 +1211,10 @@ def handle_failure(db, j, exc):
     ):
         # Apply long per-page backoff only to failures without a provider hint.
         delay = max(delay, 900 * 2 ** min(j["attempts"] - 5, 5) + j["job_id"] % 60)
-    if timeline and transient and not explicit_wait and (p.get("anchorUserId") or p.get("userId")):
-        if j["attempts"] >= 2:
+    if timeline and transient and (p.get("anchorUserId") or p.get("userId")):
+        if j["attempts"] >= 2 and not explicit_wait:
             schedule_sweeps(db, j, p)
-        if (j["attempts"] == 5 or exhausted) and not p.get("recoveryRoute"):
+        if (exhausted or (j["attempts"] == 5 and not explicit_wait)) and not p.get("recoveryRoute"):
             scope = p.get("scope", str(j["job_id"])) + ":fxembed"
             # No saved page or cursor means the failed request is itself the
             # head. Detaching it would give every periodic check a fresh budget.

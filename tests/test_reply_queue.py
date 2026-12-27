@@ -199,6 +199,21 @@ class ReplyQueueTest(TestCase):
         self.assertFalse(self.db.execute("SELECT FROM posts WHERE post_id='11'").fetchone())
         self.assertEqual(self.children()[0]["state"], "paused")
 
+    def test_missing_replies_field_on_a_conversation_still_tries_recency_once(self):
+        self.publish(row(count=1))
+        self.http.return_value = {"status": row(count=1)}
+        jobs.process(self.db, self.lease())
+        self.assertEqual(self.children()[0]["payload"].get("ranking"), "recency")
+        self.db.execute("UPDATE jobs SET run_after=now() WHERE job_type='status'")
+        self.http.return_value = {
+            "status": row(count=1),
+            "replies": [row("12", author="8", replying_to={"status": "10"})],
+        }
+        jobs.process(self.db, self.lease())
+        self.assertEqual(self.http.call_args.args[1]["ranking_mode"], "recency")
+        self.assertEqual(self.children()[0]["state"], "succeeded")
+        self.assertEqual(self.http.call_count, 2)
+
     def test_timeline_count_triggers_one_recency_supplement_when_status_omits_count(self):
         self.publish(row(count=2))
         self.http.return_value = {"status": row(count=None), "replies": []}
