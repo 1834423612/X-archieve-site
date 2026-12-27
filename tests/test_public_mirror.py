@@ -70,6 +70,23 @@ class MirrorTests(TestCase):
         self.assertEqual(feed(self.db, {})["total"], 1)
         self.assertTrue(dashboard(self.db, {})["dualSource"])
 
+    def test_anonymous_mirror_can_only_supply_a_hint_until_exact_public_identity(self):
+        enqueue(self.db, [("handle", "folio")])
+        jobs.schedule(self.db)
+        self.transport.side_effect = [
+            {"code": 404, "reason": "suspended", "id": "9"},
+            UpstreamError(404),
+            {"user": {"id": "9", "screen_name": "folio", "protected": False}},
+            {"results": [row("7")]},
+        ]
+        jobs.process_mirror(self.db, self.take())
+        self.assertIsNone(self.db.execute("select user_id from targets").fetchone()["user_id"])
+        self.assertIsNone(self.db.execute("select 1 from remote_accounts").fetchone())
+        self.assertEqual(self.transport.call_count, 1)
+        jobs.process(self.db, jobs.claim(self.db, lane="source"))
+        self.assertEqual(self.transport.call_args_list[2].args[0], PRIMARY + "/2/profile/id:9")
+        self.assertEqual(feed(self.db, {})["total"], 1)
+
     def test_self_500_returns_to_primary_without_recording_an_unavailable_post(self):
         enqueue(self.db, [("handle", "folio")])
         jobs.schedule(self.db)

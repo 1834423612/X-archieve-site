@@ -600,8 +600,9 @@ def collect_page(db, j, *, early_profile=False):
                 if p["source"] == "fxembed":
                     if not uid:
                         options = {"official_only": True} if p.get("mirror") else {}
-                        if tracked["prior_uid"]:
-                            options["prior_uid"] = tracked["prior_uid"]
+                        hint = tracked["prior_uid"] or p.get("profileHint")
+                        if hint:
+                            options["prior_uid"] = hint
                         profile = public_profile(target, **options)
                         uid = profile["id"]
                         guard(db)
@@ -957,9 +958,11 @@ def process_mirror(db, j):
             if getattr(exc, "limit_recorded", False):
                 cooldown = None
     except SourceError as exc:
-        if exc.code in (
-            "profile_protected", "profile_login_required", "profile_mismatch"
-        ):
+        if not uid and exc.code == "profile_unconfirmed" and getattr(exc, "remote_uid", None):
+            # Let the official worker check the exact numeric profile. Never
+            # bind, request a timeline by ID or infer access from a mirror hint.
+            p["profileHint"] = exc.remote_uid
+        if exc.code in ("profile_protected", "profile_login_required", "profile_mismatch"):
             raise
     except (ValueError, OSError, urllib3.exceptions.HTTPError):
         pass
@@ -1092,6 +1095,15 @@ def handle_failure(db, j, exc):
         )
         return
     if j["job_type"] in ("timeline", "status"):
+        if (
+            isinstance(exc, SourceError)
+            and exc.code == "profile_suspended"
+            and (
+                getattr(exc, "verified_handle", None) != j["payload"].get("handle")
+                or not getattr(exc, "remote_uid", None)
+            )
+        ):
+            exc = SourceError("Unverified suspension", "profile_unconfirmed")
         record_failure(db, j, exc)
     status = exc.status if isinstance(exc, UpstreamError) else None
     error = (

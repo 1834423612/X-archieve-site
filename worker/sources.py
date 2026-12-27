@@ -133,6 +133,7 @@ def check_visibility(endpoint, data):
         uid = owner.get("id", owner.get("user_id", data.get("id")))
         if uid is not None and data.get("id", uid) != uid:
             return
+        reported_uid = uid
         if target.startswith("id:"):
             if uid is not None and uid != target[3:]:
                 return
@@ -140,10 +141,15 @@ def check_visibility(endpoint, data):
         elif str(owner.get("screen_name", target)).lower() != target.lower():
             return
         if data.get("reason") == "suspended" or owner.get("reason") == "suspended":
-            raise _access_error("profile", "suspended", uid)
+            # A timeline, an isolated handle lookup and a numeric echo can
+            # never establish an account suspension on their own. Keep only
+            # fields actually provided by the response, including on HTTP 4xx.
+            report = _access_error("profile", "unconfirmed", reported_uid)
+            report.reported_handle = owner.get("screen_name")
+            report.retryable = path.endswith(("/statuses", "/media")) and path.count("/") == 4
+            raise report
         if any(
-            entry.get("reason") in ("blocked", "deleted", "restricted")
-            for entry in (data, owner)
+            entry.get("reason") in ("blocked", "deleted", "restricted") for entry in (data, owner)
         ):
             return
         access = _access_reason(data)
@@ -428,13 +434,26 @@ def _read_profile(origin, name, expected=None):
     }
 
 
-def _verify_suspension(name, uid):
+def _verify_suspension(name, uid, *, reported=False):
     # Anonymous handle responses sometimes label an active account suspended.
     # A numeric lookup must confirm the same UID and handle before binding.
     if not uid:
         raise SourceError("Unconfirmed account status", "profile_unconfirmed")
     try:
         return _read_profile(OFFICIAL, name, uid)
+    except SourceError as exc:
+        if exc.code != "profile_unconfirmed":
+            raise
+        observed = getattr(exc, "reported_handle", None)
+        if observed and str(observed).lower() != name.lower():
+            raise SourceError("Conflicting numeric profile", "profile_mismatch") from exc
+        # Only a current handle report AND a matching numeric profile with
+        # an explicit owner can issue a suspension. A prior UID is a hint only.
+        if reported and observed and getattr(exc, "remote_uid", None) == uid:
+            verified = _access_error("profile", "suspended", uid)
+            verified.verified_handle = name.lower()
+            raise verified from exc
+        raise
     except UpstreamError as exc:
         if exc.status not in (404, 410) or exc.retry_after:
             raise
@@ -460,13 +479,17 @@ def public_profile(name, *, secondary_only=False, official_only=False, prior_uid
         try:
             return _read_profile(origin, name)
         except (UpstreamError, SourceError, OSError, urllib3.exceptions.HTTPError) as exc:
-            if isinstance(exc, SourceError) and exc.code == "profile_suspended":
+            if isinstance(exc, SourceError) and exc.code == "profile_unconfirmed":
                 # A mirror-only worker must not bypass the official lane.
                 if secondary_only:
-                    raise SourceError(
-                        "Mirror could not verify profile", "profile_unconfirmed"
-                    ) from exc
-                return _verify_suspension(name, getattr(exc, "remote_uid", None) or prior_uid)
+                    raise
+                observed = getattr(exc, "remote_uid", None)
+                if observed and prior_uid and observed != prior_uid:
+                    raise SourceError("Conflicting profile IDs", "profile_mismatch") from exc
+                if not (observed or prior_uid) and origin != origins[-1]:
+                    primary_failure = exc
+                    continue
+                return _verify_suspension(name, observed or prior_uid, reported=bool(observed))
             if (
                 prior_uid
                 and origin == primary

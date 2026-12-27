@@ -28,7 +28,7 @@ class RemoteStateTests(TestCase):
     def test_explicit_suspension_and_deleted_tombstone_are_not_transient_errors(self):
         with patch(
             "worker.sources.request_json",
-            return_value={"code": 404, "reason": "suspended", "id": "999"},
+            return_value={"code": 404, "reason": "suspended", "id": "999","screen_name":"testfolio"},
         ):
             with self.assertRaises(SourceError) as suspended:
                 public_profile("testfolio")
@@ -56,9 +56,20 @@ class RemoteStateTests(TestCase):
             reader.detail(self.db, "912")["post"]["remoteState"], "unavailable"
         )
         record_failure(self.db, self.single, SourceError("Gone", "post_deleted"))
-        record_failure(
-            self.db, self.account, SourceError("Suspended", "profile_suspended")
-        )
+        record_failure(self.db, self.account, SourceError("Suspended", "profile_suspended"))
+        self.assertIsNone(reader.accounts(self.db, "999")["remoteState"])
+        with patch(
+            "worker.sources.request_json",
+            return_value={
+                "code": 404,
+                "reason": "suspended",
+                "id": "999",
+                "screen_name": "testfolio",
+            },
+        ):
+            with self.assertRaises(SourceError) as confirmed:
+                public_profile("testfolio")
+        record_failure(self.db, self.account, confirmed.exception)
         self.assertEqual(reader.accounts(self.db, "999")["remoteState"], "suspended")
         self.assertEqual(reader.accounts(self.db)[0]["remoteState"], "suspended")
         result = reader.feed(self.db, {"remote": "unavailable"})
@@ -112,7 +123,7 @@ class RemoteStateTests(TestCase):
             reader.detail(self.db, "912")["post"]["remoteState"], "restricted"
         )
         observe("suspended")
-        self.assertEqual(reader.accounts(self.db, "999")["remoteState"], "suspended")
+        self.assertIsNone(reader.accounts(self.db, "999")["remoteState"])
         self.assertEqual(reader.accounts(self.db, "999")["unavailablePosts"], 1)
         self.assertEqual(
             reader.detail(self.db, "912")["post"]["text"], self.post["text"]

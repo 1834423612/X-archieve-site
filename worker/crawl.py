@@ -174,7 +174,7 @@ def enqueue_anchor(db, items, pid):
             AND (j.payload->>'backlog') IS DISTINCT FROM 'true'
             AND j.state IN ('paused','dead_letter') AND coalesce(p.pages,0)=0
             AND j.last_error_code IN ('http_404','http_500','http_502','http_503','http_504','SourceError',
-                'profile_mismatch','profile_unconfirmed','anchor_mismatch','timeline_owner_mismatch',
+                'profile_mismatch','profile_unconfirmed','profile_suspended','anchor_mismatch','timeline_owner_mismatch',
                 'status_unavailable','invalid_response','invalid_cursor','missing_replies','source_unavailable')
           ORDER BY j.job_id DESC LIMIT 1 FOR UPDATE OF j""",
             (name,),

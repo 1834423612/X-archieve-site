@@ -31,7 +31,9 @@ def _note_post(db, pid, evidence, scope=None):
     reason = POST_REASONS.get(evidence)
     if not reason or not pid:
         return
-    saved = db.execute(
+    # A single post (including a quoted tombstone) provides evidence about
+    # that post only. Never infer the account's current status from it.
+    db.execute(
         """INSERT INTO remote_posts(post_id,reason)
         SELECT post_id,%s FROM posts WHERE post_id=%s AND NOT is_stub
           AND selected_version_id IS NOT NULL AND NOT EXISTS(
@@ -40,21 +42,9 @@ def _note_post(db, pid, evidence, scope=None):
         ON CONFLICT(post_id) DO UPDATE SET
           reason=CASE WHEN excluded.reason='unavailable' AND remote_posts.resolved_at IS NULL
                THEN remote_posts.reason ELSE excluded.reason END,
-          observed_at=clock_timestamp(),resolved_at=NULL RETURNING post_id""",
+          observed_at=clock_timestamp(),resolved_at=NULL""",
         (reason, pid, scope, pid),
-    ).fetchone()
-    if saved and evidence == "suspended":
-        # Associate only the archived original author, never the person quoting or reposting.
-        db.execute(
-            """INSERT INTO remote_accounts(handle,user_id,reason)
-               SELECT lower(a.handle),a.id,'suspended' FROM posts p
-               JOIN current_authors a ON a.id=p.author_user_id
-               WHERE p.post_id=%s AND a.handle IS NOT NULL
-               ON CONFLICT(handle) DO UPDATE SET reason='suspended',
-                 observed_at=clock_timestamp(),resolved_at=NULL
-               WHERE remote_accounts.user_id=excluded.user_id""",
-            (pid,),
-        )
+    )
 
 
 def record_failure(db, job, exc):
@@ -87,6 +77,10 @@ def record_failure(db, job, exc):
             # about the underlying account.
             return
         handle = p["handle"].lower()
+        if reason == "suspended" and (
+            getattr(exc,"verified_handle",None) != handle or not getattr(exc,"remote_uid",None)
+        ):
+            return
         uid = (
             getattr(exc, "remote_uid", None) or p.get("anchorUserId") or p.get("userId")
         )
