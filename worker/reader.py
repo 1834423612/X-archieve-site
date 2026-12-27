@@ -18,8 +18,10 @@ POST_SELECT = (
     """SELECT p.post_id id,p.source_created_at AS "createdAt",v.full_text AS text,v.rich_text->>'article' article,
   (SELECT reason FROM remote_posts rp WHERE rp.post_id=p.post_id AND resolved_at IS NULL) AS "remoteState",
   (SELECT observed_at FROM remote_posts rp WHERE rp.post_id=p.post_id AND resolved_at IS NULL) AS "remoteObservedAt",
-  jsonb_build_object('id',a.id,'handle',a.handle,'name',coalesce(a.name,a.handle,a.id,'作者未知'),'bio',a.bio,'avatar',profile_media(a.id,'avatar')) author,
-  jsonb_build_object('id',o.id,'handle',o.handle,'name',coalesce(o.name,o.handle,o.id)) owner,
+  jsonb_build_object('id',a.id,'handle',a.handle,'name',coalesce(a.name,a.handle,a.id,'作者未知'),'bio',a.bio,'avatar',profile_media(a.id,'avatar'),
+    'protected',EXISTS(SELECT FROM protected_authors pa WHERE pa.user_id=a.id)) author,
+  jsonb_build_object('id',o.id,'handle',o.handle,'name',coalesce(o.name,o.handle,o.id),
+    'protected',EXISTS(SELECT FROM protected_authors pa WHERE pa.user_id=o.id)) owner,
   e.first_observed_at AS "archivedAt",e.event_kind kind,e.event_at AS "eventAt",e.event_id::text AS "eventId",
   (SELECT jsonb_build_object(
       'views',sr.body->'views','likes',sr.body->'likes',
@@ -40,8 +42,9 @@ ORDER = " ORDER BY e.event_at DESC NULLS LAST,e.event_id DESC"
 # records, stubs, or a post whose access has since been restricted.
 VISIBLE_LINK = """p.availability='available' AND NOT p.is_stub AND p.selected_version_id IS NOT NULL
     AND NOT EXISTS (SELECT FROM exclusions x WHERE x.post_id=p.post_id)
-    AND NOT EXISTS (SELECT FROM source_records sr WHERE sr.post_id=p.post_id
-                    AND sr.body #>> '{author,protected}'='true')"""
+    AND (NOT EXISTS (SELECT FROM source_records sr WHERE sr.post_id=p.post_id
+                    AND sr.body #>> '{author,protected}'='true')
+         OR EXISTS (SELECT FROM private_fx_items item WHERE item.post_id=p.post_id))"""
 
 RELATED_POSTS = (
     POST_SELECT
@@ -87,7 +90,8 @@ def _attach_context(db, rows):
             """SELECT p.post_id id,p.source_created_at AS "createdAt",
                 left(v.full_text,2048) AS text,left(v.rich_text->>'article',2048) AS article,
                 jsonb_build_object('id',a.id,'handle',a.handle,'name',coalesce(a.name,a.handle,a.id,'作者未知'),
-                                   'avatar',profile_media(a.id,'avatar')) author,"""
+                                   'avatar',profile_media(a.id,'avatar'),
+                                   'protected',EXISTS(SELECT FROM protected_authors pa WHERE pa.user_id=a.id)) author,"""
             + LOCAL_ATTACHMENTS
             + """ FROM posts p LEFT JOIN current_authors a ON a.id=p.author_user_id
                 LEFT JOIN post_versions v ON v.version_id=p.selected_version_id AND p.post_id=ANY(%s)
@@ -338,6 +342,7 @@ WITH requested AS (
 """
 
 ACCOUNT_SELECT = """SELECT a.id,a.handle,coalesce(a.name,a.handle,a.id) name,a.bio,profile_media(a.id,'avatar') avatar,profile_media(a.id,'banner') banner,
+    EXISTS (SELECT FROM protected_authors pa WHERE pa.user_id=a.id) AS protected,
     (SELECT reason FROM remote_accounts ra WHERE ra.user_id=a.id AND ra.resolved_at IS NULL ORDER BY observed_at DESC LIMIT 1) AS "remoteState",
     (SELECT count(*)::int FROM remote_posts rp JOIN timeline_events te ON te.displayed_post_id=rp.post_id
        WHERE te.owner_user_id=a.id AND rp.resolved_at IS NULL) AS "unavailablePosts",
@@ -350,6 +355,9 @@ def accounts(db, uid=None, *, limit=None):
             SELECT a.id,coalesce(a.handle,s.handle) AS handle,
                    coalesce(a.name,a.handle,'@'||s.handle,a.id) AS name,
                    a.bio,profile_media(a.id,'avatar') AS avatar,profile_media(a.id,'banner') AS banner,
+                   (EXISTS (SELECT FROM protected_authors pa WHERE pa.user_id=s.user_id)
+                    OR (s.user_id IS NULL AND EXISTS (SELECT FROM remote_accounts ra
+                      WHERE ra.handle=lower(s.handle) AND ra.reason='protected' AND ra.resolved_at IS NULL))) AS protected,
                    (SELECT reason FROM remote_accounts ra WHERE ra.resolved_at IS NULL AND
                      (ra.user_id=a.id OR (ra.user_id IS NULL AND a.id IS NULL AND ra.handle=lower(s.handle)))
                      ORDER BY observed_at DESC LIMIT 1) AS "remoteState",

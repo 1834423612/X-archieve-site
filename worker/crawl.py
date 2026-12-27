@@ -285,12 +285,14 @@ def attach_author(row, requested_handle):
     name = row.pop("author_name")
     handle = row.pop("author_handle") or requested_handle
     avatar = row.pop("author_avatar")
+    protected = row.pop("author_protected", False)
     row["author"] = (
         {
             "id": uid,
             "handle": handle,
             "name": name or ("@" + handle if handle else uid),
             "avatar": avatar,
+            **({"protected": True} if protected else {}),
         }
         if uid or handle
         else None
@@ -300,7 +302,10 @@ def attach_author(row, requested_handle):
 def targets(db):
     rows = db.execute(
         """SELECT t.handle,t.source,t.state,t.last_success AS "lastSuccess",t.next_sync AS "nextSync",
-                  a.id author_id,a.handle author_handle,a.name author_name,profile_media(a.id,'avatar') author_avatar
+                  a.id author_id,a.handle author_handle,a.name author_name,profile_media(a.id,'avatar') author_avatar,
+                  (EXISTS(SELECT FROM protected_authors pa WHERE pa.user_id=t.user_id)
+                   OR (t.user_id IS NULL AND EXISTS(SELECT FROM remote_accounts ra
+                       WHERE ra.handle=t.handle AND ra.reason='protected' AND ra.resolved_at IS NULL))) author_protected
            FROM targets t LEFT JOIN current_authors a ON a.id=t.user_id ORDER BY t.handle"""
     ).fetchall()
     for row in rows:
@@ -358,6 +363,9 @@ def dashboard(db, args):
              j.payload->'reportedMedia' AS "reportedMedia",
              j.payload->>'recoveryRoute' AS "recoveryRoute",
              a.id author_id,a.handle author_handle,a.name author_name,profile_media(a.id,'avatar') author_avatar,
+             (EXISTS(SELECT FROM protected_authors pa WHERE pa.user_id=coalesce(a.id,t.user_id))
+              OR (t.user_id IS NULL AND EXISTS(SELECT FROM remote_accounts ra
+                  WHERE ra.handle=t.handle AND ra.reason='protected' AND ra.resolved_at IS NULL))) author_protected,
              CASE WHEN r.mode='timeline' AND j.payload ? 'anchorUserId' THEN
                (SELECT count(DISTINCT displayed_post_id) FROM timeline_events
                  WHERE owner_user_id=(j.payload->>'anchorUserId')) END AS "archivedPosts",

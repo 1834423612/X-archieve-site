@@ -155,7 +155,8 @@ def export_list():
             """SELECT e.*,j.state job_state,j.last_error_code,
                 e.expires_at<=clock_timestamp() expired,
                 a.handle,coalesce(a.name,a.handle,e.account_id) display_name,
-                profile_media(a.id,'avatar') avatar
+                profile_media(a.id,'avatar') avatar,
+                EXISTS (SELECT FROM protected_authors pa WHERE pa.user_id=e.account_id) protected
             FROM reading_exports e JOIN jobs j USING (job_id)
             LEFT JOIN current_authors a ON a.id=e.account_id
             WHERE (%s::uuid IS NULL OR (e.created_at,e.export_id) <
@@ -175,6 +176,7 @@ def export_list():
                     "name": row["display_name"],
                     "handle": row["handle"],
                     "avatar": row["avatar"],
+                    "protected": row["protected"],
                 },
             }
             for row in rows[:limit]

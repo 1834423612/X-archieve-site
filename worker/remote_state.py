@@ -2,6 +2,9 @@
 
 import re
 
+from .ingest import handle as validate_handle
+from .ingest import identifier
+
 POST_REASONS = {
     "deleted": "deleted",
     "private": "restricted",
@@ -12,6 +15,16 @@ POST_REASONS = {
     "suspended": "restricted",
     "unavailable": "unavailable",
 }
+
+
+def mark_protected(db, uid, handle):
+    """Keep explicit account privacy independent of post availability."""
+    db.execute(
+        """INSERT INTO protected_authors(user_id,handle) VALUES (%s,%s)
+           ON CONFLICT(user_id) DO UPDATE SET handle=excluded.handle,
+              observed_at=clock_timestamp()""",
+        (identifier(uid), validate_handle(handle).lower()),
+    )
 
 
 def _note_post(db, pid, evidence, scope=None):
@@ -77,14 +90,16 @@ def record_failure(db, job, exc):
         uid = (
             getattr(exc, "remote_uid", None) or p.get("anchorUserId") or p.get("userId")
         )
-        db.execute(
+        observed = db.execute(
             """INSERT INTO remote_accounts(handle,user_id,reason)
             SELECT handle,coalesce(user_id,%s),%s FROM targets WHERE handle=%s AND state<>'disabled'
               AND (%s::text IS NULL OR user_id IS NULL OR user_id=%s)
             ON CONFLICT(handle) DO UPDATE SET user_id=excluded.user_id,reason=excluded.reason,
-                observed_at=clock_timestamp(),resolved_at=NULL""",
+                observed_at=clock_timestamp(),resolved_at=NULL RETURNING user_id""",
             (uid, reason, handle, uid, uid),
-        )
+        ).fetchone()
+        if reason == "protected" and observed and observed["user_id"]:
+            mark_protected(db, observed["user_id"], handle)
     elif job["job_type"] == "status":
         reason = code.removeprefix("post_") if code.startswith("post_") else None
         if not reason and status in (404, 410):
@@ -161,8 +176,26 @@ def record_success(db, job, items, profile):
     ):
         return
     _profile_pin(db, uid, p["handle"], profile, originals)
+    # A normal page can still contain old public posts. Only an explicit flag
+    # for this exact owner can lift or confirm the lock.
+    handle = p["handle"].lower()
+    owners = ((item.get("_evidence") or {}).get("author") for item in originals)
+    public = False
+    for owner in (profile, *owners):
+        if not isinstance(owner, dict) or owner.get("id") != uid:
+            continue
+        if str(owner.get("screen_name", handle)).lower() != handle:
+            continue
+        if owner.get("protected") is True:
+            mark_protected(db, uid, handle)
+            break
+        if owner.get("protected") is False:
+            db.execute("DELETE FROM protected_authors WHERE user_id=%s", (uid,))
+            public = True
+            break
     db.execute(
         """UPDATE remote_accounts SET resolved_at=clock_timestamp()
-        WHERE handle=%s AND (user_id IS NULL OR user_id=%s) AND resolved_at IS NULL""",
-        (p["handle"].lower(), uid),
+        WHERE handle=%s AND (user_id IS NULL OR user_id=%s) AND resolved_at IS NULL
+          AND (reason<>'protected' OR %s)""",
+        (handle, uid, public),
     )
