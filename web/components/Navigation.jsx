@@ -15,6 +15,7 @@ const destinations = [
   ["likes", "喜欢", "heart"],
   ["media", "媒体库", "images"],
   ["crawl", "抓取管理", "cloud-download"],
+  ["exports", "离线包", "package"],
   ["manage", "管理归档", "database"],
 ];
 
@@ -55,7 +56,7 @@ function Links({ section, open, close, drawer = false, bottom = false }) {
           bottom
             ? "relative"
             : "inline-flex items-center gap-5 rounded-full p-3 text-xl leading-6 transition-colors duration-200 group-hover:bg-content/10 " +
-              (drawer ? "" : "xl:pr-6")
+              (drawer ? "" : "xl:pr-6 [@media(max-height:748px)]:py-2")
         }
       >
         <Icon
@@ -181,7 +182,7 @@ export function Navigation({ section, open }) {
       </aside>
       <div className="fixed inset-x-0 bottom-0 z-30 border-t border-line bg-canvas/95 pb-[env(safe-area-inset-bottom)] backdrop-blur-md min-[680px]:hidden">
         <Links section={section} bottom />
-        {!["crawl", "manage", "posts"].includes(section) && (
+        {!["crawl", "exports", "manage", "posts"].includes(section) && (
           <button
             aria-label="备份帖子"
             className="absolute right-4 bottom-[calc(100%+16px)] grid size-14 place-items-center rounded-full bg-accent text-white shadow-lg"

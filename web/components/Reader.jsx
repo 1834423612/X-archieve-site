@@ -12,6 +12,7 @@ import {
 import Icon from "./Icon";
 import { Feed, PostDetail } from "./Timeline";
 import { Crawl } from "./Crawl";
+import Exports from "./Exports";
 import { Manage } from "./Manage";
 import { useResource, queryPath } from "./client";
 import { cameFromFeed } from "./reading-position";
@@ -24,6 +25,7 @@ const titles = {
   authors: "归档作者",
   posts: "帖子",
   crawl: "抓取管理",
+  exports: "离线包",
   manage: "管理归档",
   likes: "喜欢",
   bookmarks: "书签",
@@ -165,7 +167,7 @@ function TopBar({
             settings
           ) : (
             <>
-              {section !== "manage" && section !== "crawl" && (
+              {!["manage", "crawl", "exports"].includes(section) && (
                 <Link
                   aria-label="搜索归档"
                   className={iconButton + " text-content"}
@@ -353,6 +355,8 @@ export default function Reader({ section, id, filters }) {
           {!section && <Composer done={done} />}
           {section === "crawl" ? (
             <Crawl onChange={() => setStatusRevision((r) => r + 1)} />
+          ) : section === "exports" ? (
+            <Exports />
           ) : section === "manage" ? (
             <Manage status={status} refresh={refresh} />
           ) : section === "authors" ? (

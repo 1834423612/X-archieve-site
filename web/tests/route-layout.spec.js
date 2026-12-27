@@ -72,6 +72,7 @@ test.beforeEach(async ({ page }) => {
       "/api/feed": { total: 1, posts: [post] },
       "/api/posts/100": { post, replies: [], versions: [] },
       "/api/crawl": queue,
+      "/api/exports": { exports: [], nextCursor: null },
       "/api/organize": { rules: [], exclusions: [], duplicates: [] },
     };
     return route.fulfill({
@@ -100,6 +101,7 @@ for (const width of [320, 390, 680, 1070, 1440]) {
       "/search",
       "/search?q=book&author=verylong_handle",
       "/crawl",
+      "/exports",
       "/manage",
       "/posts/100",
       "/bookmarks",
@@ -113,9 +115,11 @@ for (const width of [320, 390, 680, 1070, 1440]) {
             ? main.getByRole("textbox")
             : path === "/crawl"
               ? main.getByRole("listitem")
-              : path === "/manage"
-                ? main.getByRole("heading", { name: "账号来源" })
-                : main.getByRole("article");
+              : path === "/exports"
+                ? main.getByText("还没有离线包", { exact: true })
+                : path === "/manage"
+                  ? main.getByRole("heading", { name: "账号来源" })
+                  : main.getByRole("article");
         await expect(ready.first()).toBeVisible();
         await expect(nav).toBeVisible();
         await expect(sidebar).toBeVisible({ visible: width >= 1070 });
@@ -131,6 +135,14 @@ for (const width of [320, 390, 680, 1070, 1440]) {
           .toBeGreaterThanOrEqual(Math.min(598, width - 2));
         expect.soft(box.x + box.width, path).toBeLessThanOrEqual(width);
         if (path === "/") {
+          if (width >= 680) {
+            const rail = page.getByRole("complementary", { name: "站点导航" });
+            expect
+              .soft(
+                await rail.evaluate((el) => el.scrollHeight - el.clientHeight),
+              )
+              .toBe(0);
+          }
           await page
             .getByRole("button", { name: "设置", exact: true })
             .first()
@@ -149,4 +161,68 @@ for (const width of [320, 390, 680, 1070, 1440]) {
     }
     expect(errors).toEqual([]);
   });
+}
+
+for (const width of [320, 680, 1440]) {
+  test(
+    width + "px 矮屏可从抓取管理旁进入离线包，菜单和底部控件不重叠",
+    async ({ page }) => {
+      await page.setViewportSize({ width, height: 386 });
+      await page.goto("/");
+      await expect(page.getByRole("main").getByRole("article")).toBeVisible();
+      const mobile = width < 680;
+      const menu = page.getByRole("navigation", {
+        name: mobile ? "所有页面" : "主导航",
+      });
+      const drawer = page.getByRole("button", { name: "打开导航" });
+      if (mobile) await drawer.click();
+      const entry = menu.getByRole("link", { name: "离线包" });
+      await expect(entry).toHaveAttribute("href", "/exports");
+      await expect(menu.locator('a[href="/crawl"] + a')).toHaveAttribute(
+        "href",
+        "/exports",
+      );
+      await entry.scrollIntoViewIfNeeded();
+      await expect(entry).toBeInViewport({ ratio: 1 });
+      await entry.click();
+      await expect(page).toHaveURL("/exports");
+      await expect(page).toHaveTitle(/离线包/);
+      await expect(
+        page.getByRole("heading", { name: "离线包", exact: true }),
+      ).toBeVisible();
+      await expect(
+        page.getByRole("main").getByText("还没有离线包", { exact: true }),
+      ).toBeVisible();
+      const create = page.getByRole("button", { name: "新建离线包" });
+      await create.click();
+      const picker = page.getByRole("dialog", { name: "新建离线包" });
+      const choice = picker.getByRole("button", { name: /verylong_handle/ });
+      await expect(choice).toBeVisible();
+      await choice.scrollIntoViewIfNeeded();
+      await expect(choice).toBeInViewport();
+      expect(
+        await picker.evaluate((el) => el.scrollWidth - el.clientWidth),
+      ).toBe(0);
+      await page.keyboard.press("Escape");
+      await expect(picker).toBeHidden();
+      if (mobile) {
+        await expect(
+          page.getByRole("button", { name: "备份帖子" }),
+        ).toBeHidden();
+        await drawer.click();
+      }
+      await expect(entry).toHaveAttribute("aria-current", "page");
+      const root = mobile
+        ? page.getByRole("dialog", { name: "备份站导航" })
+        : page.getByRole("complementary", { name: "站点导航" });
+      expect(await root.evaluate((el) => el.scrollWidth - el.clientWidth)).toBe(
+        0,
+      );
+      const settings = root.getByRole("button", { name: "设置" });
+      await settings.scrollIntoViewIfNeeded();
+      await expect(settings).toBeInViewport({ ratio: 1 });
+      await settings.click();
+      await expect(page.getByRole("dialog", { name: "设置" })).toBeVisible();
+    },
+  );
 }

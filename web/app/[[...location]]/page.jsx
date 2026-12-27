@@ -11,6 +11,7 @@ const titles = {
   bookmarks: "书签",
   manage: "管理归档",
   crawl: "抓取管理",
+  exports: "离线包",
   posts: "帖子详情",
 };
 
