@@ -31,6 +31,34 @@ class RouteHealthTests(TestCase):
         self.transport.side_effect = None
         self.transport.return_value = {"results": []}
 
+    def test_stalled_history_can_fill_media_once_without_reusing_cursor_or_overriding_limits(self):
+        self.outage()
+        self.db.execute("INSERT INTO targets(handle,user_id,source,state) VALUES ('folio','19','fxembed','syncing')")
+        queue(self.db, "timeline", "folio", {
+            "handle": "folio", "scope": "folio", "source": "fxembed",
+            "profileRoute": "statuses", "anchorUserId": "19",
+        })
+        self.db.execute(
+            "INSERT INTO source_progress(scope,state,cursor,pages) VALUES('folio:fxembed','in_progress','opaque',3)"
+        )
+        self.db.execute("INSERT INTO provider_cooldowns VALUES ('fxembed', now()+interval '1 minute')")
+        jobs.schedule(self.db)
+        self.assertEqual(len(self.db.execute("SELECT FROM jobs").fetchall()), 1)
+        self.db.execute("DELETE FROM provider_cooldowns")
+        self.db.execute("UPDATE targets SET state='disabled'")
+        jobs.schedule(self.db)
+        self.assertEqual(len(self.db.execute("SELECT FROM jobs").fetchall()), 1)
+        self.db.execute("UPDATE targets SET state='syncing'")
+        jobs.schedule(self.db)
+        jobs.schedule(self.db)
+        self.assertEqual(len(self.db.execute("SELECT FROM jobs").fetchall()), 2)
+        task = jobs.claim(self.db, lane="source")
+        self.assertEqual(task["payload"]["recoveryRoute"], "media")
+        self.assertNotIn("cursor", task["payload"])
+        self.assertEqual(self.db.execute("SELECT cursor FROM source_progress").fetchone()["cursor"], "opaque")
+        self.assertEqual(self.db.execute("SELECT attempts FROM jobs WHERE dedupe_key='folio'").fetchone()["attempts"], 0)
+        self.assertEqual(self.transport.call_count, 3)
+
     def test_ongoing_failure_suppresses_only_its_route_and_page_class(self):
         self.outage()
         with self.assertRaises(route_health.Cooling):

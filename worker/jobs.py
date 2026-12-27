@@ -291,7 +291,50 @@ def schedule(db):
                 p.update(anchorUserId=target["user_id"], headRoute=previous["route"])
         queue(db, "timeline", run, p)
         db.execute("UPDATE targets SET state='syncing' WHERE handle=%s", (target["handle"],))
+    schedule_healthy_media(db)
     reply_queue.dispatch(db)
+
+
+def schedule_healthy_media(db):
+    """Fill one gap during a local outage, even before a blocked page gets a lease."""
+    # Only a verified, active main timeline can initiate a separate media scan.
+    # Leave every cursor on its own list, and never race an existing scan.
+    db.execute("""
+        WITH candidate AS (
+            SELECT j.job_id, t.handle, t.user_id, j.dedupe_key||':sweep:media' AS scope
+              FROM jobs j
+              JOIN targets t ON t.handle=j.payload->>'handle' AND t.user_id=j.payload->>'anchorUserId'
+              JOIN timeline_health h ON h.source='official' AND h.retry_at>now()
+                AND h.route=j.payload->>'profileRoute' AND h.pagination
+              JOIN source_progress p ON p.scope=coalesce(j.payload->>'scope',j.job_id::text)||':fxembed'
+                AND p.cursor IS NOT NULL
+             WHERE j.job_type='timeline' AND j.state='ready' AND j.run_after<=now()
+               AND j.payload->>'source'='fxembed' AND t.source='fxembed' AND t.state='syncing'
+               AND h.route IN ('replies','statuses') AND j.attempts<j.max_attempts
+               AND NOT j.payload ?| ARRAY['recoveryRoute','sweepsQueued','backlog','mediaSweepQueued']
+               AND NOT EXISTS (SELECT FROM provider_cooldowns WHERE provider='fxembed')
+               AND NOT EXISTS (SELECT FROM timeline_health WHERE source='official'
+                               AND route='media' AND retry_at>now())
+               AND NOT EXISTS (SELECT FROM protected_authors WHERE user_id=t.user_id)
+               AND NOT EXISTS (SELECT FROM remote_accounts WHERE resolved_at IS NULL
+                               AND (user_id=t.user_id OR handle=t.handle))
+               AND NOT EXISTS (SELECT FROM jobs a WHERE a.job_type='timeline'
+                    AND a.payload->>'source'='fxembed' AND a.payload->>'profileRoute'='media'
+                    AND coalesce(a.payload->>'anchorUserId',a.payload->>'userId')=t.user_id
+                    AND (a.state IN ('ready','leased') OR a.last_error_code='manual_pause'
+                         OR a.updated_at>now()-interval '6 hours'))
+             ORDER BY j.run_after, j.job_id LIMIT 1 FOR UPDATE OF j SKIP LOCKED
+        ), queued AS (
+            INSERT INTO jobs(job_type,dedupe_key,payload,priority,parent_job_id)
+            SELECT 'timeline',scope,jsonb_build_object(
+                'handle',handle,'source','fxembed','scope',scope,'anchorUserId',user_id,
+                'backlog',true,'profileRoute','media','recoveryRoute','media'
+            ),120,job_id FROM candidate ON CONFLICT(job_type,dedupe_key) DO NOTHING
+            RETURNING parent_job_id
+        )
+        UPDATE jobs j SET payload=j.payload||'{"mediaSweepQueued":true}'::jsonb
+        FROM queued WHERE j.job_id=queued.parent_job_id
+    """)
 
 
 def schedule_sweeps(db, job, payload, *, articles_only=False):
@@ -875,6 +918,7 @@ def collect_page(db, j, *, early_profile=False):
             not cursor
             and not invalid_cursor
             and route != "media"
+            and not p.get("mediaSweepQueued")
             and not p.get("recent")
             and not p.get("recoveryRoute")
             and not p.get("sweepsQueued")
