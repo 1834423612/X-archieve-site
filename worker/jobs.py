@@ -20,6 +20,7 @@ from .media import (
     UpstreamError,
     collect_replica,
     download,
+    media_connections,
     publish_file,
     reap_uploads,
     variant_info,
@@ -1458,7 +1459,13 @@ def tick(*, lane="all", stopped=None):
 
 
 def run_queue(lane, stopped):
-    if lane in ("mirror", "source", "archive", "all"):
+    if lane == "download":
+        with media_connections():
+            return _run_queue(lane, stopped)
+    if lane in ("archive", "all"):
+        with public_client(), media_connections():
+            return _run_queue(lane, stopped)
+    if lane in ("mirror", "source"):
         with public_client():
             return _run_queue(lane, stopped)
     return _run_queue(lane, stopped)

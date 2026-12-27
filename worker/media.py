@@ -12,6 +12,7 @@ import socket
 import tempfile
 import time
 import uuid
+from contextvars import ContextVar
 from email.utils import parsedate_to_datetime
 from itertools import chain
 from pathlib import Path
@@ -28,6 +29,41 @@ from .video import capture_hls, probe_video
 
 CHUNK = 256 * 1024
 MEDIA_HOSTS = {"pbs.twimg.com", "video.twimg.com", "abs.twimg.com"}
+_connections = ContextVar("archive_media_connections", default=None)
+
+
+@contextlib.contextmanager
+def media_connections():
+    """One bounded set of persistent clients per queue lane, drained on exit."""
+    clients = {}
+    token = _connections.set(clients)
+    try:
+        yield
+    finally:
+        _connections.reset(token)
+        for _, client in clients.values():
+            client.close()
+
+
+def _cdn_pool(host, addresses):
+    clients = _connections.get()
+    if clients is not None and host in clients:
+        address, pool = clients[host]
+        if address in addresses:
+            return contextlib.nullcontext(pool)
+        clients.pop(host)
+        pool.close()
+    pool = urllib3.HTTPSConnectionPool(
+        addresses[0],
+        port=443,
+        server_hostname=host,
+        assert_hostname=host,
+        timeout=urllib3.Timeout(connect=10, read=30),
+    )
+    if clients is None:
+        return contextlib.closing(pool)
+    clients[host] = (addresses[0], pool)
+    return contextlib.nullcontext(pool)
 
 
 def validated_url(url):
@@ -65,14 +101,9 @@ def media_response(url, byte_range=None):
         ]
         if not addresses or not all(ipaddress.ip_address(ip).is_global for ip in addresses):
             raise ValueError("Media address must be public")
-        pool = urllib3.HTTPSConnectionPool(
-            addresses[0],
-            port=443,
-            server_hostname=parts.hostname,
-            assert_hostname=parts.hostname,
-            timeout=urllib3.Timeout(connect=10, read=30),
-        )
-        try:
+        # Validate DNS on every request and redirect, including HLS segments.
+        # A socket can only be reused while its pinned IP is still advertised.
+        with _cdn_pool(parts.hostname, addresses) as pool:
             query = parts.path + ("?" + parts.query if parts.query else "")
             with pool.urlopen(
                 "GET",
@@ -103,8 +134,6 @@ def media_response(url, byte_range=None):
                     raise ValueError("Invalid media byte range")
                 yield url, response.stream(CHUNK, decode_content=False)
                 return
-        finally:
-            pool.close()
     raise ValueError("Too many media redirects")
 
 
@@ -169,10 +198,13 @@ def local_path(key):
 def bucket_client():
     from botocore.config import Config
 
+    clients = _connections.get()
+    if clients is not None and "r2" in clients:
+        return clients["r2"][1]
     account = os.environ["R2_ACCOUNT_ID"]
     if not re.fullmatch("[a-fA-F0-9]{32}", account):
         raise ValueError("Invalid R2 account ID")
-    return boto3.client(
+    client = boto3.client(
         "s3",
         endpoint_url=f"https://{account}.r2.cloudflarestorage.com",
         region_name="auto",
@@ -182,6 +214,9 @@ def bucket_client():
             request_checksum_calculation="when_required", response_checksum_validation="when_required"
         ),
     )
+    if clients is not None:
+        clients["r2"] = (None, client)
+    return client
 
 
 def open_object(replica, start=0, end=None):
