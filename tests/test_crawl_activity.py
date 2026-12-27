@@ -1,0 +1,134 @@
+from contextlib import nullcontext
+from datetime import timedelta
+from unittest import TestCase
+from unittest.mock import patch
+
+from worker.api import app
+from worker.crawl import PAGE_SIZE
+from worker.database import connect
+from worker.ingest import queue
+from worker.jobs import claim
+
+
+class CrawlActivityTests(TestCase):
+    def setUp(self):
+        self.db = connect()
+        self.addCleanup(self.db.close)
+        self.addCleanup(self.db.rollback)
+        self.enterContext(
+            patch("worker.api.connect", return_value=nullcontext(self.db))
+        )
+        self.enterContext(patch("worker.api.private_fx.dashboard", return_value={}))
+        self.client = app.test_client()
+        self.now = self.db.execute("SELECT now() AS t").fetchone()["t"]
+
+    def dashboard(self, **params):
+        response = self.client.get("/api/crawl", query_string=params)
+        self.assertEqual(response.status_code, 200)
+        body = response.get_json()
+        activity = body["activity"]
+        self.assertEqual(activity["retrying"], body["retryCount"])
+        self.assertEqual(
+            activity["running"] + activity["queued"] + activity["retrying"],
+            body["counts"]["active"],
+        )
+        return body
+
+    def status(self, key):
+        queue(self.db, "status", key, {"source": "fxembed", "id": key})
+
+    def test_empty_or_only_running_has_no_pending_schedule(self):
+        empty = {
+            "running": 0,
+            "queued": 0,
+            "retrying": 0,
+            "nextRetryAt": None,
+            "nextQueuedAt": None,
+        }
+        self.assertEqual(self.dashboard()["activity"], empty)
+        self.status("11")
+        self.db.execute("UPDATE jobs SET attempts=1,last_error_code='http_500'")
+        claim(self.db, lane="source")
+        self.assertEqual(self.dashboard()["activity"], {**empty, "running": 1})
+
+    def test_activity_is_global_and_excludes_hidden_and_unrelated_jobs(self):
+        self.status("11")
+        claim(self.db, lane="source")
+        for key in ("12", "13", "14", "15", "16"):
+            self.status(key)
+        self.db.execute("INSERT INTO exclusions(post_id) VALUES ('16')")
+        queue(self.db, "download", "file", {})
+        self.db.execute("UPDATE jobs SET state='succeeded' WHERE dedupe_key='14'")
+        self.db.execute("UPDATE jobs SET state='paused' WHERE dedupe_key='15'")
+        self.db.execute(
+            """UPDATE jobs SET last_error_code='http_500',attempts=1,
+               run_after=now()+interval '1 hour' WHERE dedupe_key='12'"""
+        )
+        # A reset job may still have an old error but no attempts this run.
+        self.db.execute(
+            """UPDATE jobs SET last_error_code='http_500',run_after=now()-interval '1 hour'
+               WHERE dedupe_key='13'"""
+        )
+        for i in range(PAGE_SIZE):
+            self.status(str(100 + i))
+        expected = {
+            "running": 1,
+            "queued": PAGE_SIZE + 1,
+            "retrying": 1,
+            "nextRetryAt": (self.now + timedelta(hours=1)).isoformat(),
+            "nextQueuedAt": (self.now - timedelta(hours=1)).isoformat(),
+        }
+        for params in (
+            {"page": 2},
+            {"filter": "done"},
+            {"filter": "retry"},
+            {"filter": "active"},
+        ):
+            with self.subTest(params=params):
+                data = self.dashboard(**params)
+                self.assertEqual(data["activity"], expected)
+                self.assertEqual(data["counts"]["all"], PAGE_SIZE + 5)
+                if params.get("filter") == "retry":
+                    self.assertEqual([job["target"] for job in data["jobs"]], ["12"])
+
+    def test_next_times_match_provider_route_and_page_specific_scheduling(self):
+        for key in ("first", "next"):
+            queue(
+                self.db,
+                "timeline",
+                key,
+                {
+                    "source": "fxembed",
+                    "scope": key,
+                    "handle": key,
+                    "profileRoute": "replies",
+                },
+            )
+        self.db.execute(
+            """INSERT INTO source_progress(scope,state,cursor) VALUES ('next:fxembed','partial','c')"""
+        )
+        self.db.execute(
+            """UPDATE jobs SET attempts=1,last_error_code='http_500' WHERE dedupe_key='next'"""
+        )
+        self.db.execute(
+            """INSERT INTO provider_cooldowns(provider,retry_at) VALUES
+               ('fxembed',now()+interval '2 hours')"""
+        )
+        self.db.execute(
+            """INSERT INTO timeline_health(source,route,pagination,retry_at) VALUES
+               ('official','replies',false,now()+interval '1 hour'),
+               ('official','replies',true,now()+interval '3 hours'),
+               ('mirror','replies',true,now()+interval '4 hours'),
+               ('official','media',false,now()+interval '5 hours')"""
+        )
+        data = self.dashboard()
+        times = {job["target"]: job["runAfter"] for job in data["jobs"]}
+        self.assertEqual(times["first"], (self.now + timedelta(hours=2)).isoformat())
+        self.assertEqual(times["next"], (self.now + timedelta(hours=3)).isoformat())
+        self.assertEqual(data["activity"]["nextQueuedAt"], times["first"])
+        self.assertEqual(data["activity"]["nextRetryAt"], times["next"])
+        self.db.execute("UPDATE jobs SET run_after=now()+interval '6 hours'")
+        self.assertEqual(
+            self.dashboard()["activity"]["nextRetryAt"],
+            (self.now + timedelta(hours=6)).isoformat(),
+        )

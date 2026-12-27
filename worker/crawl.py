@@ -325,36 +325,55 @@ def dashboard(db, args):
     if not re.fullmatch(r"[1-9][0-9]{0,6}", page):
         raise ValueError("页码无效。")
     counts = {key: 0 for key in STATES}
-    retry_count = 0
-    visible = """WITH visible AS (
+    activity = {"running": 0, "queued": 0, "retrying": 0, "nextRetryAt": None, "nextQueuedAt": None}
+    visible = """WITH visible AS NOT MATERIALIZED (
         SELECT t.*, (t.job_state='ready' AND t.last_error_code IS NOT NULL AND EXISTS (
             SELECT FROM jobs j WHERE j.job_id=t.job_id AND j.attempts>0
         )) AS retry
         FROM collection_tasks t
         WHERE NOT (t.mode='status' AND EXISTS (SELECT FROM exclusions e WHERE e.post_id=t.target)))"""
+    # Keep the global schedule and the rows on this page consistent with claim().
+    cooldowns = """
+      LEFT JOIN provider_cooldowns c ON c.provider=r.provider
+      LEFT JOIN timeline_health h ON h.source='official' AND h.retry_at>now()
+          AND h.route=j.payload->>'profileRoute' AND h.pagination=(p.cursor IS NOT NULL)
+          AND r.provider='fxembed' AND r.mode='timeline' AND r.job_state='ready'"""
+    run_after = "greatest(j.run_after,c.retry_at,h.retry_at)"
+    # Only ready jobs need progress and cooldown lookups. Keep both groups in
+    # one snapshot so a lease change cannot count a task twice.
     for row in db.execute(
         visible
-        + """
-        SELECT job_state,count(*) n,count(*) FILTER (WHERE retry) retries
-        FROM visible GROUP BY job_state"""
+        + f"""
+        SELECT job_state,false AS retry,count(*) n,NULL AS next_at
+        FROM visible WHERE job_state<>'ready' GROUP BY job_state
+        UNION ALL
+        SELECT r.job_state,r.retry,count(*) n,min({run_after}) AS next_at
+        FROM visible r JOIN jobs j ON j.job_id=r.job_id AND j.state='ready'
+        LEFT JOIN source_progress p ON p.scope=r.scope AND r.mode='timeline' AND p.cursor IS NOT NULL
+        {cooldowns}
+        WHERE r.job_state='ready' GROUP BY r.job_state,r.retry"""
     ):
-        retry_count += row["retries"]
+        if row["job_state"] == "leased":
+            activity["running"] = row["n"]
+        elif row["job_state"] == "ready":
+            activity["retrying" if row["retry"] else "queued"] = row["n"]
+            activity["nextRetryAt" if row["retry"] else "nextQueuedAt"] = row["next_at"].isoformat()
         for key, states in STATES.items():
             if row["job_state"] in states:
                 counts[key] += row["n"]
     counts["all"] = sum(counts.values())
-    total = retry_count if selected == "retry" else counts[selected]
+    total = activity["retrying"] if selected == "retry" else counts[selected]
     pages = max(1, (total + PAGE_SIZE - 1) // PAGE_SIZE)
     page = min(int(page), pages)
     jobs = db.execute(
         visible
-        + """, recent AS (SELECT * FROM visible
+        + f""", recent AS (SELECT * FROM visible
         WHERE (%s OR job_state=ANY(%s) OR (%s AND retry))
         ORDER BY updated_at DESC,job_id DESC LIMIT %s OFFSET %s)
       SELECT r.job_id::text id,r.mode,r.target,r.provider,r.job_state state,r.last_error_code error,
              r.retry AS "autoRetry", j.payload->'mirror' AS mirror,
              h.retry_at AS "routeCoolingUntil",
-             r.updated_at AS "updatedAt",greatest(j.run_after,c.retry_at,h.retry_at) AS "runAfter",j.attempts,j.max_attempts AS "maxAttempts",
+             r.updated_at AS "updatedAt",{run_after} AS "runAfter",j.attempts,j.max_attempts AS "maxAttempts",
              r.requested_from AS "requestedFrom",r.requested_until AS "requestedUntil",
              p.state AS progress,coalesce(p.pages,0) pages,p.observed_from AS "observedFrom",p.observed_until AS "observedUntil",
              p.endpoint,p.reply_count AS "replyCount",p.direct_reply_count AS "directReplyCount",
@@ -371,10 +390,7 @@ def dashboard(db, args):
                  WHERE owner_user_id=(j.payload->>'anchorUserId')) END AS "archivedPosts",
              root.post_id IS NOT NULL AS saved
       FROM recent r JOIN jobs j USING(job_id) LEFT JOIN source_progress p ON p.scope=r.scope
-      LEFT JOIN provider_cooldowns c ON c.provider=r.provider
-      LEFT JOIN timeline_health h ON h.source='official' AND h.retry_at>now()
-          AND h.route=j.payload->>'profileRoute' AND h.pagination=(p.cursor IS NOT NULL)
-          AND r.provider='fxembed' AND r.mode='timeline' AND r.job_state='ready'
+      {cooldowns}
       LEFT JOIN posts root ON r.mode='status' AND root.post_id=r.target AND NOT root.is_stub
       LEFT JOIN targets t ON r.mode<>'status' AND t.handle=r.target
       LEFT JOIN current_authors a ON a.id=CASE WHEN r.mode='status' THEN root.author_user_id
@@ -394,7 +410,8 @@ def dashboard(db, args):
         "jobs": timestamps(jobs),
         "targets": targets(db),
         "counts": counts,
-        "retryCount": retry_count,
+        "retryCount": activity["retrying"],
+        "activity": activity,
         "page": page,
         "pages": pages,
         "interval": interval(),
