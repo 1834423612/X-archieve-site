@@ -45,6 +45,12 @@ class VideoRecovery(TestCase):
 
     @contextmanager
     def response(self, url, byte_range=None, **kwargs):
+        if url == HLS:
+            # The outer NamedTemporaryFile still owns this name. Losing it
+            # could mask a CDN or playlist failure during context cleanup.
+            spool = list((jobs.ROOT / ".state" / "spool").glob("*.part"))
+            self.assertEqual(len(spool), 1)
+            self.assertEqual(spool[0].stat().st_size, 0)
         self.calls.append(url)
         data = self.files[url]
         if isinstance(data, Exception):

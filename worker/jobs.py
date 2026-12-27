@@ -1228,7 +1228,9 @@ def _save_download(db, job, variant, path):
         if not alternate:
             raise
         db.commit()
-        path.unlink()
+        # Free the invalid bytes but leave the name for NamedTemporaryFile
+        # cleanup if the alternate fails before its atomic replacement.
+        path.write_bytes(b"")
         try:
             download(alternate, path, expected_scope=video_scope(primary))
         except VideoValidationError:
