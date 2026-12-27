@@ -355,7 +355,7 @@ test("只在登录时提交管理码，刷新保留登录，每个账号一次�
   ).toBeVisible();
   expect(calls).toEqual([loginCall]);
   await page.reload();
-  await filter.click();
+  await expect(filter).toHaveAttribute("aria-pressed", "true");
   await expect(main.getByRole("button", { name: "退出登录" })).toBeVisible();
   await account(main).click();
   await expect(dialog.getByLabel("本机管理码")).toHaveCount(0);

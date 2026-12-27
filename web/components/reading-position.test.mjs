@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  cameFromFeed,
-  rememberFeed,
-  returnPosition,
+  enterView,
+  readFeed,
+  rememberPostMarks,
+  saveFeed,
+  hasPreviousView,
 } from "./reading-position.js";
 
 function browser(t, crypto) {
@@ -29,30 +31,31 @@ test("普通 HTTP 缺少 randomUUID 时仍可进入帖子并恢复分页和滚�
   const history = browser(t, {});
   t.mock.method(Date, "now", () => 1700000000000);
   const extra = { posts: [{ id: "103" }], nextCursor: "page-3" };
-  rememberFeed("/feed", "103", extra);
+  const original = enterView();
+  saveFeed("/feed", extra);
   const first = history.state;
-  assert.ok(first.archiveFeed);
+  assert.ok(first.archiveView);
   assert.equal(first.next, "preserved");
-  assert.deepEqual(returnPosition("/feed"), {
-    key: first.archiveFeed,
-    endpoint: "/feed",
-    postId: "103",
-    extra,
-    y: 415,
-  });
-  assert.equal(cameFromFeed("103"), true);
-  assert.equal(returnPosition("/feed?kind=reply"), null);
-
-  rememberFeed("/feed", "104", null);
-  assert.notEqual(history.state.archiveFeed, first.archiveFeed);
-  assert.equal(cameFromFeed("103"), false);
+  assert.equal(hasPreviousView(), false);
+  assert.deepEqual(readFeed("/feed"), extra);
+  assert.equal(readFeed("/feed?kind=reply"), null);
+  history.state = { next: "new" };
+  const child = enterView();
+  saveFeed("/feed", { posts: [{ id: "104" }] });
+  assert.equal(hasPreviousView(), true);
+  assert.notEqual(history.state.archiveView, first.archiveView);
+  rememberPostMarks("103", { liked: true });
   history.state = first;
-  assert.equal(returnPosition("/feed"), null);
+  assert.equal(enterView(), original);
+  assert.equal(hasPreviousView(), false);
+  assert.deepEqual(readFeed("/feed").posts, [{ id: "103", liked: true }]);
+  assert.equal(child.extra.posts[0].id, "104");
+  assert.equal(JSON.stringify(history.state).includes("page-3"), false);
 });
 
 test("安全上下文保留浏览器生成的历史标识", (t) => {
   const history = browser(t, { randomUUID: () => "browser-uuid" });
-  rememberFeed("/feed", "205", null);
-  assert.equal(history.state.archiveFeed, "browser-uuid");
-  assert.equal(returnPosition("/feed").postId, "205");
+  const visit = enterView();
+  assert.equal(history.state.archiveView, "browser-uuid");
+  assert.equal(visit, enterView());
 });

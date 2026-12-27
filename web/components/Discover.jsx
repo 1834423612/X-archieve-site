@@ -16,6 +16,7 @@ import Icon from "./Icon";
 import { primary, button, iconButton } from "./styles";
 import AuthorExport from "./AuthorExport";
 import { Feed } from "./Timeline";
+import { useViewState } from "./useViewMemory";
 
 const authorPath = (a) =>
   a.id ? "/authors/" + encodeURIComponent(a.id) : "/crawl";
@@ -289,7 +290,10 @@ function AuthorSource({ a, viewing = false }) {
 
 function AuthorRow({ a }) {
   return (
-    <li className="relative px-4 py-3 transition-colors duration-200 hover:bg-hover">
+    <li
+      data-reading-item={"author-" + (a.id || a.handle)}
+      className="relative px-4 py-3 transition-colors duration-200 hover:bg-hover"
+    >
       <AuthorIdentity
         author={a}
         href={authorPath(a)}
@@ -306,7 +310,7 @@ function AuthorRow({ a }) {
 }
 
 export function Authors({ accounts, actions, filters }) {
-  const [value, setValue] = useState("");
+  const [value, setValue] = useViewState("author-query", "");
   if (accounts.error)
     return <ErrorBox text={accounts.error} retry={actions.refresh} />;
   if (!accounts.data) return <Loading />;

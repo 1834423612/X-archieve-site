@@ -17,7 +17,8 @@ import Exports from "./Exports";
 import { Manage } from "./Manage";
 import StorageUsage from "./StorageUsage";
 import { useResource, queryPath } from "./client";
-import { cameFromFeed } from "./reading-position";
+import { hasPreviousView } from "./reading-position";
+import { useReadingHistory } from "./useViewMemory";
 import { iconButton } from "./styles";
 import { Settings, Summary, ArchiveDialog } from "./ArchiveDialog";
 import { Navigation, Drawer, Composer, Logo, home } from "./Navigation";
@@ -35,11 +36,11 @@ const titles = {
   search: "探索",
 };
 // A document referrer says nothing about the previous client-side route.
-function hasReaderHistory(section, id) {
+function hasReaderHistory() {
   const navigation = window.navigation;
   if (!navigation?.currentEntry) {
-    // Some browsers (including plain HTTP) can only confirm a remembered feed.
-    return section === "posts" && history.length > 1 && cameFromFeed(id);
+    // Plain HTTP and older browsers may not expose the Navigation API.
+    return history.length > 1 && hasPreviousView();
   }
   const entry = navigation.entries()[navigation.currentEntry.index - 1];
   if (!entry?.sameDocument || !entry.url) return false;
@@ -71,7 +72,7 @@ function TopBar({
       aria-label="返回时间线"
       href={home}
       onNavigate={(e) => {
-        if (!hasReaderHistory(section, id)) return;
+        if (!hasReaderHistory()) return;
         e.preventDefault();
         router.back();
       }}
@@ -193,6 +194,7 @@ function TopBar({
 
 export default function Reader({ section, id, filters }) {
   const router = useRouter();
+  useReadingHistory(JSON.stringify([section, id, filters]));
   const [revision, setRevision] = useState(0);
   const [statusRevision, setStatusRevision] = useState(0);
   const [dialog, setDialog] = useState(null);

@@ -4,6 +4,7 @@ import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
 import { downloadZip, labels, working } from "./AuthorExport";
 import { api, dateLabel, mutate, queryPath, useResource } from "./client";
+import { useViewState } from "./useViewMemory";
 import Icon from "./Icon";
 import { AuthorName, Avatar, Empty, ErrorBox, Loading } from "./Shared";
 import {
@@ -236,9 +237,12 @@ function Package({ job, submit, busy, update }) {
   );
 }
 
+const isExportGroup = (value) => tabs.some(([key]) => key === value);
+const firstPage = [];
+
 export default function Exports() {
-  const [group, setGroup] = useState("all");
-  const [pages, setPages] = useState([]);
+  const [group, setGroup, ready] = useViewState("exports", "all", isExportGroup);
+  const [pages, setPages] = useViewState("export-pages", firstPage);
   const [picker, setPicker] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -248,6 +252,7 @@ export default function Exports() {
   const path = queryPath("/exports", { group, cursor: pages.at(-1) });
   const data = result?.path === path ? result.data : null;
   useEffect(() => {
+    if (!ready) return;
     const controller = new AbortController();
     const { signal } = controller;
     let timer,
@@ -285,7 +290,7 @@ export default function Exports() {
       clearTimeout(timer);
       document.removeEventListener("visibilitychange", visibility);
     };
-  }, [path, revision, group]);
+  }, [path, revision, group, ready]);
   function reset(next) {
     setGroup(next);
     setPages([]);

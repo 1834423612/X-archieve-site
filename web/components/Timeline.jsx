@@ -7,11 +7,8 @@ import Icon from "./Icon";
 import { previewText, textParts } from "./post-text.mjs";
 import Share from "./Share";
 import { actionIcon, AuthorCard, PostMenu } from "./PostMenus";
-import {
-  rememberFeed,
-  rememberPostMarks,
-  returnPosition,
-} from "./reading-position";
+import { readFeed, rememberPostMarks, saveFeed } from "./reading-position";
+import { useViewState } from "./useViewMemory";
 import {
   button,
   field,
@@ -567,7 +564,6 @@ function PostCard({
   post,
   detail = false,
   onMarks,
-  remember,
   quote,
   tile,
   connected,
@@ -838,6 +834,7 @@ function PostCard({
   return (
     <article
       id={detail ? "focused-post" : undefined}
+      data-reading-item={"post-" + (post.eventId || post.id)}
       className={
         tile
           ? "group/tile relative aspect-square min-w-0 bg-surface"
@@ -846,20 +843,6 @@ function PostCard({
               ? "scroll-mt-[53px] border-b border-line"
               : "cursor-pointer pb-3 transition-colors duration-200 hover:bg-hover")
       }
-      onClickCapture={(e) => {
-        if (
-          !remember ||
-          e.button !== 0 ||
-          e.ctrlKey ||
-          e.metaKey ||
-          e.shiftKey ||
-          e.altKey
-        )
-          return;
-        const url = e.target.closest("a[href]")?.getAttribute("href");
-        if (url?.startsWith("/posts/"))
-          remember(decodeURIComponent(url.slice(7).split("#")[0]));
-      }}
       onClick={(e) => {
         if (
           detail ||
@@ -867,7 +850,6 @@ function PostCard({
           window.getSelection()?.toString()
         )
           return;
-        remember?.(post.id);
         router.push(href);
       }}
     >
@@ -1000,20 +982,13 @@ function FeedResults({
   retry,
   first,
 }) {
-  const restoring = useRef(returnPosition(endpoint));
-  const [extra, setExtra] = useState(() => restoring.current?.extra || null);
-  useLayoutEffect(() => {
-    if (!first.data || !restoring.current) return;
-    const { y } = restoring.current;
-    const frame = requestAnimationFrame(() => {
-      window.scrollTo(0, y);
-      restoring.current = null;
-    });
-    return () => cancelAnimationFrame(frame);
-  }, [first.data]);
+  const [extra, setExtra] = useState(() => readFeed(endpoint));
   const [busy, setBusy] = useState(false);
   const [moreError, setMoreError] = useState("");
   const [marks, setMarks] = useState({});
+  useLayoutEffect(() => {
+    saveFeed(endpoint, extra, marks);
+  }, [endpoint, extra, marks]);
   if (first.error) return <ErrorBox text={first.error} retry={retry} />;
   if (!first.data) return <Loading />;
   const combined = new Map(
@@ -1106,7 +1081,6 @@ function FeedResults({
             tile={grid}
             quote={byId.get(p.quoteId)}
             key={p.eventId || p.id}
-            remember={(postId) => rememberFeed(endpoint, postId, extra, marks)}
             post={p}
             onMarks={(id, values) => {
               setMarks((old) => ({ ...old, [id]: { ...old[id], ...values } }));
@@ -1126,6 +1100,8 @@ function FeedResults({
   );
 }
 
+const isGridMode = (value) => typeof value === "boolean";
+
 export function Feed({ section, id, filters, revision, retry }) {
   const path = section === "authors" ? authorUrl(id) : "/" + section;
   const endpoint = queryPath("/feed", {
@@ -1144,7 +1120,11 @@ export function Feed({ section, id, filters, revision, retry }) {
   const [count, setCount] = useState(null);
   const media =
     section === "media" || (section === "authors" && filters.kind === "media");
-  const [grid, setGrid] = useState(true);
+  const [grid, setGrid] = useViewState(
+    "media-grid",
+    true,
+    media ? isGridMode : undefined,
+  );
   async function updateCount() {
     try {
       const data = await api(endpoint);

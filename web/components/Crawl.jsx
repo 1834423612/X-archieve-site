@@ -4,6 +4,7 @@ import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
 import { Cooldowns, QueueActivity } from "./QueueActivity";
 import { api, mutate } from "./client";
+import { useViewState } from "./useViewMemory";
 import { JobRow, TargetRow } from "./CrawlRows";
 import {
   matchPrivate,
@@ -167,7 +168,20 @@ function summary({ queued, added, duplicates, excluded }) {
   );
 }
 
-function useDashboard(filter, page) {
+const defaultView = { filter: "all", page: 1 };
+function validQueueView(value) {
+  return (
+    typeof value?.filter === "string" &&
+    (Object.hasOwn(filters, value.filter) ||
+      ["private", "retry"].includes(value.filter)) &&
+    Number.isInteger(value.page) &&
+    value.page >= 1 &&
+    value.page <= 9999999 &&
+    (!["targets", "private"].includes(value.filter) || value.page === 1)
+  );
+}
+
+function useDashboard(filter, page, ready) {
   const [snapshot, setSnapshot] = useState(null);
   const [revision, setRevision] = useState(0);
   const path =
@@ -176,6 +190,7 @@ function useDashboard(filter, page) {
     "&page=" +
     page;
   useEffect(() => {
+    if (!ready) return;
     const controller = new AbortController();
     let timer;
     async function load() {
@@ -230,7 +245,7 @@ function useDashboard(filter, page) {
       clearTimeout(timer);
       document.removeEventListener("visibilitychange", visible);
     };
-  }, [path, revision]);
+  }, [path, revision, ready]);
   return {
     ...(snapshot?.path === path ? snapshot : null),
     refresh: () => setRevision((r) => r + 1),
@@ -238,13 +253,22 @@ function useDashboard(filter, page) {
 }
 
 export function Crawl({ onChange }) {
-  const [filter, setFilter] = useState("all");
-  const [page, setPage] = useState(1);
+  const [{ filter, page }, setView, ready] = useViewState(
+    "crawl",
+    defaultView,
+    validQueueView,
+  );
   const privateOnly = filter === "private";
   const { data, error, updated, refresh } = useDashboard(
     privateOnly ? "all" : filter,
     page,
+    ready,
   );
+  useEffect(() => {
+    // The server clamps old page numbers when a live queue shrinks.
+    if (data?.page > 0 && data.page < page) setView({ filter, page: data.page });
+    if (privateOnly && data && !data.privateFx) setView(defaultView);
+  }, [data, page, filter, privateOnly, setView]);
   const [privateId, setPrivateId] = useState(null);
   const session = data?.privateFx;
   const selected = session?.targets.find((item) => item.id === privateId);
@@ -265,8 +289,7 @@ export function Crawl({ onChange }) {
   const [notice, setNotice] = useState(null);
   const toolbar = useRef(null);
   function switchTo(next) {
-    setFilter(next);
-    setPage(1);
+    setView({ filter: next, page: 1 });
     setNotice(null);
   }
   async function act(path, message, body = {}, reportError) {
@@ -305,7 +328,7 @@ export function Crawl({ onChange }) {
       ? data.providerCoolingUntil
       : null;
   function paginate(next) {
-    setPage(next);
+    setView({ filter, page: next });
     toolbar.current?.scrollIntoView({ block: "start" });
   }
   return (

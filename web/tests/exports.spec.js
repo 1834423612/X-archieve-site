@@ -92,6 +92,23 @@ test("离线包按状态分页，下载复核失效保护，在历史页可重�
   expect(state.count()).toBe(1);
 });
 
+test("切换页面后返回离线包，恢复历史页，凭据和游标不落盘", async ({ page }) => {
+  await setup(page);
+  await page.goto("/exports");
+  const history = page.getByRole("button", { name: "历史记录", exact: true });
+  await history.click();
+  await page.getByRole("button", { name: "下一页" }).click();
+  const failed = page.getByRole("article").filter({ hasText: "离线包生成失败" });
+  await expect(failed).toBeVisible();
+  const nav = page.getByRole("navigation", { name: "主导航" });
+  await nav.getByRole("link", { name: "归档作者" }).click();
+  await expect(page).toHaveURL("/authors");
+  await page.goBack();
+  await expect(history).toHaveAttribute("aria-current", "page");
+  await expect(failed).toBeVisible();
+  expect(await page.evaluate(() => JSON.stringify(sessionStorage))).not.toContain("001");
+});
+
 test("手机离线包从空队列新建，搜索、关闭、刷新后保留任务", async ({ page }) => {
   const state = await setup(page);
   await page.setViewportSize({ width: 320, height: 650 });

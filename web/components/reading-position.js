@@ -1,11 +1,42 @@
-// Kept in this tab's memory. A history entry points to its own paginated feed.
-let last = null;
+// Keep contents and opaque cursors in memory. Browser history only gets an
+// opaque key, and page one is always revalidated against the local archive.
+const views = new Map();
+const capacity = 16;
+let active = null;
 let sequence = 0;
 
-// Page one is fetched again on return. Later pages come from the snapshot, so
-// apply only confirmed changes and keep distinct repost events intact.
+function current() {
+  return typeof window !== "undefined" && views.get(history.state?.archiveView);
+}
+
+// Called from layout effects after Next.js has committed the history entry.
+// The same visit survives nested routes, back/forward and repeated URLs.
+export function enterView() {
+  let view = current();
+  if (!view) {
+    const key =
+      globalThis.crypto?.randomUUID?.() ?? `view-${Date.now()}-${++sequence}`;
+    view = { key, previous: active?.key, fields: new Map(), y: 0 };
+    history.replaceState({ ...history.state, archiveView: key }, "");
+  }
+  views.delete(view.key);
+  views.set(view.key, view);
+  if (views.size > capacity) views.delete(views.keys().next().value);
+  active = view;
+  return view;
+}
+
+export function hasPreviousView() {
+  return views.has(current()?.previous);
+}
+
+export function readFeed(endpoint) {
+  const view = current();
+  return view?.endpoint === endpoint ? view.extra : null;
+}
+
 function markedPages(extra, changes) {
-  if (!extra || !changes) return extra;
+  if (!extra || !changes || !Object.keys(changes).length) return extra;
   return {
     ...extra,
     posts: extra.posts.map((p) =>
@@ -14,35 +45,15 @@ function markedPages(extra, changes) {
   };
 }
 
+export function saveFeed(endpoint, extra, marks) {
+  const view = enterView();
+  view.endpoint = endpoint;
+  view.extra = markedPages(extra, marks);
+}
+
 export function rememberPostMarks(id, values) {
-  if (last?.extra) last.extra = markedPages(last.extra, { [id]: values });
-}
-
-export function rememberFeed(endpoint, postId, extra, marks) {
-  // Plain HTTP may lack randomUUID. This key only identifies a history entry.
-  const key =
-    globalThis.crypto?.randomUUID?.() ?? `feed-${Date.now()}-${++sequence}`;
-  history.replaceState({ ...history.state, archiveFeed: key }, "");
-  last = {
-    key,
-    endpoint,
-    postId,
-    extra: markedPages(extra, marks),
-    y: window.scrollY,
-  };
-}
-
-export function returnPosition(endpoint) {
-  if (
-    typeof window === "undefined" ||
-    !last ||
-    history.state?.archiveFeed !== last.key ||
-    last.endpoint !== endpoint
-  )
-    return null;
-  return last;
-}
-
-export function cameFromFeed(postId) {
-  return last?.postId === postId;
+  for (const view of views.values()) {
+    if (view.extra?.posts.some((p) => p.id === id))
+      view.extra = markedPages(view.extra, { [id]: values });
+  }
 }
