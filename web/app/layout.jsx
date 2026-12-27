@@ -17,7 +17,9 @@ export default async function Layout({ children }) {
       data-theme={dark ? "dark" : "light"}
       data-autoplay={autoplay ? "1" : "0"}
     >
-      <body>{children}</body>
+      {/* Browser extensions can add attributes before hydration. Only the
+          static body wrapper is exempt, descendants keep normal checks. */}
+      <body suppressHydrationWarning>{children}</body>
     </html>
   );
 }
