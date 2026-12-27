@@ -4,12 +4,13 @@ import signal
 import tempfile
 import threading
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime
 from pathlib import Path
+from time import monotonic
 
 import urllib3
-from psycopg import OperationalError, sql
+from psycopg import OperationalError, Pipeline, sql
 from psycopg.types.json import Jsonb
 
 from . import provider_limit, public_recovery, reply_queue, route_health
@@ -1417,19 +1418,37 @@ def recover_lease(job, failure):
         )
 
 
+_maintenance_lock = threading.Lock()
+_next_maintenance = 0.0
+
+
+def _maintenance_due():
+    """Share housekeeping across service lanes. A failed sweep retries next interval."""
+    global _next_maintenance
+    with _maintenance_lock:
+        now = monotonic()
+        if now < _next_maintenance:
+            return False
+        _next_maintenance = now + 10
+        return True
+
+
 def tick(*, lane="all", stopped=None):
     job = failure = None
     try:
         with connect() as db:
-            # Maintenance takes the archive writer lock. Dedicated lanes can
-            # claim work even when another transaction is updating the archive.
-            if lane in ("all", "archive", "source"):
-                schedule(db)
-                reap_uploads(db)
-                reap_exports(db)
-            if stopped is not None and stopped.is_set():
-                return False
-            job = claim(db, lane=lane)
+            # Send adjacent statements without holding the archive writer lock
+            # for a network round trip per statement. Only orphan/expiry scans
+            # share a timer. Scheduling, leases and claims run on every poll.
+            with db.pipeline() if Pipeline.is_supported() else nullcontext():
+                if lane in ("all", "archive", "source"):
+                    schedule(db)
+                    if lane == "all" or _maintenance_due():
+                        reap_uploads(db)
+                        reap_exports(db)
+                if stopped is not None and stopped.is_set():
+                    return False
+                job = claim(db, lane=lane)
             if job and lane == "mirror":
                 job["_mirrorLease"] = True
             if stopped is not None and stopped.is_set():

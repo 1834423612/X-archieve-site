@@ -3,6 +3,8 @@
 import hashlib
 import io
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from pathlib import Path
 from unittest import TestCase
 from unittest.mock import MagicMock, patch
@@ -12,6 +14,45 @@ from PIL import Image
 from worker import jobs, media
 from worker.database import connect
 from worker.ingest import ingest_page
+
+
+class QueueMaintenance(TestCase):
+    def test_periodic_sweep_is_shared_without_delaying_scheduling_or_claims(self):
+        with (
+            connect() as db,
+            patch.object(jobs, "connect", return_value=nullcontext(db)),
+            patch.object(jobs, "_next_maintenance", 0, create=True),
+            patch("worker.jobs.monotonic", create=True) as clock,
+            patch.object(jobs, "schedule", wraps=jobs.schedule) as schedule,
+            patch.object(jobs, "reap_uploads", wraps=jobs.reap_uploads) as uploads,
+            patch.object(jobs, "reap_exports", wraps=jobs.reap_exports) as exports,
+            patch.object(jobs, "claim", wraps=jobs.claim) as claim,
+        ):
+            clock.return_value = 100
+            self.assertFalse(jobs.tick(lane="source"))
+            self.assertFalse(jobs.tick(lane="source"))
+            clock.return_value = 109
+            self.assertFalse(jobs.tick(lane="archive"))
+            clock.return_value = 110
+            self.assertFalse(jobs.tick(lane="source"))
+            self.assertEqual(schedule.call_count, 4)
+            self.assertEqual(claim.call_count, 4)
+            self.assertEqual(uploads.call_count, 2)
+            self.assertEqual(exports.call_count, 2)
+            self.assertFalse(jobs.tick(lane="all"))
+            self.assertEqual(uploads.call_count, 3)
+            self.assertEqual(exports.call_count, 3)
+            db.rollback()
+
+    def test_only_one_lane_wins_each_sweep_interval(self):
+        with (
+            patch.object(jobs, "_next_maintenance", 0, create=True),
+            patch("worker.jobs.monotonic", create=True) as clock,
+            ThreadPoolExecutor(max_workers=4) as pool,
+        ):
+            for now in (100, 110, 121):
+                clock.return_value = now
+                self.assertEqual(sum(pool.map(lambda _: jobs._maintenance_due(), range(12))), 1)
 
 
 class DownloadPublication(TestCase):
