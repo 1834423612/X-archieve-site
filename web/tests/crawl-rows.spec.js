@@ -6,6 +6,17 @@ const later = "2026-01-15T11:45:27Z";
 
 test.use({ timezoneId: "Asia/Shanghai" });
 
+test("补查进度区分评论子任务和文章列表", async ({ page }) => {
+  const { main, changes } = await dashboard(page, [
+    { mode: "status", target: "853", replyQueue: true, replyExpected: 9 },
+    { target: "writer", recoveryRoute: "articles", endpoint: "fxembed-v2-profile-articles" },
+  ]);
+  await expect(main.getByText("评论补抓", { exact: true })).toBeVisible();
+  await expect(main.getByText(/来源记录 9 条评论/)).toBeVisible();
+  await expect(main.getByText("补抓文章", { exact: true })).toBeVisible();
+  expect(changes).toEqual([]);
+});
+
 async function dashboard(page, jobs, options = {}) {
   await page.clock.setFixedTime(new Date(now));
   const changes = [];

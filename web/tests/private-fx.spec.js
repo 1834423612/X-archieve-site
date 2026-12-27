@@ -43,6 +43,30 @@ const limits = {
   used: 5,
 };
 const future = "2099-01-01T01:03:00Z";
+
+test("补查进度显示本人回复和独立列表，不触发额外授权", async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 790 });
+  const { main, filter, calls } = await dashboard(page, {
+    targets: [
+      {
+        ...profile,
+        saved: 23,
+        savedReplies: 7,
+        author: boundAuthor,
+        action: "next",
+        run: { ...run, listing: "profile_replies", rechecking: true },
+      },
+      post,
+    ],
+  });
+  await filter.click();
+  const row = main.getByRole("listitem").first();
+  await expect(row).toContainText("含本人回复 7 条");
+  await expect(row).toContainText("备用含回复时间线");
+  await expect(row).toContainText("复查本人回复");
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(320);
+  expect(calls).toEqual([]);
+});
 const first = { ...profile, freeBinding: true };
 const run = {
   state: "running",

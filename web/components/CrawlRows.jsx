@@ -62,6 +62,7 @@ const states = {
   status_unavailable: "来源未返回所请求的帖子。请确认原帖仍然可见。",
   invalid_response: "来源返回的数据不完整，已保留上次有效记录。",
   missing_replies: "来源未提供这页评论，已保存的帖子仍可查看。",
+  reply_scope_changed: "账号已暂停、权限已变化或原帖不再允许补抓，评论任务已停止。",
   profile_origin_invalid: "账号资料的备用来源配置有误。",
   source_unavailable: "来源暂时没有提供可用数据。",
   ValueError: "来源数据无法解析，请检查内容格式。",
@@ -81,6 +82,8 @@ const replyStates = {
 };
 const endpoints = {
   "fxembed-v2-conversation": "FxEmbed · 会话 v2",
+  "fxembed-v2-thread": "FxEmbed · 同作者串帖",
+  "fxembed-v2-profile-articles": "FxEmbed · 文章列表",
   "fxembed-v2-status": "FxEmbed · 单帖 v2",
   "fxembed-v1-status": "FxEmbed · 单帖 v1",
   "fxembed-v2-profile-replies": "FxEmbed · 账号帖子和回复",
@@ -497,9 +500,21 @@ export function JobRow({ job, busy, act, providerUntil, openPrivate }) {
           <p className="truncate">{name}</p>
         )}
         <p className="tabular-nums">
+          {job.replyQueue && (
+            <>
+              <b className="mr-2 text-link">评论补抓</b>
+              {job.replyExpected > 0 && (
+                <span>来源记录 {job.replyExpected} 条评论 · </span>
+              )}
+            </>
+          )}
           {job.recoveryRoute && (
             <b className="mr-2 text-link">
-              {job.recoveryRoute === "media" ? "补抓媒体" : "补抓帖子"}
+              {job.recoveryRoute === "media"
+                ? "补抓媒体"
+                : job.recoveryRoute === "articles"
+                  ? "补抓文章"
+                  : "补抓帖子"}
             </b>
           )}
           {endpoints[job.endpoint] || providerName(job.provider)}

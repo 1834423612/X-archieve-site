@@ -285,6 +285,21 @@ function LocalTime({ at }) {
   );
 }
 
+const listingNames = {
+  profile_result: "备用账号资料",
+  replies: "含回复时间线",
+  profile_replies: "备用含回复时间线",
+  statuses: "普通帖子列表",
+  profile_statuses: "备用帖子列表",
+  media: "媒体列表",
+  articles: "文章列表",
+  profile_articles: "备用文章列表",
+  status: "单帖",
+  by_id: "备用单帖",
+  by_rest_ids: "单帖查询（三）",
+  by_ids: "单帖查询（四）",
+};
+
 function RunProgress({ item, session, providerUntil, compact }) {
   const { run } = item;
   const binding = firstBinding(item);
@@ -305,11 +320,13 @@ function RunProgress({ item, session, providerUntil, compact }) {
   return (
     <span className="block text-[13px] leading-5 tabular-nums text-secondary">
       <span className={"font-semibold " + tone}>
-        {run.state === "retry" && run.retries > 0
-          ? "等待第 " + run.retries + " 次重试"
-          : run.state === "quota" && !exhausted
-            ? "已停止"
-            : (runLabels[run.state] ?? "进度更新中")}
+        {run.rechecking && isActive(item)
+          ? "复查本人回复"
+          : run.state === "retry" && run.retries > 0
+            ? "等待第 " + run.retries + " 次重试"
+            : run.state === "quota" && !exhausted
+              ? "已停止"
+              : (runLabels[run.state] ?? "进度更新中")}
       </span>
       {compact && (
         <>
@@ -323,7 +340,13 @@ function RunProgress({ item, session, providerUntil, compact }) {
         <>
           {" "}
           · <span className="whitespace-nowrap">{run.pages} 页</span>
+          {Number.isInteger(item.savedReplies) && (
+            <span className="whitespace-nowrap"> · 含本人回复 {item.savedReplies} 条</span>
+          )}
         </>
+      )}
+      {listingNames[run.listing] && (
+        <span className="block">{listingNames[run.listing]}</span>
       )}
       {run.message && (
         <span className="block wrap-anywhere">{run.message}</span>
