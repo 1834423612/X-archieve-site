@@ -12,6 +12,7 @@ const states = {
   ready: "排队中",
   retry: "等待重试",
   cooling: "接口冷却中",
+  limited: "限流等待",
   leased: "抓取中",
   paused: "已暂停",
   dead_letter: "重试已用尽",
@@ -278,7 +279,7 @@ function Identity({ author, handle, fallback, href }) {
 function State({ value, partial }) {
   const color = ["leased", "syncing", "retry"].includes(value)
     ? "text-link bg-accent/10"
-    : partial || ["paused", "dead_letter", "cooling"].includes(value)
+    : partial || ["paused", "dead_letter", "cooling", "limited"].includes(value)
       ? "bg-amber-500/10 text-amber-700 dark:text-amber-400"
       : value === "succeeded"
         ? "bg-emerald-500/10 text-emerald-700 dark:text-emerald-400"
@@ -298,14 +299,21 @@ function State({ value, partial }) {
   );
 }
 
-export function JobRow({ job, busy, act }) {
+export function JobRow({ job, busy, act, providerUntil }) {
   const active = ["ready", "leased"].includes(job.state);
   const partial =
     ["media_only", "posts_only", "partial_scan"].includes(job.progress) ||
     ["partial", "status_only"].includes(job.replyState);
   const manual = job.error === "manual_pause";
+  const limited =
+    job.state === "ready" && job.provider === "fxembed" && providerUntil;
   const cooling =
-    job.state === "ready" && Date.parse(job.routeCoolingUntil) > Date.now();
+    limited ||
+    (job.state === "ready" && Date.parse(job.routeCoolingUntil) > Date.now());
+  const earliest =
+    limited && !(Date.parse(job.runAfter) >= Date.parse(providerUntil))
+      ? providerUntil
+      : job.runAfter;
   const canContinue = job.error === "page_budget";
   const label = active
     ? "暂停"
@@ -347,7 +355,15 @@ export function JobRow({ job, busy, act }) {
             )}
           </div>
           <State
-            value={cooling ? "cooling" : job.autoRetry ? "retry" : job.state}
+            value={
+              limited
+                ? "limited"
+                : cooling
+                  ? "cooling"
+                  : job.autoRetry
+                    ? "retry"
+                    : job.state
+            }
             partial={job.state === "succeeded" && partial}
           />
         </div>
@@ -395,8 +411,8 @@ export function JobRow({ job, busy, act }) {
         {cooling ? (
           <p className="mt-1">
             最早执行{" "}
-            <time dateTime={job.runAfter} className="tabular-nums">
-              {dateLabel(job.runAfter, true)}
+            <time dateTime={earliest} className="tabular-nums">
+              {dateLabel(earliest, true)}
             </time>
           </p>
         ) : job.autoRetry ? (

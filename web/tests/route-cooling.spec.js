@@ -7,6 +7,7 @@ test("接口冷却按来源和翻页范围显示，任务保留原错误和独�
   const until = "2099-10-18T15:10:00Z";
   const later = "2099-10-18T15:40:00Z";
   const past = "2020-01-01T01:02:00Z";
+  let providerCoolingUntil = null;
   const original = {
     id: "1",
     mode: "timeline",
@@ -42,6 +43,7 @@ test("接口冷却按来源和翻页范围显示，任务保留原错误和独�
         syncSeconds: 3600,
         pageBudget: 25,
         dualSource: true,
+        providerCoolingUntil,
         routeCooldowns,
         jobs: [
           original,
@@ -108,9 +110,41 @@ test("接口冷却按来源和翻页范围显示，任务保留原错误和独�
     await page.evaluate(() => document.documentElement.scrollWidth),
   ).toBeLessThanOrEqual(320);
 
+  const refresh = main.getByRole("button", { name: "刷新抓取状态" });
+  providerCoolingUntil = "2099-10-18T15:20:00Z";
+  await refresh.click();
+  const alert = main.getByRole("status").filter({ hasText: "全局限流等待" });
+  await expect(alert).toBeVisible();
+  await expect(alert.locator("time")).toHaveAttribute(
+    "datetime",
+    providerCoolingUntil,
+  );
+  await expect(alert).toContainText("手动重试");
+  await expect(alert).toContainText("自动探测");
+  await expect(alert).toContainText("已存内容仍可阅读");
+  await expect(main).not.toContainText("其他接口继续");
+  await expect(delayed.locator("time:visible")).toHaveAttribute(
+    "datetime",
+    later,
+  );
+  const running = rows.filter({ hasText: "@running" });
+  await expect(running).not.toContainText(/已进入队列|第 6 次尝试/);
+  await expect(running.locator("time:visible")).toHaveAttribute(
+    "datetime",
+    providerCoolingUntil,
+  );
+  expect(
+    await page.evaluate(() => document.documentElement.scrollWidth),
+  ).toBeLessThanOrEqual(320);
+
+  providerCoolingUntil = past;
+  await refresh.click();
+  await expect(alert).toHaveCount(0);
+  await expect(panel.locator("summary")).toBeVisible();
+  await expect(running).toContainText("已进入队列");
   routeCooldowns = [];
   original.routeCoolingUntil = null;
-  await main.getByRole("button", { name: "刷新抓取状态" }).click();
+  await refresh.click();
   await expect(panel).toHaveCount(0);
   await expect(delayed).toContainText("第 6 次尝试");
   await expect(delayed).not.toContainText("接口冷却中");

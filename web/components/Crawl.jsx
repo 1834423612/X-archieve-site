@@ -143,6 +143,36 @@ function Intake({ data, busy, submit }) {
 
 const routeNames = { statuses: "帖子", replies: "帖子和回复", media: "媒体" };
 
+function ProviderCooldown({ until }) {
+  return (
+    <div
+      role="status"
+      className="flex items-start gap-2 border-b border-line bg-amber-500/10 px-4 py-3 text-[13px] leading-5"
+    >
+      <Icon
+        icon="lucide:timer"
+        size={18}
+        className="mt-0.5 shrink-0 text-amber-700 dark:text-amber-400"
+      />
+      <div className="min-w-0">
+        <div className="flex flex-wrap items-baseline gap-x-2">
+          <strong className="text-sm">全局限流等待</strong>
+          <span>
+            截至{" "}
+            <time dateTime={until} className="tabular-nums">
+              {new Date(until).toLocaleString("zh-CN", { hour12: false })}
+            </time>
+          </span>
+        </div>
+        <p className="mt-1">
+          所有 FxEmbed
+          官方和自建来源请求均已暂停，手动重试也需等待。到期后系统会自动探测，已存内容仍可阅读。
+        </p>
+      </div>
+    </div>
+  );
+}
+
 function RouteCooldowns({ routes }) {
   const active = (routes ?? [])
     .filter((route) => Date.parse(route.until) > Date.now())
@@ -225,8 +255,11 @@ function useDashboard(filter, page) {
     const controller = new AbortController();
     let timer;
     async function load() {
+      let delay = 8000;
       try {
         const data = await api(path, { signal: controller.signal });
+        const wait = Date.parse(data.providerCoolingUntil) - Date.now();
+        if (wait > 0) delay = Math.min(delay, wait);
         if (!controller.signal.aborted)
           setSnapshot({ path, data, updated: new Date() });
       } catch (error) {
@@ -240,7 +273,7 @@ function useDashboard(filter, page) {
         if (!controller.signal.aborted)
           timer = setTimeout(() => {
             if (!document.hidden) load();
-          }, 8000);
+          }, delay);
       }
     }
     const visible = () => {
@@ -306,6 +339,10 @@ export function Crawl({ onChange }) {
   const rows = targets ? data?.targets : data?.jobs;
   const retrying = filter === "retry";
   const retryCount = data?.retryCount ?? 0;
+  const providerUntil =
+    Date.parse(data?.providerCoolingUntil) > Date.now()
+      ? data.providerCoolingUntil
+      : null;
   function paginate(next) {
     setPage(next);
     toolbar.current?.scrollIntoView({ block: "start" });
@@ -384,7 +421,11 @@ export function Crawl({ onChange }) {
             </button>
           ))}
         </div>
-        <RouteCooldowns routes={data?.routeCooldowns} />
+        {providerUntil ? (
+          <ProviderCooldown until={providerUntil} />
+        ) : (
+          <RouteCooldowns routes={data?.routeCooldowns} />
+        )}
         {data &&
           (retrying ||
             (retryCount > 0 && ["all", "active"].includes(filter))) && (
@@ -425,7 +466,13 @@ export function Crawl({ onChange }) {
                   />
                 ))
               : rows.map((job) => (
-                  <JobRow key={job.id} job={job} busy={busy} act={act} />
+                  <JobRow
+                    key={job.id}
+                    job={job}
+                    busy={busy}
+                    act={act}
+                    providerUntil={providerUntil}
+                  />
                 ))}
           </ul>
         ) : (
