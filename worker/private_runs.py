@@ -15,7 +15,10 @@ admin.register_error_handler(fx.Refused, fx.refused)
 COOKIE = "xarchive_fx_admin"
 PATH = "/api/private-fx"
 WAKE = threading.Event()
-ACTIVE = "state IN ('queued','running','waiting')"
+OCCUPIED = "state IN ('queued','running','waiting')"
+ACTIVE = "state IN ('queued','running','waiting','retry')"
+RETRY_DELAYS = (60, 300, 900, 3600, 21600)
+QUOTA_MESSAGE = "本期额度已用完，已保存进度并停止。"
 
 
 def _digest(value):
@@ -111,11 +114,15 @@ def start():
     with fx.connect() as db:
         _lock(db)
         user = _identity(db)
-        if db.execute(f"SELECT 1 FROM private_fx_runs WHERE {ACTIVE}").fetchone():
+        if db.execute(f"SELECT 1 FROM private_fx_runs WHERE {OCCUPIED}").fetchone():
             raise fx.Refused("已有账号正在处理。")
         guard(db)
         _, target, tag, payload, due = fx.authorize_page(db, data, preview=True)
         jid = int(target["id"])
+        if db.execute(
+            "SELECT 1 FROM private_fx_runs WHERE job_id=%s AND state='retry'", (jid,)
+        ).fetchone():
+            raise fx.Refused("该任务已获授权，将自动重试。")
         listing = "replies"
         if payload.get("cursor"):
             listing = db.execute(
@@ -166,9 +173,33 @@ def _failed(run, message):
     with fx.connect() as db:
         db.execute(
             f"""UPDATE private_fx_runs SET state='failed',message=%s,due_at=NULL,
-                  changed_at=clock_timestamp() WHERE run_id=%s AND {ACTIVE}""",
-            (message, run["run_id"]),
+                  changed_at=clock_timestamp() WHERE run_id=%s AND changed_at=%s AND {ACTIVE}""",
+            (message, run["run_id"], run["changed_at"]),
         )
+
+
+def _quota(db, run, until):
+    db.execute(
+        f"""UPDATE private_fx_runs SET state='quota',message=%s,due_at=%s,
+             changed_at=clock_timestamp() WHERE run_id=%s AND changed_at=%s AND {ACTIVE}""",
+        (QUOTA_MESSAGE, until, run["run_id"], run["changed_at"]),
+    )
+
+
+def _retry(db, run, message, seconds=0):
+    # An interrupted request stays charged. Only the still-current run can be
+    # deferred. Neither a late failure nor a worker restart can undo a stop.
+    quota = fx._budget(db, run["session_tag"])["quotaAt"]
+    if quota:
+        _quota(db, run, quota)
+        return
+    delay = max(seconds, RETRY_DELAYS[min(run["retries"], len(RETRY_DELAYS) - 1)])
+    db.execute(
+        """UPDATE private_fx_runs SET state='retry',message=%s,retries=retries+1,
+           due_at=clock_timestamp()+make_interval(secs=>%s),changed_at=clock_timestamp()
+           WHERE run_id=%s AND state=%s AND changed_at=%s""",
+        (message, delay, run["run_id"], run["state"], run["changed_at"]),
+    )
 
 
 def _advance(db, run, payload, response, uid, more):
@@ -178,29 +209,56 @@ def _advance(db, run, payload, response, uid, more):
     timeline = payload["kind"] == "timeline"
     repeat = 0
     page_tag = None
+    cycle = False
     if timeline:
         ids = [r.get("id") for r in response["results"] if isinstance(r, dict)]
         page_tag = _digest(str(sorted(str(i) for i in ids)))
         if run["page_tag"] == page_tag:
             repeat = run["repeats"] + 1
+        bottom = (response.get("cursor") or {}).get("bottom")
+        # A cycle is not evidence of a completed non-empty timeline. Retain
+        # the last good input cursor, never follow a loop back to page one.
+        cycle = bool(
+            ids
+            and not more
+            and payload.get("cursor")
+            and isinstance(bottom, str)
+            and db.execute(
+                "SELECT 1 FROM private_fx_progress WHERE job_id=%s AND %s=ANY(seen)",
+                (run["job_id"], bottom),
+            ).fetchone()
+        )
         db.execute(
-            "UPDATE private_fx_progress SET listing=%s WHERE job_id=%s",
-            (run["listing"], run["job_id"]),
+            """UPDATE private_fx_progress SET listing=%s,
+                cursor=CASE WHEN %s THEN %s ELSE cursor END WHERE job_id=%s""",
+            (run["listing"], cycle, payload.get("cursor"), run["job_id"]),
         )
     state = "queued" if profile or (timeline and more) else "done"
     message = None
-    if response.get("retryAfter"):
-        state, message = "failed", "来源要求暂停，已保存当前进度。"
-    elif repeat >= 2 and more:
-        state, message = "failed", "来源连续三页重复，请稍后从断点继续。"
-    elif run["listing"] == "statuses":
+    if cycle or (repeat >= 2 and more):
+        state, message = "retry", "来源反复返回相同页面，稍后从断点继续。"
+    if response.get("retryAfter") and state != "done":
+        state, message = "retry", "来源要求暂停，已保存当前进度。"
+    if not message and run["listing"] == "statuses":
         message = "已使用帖子列表，部分回复可能缺失。"
+    retries = run["retries"] + 1 if state == "retry" else 0
+    delay = fx.INTERVAL
+    quota = None
+    if state != "done":
+        budget = fx._budget(db, run["session_tag"])
+        quota = budget["quotaAt"]
+        if quota:
+            state, message = "quota", QUOTA_MESSAGE
+        elif state == "retry":
+            delay = RETRY_DELAYS[min(retries - 1, len(RETRY_DELAYS) - 1)]
+            if response.get("retryAfter"):
+                delay = max(delay, 86400, min(int(response["retryAfter"]), 2147483647))
     if not db.execute(
         """UPDATE private_fx_runs SET state=%s, target_uid=coalesce(target_uid,%s),
-        pages=pages+%s, page_tag=%s,repeats=%s, message=%s,
-        due_at=CASE WHEN %s THEN clock_timestamp()+make_interval(secs=>%s) END,
+        pages=pages+%s, page_tag=%s,repeats=%s, message=%s,retries=%s,
+        due_at=coalesce(%s::timestamptz,CASE WHEN %s THEN clock_timestamp()+make_interval(secs=>%s) END),
         changed_at=clock_timestamp()
-        WHERE run_id=%s AND state='running' RETURNING run_id""",
+        WHERE run_id=%s AND state='running' AND changed_at=%s RETURNING run_id""",
         (
             state,
             uid,
@@ -208,17 +266,18 @@ def _advance(db, run, payload, response, uid, more):
             page_tag,
             repeat,
             message,
-            state == "queued",
-            fx.INTERVAL,
+            retries,
+            quota,
+            state in ("queued", "retry"),
+            delay,
             run["run_id"],
+            run["changed_at"],
         ),
     ).fetchone():
         raise fx.Refused("本次授权已停止。")
 
 
 def _revalidate(db, run):
-    if run["state"] == "running":
-        raise fx.Refused("此前请求意外中断，请确认后从断点继续。")
     if run["code_tag"] != _digest(fx._code().decode()) or run["session_tag"] != fx.session_tag():
         raise fx.Refused("管理码或个人会话已变化，请重新确认。")
     target = fx._eligible(db, str(run["job_id"]))
@@ -234,21 +293,44 @@ def _revalidate(db, run):
 def _next(db, run):
     guard(db)
     _revalidate(db, run)
-    seq, target, tag, payload, due = fx.authorize_page(db, {"id": str(run["job_id"])}, auto=True)
+    if run["state"] == "running":
+        _retry(db, run, "上次请求中断，稍后从断点继续。")
+        return None
+    try:
+        seq, target, tag, payload, due = fx.authorize_page(
+            db, {"id": str(run["job_id"])}, auto=True
+        )
+    except fx.Refused as exc:
+        if exc.reason == "quota":
+            _quota(db, run, exc.until)
+        elif exc.reason in ("rate", "provider", "busy"):
+            db.execute(
+                """UPDATE private_fx_runs SET state='retry',due_at=greatest(%s,clock_timestamp()+interval '1 minute'),
+                message=%s,changed_at=clock_timestamp() WHERE run_id=%s""",
+                (
+                    exc.until,
+                    "等待上一请求结束。" if exc.reason == "busy" else "等待来源解除限流。",
+                    run["run_id"],
+                ),
+            )
+        else:
+            raise
+        return None
     if tag != run["session_tag"]:
         raise fx.Refused("个人会话已变化，请重新确认。")
     if due:
         db.execute(
             """UPDATE private_fx_runs SET state='waiting',due_at=%s,
-            changed_at=clock_timestamp(),message='等待请求间隔或额度恢复。' WHERE run_id=%s""",
+            changed_at=clock_timestamp(),message='等待请求间隔。' WHERE run_id=%s""",
             (due, run["run_id"]),
         )
         return None
-    db.execute(
+    run["changed_at"] = db.execute(
         """UPDATE private_fx_runs SET state='running',due_at=NULL,
-        requests=requests+1,changed_at=clock_timestamp() WHERE run_id=%s""",
+        requests=requests+1,message=NULL,changed_at=clock_timestamp() WHERE run_id=%s RETURNING changed_at""",
         (run["run_id"],),
-    )
+    ).fetchone()["changed_at"]
+    run["state"] = "running"
     return seq, target, tag, payload
 
 
@@ -267,7 +349,7 @@ def _request(run, prepared):
 
     try:
         fx._finish(seq, target, tag, payload, response, on_success=progress)
-    except fx.Refused:
+    except fx.Refused as exc:
         if (
             payload["kind"] == "timeline"
             and not payload.get("cursor")
@@ -279,13 +361,31 @@ def _request(run, prepared):
             # Each page, including the alternate route, must obtain a fresh
             # reservation. Never move a cursor between query types.
             with fx.connect() as db:
+                quota = fx._budget(db, run["session_tag"])["quotaAt"]
+                if quota:
+                    _quota(db, run, quota)
+                    return
                 db.execute(
                     """UPDATE private_fx_runs SET state='waiting',listing='statuses',
                     message='回复接口不可用，等待改用帖子列表。',changed_at=clock_timestamp(),
                     due_at=clock_timestamp()+make_interval(secs=>%s)
-                    WHERE run_id=%s AND state='running'""",
-                    (fx.INTERVAL, run["run_id"]),
+                    WHERE run_id=%s AND state='running' AND changed_at=%s""",
+                    (fx.INTERVAL, run["run_id"], run["changed_at"]),
                 )
+            return
+        code = response.get("code")
+        if (
+            code in (408, 425, 429)
+            or (code == 404 and payload["kind"] == "timeline")
+            or (isinstance(code, int) and 500 <= code <= 599)
+        ):
+            message = (
+                "来源已限流，等待恢复。"
+                if code == 429 or exc.seconds
+                else "来源暂时无法返回这一页，稍后从断点继续。"
+            )
+            with fx.connect() as db:
+                _retry(db, run, message, exc.seconds)
             return
         raise
 
@@ -298,9 +398,20 @@ def tick():
             with fx.connect() as db:
                 _lock(db)
                 run = db.execute(f"""SELECT *,extract(epoch FROM due_at-clock_timestamp()) AS wait
-                         FROM private_fx_runs WHERE {ACTIVE} FOR UPDATE""").fetchone()
+                         FROM private_fx_runs WHERE {ACTIVE}
+                         ORDER BY (state='retry'),due_at NULLS FIRST,run_id LIMIT 1 FOR UPDATE""").fetchone()
                 if not run:
                     return 60
+                if run["state"] == "running":
+                    # A stale reservation may only be retried after the same
+                    # two-minute grace period used by the shared budget.
+                    if db.execute(
+                        """SELECT 1 FROM private_fx_requests WHERE job_id=%s
+                       AND result='running' AND finished_at IS NULL
+                       AND started_at>clock_timestamp()-interval '2 minutes' LIMIT 1""",
+                        (run["job_id"],),
+                    ).fetchone():
+                        return 5
                 if run["wait"] and run["wait"] > 0:
                     if run["wait"] > 5:
                         _revalidate(db, run)
@@ -315,7 +426,8 @@ def tick():
         return 2
     except Exception:
         if run:
-            _failed(run, "本次处理意外中断，已停止自动查询。")
+            with fx.connect() as db:
+                _retry(db, run, "本次处理意外中断，稍后从断点继续。")
         return 15
 
 

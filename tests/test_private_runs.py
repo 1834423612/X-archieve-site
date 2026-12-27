@@ -162,11 +162,16 @@ class AccountRuns(TestCase):
         runs.tick()
         self.launch.assert_called_once()
 
-    def test_rate_limit_and_account_change_end_permission(self):
+    def test_rate_limit_keeps_grant_without_sending_another_request(self):
         self.start()
         self.launch.return_value = {"code": 429}
         runs.tick()
-        self.assertEqual(self.summary()["run"]["state"], "failed")
+        self.assertEqual(self.summary()["run"]["state"], "retry")
+        self.assertTrue(
+            self.db.execute(
+                "select due_at >= now()+interval '24 hours' as paused from private_fx_runs"
+            ).fetchone()["paused"]
+        )
         self.assertEqual(self.dashboard()["bindingBlocked"], "rate")
         self.advance()
         runs.tick()
@@ -197,10 +202,10 @@ class AccountRuns(TestCase):
         self.launch.return_value = {"code": 404}
         runs.tick()
         self.assertEqual(self.launch.call_args.args[0]["listing"], "statuses")
-        self.assertEqual(self.summary()["run"]["state"], "failed")
+        self.assertEqual(self.summary()["run"]["state"], "retry")
         self.assertEqual(self.launch.call_count, 4)
 
-    def test_quota_wait_and_resume_use_the_same_account(self):
+    def test_quota_stop_requires_explicit_resume_after_recovery(self):
         self.start()
         runs.tick()
         self.advance()
@@ -210,11 +215,20 @@ class AccountRuns(TestCase):
             (self.jid,),
         )
         runs.tick()
-        self.assertEqual(self.summary()["run"]["state"], "waiting")
+        self.assertEqual(self.summary()["run"]["state"], "quota")
         self.assertIsNotNone(self.summary()["run"]["nextAt"])
+        self.assertIsNone(self.dashboard()["activeId"])
+        self.assertEqual(
+            self.send("run", id=self.jid, action="timeline", confirm=True).status_code, 429
+        )
         self.launch.assert_called_once()
         self.advance()
         self.launch.return_value = {"code": 200, "results": [post()]}
+        runs.tick()
+        self.launch.assert_called_once()
+        self.assertEqual(
+            self.send("run", id=self.jid, action="timeline", confirm=True).status_code, 202
+        )
         runs.tick()
         self.assertEqual(self.summary()["run"]["state"], "done")
         self.assertEqual(self.launch.call_args.args[0]["target"], "id:42")
@@ -244,16 +258,183 @@ class AccountRuns(TestCase):
         self.launch.assert_not_called()
         self.assertIsNone(self.dashboard()["activeId"])
 
-    def test_route_404_without_evidence_does_not_retry(self):
+    def test_route_404_without_evidence_retries_same_route_after_backoff(self):
         self.start()
         runs.tick()
         self.advance()
         self.launch.return_value = {"code": 404}
         runs.tick()
+        runs.tick()
+        self.assertEqual(self.launch.call_count, 2)
+        self.assertEqual(self.summary()["run"]["state"], "retry")
+        self.advance()
+        runs.tick()
+        self.assertEqual(self.launch.call_args.args[0], {"kind": "timeline", "target": "id:42"})
+        self.assertEqual(self.summary()["run"]["retries"], 2)
+
+    def test_retry_preserves_author_and_cursor_past_login_expiry(self):
+        self.start()
+        runs.tick()
+        self.advance()
+        self.launch.return_value = {"code": 200, "results": [post()], "cursor": {"bottom": "p2"}}
+        runs.tick()
+        self.db.execute("update private_fx_admin set expires_at=now()-interval '1 minute'")
+        self.launch.side_effect = TimeoutError
+        for attempt in range(1, 8):
+            self.advance()
+            runs.tick()
+            runs.tick()
+            r = self.summary()["run"]
+            self.assertEqual((r["state"], r["retries"]), ("retry", attempt))
+            self.assertIsNone(self.dashboard()["activeId"])
+            self.assertEqual(self.launch.call_count, attempt + 2)
+            self.assertEqual(self.launch.call_args.args[0]["cursor"], "p2")
+            delay = self.db.execute(
+                "select extract(epoch from due_at-now()) d from private_fx_runs"
+            ).fetchone()["d"]
+            self.assertGreaterEqual(delay, [60, 300, 900, 3600, 21600][min(attempt - 1, 4)])
+        self.advance()
+        self.launch.side_effect = None
+        self.launch.return_value = {"code": 200, "results": [post("12")]}
+        runs.tick()
+        self.assertEqual(self.summary()["run"]["state"], "done")
+        self.assertEqual(self.summary()["run"]["retries"], 0)
+        self.assertEqual(self.summary()["saved"], 2)
+
+    def test_retry_releases_slot_stop_and_logout_cancel_pending_work(self):
+        self.start()
+        self.launch.return_value = {"code": 500}
+        runs.tick()
+        self.assertEqual(
+            self.send("run", id=self.jid, action="profile", confirm=True).status_code, 409
+        )
+        self.assertEqual(
+            self.send("run", id=self.ids[1], action="profile", confirm=True).status_code, 202
+        )
+        self.advance()
+        runs.tick()
+        self.assertEqual(self.launch.call_args.args[0]["target"], "second")
+        self.assertEqual(self.send("stop", id=self.jid).status_code, 200)
+        self.send("logout")
         self.advance()
         runs.tick()
         self.assertEqual(self.launch.call_count, 2)
+        self.assertEqual(
+            [r["run"]["state"] for r in self.dashboard()["targets"]], ["stopped", "stopped"]
+        )
+
+    def test_interrupted_request_is_not_lost_or_replayed_immediately(self):
+        self.start()
+        self.db.execute("update private_fx_runs set state='running'")
+        runs.tick()
+        self.assertEqual(self.summary()["run"]["state"], "retry")
+        self.launch.assert_not_called()
+        self.advance()
+        runs.tick()
+        self.launch.assert_called_once()
+
+    def test_denial_does_not_retry(self):
+        self.start()
+        self.launch.return_value = {"code": 403, "reason": "protected"}
+        runs.tick()
+        self.advance()
+        runs.tick()
         self.assertEqual(self.summary()["run"]["state"], "failed")
+        self.launch.assert_called_once()
+
+    def test_repeated_pages_defer_and_keep_the_latest_valid_cursor(self):
+        self.start()
+        runs.tick()
+        for token in ("p2", "p3", "p4"):
+            self.advance()
+            self.launch.return_value = {
+                "code": 200,
+                "results": [post()],
+                "cursor": {"bottom": token},
+            }
+            runs.tick()
+        self.assertEqual(self.summary()["run"]["state"], "retry")
+        self.advance()
+        self.launch.return_value = {"code": 200, "results": [post("12")]}
+        runs.tick()
+        self.assertEqual(self.launch.call_args.args[0]["cursor"], "p4")
+        self.assertEqual(self.summary()["run"]["state"], "done")
+
+    def test_spending_last_request_stops_with_next_cursor_intact(self):
+        self.start()
+        runs.tick()
+        self.advance()
+        self.launch.return_value = {"code": 200, "results": [post()], "cursor": {"bottom": "p2"}}
+        with patch.object(fx, "DAILY", 1):
+            runs.tick()
+            self.assertEqual(self.summary()["run"]["state"], "quota")
+            self.assertEqual(self.summary()["action"], "next")
+            self.assertEqual(self.summary()["saved"], 1)
+        self.advance()
+        runs.tick()
+        self.assertEqual(self.launch.call_count, 2)
+
+    def test_inflight_reservation_and_late_failure_cannot_restart_stopped_account(self):
+        self.start()
+
+        def late_failure(_payload):
+            self.assertEqual(self.send("stop", id=self.jid).status_code, 200)
+            return {"code": 503}
+
+        self.launch.side_effect = late_failure
+        runs.tick()
+        self.advance()
+        runs.tick()
+        self.assertEqual(self.summary()["run"]["state"], "stopped")
+        self.launch.assert_called_once()
+
+    def test_pending_request_is_not_marked_interrupted_by_another_worker(self):
+        self.start()
+        self.db.execute("update private_fx_runs set state='running'")
+        self.db.execute(
+            "insert into private_fx_requests(job_id,session_tag) values (%s,'offline')", (self.jid,)
+        )
+        self.assertGreater(runs.tick(), 1)
+        self.assertEqual(self.summary()["run"]["state"], "running")
+        self.launch.assert_not_called()
+
+    def test_duplicate_cursor_and_failed_save_keep_the_same_grant(self):
+        self.start()
+        runs.tick()
+        for _ in range(2):
+            self.advance()
+            self.launch.return_value = {
+                "code": 200,
+                "results": [post()],
+                "cursor": {"bottom": "p2"},
+            }
+            runs.tick()
+        self.assertEqual(self.summary()["run"]["state"], "retry")
+        self.assertEqual(self.summary()["action"], "next")
+        self.advance()
+        with patch.object(fx, "_archive", side_effect=OSError):
+            runs.tick()
+        self.assertEqual(self.summary()["run"]["retries"], 2)
+        self.advance()
+        self.launch.return_value = {"code": 200, "results": [post("12")]}
+        runs.tick()
+        self.assertEqual(self.launch.call_args.args[0]["cursor"], "p2")
+        self.assertEqual(self.summary()["run"]["state"], "done")
+
+    def test_quota_beats_provider_delay_and_stops_first_free_binding(self):
+        self.start()
+        self.db.execute(
+            """insert into private_fx_requests(job_id,session_tag,result,started_at)
+            values (%s,'other','ok',clock_timestamp()-interval '10 seconds')""",
+            (self.jid,),
+        )
+        with patch.object(fx, "DAILY", 1):
+            self.launch.return_value["retryAfter"] = 90000
+            runs.tick()
+            self.assertEqual(self.summary()["run"]["state"], "quota")
+            self.assertEqual(self.summary()["authorId"], "42")
+            self.assertEqual(self.dashboard()["used"], 1)
+        self.launch.assert_called_once()
 
     def test_initial_login_is_bound_to_origin_and_management_code(self):
         self.login()

@@ -41,10 +41,12 @@ private_fx = Blueprint("private_fx", __name__, url_prefix="/api/private-fx")
 
 
 class Refused(Exception):
-    def __init__(self, message, code=409, seconds=0):
+    def __init__(self, message, code=409, seconds=0, *, reason=None, until=None):
         super().__init__(message)
         self.code = code
         self.seconds = seconds
+        self.reason = reason
+        self.until = until
 
 
 def secure(path, directory=False):
@@ -372,8 +374,12 @@ def _budget(db, tag):
 
     block, until = gate(binding=False)
     binding_block, binding_until = gate(binding=True)
+    # A simultaneous longer provider pause must not turn an exhausted
+    # allowance into an automatic restart when the pause expires.
+    quota_at = max((d for d, why in waits if why == "quota" and d > now), default=None)
     return {
         "enabled": bool(tag),
+        "quotaAt": quota_at.isoformat() if quota_at else None,
         "interval": INTERVAL,
         "minuteLimit": MINUTE,
         "minuteUsed": row["minute"],
@@ -406,7 +412,7 @@ def dashboard(db):
         str(r["job_id"]): r
         for r in db.execute(
             """
-        SELECT job_id,state,requests,pages,due_at AS "nextAt",message FROM private_fx_runs
+        SELECT job_id,state,requests,pages,retries,due_at AS "nextAt",message FROM private_fx_runs
         WHERE job_id=ANY(%s::bigint[]) OR state IN ('running','queued','waiting')
     """,
             ([int(t["id"]) for t in items],),
@@ -590,7 +596,13 @@ def authorize_page(db, data, *, auto=False, preview=False):
     blocked = info["bindingBlocked" if binding else "blocked"]
     if blocked == "session":
         raise Refused("会话已失效。请在本机更新凭据并重新加密。")
-    if blocked and (auto or preview) and blocked in ("quota", "interval"):
+    if (auto or preview) and not binding and info["quotaAt"]:
+        until = datetime.fromisoformat(info["quotaAt"])
+        seconds = max(1, math.ceil((until - datetime.now(until.tzinfo)).total_seconds()))
+        raise Refused(
+            "本期额度已用完，已保存进度并停止。", 429, seconds, reason="quota", until=until
+        )
+    if (auto or preview) and blocked == "interval":
         return (
             None,
             target,
@@ -601,7 +613,9 @@ def authorize_page(db, data, *, auto=False, preview=False):
     if blocked:
         until = datetime.fromisoformat(info["bindingNextAt" if binding else "nextAt"])
         seconds = max(1, math.ceil((until - datetime.now(until.tzinfo)).total_seconds()))
-        raise Refused("仍在等待恢复或本期额度已用完，未发送请求。", 429, seconds)
+        raise Refused(
+            "仍在等待恢复或本期额度已用完，未发送请求。", 429, seconds, reason=blocked, until=until
+        )
     if preview:
         return None, target, tag, payload, None
     seq = db.execute(
@@ -618,7 +632,9 @@ def _reserve(data):
         db.execute("SELECT pg_advisory_xact_lock(%s)", (LOCK,))
         guard(db)
         if db.execute(
-            "SELECT 1 FROM private_fx_runs WHERE state IN ('queued','waiting','running')"
+            """SELECT 1 FROM private_fx_runs WHERE state IN ('queued','waiting','running')
+                OR (state='retry' AND job_id::text=%s)""",
+            (data["id"],),
         ).fetchone():
             raise Refused("已有账号正在归档，请等待完成。")
         seq, target, tag, payload, _ = authorize_page(db, data)
