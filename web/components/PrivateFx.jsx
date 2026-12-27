@@ -68,29 +68,44 @@ function budgets(session) {
   return windows;
 }
 
-function availability(session, providerUntil) {
+const firstBinding = (item) =>
+  item.action === "profile" && item.freeBinding === true;
+
+function cooldown(session, binding) {
+  if (!binding || session.bindingBlocked === undefined) return session;
+  if (!session.bindingBlocked && session.blocked && session.blocked !== "quota")
+    return session;
+  return {
+    blocked: session.bindingBlocked,
+    nextAt: session.bindingNextAt,
+  };
+}
+
+function availability(session, providerUntil, binding = false) {
   if (!session.enabled) return "个人会话未启用";
-  if (session.blocked === "session") return blocks.session;
+  const { blocked, nextAt } = cooldown(session, binding);
+  if (blocked === "session") return blocks.session;
   if (providerUntil) return blocks.provider;
-  if (session.blocked && session.blocked !== "quota")
-    return blocks[session.blocked] ?? "暂不可用";
-  const windows = budgets(session);
-  for (const [period, used, limit] of windows.reverse()) {
-    if (!Number.isFinite(used) || !Number.isFinite(limit))
-      return "额度暂不可用";
-    if (used >= limit) return "已用完 " + period + "额度";
+  if (blocked && blocked !== "quota") return blocks[blocked] ?? "暂不可用";
+  if (!binding) {
+    for (const [period, used, limit] of budgets(session).reverse()) {
+      if (!Number.isFinite(used) || !Number.isFinite(limit))
+        return "额度暂不可用";
+      if (used >= limit) return "已用完 " + period + "额度";
+    }
   }
-  if (session.blocked === "quota") return blocks.quota;
-  if (Date.parse(session.nextAt) > Date.now()) return blocks.interval;
+  if (blocked === "quota") return blocks.quota;
+  if (Date.parse(nextAt) > Date.now()) return blocks.interval;
   return "";
 }
 
-function Budget({ session, providerUntil }) {
-  const block = availability(session, providerUntil);
+function Budget({ session, providerUntil, binding = false }) {
+  const block = availability(session, providerUntil, binding);
+  const { blocked, nextAt } = cooldown(session, binding);
   const until =
-    Date.parse(providerUntil) > (Date.parse(session.nextAt) || 0)
+    Date.parse(providerUntil) > (Date.parse(nextAt) || 0)
       ? providerUntil
-      : session.nextAt;
+      : nextAt;
   return (
     <div className="text-[13px] leading-5 tabular-nums text-secondary">
       <div className="flex flex-wrap gap-x-4 font-medium text-content">
@@ -110,7 +125,7 @@ function Budget({ session, providerUntil }) {
         <p className="mt-1 text-amber-700 dark:text-amber-400">
           {block}
           {session.enabled &&
-            session.blocked !== "session" &&
+            blocked !== "session" &&
             Date.parse(until) > Date.now() && (
               <>
                 {" "}
@@ -126,8 +141,19 @@ function Budget({ session, providerUntil }) {
   );
 }
 
+function quotaLabel(session, providerUntil) {
+  if (!session.enabled) return "个人会话未启用";
+  if (availability(session, providerUntil)) {
+    return session.targets.some(firstBinding) &&
+      !availability(session, providerUntil, true)
+      ? "可首次绑定"
+      : "查询暂停";
+  }
+  const remaining = budgets(session).map(([, used, limit]) => limit - used);
+  return "可用 " + Math.min(...remaining) + " 次";
+}
+
 export function PrivateFilter({ session, providerUntil, selected, toggle }) {
-  const block = availability(session, providerUntil);
   return (
     <button
       type="button"
@@ -140,17 +166,7 @@ export function PrivateFilter({ session, providerUntil, selected, toggle }) {
         需登录 {session.targets.length} 项
       </span>
       <span className="ml-auto min-w-0 truncate text-[13px] text-secondary">
-        {selected
-          ? "显示全部"
-          : !session.enabled
-            ? "个人会话未启用"
-            : block
-              ? "查询暂停"
-              : "可用 " +
-                Math.min(
-                  ...budgets(session).map(([, used, limit]) => limit - used),
-                ) +
-                " 次"}
+        {selected ? "显示全部" : quotaLabel(session, providerUntil)}
       </span>
       <Icon icon={selected ? "lucide:x" : "lucide:chevron-right"} size={16} />
     </button>
@@ -217,6 +233,9 @@ export function PrivateList({ session, providerUntil, open }) {
                   <span>
                     {reason(item)} · 已存 {item.saved} 条
                   </span>
+                  {firstBinding(item) && (
+                    <span className="block text-link">首次绑定不计入额度</span>
+                  )}
                   <span className="block">
                     {outcomes[item.lastResult] ?? "发现于"} ·{" "}
                     {dateLabel(item.lastAt ?? item.observedAt, true)}
@@ -278,7 +297,9 @@ function QueryReview({ item, cancel, confirm }) {
           : item.kind === "status"
             ? "本次仅查询这条帖子。"
             : "本次只查询一页，不会自动翻页。"}
-        使用个人会话，消耗 1 次额度。
+        {firstBinding(item)
+          ? "该账号首次绑定不计入额度。重试和翻页均计入额度。"
+          : "使用个人会话，消耗 1 次额度。"}
       </p>
       <p className="mt-2 font-medium">
         查询结果与全站内容存入同一归档，所有能访问本站的人都可查看。媒体进入现有下载队列。
@@ -325,14 +346,16 @@ export function PrivateDialog({
   const [sent, setSent] = useState(null);
   const [data, setData] = useState(null);
   const [error, setError] = useState("");
+  const binding = firstBinding(item);
+  const reviewKey = binding ? "firstBinding" : item.action;
   const canQuery =
     hasCode &&
     !busy &&
     actions[item.action] &&
-    !availability(session, providerUntil) &&
+    !availability(session, providerUntil, binding) &&
     item.lastResult !== "running" &&
     sent !== session;
-  const reviewing = canQuery && review === item.action;
+  const reviewing = canQuery && review === reviewKey;
   async function request() {
     const accessCode = access.current.value.trim();
     if (!accessCode || pending.current || !reviewing) return;
@@ -350,6 +373,7 @@ export function PrivateDialog({
           accessCode,
           action: item.action,
           confirm: true,
+          ...(binding ? { freeBinding: true } : {}),
         },
       );
       setData({ result, action, saved, more, authorId, postId });
@@ -370,7 +394,11 @@ export function PrivateDialog({
       <p className="mb-1 font-bold wrap-anywhere">
         {name(item)} · {reason(item)}
       </p>
-      <Budget session={session} providerUntil={providerUntil} />
+      <Budget
+        session={session}
+        providerUntil={providerUntil}
+        binding={binding}
+      />
       <Results item={item} data={data} />
       <label className="mt-4 block text-sm font-medium">
         本机管理码
@@ -407,7 +435,7 @@ export function PrivateDialog({
       ) : (
         <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-line pt-3">
           <span className="text-[13px] text-secondary">
-            在线查询 · 消耗 1 次额度
+            {binding ? "首次绑定不计入额度" : "在线查询 · 消耗 1 次额度"}
           </span>
           <button
             type="button"
@@ -416,7 +444,7 @@ export function PrivateDialog({
             onClick={() => {
               setError("");
               setData(null);
-              setReview(item.action);
+              setReview(reviewKey);
             }}
           >
             {busy || item.lastResult === "running"

@@ -232,12 +232,12 @@ test("关闭后旧的查询结果不会覆盖下一位作者", async ({ page }) 
 });
 
 const limits = {
-  interval: 3,
-  minuteLimit: 20,
+  interval: 2.4,
+  minuteLimit: 25,
   minuteUsed: 1,
-  hourlyLimit: 240,
+  hourlyLimit: 1200,
   hourlyUsed: 2,
-  limit: 1200,
+  limit: 3000,
   used: 5,
 };
 const future = "2099-01-01T01:03:00Z";
@@ -278,16 +278,17 @@ test("个人会话每次查询都需再确认，验证资料后不自动读取�
     .filter({ hasText: "@Journal" })
     .getByRole("button", { name: "需登录" })
     .click();
-  await expect(dialog).toContainText("近 1 分钟已用 1 / 20 次");
-  await expect(dialog).toContainText("近 1 小时已用 2 / 240 次");
-  await expect(dialog).toContainText("近 24 小时已用 5 / 1200 次");
-  await expect(dialog).toContainText("每次间隔 3 秒");
+  await expect(dialog).toContainText("近 1 分钟已用 1 / 25 次");
+  await expect(dialog).toContainText("近 1 小时已用 2 / 1200 次");
+  await expect(dialog).toContainText("近 24 小时已用 5 / 3000 次");
+  await expect(dialog).toContainText("每次间隔 2.4 秒");
   await expect(dialog).toContainText("全站串行");
   const start = dialog.getByRole("button", { name: "验证账号" });
   await expect(start).toBeDisabled();
   await dialog.getByLabel("本机管理码", { exact: true }).fill(code);
   await start.click();
   await expect(dialog).toContainText("本次仅验证账号");
+  await expect(dialog).toContainText("消耗 1 次额度");
   await expect(dialog).toContainText("所有能访问本站的人都可查看");
   await expect(dialog).toContainText("媒体进入现有下载队列");
   const confirm = dialog.getByRole("button", { name: "确认查询一次" });
@@ -328,7 +329,13 @@ for (const action of ["timeline", "next", "status"]) {
         : { ...profile, action };
     const { filter, main, dialog, calls } = await dashboard(
       page,
-      { ...limits, targets: [target, { ...post, id: "991", target: "100" }] },
+      {
+        ...limits,
+        targets: [
+          { ...target, freeBinding: true },
+          { ...post, id: "991", target: "100" },
+        ],
+      },
       (route, call, session) => {
         Object.assign(session, { blocked: "interval", nextAt: future });
         return route.fulfill({
@@ -352,6 +359,7 @@ for (const action of ["timeline", "next", "status"]) {
         }[action],
       })
       .click();
+    await expect(dialog).toContainText("消耗 1 次额度");
     await dialog.getByRole("checkbox").check();
     await dialog.getByRole("button", { name: "确认查询一次" }).click();
     await expect(dialog).toContainText("查询成功");
@@ -388,15 +396,15 @@ test("分钟、小时和日额度、会话失效与全局冷却都阻止查询�
   const { main, filter, dialog, calls, session } = await dashboard(page, {
     ...limits,
     blocked: "quota",
-    minuteUsed: 20,
+    minuteUsed: 25,
     nextAt: future,
   });
   await filter.click();
   const open = main.getByRole("button", { name: "查看帖子 " + postId });
   for (const [data, reason] of [
     [{}, "已用完 1 分钟额度"],
-    [{ minuteUsed: 1, hourlyUsed: 240 }, "已用完 1 小时额度"],
-    [{ hourlyUsed: 1, used: 1200 }, "已用完 24 小时额度"],
+    [{ minuteUsed: 1, hourlyUsed: 1200 }, "已用完 1 小时额度"],
+    [{ hourlyUsed: 1, used: 3000 }, "已用完 24 小时额度"],
     [{ blocked: "session", used: 2 }, "重新离线加密"],
     [{ blocked: null, providerCoolingUntil: future }, "全局限流等待"],
   ]) {
@@ -465,5 +473,143 @@ test("串行等待和间隔结束只刷新看板，不会自行发起查询", as
   await expect(dialog).toContainText("查询间隔内", { timeout: 4000 });
   Object.assign(session, { blocked: null, nextAt: null });
   await expect(query).toBeEnabled({ timeout: 4000 });
+  expect(calls).toEqual([]);
+});
+
+const firstBinding = {
+  ...limits,
+  blocked: "quota",
+  nextAt: future,
+  used: limits.limit,
+  bindingBlocked: null,
+  bindingNextAt: null,
+  targets: [{ ...profile, freeBinding: true }, post],
+};
+
+test("额度耗尽仍允许手动首次绑定，失败后重试需占用额度", async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 700 });
+  const { filter, main, dialog, calls } = await dashboard(
+    page,
+    firstBinding,
+    (route, call, session) => {
+      session.targets = [
+        { ...profile, freeBinding: false, lastResult: "failed" },
+        post,
+      ];
+      return route.fulfill({
+        json: {
+          ...archived,
+          action: "profile",
+          saved: 0,
+          result: "failed",
+          authorId: null,
+          postId: null,
+        },
+      });
+    },
+  );
+  await expect(filter).toContainText("可首次绑定");
+  await filter.click();
+  const open = main.getByRole("button", { name: "查看账号 @journal" });
+  await expect(open).toContainText("首次绑定不计入额度");
+  await open.click();
+  await expect(dialog).toContainText("首次绑定不计入额度");
+  await expect(dialog).not.toContainText("消耗 1 次");
+  await expect(dialog.locator("time")).toHaveCount(0);
+  const start = dialog.getByRole("button", { name: "验证账号" });
+  await expect(start).toBeDisabled();
+  await dialog.getByLabel("本机管理码", { exact: true }).fill(code);
+  await start.click();
+  await expect(dialog).toContainText("首次绑定不计入额度");
+  await expect(dialog).toContainText("重试");
+  await expect(dialog).not.toContainText("消耗 1 次");
+  await dialog.getByRole("checkbox").check();
+  expect(calls).toEqual([]);
+  await dialog.getByRole("button", { name: "确认查询一次" }).click();
+  await expect(dialog).toContainText("查询失败");
+  await expect(dialog).toContainText("已用完 24 小时额度");
+  await expect(dialog).toContainText("消耗 1 次额度");
+  await expect(dialog).not.toContainText("首次绑定不计入额度");
+  await expect(start).toBeDisabled();
+  expect(calls).toEqual([
+    [
+      "POST",
+      "/api/private-fx/query",
+      {
+        id: profile.id,
+        action: "profile",
+        accessCode: code,
+        confirm: true,
+        freeBinding: true,
+      },
+    ],
+  ]);
+  expect(
+    await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth),
+  ).toBeTruthy();
+});
+
+test("首次绑定仍需等待个人会话、上游和全站冷却", async ({ page }) => {
+  const { main, filter, dialog, calls, session } = await dashboard(
+    page,
+    firstBinding,
+  );
+  await filter.click();
+  const deadline = "2098-12-31T23:59:59Z";
+  for (const [data, reason] of [
+    [{ bindingBlocked: "interval", bindingNextAt: deadline }, "查询间隔内"],
+    [{ blocked: "rate", bindingBlocked: "rate" }, "个人会话已限流"],
+    [{ blocked: "quota", bindingBlocked: "session" }, "重新离线加密"],
+    [{ bindingBlocked: "provider" }, "全局限流等待"],
+    [
+      {
+        bindingBlocked: null,
+        bindingNextAt: null,
+        providerCoolingUntil: deadline,
+      },
+      "全局限流等待",
+    ],
+  ]) {
+    Object.assign(session, data);
+    const refetched = page.waitForResponse(/\/api\/crawl\?/);
+    await main.getByRole("button", { name: "刷新抓取状态" }).click();
+    await refetched;
+    await main.getByRole("button", { name: "查看账号 @journal" }).click();
+    await expect(dialog).toContainText(reason);
+    await dialog.getByLabel("本机管理码", { exact: true }).fill(code);
+    await expect(
+      dialog.getByRole("button", { name: "验证账号" }),
+    ).toBeDisabled();
+    if (session.bindingBlocked === "session")
+      await expect(dialog.locator("time")).toHaveCount(0);
+    else
+      await expect(dialog.locator("time")).toHaveAttribute(
+        "datetime",
+        deadline,
+      );
+    await page.keyboard.press("Escape");
+    await expect(dialog).toHaveCount(0);
+  }
+  expect(calls).toEqual([]);
+});
+
+test("首次绑定等待解除仅刷新本地看板，不会自动提交", async ({ page }) => {
+  const { main, filter, dialog, calls, session } = await dashboard(page, {
+    ...firstBinding,
+    bindingBlocked: "busy",
+  });
+  await filter.click();
+  await main.getByRole("button", { name: "查看账号 @journal" }).click();
+  await dialog.getByLabel("本机管理码", { exact: true }).fill(code);
+  const start = dialog.getByRole("button", { name: "验证账号" });
+  await expect(dialog).toContainText("正在处理其他查询");
+  await expect(start).toBeDisabled();
+  Object.assign(session, {
+    bindingBlocked: "interval",
+    bindingNextAt: new Date(Date.now() + 2700).toISOString(),
+  });
+  await expect(dialog).toContainText("查询间隔内", { timeout: 4000 });
+  Object.assign(session, { bindingBlocked: null, bindingNextAt: null });
+  await expect(start).toBeEnabled({ timeout: 3500 });
   expect(calls).toEqual([]);
 });

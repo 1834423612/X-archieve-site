@@ -267,11 +267,16 @@ function useDashboard(filter, page) {
         for (const until of [
           data.providerCoolingUntil,
           data.privateFx?.nextAt,
+          data.privateFx?.bindingNextAt,
         ]) {
           const wait = Date.parse(until) - Date.now();
           if (wait > 0) delay = Math.min(delay, Math.max(wait, 250));
         }
-        if (["busy", "interval"].includes(data.privateFx?.blocked))
+        if (
+          [data.privateFx?.blocked, data.privateFx?.bindingBlocked].some(
+            (reason) => reason === "busy" || reason === "interval",
+          )
+        )
           delay = Math.min(delay, 2000);
         if (!controller.signal.aborted)
           setSnapshot({ path, data, updated: new Date() });
