@@ -15,7 +15,7 @@ from urllib.parse import urlencode, urlsplit
 
 import urllib3
 
-from . import provider_limit, route_health
+from . import provider_limit, route_health, source_diagnostics
 from .evidence import is_recommendation, sanitize
 from .ingest import digest, handle, identifier, normalize
 from .media import UpstreamError
@@ -272,6 +272,13 @@ def _dispatch(endpoint, params, headers):
 
 
 def _request_json(endpoint, params, headers, attempt=None):
+    def observe(data):
+        if attempt:
+            source_diagnostics.observe(
+                attempt.official, endpoint, params, response.status, response.headers,
+                data, (time.perf_counter() - started) * 1000,
+            )
+
     url = endpoint + "?" + urlencode({k: v for k, v in params.items() if v is not None})
     existing = _client.get() if attempt else None
     client = (
@@ -280,6 +287,7 @@ def _request_json(endpoint, params, headers, attempt=None):
         else urllib3.PoolManager(timeout=urllib3.Timeout(connect=10, read=35))
     )
     with client as pool:
+        started = time.perf_counter()
         with pool.request(
             "GET",
             url,
@@ -293,6 +301,7 @@ def _request_json(endpoint, params, headers, attempt=None):
                 if not attempt.delay:
                     _observe_budget(endpoint, response.headers)
             if response.status == 204:
+                observe(None)
                 return {"code": 204, "results": []}
             if response.status != 200:
                 if attempt:
@@ -300,6 +309,7 @@ def _request_json(endpoint, params, headers, attempt=None):
                         reason = json.loads(response.read(16384))
                     except (TypeError, ValueError, RecursionError):
                         reason = None
+                    observe(reason)
                     if isinstance(reason, dict):
                         attempt.body(reason)
                     if (
@@ -318,7 +328,9 @@ def _request_json(endpoint, params, headers, attempt=None):
             try:
                 obj = json.loads(data)
             except (ValueError, RecursionError) as exc:
+                observe(None)
                 raise SourceError("Invalid provider JSON", "invalid_response", retryable=True) from exc
+            observe(obj)
             if not isinstance(obj, dict):
                 raise SourceError("Invalid provider page", "invalid_response", retryable=True)
             return obj

@@ -8,6 +8,7 @@ from urllib.parse import urlsplit
 
 from psycopg.types.json import Jsonb
 
+from . import source_diagnostics
 from .ingest import guard, handle, queue
 from .sources import public_interval, secondary_origin
 
@@ -475,6 +476,7 @@ def dashboard(db, args):
         "page": page,
         "pages": pages,
         "interval": interval(),
+        "timelineRequests": source_diagnostics.recent()[:16],
         "officialInterval": public_interval(True),
         "mirrorInterval": public_interval(False) if secondary_origin() else None,
         "dualSource": bool(secondary_origin()),
