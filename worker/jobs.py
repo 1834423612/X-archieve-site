@@ -562,14 +562,14 @@ def collect_page(db, j, *, early_profile=False):
                     raise SourceError("Account identity changed", "profile_mismatch")
             else:
                 pid = p["anchorPostId"]
-                if db.execute("SELECT FROM exclusions WHERE post_id=%s", (pid,)).fetchone():
+                if db.execute("SELECT 1 FROM exclusions WHERE post_id=%s", (pid,)).fetchone():
                     raise SourceError("Excluded account anchor", "anchor_mismatch")
                 uid, anchor_items = resolve_anchor(target, pid, uid)
                 p["anchorUserId"] = uid
                 if early_profile:
                     guard(db)
                     fence(db, j)
-                    if db.execute("SELECT FROM exclusions WHERE post_id=%s", (pid,)).fetchone():
+                    if db.execute("SELECT 1 FROM exclusions WHERE post_id=%s", (pid,)).fetchone():
                         raise SourceError("Excluded account anchor", "anchor_mismatch")
                     if not db.execute(
                         """UPDATE targets SET user_id=%s WHERE handle=%s AND state<>'disabled'
