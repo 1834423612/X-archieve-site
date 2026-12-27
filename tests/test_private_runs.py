@@ -371,6 +371,68 @@ class AccountRuns(TestCase):
         runs.tick()
         return self.summary()["run"]
 
+    def test_repeated_pinned_post_is_archived_once_and_not_a_page_signature(self):
+        self.start()
+        runs.tick()
+        pinned = post("71")
+        pinned["author"]["pinned_tweet_ids_str"] = ["71"]
+        with patch.object(fx, "ingest_page", wraps=fx.ingest_page) as persist:
+            for token in ("p1", "p2"):
+                self.advance()
+                self.launch.return_value = {
+                    "code": 200,
+                    "pinned": pinned,
+                    "results": [],
+                    "pageState": "empty",
+                    "cursor": {"bottom": token},
+                }
+                runs.tick()
+            persist.assert_called_once()
+        self.assertEqual(self.summary()["saved"], 1)
+        self.assertEqual(self.summary()["run"]["state"], "done")
+        self.assertEqual(self.summary()["run"]["retries"], 0)
+        self.assertEqual(
+            self.db.execute("select post_id from profile_pins where user_id='42'").fetchone()[
+                "post_id"
+            ],
+            "71",
+        )
+        self.assertEqual(self.summary()["action"], "next")
+
+    def test_separate_pin_does_not_replace_any_of_the_twenty_regular_posts(self):
+        self.start()
+        runs.tick()
+        self.advance()
+        pinned = post("71")
+        pinned["author"]["pinned_tweet_ids_str"] = ["71"]
+        rows = [post(str(i)) for i in range(10, 30)]
+        rows[0]["author"]["pinned_tweet_ids_str"] = []
+        self.launch.return_value = {
+            "code": 200,
+            "pageState": "content",
+            "pinned": pinned,
+            "results": rows,
+        }
+        runs.tick()
+        self.assertEqual(self.summary()["saved"], 21)
+        self.assertEqual(
+            self.db.execute("select post_id from profile_pins where user_id='42'").fetchone()[
+                "post_id"
+            ],
+            "71",
+        )
+
+    def test_pin_cannot_add_an_unrelated_author(self):
+        self.start()
+        runs.tick()
+        self.advance()
+        pin = post("71", "99")
+        pin["author"]["pinned_tweet_ids_str"] = ["71"]
+        self.launch.return_value = {"code": 200, "pageState": "empty", "pinned": pin, "results": []}
+        runs.tick()
+        self.assertIsNone(self.db.execute("select 1 from posts where post_id='71'").fetchone())
+        self.assertIsNone(self.db.execute("select 1 from profile_pins").fetchone())
+
     def test_empty_pages_after_filtering_are_not_repeated_posts(self):
         self.start()
         runs.tick()

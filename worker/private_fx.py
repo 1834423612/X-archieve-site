@@ -233,10 +233,40 @@ def _advance(snap, data, payload):
     snap["cursor"] = cursor
 
 
+def _include_pin(db, target, snap, raw, items):
+    """A timeline can repeat the user's pin outside every paginated result."""
+    if not isinstance(raw, dict) or not snap["uid"]:
+        return None
+    author = raw.get("author")
+    if (
+        not isinstance(author, dict)
+        or author.get("id") != snap["uid"]
+        or author.get("pinned_tweet_ids_str") != [raw.get("id")]
+    ):
+        return None
+    # Apply exactly the same owner, recommendation and media validation as
+    # for a normal row, without taking a slot from the twenty ordinary posts.
+    pin = _matched_posts(target, snap, {"results": [raw]})[0]
+    pid = pin["id"]
+    if db.execute("SELECT 1 FROM exclusions WHERE post_id=%s", (pid,)).fetchone():
+        return None
+    if (
+        not any(i["id"] == pid for i in items)
+        and not db.execute(
+            """SELECT 1 FROM private_fx_items i JOIN posts p USING(post_id)
+           WHERE i.job_id=%s AND i.post_id=%s AND NOT p.is_stub AND p.author_user_id=%s""",
+            (target["id"], pid, snap["uid"]),
+        ).fetchone()
+    ):
+        items.append(pin)
+    return author
+
+
 def _archive(db, target, snap, payload, data):
     profile = payload["kind"] == "profile"
     timeline = target["kind"] == "timeline"
     items = []
+    pinned_owner = None
     if profile:
         user = data.get("user") or data.get("profile")
         if (
@@ -263,6 +293,8 @@ def _archive(db, target, snap, payload, data):
         protected = user.get("protected") is True
     else:
         items = _matched_posts(target, snap, data)
+        if timeline:
+            pinned_owner = _include_pin(db, target, snap, data.get("pinned"), items)
         if (
             not items
             and not db.execute("SELECT 1 FROM users WHERE user_id=%s", (snap["uid"],)).fetchone()
@@ -295,7 +327,7 @@ def _archive(db, target, snap, payload, data):
             (uid, name, uid),
         ).fetchone():
             raise Refused(MESSAGES["mismatch"])
-        remote_state._profile_pin(db, uid, name, user if profile else None, items)
+        remote_state._profile_pin(db, uid, name, user if profile else pinned_owner, items)
     if protected or target["reason"] == "protected":
         remote_state.mark_protected(db, uid, name)
     db.execute(
