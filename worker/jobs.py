@@ -1243,12 +1243,18 @@ def handle_failure(db, j, exc):
         )
         return
     if isinstance(exc, route_health.Cooling):
+        # Fixed routes are already gated by timeline_health at claim time.
+        # Copying its temporary probe lease into run_after would outlive a
+        # successful probe. A mirror-only wait must not block the primary.
+        # Only an unpinned head needs a deadline after all alternatives cooled.
+        mirror = bool(j.get("_mirrorLease"))
+        until = None if mirror or j["payload"].get("profileRoute") else exc.until
         db.execute(
             """UPDATE jobs SET state='ready',lease_owner=NULL,lease_until=NULL,
                attempts=greatest(attempts-%s,0),run_after=greatest(run_after,%s),
                last_error_code=coalesce(last_error_code,'route_cooling'),updated_at=clock_timestamp()
                WHERE job_id=%s""",
-            (int(not j.get("_mirrorLease")),exc.until,j["job_id"]),
+            (int(not mirror), until, j["job_id"]),
         )
         return
     if j["job_type"] in ("timeline", "status"):

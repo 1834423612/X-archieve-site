@@ -346,3 +346,58 @@ class RouteHealthTests(TestCase):
             other = jobs.claim(self.db, lane="source")
             self.assertEqual(other["payload"]["anchorUserId"], "12")
             self.assertIsNone(jobs.claim(self.db, lane="source"))
+
+    def test_concurrent_probe_wait_does_not_freeze_a_page_after_recovery(self):
+        self.outage()
+        self.db.execute("UPDATE timeline_health SET retry_at=now()-interval '1 second'")
+        self.checkpoint("21")
+        self.checkpoint("22")
+        # Two distinct owners were leased before either reached transport.
+        probe = jobs.claim(self.db, lane="source")
+        other = jobs.claim(self.db, lane="source")
+        self.transport.reset_mock()
+        with route_health.watch(False, "statuses", "token-21", "id:21"):
+            with self.assertRaises(route_health.Cooling) as wait:
+                jobs.process(self.db, other)
+            jobs.handle_failure(self.db, other, wait.exception)
+            self.assertIsNone(jobs.claim(self.db, lane="source"))
+            self.transport.assert_not_called()
+        self.assertNotEqual(probe["job_id"], other["job_id"])
+        resumed = jobs.claim(self.db, lane="source")
+        self.assertIsNotNone(resumed)
+        self.assertEqual((resumed["job_id"], resumed["attempts"]), (other["job_id"], 1))
+
+    def test_mirror_cooling_race_does_not_postpone_the_official_checkpoint(self):
+        self.checkpoint("21", attempts=2)
+        with patch.dict("os.environ", {"FXEMBED_SECONDARY_ORIGIN": "https://mirror.example.com"}):
+            mirror = jobs.claim(self.db, lane="mirror")
+            mirror["_mirrorLease"] = True
+            self.db.execute("""INSERT INTO timeline_health(source,route,pagination,level,retry_at)
+                             VALUES ('mirror','statuses',false,1,now()+interval '1 minute')""")
+            with self.assertRaises(route_health.Cooling) as wait:
+                jobs.process_mirror(self.db, mirror)
+            jobs.handle_failure(self.db, mirror, wait.exception)
+            self.transport.assert_not_called()
+            self.assertIsNone(jobs.claim(self.db, lane="mirror"))
+            resumed = jobs.claim(self.db, lane="source")
+            self.assertIsNotNone(resumed)
+            self.assertEqual((resumed["job_id"], resumed["attempts"]), (mirror["job_id"], 3))
+
+    def test_unpinned_head_still_waits_when_all_first_page_options_are_blocked(self):
+        for route in ("replies", "statuses", "media"):
+            self.outage(route=route, cursor=None)
+        self.db.execute(
+            "INSERT INTO targets(handle,user_id,source,state) VALUES ('owner21','21','fxembed','syncing')"
+        )
+        queue(self.db, "timeline", "head", {
+            "handle": "owner21", "scope": "head", "source": "fxembed", "anchorUserId": "21",
+        })
+        head = jobs.claim(self.db, lane="source")
+        self.transport.reset_mock()
+        with self.assertRaises(route_health.Cooling) as wait:
+            jobs.process(self.db, head)
+        jobs.handle_failure(self.db, head, wait.exception)
+        self.transport.assert_not_called()
+        self.assertIsNone(jobs.claim(self.db, lane="source"))
+        row = self.db.execute("SELECT run_after, attempts FROM jobs").fetchone()
+        self.assertEqual((row["run_after"], row["attempts"]), (wait.exception.until, 0))
