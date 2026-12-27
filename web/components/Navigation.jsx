@@ -1,7 +1,8 @@
 "use client";
 
 import Link from "next/link";
-import { useRef, useState } from "react";
+import { useRouter } from "next/navigation";
+import { useLayoutEffect, useRef, useState } from "react";
 import Icon from "./Icon";
 import { mutate } from "./client";
 import { iconButton, primary } from "./styles";
@@ -41,6 +42,7 @@ export function SiteAvatar() {
 }
 
 function Links({ section, open, close, drawer = false, bottom = false }) {
+  const router = useRouter();
   const classes = bottom
     ? "flex h-[52px] flex-1 items-center justify-center"
     : "group flex w-full items-center py-px " +
@@ -96,15 +98,13 @@ function Links({ section, open, close, drawer = false, bottom = false }) {
             aria-current={path === section ? "page" : undefined}
             aria-label={label}
             title={label}
-            onClick={(e) => {
-              if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
-              close?.();
-              if (
-                path === section &&
-                location.pathname + location.search ===
-                  (path ? "/" + path : home)
-              ) {
-                e.preventDefault();
+            onNavigate={(e) => {
+              const href = path ? "/" + path : home;
+              const here = location.pathname + location.search === href;
+              if (!here && !close) return;
+              e.preventDefault();
+              const follow = () => {
+                if (!here) return router.push(href);
                 window.scrollTo({
                   top: 0,
                   behavior: matchMedia("(prefers-reduced-motion: reduce)")
@@ -112,7 +112,9 @@ function Links({ section, open, close, drawer = false, bottom = false }) {
                     ? "instant"
                     : "smooth",
                 });
-              }
+              };
+              if (close) close(follow);
+              else follow();
             }}
             className={classes}
           >
@@ -194,32 +196,81 @@ export function Navigation({ section, open }) {
 }
 
 export function Drawer({ section, open, close }) {
+  const panel = useRef(null);
+  const pending = useRef(null);
+  // Consume the drawer's history entry before following a link or opening a dialog.
+  function dismiss(after) {
+    if (pending.current) return;
+    pending.current = () => {
+      close();
+      after?.();
+    };
+    history.back();
+  }
+  useLayoutEffect(() => {
+    const el = panel.current;
+    const desktop = matchMedia("(min-width: 680px)");
+    el.showModal();
+    async function back() {
+      const finish = pending.current || close;
+      pending.current = finish;
+      if (!matchMedia("(prefers-reduced-motion: reduce)").matches) {
+        // Reverse the existing slide and scrim, including partial entrances.
+        const animations = el
+          .getAnimations({ subtree: true })
+          .filter((a) =>
+            ["archive-slide", "archive-dim"].includes(a.animationName),
+          );
+        for (const animation of animations) animation.reverse();
+        await Promise.allSettled(animations.map((a) => a.finished));
+      }
+      if (!el.open) return;
+      el.close();
+      finish();
+    }
+    function resize() {
+      if (desktop.matches) dismiss();
+    }
+    window.addEventListener("popstate", back, { once: true });
+    desktop.addEventListener("change", resize);
+    return () => {
+      window.removeEventListener("popstate", back);
+      desktop.removeEventListener("change", resize);
+      el.close();
+    };
+  }, [close]);
+  const switchDialog = (name) => dismiss(() => open(name));
   return (
     <dialog
       aria-label="备份站导航"
-      ref={(el) => {
-        if (el && !el.open) el.showModal();
+      ref={panel}
+      onCancel={(e) => {
+        e.preventDefault();
+        dismiss();
       }}
-      onCancel={close}
       onClick={(e) => {
         if (
           e.target === e.currentTarget &&
-          e.clientX > e.currentTarget.offsetWidth
+          e.clientX >= e.currentTarget.getBoundingClientRect().right
         )
-          close();
+          dismiss();
       }}
-      className="archive-drawer m-0 h-dvh max-h-dvh w-[min(86vw,320px)] bg-canvas px-4 pb-6 text-content shadow-xl"
+      className="archive-drawer m-0 h-dvh max-h-dvh w-[min(86vw,320px)] overflow-y-auto overscroll-contain bg-canvas px-4 pb-[max(1.5rem,env(safe-area-inset-bottom))] text-content shadow-xl [animation-fill-mode:both] backdrop:[animation-fill-mode:both]"
     >
-      <div className="mb-4 flex h-14 items-center justify-between">
+      <div className="sticky top-0 z-10 mb-4 flex h-14 items-center justify-between bg-canvas">
         <Logo small />
-        <button className={iconButton} aria-label="关闭导航" onClick={close}>
+        <button
+          className={iconButton}
+          aria-label="关闭导航"
+          onClick={() => dismiss()}
+        >
           <Icon icon="lucide:x" />
         </button>
       </div>
-      <Links section={section} open={open} close={close} drawer />
+      <Links section={section} open={switchDialog} close={dismiss} drawer />
       <button
-        className="mt-3 flex w-full items-center gap-5 border-t border-line px-3 py-4 text-xl"
-        onClick={() => open("settings")}
+        className="mt-3 flex w-full items-center gap-5 border-t border-line px-3 py-4 text-xl transition-colors hover:bg-surface"
+        onClick={() => switchDialog("settings")}
       >
         <Icon icon="lucide:settings" size={25} />
         设置

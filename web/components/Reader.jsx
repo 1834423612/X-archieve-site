@@ -2,7 +2,13 @@
 
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import Icon from "./Icon";
 import { Feed, PostDetail } from "./Timeline";
 import { Crawl } from "./Crawl";
@@ -24,7 +30,7 @@ const titles = {
   media: "媒体库",
   search: "探索",
 };
-function TopBar({ section, id, filters, profile, accounts, open }) {
+function TopBar({ section, id, filters, profile, accounts, open, drawerOpen }) {
   const router = useRouter();
   const author = profile.data?.account;
   const mobileButton = iconButton + " text-content min-[680px]:hidden";
@@ -53,8 +59,15 @@ function TopBar({ section, id, filters, profile, accounts, open }) {
   const drawer = (
     <button
       aria-label="打开导航"
+      aria-haspopup="dialog"
+      aria-expanded={drawerOpen}
       className={mobileButton}
-      onClick={() => open("drawer")}
+      onClick={(e) => {
+        e.currentTarget.focus({ preventScroll: true });
+        if (!history.state?.archiveDrawer)
+          history.pushState({ ...history.state, archiveDrawer: true }, "");
+        open("drawer");
+      }}
     >
       <span className="grid size-8 place-items-center rounded-full bg-accent text-white">
         <Icon icon="lucide:layers" size={19} />
@@ -161,9 +174,20 @@ export default function Reader({ section, id, filters }) {
   const [statusRevision, setStatusRevision] = useState(0);
   const [dialog, setDialog] = useState(null);
   // Each opening owns its close callback, even if a pending capture finishes later.
-  const open = useCallback((name) => setDialog({ name }), []);
-  const close = () =>
-    setDialog((current) => (current === dialog ? null : current));
+  const trigger = useRef(null);
+  const open = useCallback((name) => {
+    trigger.current = document.activeElement;
+    setDialog({ name });
+  }, []);
+  useLayoutEffect(() => {
+    if (dialog) return;
+    trigger.current?.focus({ preventScroll: true });
+    trigger.current = null;
+  }, [dialog]);
+  const close = useCallback(
+    () => setDialog((current) => (current === dialog ? null : current)),
+    [dialog],
+  );
   const [message, notify] = useState("");
   const refresh = useCallback(() => setRevision((x) => x + 1), []);
   const status = useResource("/status", revision + statusRevision);
@@ -222,8 +246,20 @@ export default function Reader({ section, id, filters }) {
         open("settings");
       }
     }
+    function restoreDrawer() {
+      if (
+        history.state?.archiveDrawer &&
+        !document.querySelector("dialog[open]") &&
+        !matchMedia("(min-width: 680px)").matches
+      )
+        open("drawer");
+    }
+    window.addEventListener("popstate", restoreDrawer);
     window.addEventListener("keydown", shortcut);
-    return () => window.removeEventListener("keydown", shortcut);
+    return () => {
+      window.removeEventListener("popstate", restoreDrawer);
+      window.removeEventListener("keydown", shortcut);
+    };
   }, [section, router, open]);
   function done(text) {
     notify(text);
@@ -267,7 +303,10 @@ export default function Reader({ section, id, filters }) {
           gesture.current = null;
         }}
       >
-        <TopBar {...{ section, id, filters, profile, accounts, open }} />
+        <TopBar
+          {...{ section, id, filters, profile, accounts, open }}
+          drawerOpen={dialog?.name === "drawer"}
+        />
         <main id="reading" className="min-w-0 focus:outline-none" tabIndex={-1}>
           {!section && <Composer done={done} />}
           {section === "crawl" ? (

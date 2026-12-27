@@ -57,3 +57,72 @@ for (const origin of ["时间线", "已关闭的弹窗"]) {
     await expect(modal).toBeHidden();
   });
 }
+
+test.describe("移动导航", () => {
+  test.use({ viewport: { width: 390, height: 450 }, hasTouch: true });
+
+  test("Esc、遮罩和浏览器返回只关闭抽屉，恢复焦点与滚动位置", async ({
+    page,
+  }) => {
+    await page.route("**/api/feed*", (route) =>
+      route.fulfill({
+        json: {
+          posts: Array.from({ length: 15 }, (_, i) => ({
+            ...post,
+            id: String(100 + i),
+          })),
+        },
+      }),
+    );
+    await page.goto("/?following=1");
+    await expect(page.getByRole("article")).toHaveCount(15);
+    await page.evaluate(() => scrollTo(0, 480));
+    const trigger = page.getByRole("button", { name: "打开导航" });
+    const drawer = page.getByRole("dialog", { name: "备份站导航" });
+    for (const mode of ["esc", "backdrop", "back", "button"]) {
+      await trigger.tap();
+      const close = drawer.getByRole("button", { name: "关闭导航" });
+      await expect(close).toBeFocused();
+      await expect(page.locator("body")).toHaveCSS("overflow", "hidden");
+      await drawer.evaluate((el) => {
+        el.scrollTop = el.scrollHeight;
+      });
+      await expect(close).toBeInViewport();
+      if (mode === "esc") await page.keyboard.press("Escape");
+      if (mode === "backdrop") await page.touchscreen.tap(370, 220);
+      if (mode === "back") await page.goBack();
+      if (mode === "button") await close.tap();
+      await expect(drawer).toBeHidden();
+      await expect(trigger).toBeFocused();
+      await expect(page).toHaveURL(/\/?\?following=1$/);
+      await expect(page.locator("body")).not.toHaveCSS("overflow", "hidden");
+      expect(await page.evaluate(() => scrollY)).toBe(480);
+    }
+  });
+
+  test("减少动态效果时抽屉可转到设置和其他页面，返回不重开抽屉", async ({
+    page,
+  }) => {
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    await page.goto("/?collection=all");
+    await expect(page.getByRole("article")).toBeVisible();
+    const trigger = page.getByRole("button", { name: "打开导航" });
+    const drawer = page.getByRole("dialog", { name: "备份站导航" });
+    await trigger.tap();
+    await drawer.getByRole("link", { name: "主页" }).tap();
+    await expect(trigger).toHaveAttribute("aria-expanded", "false");
+    await trigger.tap();
+    await drawer.getByRole("button", { name: "设置" }).tap();
+    const settings = page.getByRole("dialog", { name: "设置" });
+    await expect(settings).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(settings).toBeHidden();
+    await expect(trigger).toBeFocused();
+    await trigger.tap();
+    await drawer.getByRole("link", { name: "归档作者" }).tap();
+    await expect(page).toHaveURL(/\/authors$/);
+    await page.goBack();
+    await expect(page).toHaveURL(/collection=all$/);
+    await expect(drawer).toBeHidden();
+  });
+});
