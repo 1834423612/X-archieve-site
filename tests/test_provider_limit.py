@@ -11,6 +11,64 @@ from worker.ingest import queue
 from worker.media import UpstreamError
 
 
+class HeaderWindows(TestCase):
+    def setUp(self):
+        self.enterContext(patch("worker.provider_limit.time.time", return_value=1_800_000_000.25))
+
+    def test_resets_can_be_seconds_epoch_seconds_or_epoch_milliseconds(self):
+        for prefix in ("X-Rate-Limit-", "X-RateLimit-", "RateLimit-"):
+            for raw, seconds in (
+                ("35", 35),
+                ("1800000035", 35),
+                ("1800000035600", 36),
+                ("1799999999", 0),
+            ):
+                with self.subTest(prefix=prefix, raw=raw):
+                    h = {prefix + "Remaining": "0", prefix + "Reset": raw}
+                    self.assertEqual(provider_limit.header_delay(200, h), seconds)
+
+    def test_only_exhausted_windows_trigger_pause_and_retry_after_can_extend_it(self):
+        h = {
+            "X-Rate-Limit-Remaining": "0",
+            "X-Rate-Limit-Reset": "40",
+            "X-Rate-Limit-24Hour-Remaining": "3300",
+            "X-Rate-Limit-24Hour-Reset": "1800086400",
+            "RateLimit-Remaining": "0",
+            "RateLimit-Reset": "10",
+            "Retry-After": "30",
+        }
+        self.assertEqual(provider_limit.header_delay(429, h), 40)
+        self.assertEqual(provider_limit.header_delay(200, h), 40)
+        h["Retry-After"] = "71"
+        self.assertEqual(provider_limit.header_delay(503, h), 71)
+        h["X-Rate-Limit-24Hour-Remaining"] = "0"
+        self.assertEqual(provider_limit.header_delay(429, h), 86400)
+
+    def test_unspecified_daily_or_positive_windows_are_not_evidence_of_exhaustion(self):
+        h = {"X-Rate-Limit-24hour-Reset": "1800086400", "X-RateLimit-Reset": "42"}
+        self.assertIsNone(provider_limit.header_delay(200, h))
+        self.assertEqual(provider_limit.header_delay(429, h), 42)
+        h["X-RateLimit-Remaining"] = "10"
+        self.assertEqual(provider_limit.header_delay(429, h), 0)
+
+    def test_pacing_uses_the_slowest_valid_positive_window(self):
+        h = {
+            "X-RateLimit-Remaining": "250",
+            "X-RateLimit-Reset": "60",
+            "X-Rate-Limit-24Hour-Remaining": "1000",
+            "X-Rate-Limit-24Hour-Reset": "1800001500",
+            "RateLimit-Remaining": "0",
+            "RateLimit-Reset": "90",
+        }
+        self.assertEqual(provider_limit.budget_interval(h), 1.5)
+        h["X-Rate-Limit-24Hour-Reset"] = "1799999999"
+        self.assertEqual(provider_limit.budget_interval(h), 0.24)
+        for value in ("-", "", "123456789123456789123456789123", "0", "NaN", None):
+            with self.subTest(value=value):
+                h["X-RateLimit-Remaining"] = value
+                self.assertEqual(provider_limit.budget_interval(h), 0)
+
+
 class ProviderLimit(TestCase):
     def setUp(self):
         self.db = connect()
@@ -48,7 +106,7 @@ class ProviderLimit(TestCase):
 
     def test_429_without_hint_stops_all_lanes_and_backs_off_only_once_per_probe(self):
         self.respond(429)
-        for delay in (900, 1800, 3600, 3600):
+        for delay in (60, 120, 300, 300):
             with self.assertRaises(UpstreamError) as caught:
                 self.send()
             self.assertEqual(caught.exception.status, 429)
@@ -57,9 +115,7 @@ class ProviderLimit(TestCase):
                 self.send()
             self.expire()
         self.assertEqual(self.http.call_count, 4)
-        self.assertEqual(
-            self.gate.finish.call_args_list, [call(t) for t in (900, 1800, 3600, 3600)]
-        )
+        self.assertEqual(self.gate.finish.call_args_list, [call(t) for t in (60, 120, 300, 300)])
         self.respond()
         self.send()
         self.assertEqual(self.remaining(), 0)
@@ -72,7 +128,66 @@ class ProviderLimit(TestCase):
         self.respond(429)
         with self.assertRaises(UpstreamError):
             self.send()
-        self.assertAlmostEqual(self.remaining(), 900, delta=2)
+        self.assertAlmostEqual(self.remaining(), 60, delta=2)
+
+    def test_strongest_explicit_deadline_survives_headers_and_error_body(self):
+        for status, headers, data, expected in (
+            (429, {"Retry-After": "9"}, {"retry_after": 84}, 84),
+            (429, {"Retry-After": "200"}, {"retryAfter": 12}, 200),
+            (429, {}, {"retryAfter": 17}, 17),
+            (503, {"Retry-After": "18"}, {"error": {"code": 88, "retry_after": 350}}, 350),
+            (
+                200,
+                {"RateLimit-Remaining": "0", "RateLimit-Reset": "7"},
+                {"code": 429, "retryAfter": 90000},
+                90000,
+            ),
+            (200, {"RateLimit-Reset": "70"}, {"code": 429, "retryAfter": 32}, 70),
+            (200, {}, {"code": 429, "retryAfter": 33, "retry_after": 12}, 33),
+            (200, {}, {"code": 429, "retry_after": 22.9}, 23),
+        ):
+            with self.subTest(status=status, data=data):
+                self.db.execute("DELETE FROM provider_cooldowns")
+                self.http.reset_mock()
+                self.respond(status, headers, data)
+                with self.assertRaises(UpstreamError) as caught:
+                    sources.fetch_page("fxembed", "status", "33", None)
+                self.assertEqual(caught.exception.retry_after, expected)
+                self.assertAlmostEqual(self.remaining(), expected, delta=2)
+                self.gate.finish.assert_called_with(expected)
+                self.assertEqual(self.http.call_count, 1)
+
+    def test_unhinted_429_blocks_other_lanes_while_reading_its_error_payload(self):
+        self.respond(429)
+
+        def read(*args):
+            self.assertGreater(self.remaining(), 0)
+            with self.assertRaises(provider_limit.Waiting):
+                self.send()
+            return b'{"retry_after":17}'
+
+        self.response.read.side_effect = read
+        with self.assertRaises(UpstreamError) as caught:
+            self.send()
+        self.assertEqual(caught.exception.retry_after, 17)
+        self.assertAlmostEqual(self.remaining(), 17, delta=2)
+        self.assertEqual(self.http.call_count, 1)
+
+    def test_late_shorter_body_hint_never_shrinks_another_lanes_limit(self):
+        self.respond(429)
+
+        def read(*args):
+            self.db.execute(
+                """INSERT INTO provider_cooldowns VALUES ('fxembed',clock_timestamp()+interval '2 hours')
+                   ON CONFLICT(provider) DO UPDATE SET retry_at=excluded.retry_at"""
+            )
+            return b'{"retryAfter":40}'
+
+        self.response.read.side_effect = read
+        with self.assertRaises(UpstreamError) as err:
+            self.send()
+        self.assertAlmostEqual(err.exception.retry_after, 7200, delta=2)
+        self.assertAlmostEqual(self.remaining(), 7200, delta=2)
 
     def test_mirror_cannot_take_expired_probe_or_clear_official_cooldown(self):
         self.enterContext(
@@ -154,10 +269,10 @@ class ProviderLimit(TestCase):
         post = {"id": "33", "author": {"id": "9", "screen_name": "folio"}, "text": "saved"}
         self.respond(
             200,
-            {"X-Rate-Limit-Remaining": "0", "X-Rate-Limit-Reset": "2000", "Retry-After": "5"},
+            {"X-Rate-Limit-Remaining": "0", "X-Rate-Limit-Reset": "1800001000", "Retry-After": "5"},
             {"results": [post], "cursor": {"bottom": "next"}},
         )
-        with patch("worker.sources.time.time", return_value=1000):
+        with patch("worker.sources.time.time", return_value=1_800_000_000):
             jobs.process(self.db, jobs.claim(self.db, lane="source"))
         self.assertAlmostEqual(self.remaining(), 1000, delta=2)
         self.assertIsNotNone(self.db.execute("SELECT 1 FROM posts WHERE post_id='33'").fetchone())
@@ -221,12 +336,12 @@ class ProviderLimit(TestCase):
         )
         self.respond(
             200,
-            {"x-ratelimit-remaining": "0", "x-ratelimit-reset": "1200"},
+            {"x-ratelimit-remaining": "0", "x-ratelimit-reset": "1800000300"},
             {"profile": {"id": "9", "screen_name": "folio"}},
         )
         job = jobs.claim(self.db, lane="source")
         with (
-            patch("worker.sources.time.time", return_value=900),
+            patch("worker.sources.time.time", return_value=1_800_000_000),
             patch.object(self.db, "commit"),
             self.assertRaises(provider_limit.Waiting) as caught,
         ):
@@ -278,11 +393,11 @@ class ProviderLimit(TestCase):
 
     def test_json_limit_or_transport_retry_after_stops_fallback_even_on_single_origin(self):
         for status, headers, body, expected in (
-            (200, {}, {"code": "429"}, 900),
+            (200, {}, {"code": "429"}, 60),
             (200, {}, {"status": 429, "retry_after": 75}, 75),
-            (503, {}, {"error": {"code": "RATE_LIMITED"}}, 900),
-            (200, {}, {"errors": [{"code": 88, "message": "Rate limit exceeded"}]}, 900),
-            (500, {}, {"message": "Too many requests"}, 900),
+            (503, {}, {"error": {"code": "RATE_LIMITED"}}, 60),
+            (200, {}, {"errors": [{"code": 88, "message": "Rate limit exceeded"}]}, 60),
+            (500, {}, {"message": "Too many requests"}, 60),
             (503, {"retry-after": "120"}, {}, 120),
             (429, {"retry-after": "Thu, 01 Jan 1970 00:02:10 GMT"}, {}, 130),
         ):
@@ -342,7 +457,10 @@ class RecoveryRace(TestCase):
             with provider_limit.monitor():
                 start.wait(5)
                 try:
-                    sources.request_json(sources.OFFICIAL + "/2/profile/folio", {}, {})
+                    # Simulate processes that do not share the local host
+                    # mutex. The database lease must protect the probe even
+                    # when both workers reach admission at the same time.
+                    sources._dispatch(sources.OFFICIAL + "/2/profile/folio", {}, {})
                     return "probe"
                 except provider_limit.Waiting:
                     blocked.set()

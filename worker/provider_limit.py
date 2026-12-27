@@ -13,7 +13,11 @@ from .media import UpstreamError
 
 _monitored = ContextVar("monitor_provider_limit", default=False)
 _previous_error = ContextVar("previous_public_request_error", default=None)
-DELAYS = (900, 1800, 3600)
+# FxEmbed v2 publishes a per-IP minute window. These delays apply only
+# when the server does not give a usable deadline, one level per probe.
+# https://docs.fxembed.com/api/introduction/
+DELAYS = (60, 120, 300)
+_WINDOWS = ("x-rate-limit-", "x-ratelimit-", "ratelimit-", "rate-limit-")
 
 
 class Waiting(Exception):
@@ -59,6 +63,18 @@ def _reserve(official):
         ).fetchone()["retry_at"]
 
 
+def _hold_for_payload():
+    # Stop new admissions immediately when an exhausted response is still
+    # streaming. Only this exact lease can be replaced by a shorter body hint.
+    with connect() as db:
+        hold = db.execute(
+            """INSERT INTO provider_cooldowns VALUES ('fxembed',clock_timestamp()+interval '90 seconds')
+               ON CONFLICT(provider) DO UPDATE SET retry_at=excluded.retry_at
+               WHERE provider_cooldowns.retry_at<=clock_timestamp() RETURNING retry_at"""
+        ).fetchone()
+        return hold["retry_at"] if hold else None
+
+
 def _pause(delay, probe):
     # Independent of the job transaction. A manual pause, stale lease, or page
     # parse failure must not roll back a limit that the server already sent.
@@ -92,29 +108,85 @@ def _pause(delay, probe):
 
 def retry_after(value):
     value = str(value).strip()
+    if not value:
+        return 0
     try:
-        if value.isdecimal():
-            return int(value) if len(value) <= 9 else 0
+        if match := re.fullmatch(r"([0-9]{1,10})(?:\.([0-9]+))?", value):
+            # JSON providers can send fractional seconds. Never round down
+            # and accidentally retry inside the requested quiet period.
+            return int(match[1]) + bool((match[2] or "").strip("0"))
         return max(0, math.ceil(parsedate_to_datetime(value).timestamp() - time.time()))
     except (TypeError, ValueError, OverflowError, OSError):
         return 0
 
 
-def header_delay(status, headers):
-    """None means no signal. Zero means a confirmed limit with no usable hint."""
+def _number(raw):
+    return int(raw) if raw and len(raw) <= 13 and raw.isascii() and raw.isdecimal() else None
+
+
+def _windows(headers):
+    """Pair Remaining and Reset only within the same header family and window."""
+    now = time.time()
+    for family in _WINDOWS:
+        for window in ("", "24hour-", "24h-"):
+            prefix = family + window
+            left = _number(headers.get(prefix + "remaining"))
+            reset = _number(headers.get(prefix + "reset"))
+            if not reset and left is None:
+                continue
+            # Both X-RateLimit-Reset and RateLimit-Reset may carry a delta,
+            # a Unix timestamp, or milliseconds in a proxied response.
+            if reset and reset >= 1_000_000_000:
+                stamp = reset / 1000 if reset >= 1_000_000_000_000 else reset
+                reset = max(0, math.ceil(stamp - now))
+            yield left, reset or 0, bool(window)
+
+
+def budget_interval(headers):
+    """Seconds per remaining request across positive budgets. Zero means no hint."""
+    h = {k.lower(): str(v).strip() for k, v in headers.items()}
+    return max((reset / left for left, reset, _ in _windows(h) if left and reset), default=0.0)
+
+
+def _header_limits(status, headers):
+    """Return the immediate cooldown and the reset to apply if JSON indicates 429."""
     h = {k.lower(): str(v).strip() for k, v in headers.items()}
     delay = retry_after(h.get("retry-after", ""))
-    prefixes = ("x-rate-limit-", "x-rate-limit-24hour-", "x-ratelimit-", "ratelimit-")
-    if status != 429 and not delay and not any(h.get(k + "remaining") == "0" for k in prefixes):
-        return None
-    for prefix in prefixes:
-        raw = h.get(prefix + "reset", "")
-        if raw.isdecimal() and len(raw) <= 13:
-            reset = int(raw)
-            if prefix != "ratelimit-" or reset >= 1_000_000_000:
-                reset = math.ceil((reset / 1000 if len(raw) == 13 else reset) - time.time())
-            delay = max(delay, reset)
-    return delay
+    windows = list(_windows(h))
+    exhausted = [reset for left, reset, _ in windows if left == 0]
+    if exhausted:
+        delay = max(delay, *exhausted)
+        return delay, delay
+    # A bare reset can clarify a 429. Neither a positive allowance nor an
+    # unrelated daily rollover establishes that the long window is exhausted.
+    bare_reset = max(
+        (reset for left, reset, daily in windows if left is None and not daily), default=0
+    )
+    hint = max(delay, bare_reset)
+    return (hint if status == 429 or delay else None), hint
+
+
+def header_delay(status, headers):
+    """None means no signal. Zero means a confirmed limit with no usable hint."""
+    return _header_limits(status, headers)[0]
+
+
+def _body_delay(data, include_errors):
+    rows = [data]
+    if include_errors:
+        rows.append(data.get("error"))
+        if isinstance(data.get("errors"), list):
+            rows.extend(data["errors"])
+    return max(
+        (
+            retry_after(row[key])
+            for row in rows
+            if isinstance(row, dict)
+            for key in ("retryAfter", "retry_after", "Retry-After")
+            if key in row
+        ),
+        default=0,
+    )
 
 
 def limited_body(body):
@@ -140,7 +212,7 @@ def limited_body(body):
             if isinstance(value, str) and re.match(
                 r"^(?:too many requests|rate[ _-]?limit(?:[ _-]exceeded|ed)?)(?:$|[.:, !])",
                 value.strip(),
-                re.I,
+                re.IGNORECASE,
             ):
                 return True
     return False
@@ -154,6 +226,8 @@ class Request:
         self.durable = _monitored.get()
         self.probe = self.status = None
         self.delay = 0
+        self.exhausted = False
+        self.reset_hint = 0
 
     def __enter__(self):
         if self.durable:
@@ -182,29 +256,43 @@ class Request:
         return self
 
     def pause(self, hint):
-        if not self.delay:
+        if not self.delay or hint > self.delay:
             self.delay = hint or DELAYS[0]
             if self.durable:
                 _, self.delay = _pause(hint, self.probe)
 
     def headers(self, status, headers):
         self.status = status
-        wait = header_delay(status, headers)
-        if wait is not None:
+        # The JSON payload may itself be the only place a 429 is identified.
+        wait, self.reset_hint = _header_limits(status, headers)
+        self.exhausted = wait is not None
+        if wait:
             self.pause(wait)
+        elif self.exhausted and self.durable and not self.probe:
+            self.probe = _hold_for_payload()
 
     def body(self, data):
         self.status = self.status or 200
-        if limited_body(data):
-            raise UpstreamError(
-                429, retry_after(data.get("retry_after", data.get("retryAfter", "")))
-            )
+        if not isinstance(data, dict):
+            return
+        limited = self.status == 429 or limited_body(data)
         code = str(data.get("code", ""))
-        if re.fullmatch(r"[1-5][0-9]{2}", code):
+        if self.status == 200 and re.fullmatch(r"[1-5][0-9]{2}", code):
             self.status = int(code)
+        delay = _body_delay(data, limited or self.status >= 400)
+        if limited:
+            raise UpstreamError(429, max(delay, self.reset_hint))
+        if self.status >= 400 and (delay or self.exhausted):
+            raise UpstreamError(self.status, delay)
+        if delay:
+            self.pause(delay)
 
     def __exit__(self, kind, error, tb):
         try:
+            # Delay a no-hint backoff decision until after reading the bounded
+            # error body so its explicit wait takes precedence over the default.
+            if self.exhausted and not self.delay and not getattr(error, "retry_after", 0):
+                self.pause(0)
             if isinstance(error, UpstreamError):
                 self.status = error.status
                 if error.status == 429 or error.retry_after or self.delay:
