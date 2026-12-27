@@ -1,5 +1,6 @@
 from flask import Blueprint, abort, request
 
+from . import cleanup
 from .database import connect
 from .deletions import impact, objects_for, receipt, remove_posts
 from .ingest import guard, identifier
@@ -7,6 +8,24 @@ from .journal import allow_future, remember_rule
 from .media import variant_info
 
 organize = Blueprint("organize", __name__)
+
+
+@organize.get("/api/accounts/<uid>/cleanup")
+def author_posts(uid):
+    with connect() as db:
+        return cleanup.list_posts(db, uid, request.args)
+
+
+@organize.post("/api/accounts/<uid>/cleanup/preview")
+def preview_cleanup(uid):
+    with connect() as db:
+        return cleanup.preview(db, uid, request.get_json())
+
+
+@organize.post("/api/accounts/<uid>/cleanup/confirm")
+def confirm_cleanup(uid):
+    with connect() as db:
+        return cleanup.confirm(db, uid, request.get_json())
 
 
 @organize.get("/api/organize")
