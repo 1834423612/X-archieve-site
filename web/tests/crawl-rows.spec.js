@@ -231,6 +231,18 @@ test("全局限流不覆盖手动暂停、用尽次数或等待续抓的任务",
   ).toBeVisible();
 });
 
+test("同步任务已安排时提醒查看队列，不把排队中的账号误报为抓取中", async ({
+  page,
+}) => {
+  const { main, row } = await dashboard(page, [], {
+    targets: [{ handle: "scheduled", source: "fxembed", state: "syncing" }],
+  });
+  await main.getByRole("button", { name: "账号", exact: true }).click();
+  await expect(row("scheduled")).toContainText("已安排同步");
+  await expect(row("scheduled")).toContainText("在抓取队列查看进度");
+  await expect(row("scheduled")).not.toContainText("抓取中");
+});
+
 test("来源无法确认账号时提供原帖验证，不推断账号已停用", async ({ page }) => {
   const { row } = await dashboard(page, [
     {

@@ -604,7 +604,7 @@ export function TargetRow({
             下次同步 <RunTime value={next} />
           </p>
         ) : target.state === "syncing" ? (
-          <p>任务已加入抓取队列，可在「进行中」查看进度。</p>
+          <p>任务正在排队或执行，可在抓取队列查看进度。</p>
         ) : (
           <p>已到同步时间，等待安排任务。</p>
         )}
