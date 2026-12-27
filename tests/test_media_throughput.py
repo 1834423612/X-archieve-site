@@ -7,7 +7,78 @@ from pathlib import Path
 from unittest import TestCase
 from unittest.mock import MagicMock, patch
 
+from PIL import Image
+
 from worker import jobs, media
+from worker.database import connect
+from worker.ingest import ingest_page
+
+
+class DownloadPublication(TestCase):
+    def setUp(self):
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(patch.dict("os.environ", {
+            "ARCHIVE_STORAGE": "local", "ARCHIVE_MEDIA_ROOT": tmp + "/media",
+            "ARCHIVE_INTENT_DIR": tmp + "/intents",
+        }))
+        self.enterContext(patch.object(jobs, "ROOT", Path(tmp)))
+        self.enterContext(patch.object(
+            jobs, "download", side_effect=lambda url, path: Image.new("RGB", (4, 3)).save(path, "PNG")
+        ))
+        self.conn = self.enterContext(connect())
+        self.addCleanup(self.conn.rollback)
+        self.db = MagicMock(wraps=self.conn)
+        self.db.rollback.side_effect = lambda: None
+        self.db.commit.side_effect = self.observe
+        self.snapshots = []
+        self.intents = media.intent_dir(self.conn)
+        ingest_page(self.conn, {"posts": [
+            {"id": pid, "author": {"id": "6190"},
+             "media": [{"kind": "image", "url": "https://pbs.twimg.com/media/" + pid + ".png"}]}
+            for pid in ("6191", "6192")
+        ]})
+        self.job = jobs.claim(self.conn, lane="download")
+
+    def observe(self):
+        self.snapshots.append(self.conn.execute(
+            """SELECT j.state AS job,v.state AS media FROM jobs j
+               JOIN media_variants v ON v.variant_id=j.media_variant_id WHERE j.job_id=%s""",
+            (self.job["job_id"],),
+        ).fetchone())
+
+    def test_fresh_and_reused_bytes_settle_together_with_the_lease(self):
+        for _ in range(2):
+            jobs.process(self.db, self.job)
+            self.observe()
+            self.assertEqual(self.snapshots[-1], {"job": "succeeded", "media": "verified"})
+            self.assertNotIn({"job": "leased", "media": "verified"}, self.snapshots)
+            self.assertEqual(list(self.intents.glob("*")), [])
+            self.job = jobs.claim(self.conn, lane="download")
+        self.assertEqual(self.conn.execute("SELECT count(*) AS n FROM object_replicas").fetchone()["n"], 1)
+
+    def test_failed_final_commit_leaves_durable_recovery_marker(self):
+        def fail_after_readback():
+            self.observe()
+            if self.snapshots[-1]["media"] == "verified":
+                raise OSError("Lost commit acknowledgement")
+
+        self.db.commit.side_effect = fail_after_readback
+        with self.assertRaisesRegex(OSError, "Lost commit"):
+            jobs.process(self.db, self.job)
+        self.assertEqual(len(list(self.intents.glob("*"))), 1)
+
+    def test_lost_lease_after_transfer_does_not_publish_or_release(self):
+        put = media.put
+
+        def supersede(*args):
+            put(*args)
+            self.conn.execute("UPDATE jobs SET lease_token=lease_token+1 WHERE job_id=%s", (self.job["job_id"],))
+
+        with patch.object(media, "put", side_effect=supersede), self.assertRaises(jobs.LostLease):
+            jobs.process(self.db, self.job)
+        self.observe()
+        self.assertEqual(self.snapshots[-1], {"job": "leased", "media": "queued"})
+        self.assertEqual(len(list(self.intents.glob("*"))), 1)
 
 
 class QueueConnections(TestCase):

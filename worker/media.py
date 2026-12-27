@@ -22,6 +22,7 @@ import boto3
 import urllib3
 from botocore.exceptions import BotoCoreError, ClientError
 from PIL import Image
+from psycopg import Pipeline
 
 from .database import ROOT
 from .ingest import guard, queue, retire_unused
@@ -363,37 +364,57 @@ def record_intent(db, r):
         os.fsync(fd)
     finally:
         os.close(fd)
+    return root / name
 
 
-def publish_file(db, vid, path, *, durable=False, validate_lease=None, restore_verified=False):
+def publish_file(
+    db, vid, path, *, durable=False, validate_lease=None, complete_job=None, restore_verified=False
+):
     data = variant_info(db, vid)
     if not data:
+        if complete_job:
+            guard(db)
+            complete_job(db)
         return None
     sha, size, mime, metadata = _inspect(path, data["media_kind"])
-    guard(db)
-    if validate_lease:
-        validate_lease(db)
-    width, height, duration, codec = metadata
-    db.execute(
-        """UPDATE media_variants SET width=%s,height=%s,duration_seconds=%s,video_codec=%s,
-           source_content_type=%s WHERE variant_id=%s""",
-        (width, height, duration, codec, mime, vid),
-    )
-    r, fresh = plan_upload(db, vid, sha, size, mime, restore_verified)
-    if not fresh:
-        return r["replica_id"] if r else None
-    record_intent(db, r)
-    if durable:
-        db.execute("SELECT pg_advisory_lock(735399402,hashtext(%s))", (r["location_key"],))
-        db.commit()
-    try:
-        put(r, path, mime)
+    # Group adjacent writes on a remote database. Keep the two transaction
+    # boundaries around the external PUT, with a fresh lease check on each side.
+    with db.pipeline() if Pipeline.is_supported() else contextlib.nullcontext():
         guard(db)
         if validate_lease:
             validate_lease(db)
-        result = finish_upload(db, vid, r, restore_verified)
+        width, height, duration, codec = metadata
+        db.execute(
+            """UPDATE media_variants SET width=%s,height=%s,duration_seconds=%s,video_codec=%s,
+               source_content_type=%s WHERE variant_id=%s""",
+            (width, height, duration, codec, mime, vid),
+        )
+        r, fresh = plan_upload(db, vid, sha, size, mime, restore_verified)
+        if not fresh:
+            if complete_job:
+                complete_job(db)
+            return r["replica_id"] if r else None
+        intent = record_intent(db, r)
+        if durable:
+            db.execute("SELECT pg_advisory_lock(735399402,hashtext(%s))", (r["location_key"],))
+    if durable:
+        db.commit()
+    try:
+        put(r, path, mime)
+        with db.pipeline() if Pipeline.is_supported() else contextlib.nullcontext():
+            guard(db)
+            if validate_lease:
+                validate_lease(db)
+            result = finish_upload(db, vid, r, restore_verified)
+            if complete_job:
+                complete_job(db)
         if durable:
             db.commit()
+            # Acknowledged, verified winners need no sweep under the archive
+            # lock. Uncertain commits and retired generations still do.
+            if result == r["replica_id"]:
+                with contextlib.suppress(OSError):
+                    intent.unlink(missing_ok=True)
         return result
     finally:
         if durable:
@@ -554,6 +575,8 @@ def reap_uploads(db):
         try:
             _reap_intent(db, path)
         except (OSError, ValueError, TypeError, KeyError, BotoCoreError, ClientError) as exc:
+            if isinstance(exc, FileNotFoundError) and not path.exists():
+                continue  # The transfer finished after we listed the directory.
             # Do not kill the capture and export workers on a single broken
             # intent or temporary bucket error. Keep it for a later retry.
             logging.getLogger(__name__).warning(

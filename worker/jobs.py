@@ -1216,7 +1216,13 @@ def process(db, j, *, early_profile=False):
             ):
                 path = Path(temp.name)
                 download(v["source_url"], path)
-                publish_file(db, vid, path, durable=True, validate_lease=lambda c: fence(c, j))
+                # Publish the verified replica and settle the job under the
+                # same writer lock. A lost commit cannot split the two states.
+                publish_file(
+                    db, vid, path, durable=True, validate_lease=lambda c: fence(c, j),
+                    complete_job=lambda c: release(c, j, "succeeded"),
+                )
+            return
         guard(db)
     else:
         raise ValueError("Unsupported job type")
