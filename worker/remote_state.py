@@ -1,5 +1,7 @@
 """Source observations never change archive visibility or trigger deletion."""
 
+import re
+
 POST_REASONS = {
     "deleted": "deleted",
     "private": "restricted",
@@ -78,6 +80,39 @@ def record_failure(db, job, exc):
         _note_post(db, p["id"], reason, scope)
 
 
+def _profile_pin(db, uid, handle, profile, originals):
+    """Missing fields mean unknown. Only an explicit empty pin list clears a pin."""
+    owners = [
+        (item.get("_evidence") or {}).get("author")
+        for item in originals
+        if (item.get("author") or {}).get("id") == uid
+    ]
+    for row in [profile, *owners]:
+        if not isinstance(row, dict) or row.get("id") != uid:
+            continue
+        if str(row.get("screen_name", handle)).lower() != handle.lower():
+            continue
+        ids = row.get("pinned_tweet_ids_str")
+        if ids == []:
+            db.execute("DELETE FROM profile_pins WHERE user_id=%s", (uid,))
+            return
+        pid = (
+            ids[0]
+            if isinstance(ids, list) and len(ids) == 1
+            else row.get("pinned_tweet_id")
+        )
+        if not isinstance(pid, str) or not re.fullmatch("[0-9]{1,32}", pid):
+            continue
+        db.execute(
+            """INSERT INTO profile_pins(user_id,post_id)
+               SELECT user_id,%s FROM users WHERE user_id=%s
+               ON CONFLICT(user_id) DO UPDATE SET post_id=excluded.post_id,
+               observed_at=clock_timestamp()""",
+            (pid, uid),
+        )
+        return
+
+
 def record_success(db, job, items, profile):
     p = job["payload"]
     if p.get("source") != "fxembed":
@@ -103,11 +138,14 @@ def record_success(db, job, items, profile):
         )
     if job["job_type"] != "timeline":
         return
-    uid = (profile or {}).get("id") or p.get("anchorUserId") or p.get("userId")
+    uid = p.get("anchorUserId") or p.get("userId") or (profile or {}).get("id")
+    if profile and profile.get("id") != uid:
+        return
     if not uid or not (
         profile or any((i.get("author") or {}).get("id") == uid for i in originals)
     ):
         return
+    _profile_pin(db, uid, p["handle"], profile, originals)
     db.execute(
         """UPDATE remote_accounts SET resolved_at=clock_timestamp()
         WHERE handle=%s AND (user_id IS NULL OR user_id=%s) AND resolved_at IS NULL""",

@@ -27,7 +27,7 @@ const archived = ["deleted", "restricted", "unavailable", null].map(
   }),
 );
 
-async function mockArchive(page) {
+async function mockArchive(page, knownPin = false) {
   const queries = [];
   await page.route("**/api/**", (route) => {
     const url = new URL(route.request().url());
@@ -56,6 +56,9 @@ async function mockArchive(page) {
           (!query.remote || p.remoteState) &&
           (!query.kind || query.kind === "all" || p.kind === query.kind),
       );
+      if (knownPin && query.owner === author.id && query.kind === "original") {
+        posts.unshift({ ...posts.pop(), pinned: true });
+      }
       return send({ posts, total: posts.length, nextCursor: null });
     }
     if (path.startsWith("/api/posts/")) {
@@ -66,6 +69,19 @@ async function mockArchive(page) {
   });
   return queries;
 }
+
+test("作者主页仅按来源证据展示置顶，其他页面仍按时间排列", async ({ page }) => {
+  await page.setViewportSize({ width: 360, height: 760 });
+  await mockArchive(page, true);
+  await page.goto("/authors/1001");
+  const label = page.getByText("置顶", { exact: true });
+  await expect(label).toBeVisible();
+  await expect(label.locator("svg")).toBeVisible();
+  await expect(page.locator("article").first()).toContainText("本地档案 3");
+  await page.goto("/");
+  await expect(page.getByText("本地档案 0", { exact: true }).first()).toBeVisible();
+  await expect(label).toHaveCount(0);
+});
 
 test("归档作者可同时按名称和来源异常筛选，含仅帖子受影响的作者", async ({
   page,

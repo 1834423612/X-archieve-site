@@ -905,6 +905,15 @@ function PostCard({
         </>
       ) : (
         <>
+          {post.pinned && (
+            <div
+              className="mb-1 flex items-center gap-3 pl-6 text-[13px] leading-4 font-bold text-secondary"
+              title="上次采集时，作者在原站置顶了这条帖子"
+            >
+              <Icon icon="archive:pin" size={16} />
+              置顶
+            </div>
+          )}
           {post.kind === "repost" && (
             <div
               className="mb-1 flex min-w-0 items-center gap-2 pl-6 text-[13px] leading-4 font-bold text-secondary"

@@ -125,7 +125,22 @@ def feed(db, args):
         clause("""EXISTS(SELECT 1 FROM targets t WHERE t.state<>'disabled' AND
           (t.user_id=e.owner_user_id OR (t.user_id IS NULL AND lower(t.handle)=lower(o.handle))))""")
     kind = args.get("kind")
-    if kind in ("original", "reply", "repost"):
+    pin = None
+    if (owner and kind == "original" and args.get("sort", "latest") == "latest"
+            and not any(args.get(k) for k in ("q", "since", "until", "remote", "collection", "author", "following"))):
+        known = db.execute(
+            """SELECT pp.post_id FROM profile_pins pp JOIN current_authors a ON a.id=pp.user_id
+               JOIN posts p ON p.post_id=pp.post_id AND p.author_user_id=pp.user_id
+               WHERE (a.id=%s OR lower(a.handle)=lower(%s)) AND NOT p.is_stub
+               AND p.selected_version_id IS NOT NULL AND NOT EXISTS (
+                   SELECT FROM exclusions x WHERE x.post_id=p.post_id)
+               ORDER BY (a.id=%s) DESC,pp.observed_at DESC LIMIT 1""",
+            (owner, owner.lstrip("@"), owner),
+        ).fetchone()
+        pin = known["post_id"] if known else None
+    if pin:
+        clause("(e.event_kind='original' OR (e.event_kind='reply' AND p.post_id=%s))", pin)
+    elif kind in ("original", "reply", "repost"):
         clause("e.event_kind=%s", kind)
     elif kind == "media":
         clause(
@@ -157,6 +172,8 @@ def feed(db, args):
         "SELECT count(*) AS n " + POST_FROM + " WHERE " + " AND ".join(clauses), params
     ).fetchone()["n"]
     if cursor := args.get("cursor"):
+        if pin:
+            clause("p.post_id<>%s", pin)
         try:
             point, uid, cursor_sort = json.loads(base64.urlsafe_b64decode(cursor))
             if cursor_sort != sort:
@@ -180,6 +197,9 @@ def feed(db, args):
                 )
         except Exception as exc:
             raise ValueError("Invalid feed cursor") from exc
+    elif pin:
+        order = " ORDER BY (p.post_id=%s) DESC," + ORDER.removeprefix(" ORDER BY ")
+        params.append(pin)
     rows = [
         iso(row)
         for row in db.execute(
@@ -187,6 +207,8 @@ def feed(db, args):
             params,
         ).fetchall()
     ]
+    if pin and not cursor and rows and rows[0]["id"] == pin:
+        rows[0]["pinned"] = True
     cursor = None
     if len(rows) > 40:
         rows.pop()
