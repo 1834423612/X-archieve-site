@@ -8,7 +8,8 @@ case "${1:-}" in
   "") ;;
   --frontend-only) backend=0 ;;
   --backend-only) frontend=0 ;;
-  *) echo "Usage: scripts/run [--frontend-only | --backend-only]" >&2; exit 2 ;;
+  --audit-r2) frontend=0 ;;
+  *) echo "Usage: scripts/run [--frontend-only | --backend-only | --audit-r2]" >&2; exit 2 ;;
 esac
 
 # A pasted PostgreSQL URL can contain &, $ or #. Treat .env values as data.
@@ -27,6 +28,11 @@ if [[ -f .env ]]; then
     fi
     if [[ ! -v $key ]]; then export "$key=$value"; fi
   done < .env
+fi
+
+if [[ ${1:-} == --audit-r2 ]]; then
+  # Reuse the server's environment parser without starting or migrating a DB.
+  exec .venv/bin/python -m worker.cli audit-r2
 fi
 
 mkdir -p -m 700 .runtime
