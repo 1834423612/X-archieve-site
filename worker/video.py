@@ -12,6 +12,8 @@ from fractions import Fraction
 import av
 import m3u8
 
+from .video_recovery import VideoValidationError
+
 
 def no_external_file(*args):
     raise ValueError("Media may not open external resources")
@@ -37,21 +39,21 @@ def check_mp4_boxes(path):
             start = file.tell()
             header = file.read(8)
             if len(header) != 8:
-                raise ValueError("Truncated MP4 header")
+                raise VideoValidationError("video_truncated", "Truncated MP4 header")
             length = int.from_bytes(header[:4], "big")
             if length == 1:
                 extended = file.read(8)
                 if len(extended) != 8:
-                    raise ValueError("Truncated MP4 box length")
+                    raise VideoValidationError("video_truncated", "Truncated MP4 box length")
                 length = int.from_bytes(extended, "big")
             elif length == 0:
                 length = size - start
             if length < file.tell() - start or start + length > size:
-                raise ValueError("Truncated MP4 box")
+                raise VideoValidationError("video_truncated", "Truncated MP4 box")
             required.discard(header[4:])
             file.seek(start + length)
     if required:
-        raise ValueError("Expected a self-contained MP4")
+        raise VideoValidationError("video_container", "Expected a self-contained MP4")
 
 
 def probe_video(path, expected=None, expect_audio=False):
@@ -62,16 +64,16 @@ def probe_video(path, expected=None, expect_audio=False):
             src = local_input(stack, path, "mov")
             videos, audios = list(src.streams.video), list(src.streams.audio)
             if len(videos) != 1 or len(audios) > 1 or (expect_audio and not audios):
-                raise ValueError("Missing or unexpected playback tracks")
+                raise VideoValidationError("video_tracks", "Missing or unexpected playback tracks")
             video = videos[0]
             if video.codec_context.name not in {"h264", "hevc", "av1", "vp9", "mpeg4"}:
-                raise ValueError("Unsupported video codec")
+                raise VideoValidationError("video_codec", "Unsupported video codec")
             if not (
                 0 < video.width <= 8192
                 and 0 < video.height <= 8192
                 and video.width * video.height <= 34_000_000
             ):
-                raise ValueError("Invalid video dimensions")
+                raise VideoValidationError("video_dimensions", "Invalid video dimensions")
             streams = [video, *audios]
             for stream in streams:
                 stream.codec_context.thread_count = 2
@@ -80,7 +82,7 @@ def probe_video(path, expected=None, expect_audio=False):
             for packet in src.demux(streams):
                 for frame in packet.decode():
                     if frame.pts is None or frame.is_corrupt:
-                        raise ValueError("Corrupt playback frame")
+                        raise VideoValidationError("video_corrupt", "Corrupt playback frame")
                     start = float(frame.pts * frame.time_base)
                     duration = float((frame.duration or 0) * frame.time_base)
                     if not duration:
@@ -91,11 +93,11 @@ def probe_video(path, expected=None, expect_audio=False):
                         )
                     first, end = spans.get(packet.stream.index, (start, start))
                     if start - end > max(0.5, 3 * duration):
-                        raise ValueError("Gap in playback timestamps")
+                        raise VideoValidationError("video_timeline", "Gap in playback timestamps")
                     spans[packet.stream.index] = first, max(end, start + duration)
             for stream in streams:
                 if stream.index not in spans:
-                    raise ValueError("Empty playback stream")
+                    raise VideoValidationError("video_empty", "Empty playback stream")
                 first, end = spans[stream.index]
                 duration = end - first
                 reference = (
@@ -104,11 +106,11 @@ def probe_video(path, expected=None, expect_audio=False):
                     else (float(stream.duration * stream.time_base) if stream.duration else duration)
                 )
                 if duration <= 0 or abs(duration - reference) > 0.5:
-                    raise ValueError("Playback duration differs from declared timeline")
+                    raise VideoValidationError("video_timeline", "Playback duration differs from declared timeline")
             duration = spans[video.index][1] - spans[video.index][0]
             return video.width, video.height, round(duration, 6), video.codec_context.name
     except av.FFmpegError as exc:
-        raise ValueError("Invalid or truncated video") from exc
+        raise VideoValidationError("video_decode", "Invalid or truncated video") from exc
 
 
 @dataclass
@@ -121,7 +123,7 @@ class Budget:
             size += len(chunk)
             self.remaining -= len(chunk)
             if self.remaining < 0 or size > limit:
-                raise ValueError("HLS exceeds configured size limit")
+                raise VideoValidationError("video_size", "HLS exceeds configured size limit")
             dest.write(chunk)
         if not size:
             raise ValueError("Empty HLS resource")
@@ -132,10 +134,12 @@ def playlist(url, chunks, budget):
     buf = io.BytesIO()
     budget.copy(chunks, buf, 1024 * 1024)
     text = buf.getvalue().decode("utf-8")
+    if re.search(r"#EXT-X-(?:SESSION-)?KEY", text, re.IGNORECASE):
+        raise VideoValidationError("video_hls_protected", "Encrypted HLS playlists are unsupported")
     if not text.startswith("#EXTM3U") or any(
         tag in text
         for tag in (
-            "#EXT-X-SESSION-KEY",
+            "#EXT-X-CONTENT-STEERING",
             "#EXT-X-GAP",
             "#EXT-X-DISCONTINUITY:",
             "#EXT-X-PART:",
@@ -151,7 +155,7 @@ def playlist(url, chunks, budget):
     except (TypeError, KeyError, IndexError, ValueError) as exc:
         raise ValueError("Invalid HLS playlist") from exc
     if any(k and (k.method != "NONE" or k.uri) for k in result.keys):
-        raise ValueError("Encrypted HLS playlists are unsupported")
+        raise VideoValidationError("video_hls_protected", "Encrypted HLS playlists are unsupported")
     return result
 
 

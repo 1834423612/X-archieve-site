@@ -40,6 +40,7 @@ from .sources import (
     resolve_anchor,
     secondary_origin,
 )
+from .video_recovery import VideoValidationError, alternate_playlist, video_scope
 
 
 class LostLease(Exception):
@@ -1188,6 +1189,55 @@ def process_mirror(db, j):
     )
 
 
+def _save_download(db, job, variant, path):
+    primary = variant["source_url"]
+    vid = job["media_variant_id"]
+
+    def publish(reason=None):
+        def complete(conn):
+            release(conn, job, "succeeded")
+            if reason:
+                conn.execute(
+                    """UPDATE jobs SET payload=payload || jsonb_build_object('mediaRecovery',%s::text)
+                       WHERE job_id=%s""",
+                    (reason, job["job_id"]),
+                )
+
+        # Publish the verified replica and settle the job under the same writer
+        # lock. A lost commit cannot split the two states.
+        publish_file(
+            db, vid, path, durable=True, validate_lease=lambda c: fence(c, job), complete_job=complete,
+        )
+
+    download(primary, path)
+    try:
+        publish()
+    except VideoValidationError as exc:
+        # Never switch on request failures, non-media responses, access denials,
+        # unsupported formats, size/safety limits or object-store errors.
+        if variant["media_kind"] != "video" or exc.code not in {
+            "video_truncated", "video_corrupt", "video_empty", "video_timeline",
+        }:
+            raise
+        with path.open("rb") as file:
+            if file.read(8)[4:] != b"ftyp":
+                raise
+        guard(db)
+        fence(db, job)
+        alternate = alternate_playlist(db, vid, primary)
+        if not alternate:
+            raise
+        db.commit()
+        path.unlink()
+        try:
+            download(alternate, path, expected_scope=video_scope(primary))
+        except VideoValidationError:
+            raise
+        except ValueError as invalid:
+            raise VideoValidationError("video_hls_invalid", "Invalid alternate playlist") from invalid
+        publish(exc.code)
+
+
 def process(db, j, *, early_profile=False):
     if j["state"] != "leased":
         raise LostLease()
@@ -1216,13 +1266,7 @@ def process(db, j, *, early_profile=False):
                 tempfile.NamedTemporaryFile(dir=spool, suffix=".part") as temp,
             ):
                 path = Path(temp.name)
-                download(v["source_url"], path)
-                # Publish the verified replica and settle the job under the
-                # same writer lock. A lost commit cannot split the two states.
-                publish_file(
-                    db, vid, path, durable=True, validate_lease=lambda c: fence(c, j),
-                    complete_job=lambda c: release(c, j, "succeeded"),
-                )
+                _save_download(db, j, v, path)
             return
         guard(db)
     else:
@@ -1278,7 +1322,8 @@ def handle_failure(db, j, exc):
         record_failure(db, j, exc)
     status = exc.status if isinstance(exc, UpstreamError) else None
     error = (
-        f"http_{status}" if status else exc.code if isinstance(exc, SourceError) else type(exc).__name__
+        f"http_{status}" if status else exc.code if isinstance(exc, (SourceError, VideoValidationError))
+        else type(exc).__name__
     )
     saved_status = False
     if j["job_type"] == "status" and j["payload"].get("source") == "fxembed":

@@ -14,6 +14,7 @@ import time
 import uuid
 from contextvars import ContextVar
 from email.utils import parsedate_to_datetime
+from functools import partial
 from itertools import chain
 from pathlib import Path
 from urllib.parse import urljoin, urlsplit
@@ -27,6 +28,7 @@ from psycopg import Pipeline
 from .database import ROOT
 from .ingest import guard, queue, retire_unused
 from .video import capture_hls, probe_video
+from .video_recovery import VideoValidationError, video_scope
 
 CHUNK = 256 * 1024
 MEDIA_HOSTS = {"pbs.twimg.com", "video.twimg.com", "abs.twimg.com"}
@@ -89,7 +91,7 @@ class UpstreamError(Exception):
 
 
 @contextlib.contextmanager
-def media_response(url, byte_range=None):
+def media_response(url, byte_range=None, *, expected_scope=None):
     """Only this transport may resolve URLs or follow media redirects."""
     headers = {"Accept-Encoding": "identity"}
     if byte_range:
@@ -97,6 +99,8 @@ def media_response(url, byte_range=None):
         headers["Range"] = f"bytes={start}-{start + length - 1}"
     for _ in range(4):
         parts = validated_url(url)
+        if expected_scope is not None and video_scope(url) != expected_scope:
+            raise VideoValidationError("video_hls_scope", "Unexpected HLS media location")
         addresses = [
             item[4][0] for item in socket.getaddrinfo(parts.hostname, 443, type=socket.SOCK_STREAM)
         ]
@@ -138,18 +142,19 @@ def media_response(url, byte_range=None):
     raise ValueError("Too many media redirects")
 
 
-def download(url, path):
+def download(url, path, *, expected_scope=None):
     limit = int(os.environ.get("ARCHIVE_MAX_MEDIA_BYTES", "536870912"))
     direct_limit = min(limit, int(os.getenv("ARCHIVE_MAX_SPOOL_BYTES", str(2 * limit))))
     with tempfile.TemporaryDirectory(dir=path.parent, prefix=".capture-") as temp:
         root = Path(temp)
         output = root / "media"
-        with media_response(url) as (final_url, chunks):
+        fetch = partial(media_response, expected_scope=expected_scope) if expected_scope else media_response
+        with fetch(url) as (final_url, chunks):
             chunks = iter(chunks)
             first = next(chunks, b"")
             chunks = chain((first,), chunks)
-            if first.startswith(b"#EXTM3U") or urlsplit(final_url).path.lower().endswith(".m3u8"):
-                capture_hls(final_url, chunks, output, limit, media_response, validated_url)
+            if expected_scope or first.startswith(b"#EXTM3U") or urlsplit(final_url).path.lower().endswith(".m3u8"):
+                capture_hls(final_url, chunks, output, limit, fetch, validated_url)
             else:
                 with output.open("xb") as stream:
                     for part in chunks:
