@@ -210,9 +210,16 @@ def _advance(db, run, payload, response, uid, more):
     repeat = 0
     page_tag = None
     cycle = False
+    empty = filtered = False
     if timeline:
         ids = [r.get("id") for r in response["results"] if isinstance(r, dict)]
-        page_tag = _digest(str(sorted(str(i) for i in ids)))
+        # A guest-style timeline may emit fresh cursors long past the last
+        # post. A page of filtered rows is different from a cursor-only page.
+        empty = not ids and response.get("pageState") == "empty"
+        filtered = not ids and not empty
+        page_tag = (
+            _digest(str(sorted(str(i) for i in ids))) if ids else ("empty" if empty else "filtered")
+        )
         if run["page_tag"] == page_tag:
             repeat = run["repeats"] + 1
         bottom = (response.get("cursor") or {}).get("bottom")
@@ -235,12 +242,18 @@ def _advance(db, run, payload, response, uid, more):
         )
     state = "queued" if profile or (timeline and more) else "done"
     message = None
-    if cycle or (repeat >= 2 and more):
+    if empty and repeat >= 1 and more:
+        # End just this scan. An operator can continue beyond the two empty
+        # pages. Do not erase the cursor or assert a complete account backup.
+        state, message = "done", "连续两页为空页，本轮结束。已保留断点，可继续检查更早的帖子。"
+    elif filtered and repeat >= 5 and more:
+        state, message = "retry", "连续多页没有符合条件的帖子，稍后继续翻页。"
+    elif cycle or (not empty and not filtered and repeat >= 2 and more):
         state, message = "retry", "来源反复返回相同页面，稍后从断点继续。"
     if response.get("retryAfter") and state != "done":
         state, message = "retry", "来源要求暂停，已保存当前进度。"
-    if not message and run["listing"] == "statuses":
-        message = "已使用帖子列表，部分回复可能缺失。"
+    if run["listing"] == "statuses" and (not message or state == "done"):
+        message = (message or "") + "已使用帖子列表，部分回复可能缺失。"
     retries = run["retries"] + 1 if state == "retry" else 0
     delay = fx.INTERVAL
     quota = None

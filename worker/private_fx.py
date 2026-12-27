@@ -216,6 +216,8 @@ def _matched_posts(target, snap, data):
 
 def _advance(snap, data, payload):
     cursor = (data.get("cursor") or {}).get("bottom")
+    if data.get("pageState") == "end" and not data.get("results"):
+        cursor = None
     if not payload.get("cursor"):
         snap["seen"] = []
     if (

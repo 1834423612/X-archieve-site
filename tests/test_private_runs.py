@@ -360,6 +360,50 @@ class AccountRuns(TestCase):
         self.assertEqual(self.launch.call_args.args[0]["cursor"], "p4")
         self.assertEqual(self.summary()["run"]["state"], "done")
 
+    def page(self, token, page_state, posts=None):
+        self.advance()
+        self.launch.return_value = {
+            "code": 200,
+            "results": posts or [],
+            "pageState": page_state,
+            "cursor": {"bottom": token},
+        }
+        runs.tick()
+        return self.summary()["run"]
+
+    def test_empty_pages_after_filtering_are_not_repeated_posts(self):
+        self.start()
+        runs.tick()
+        for i in range(4):
+            self.assertEqual(self.page(str(i), "filtered")["state"], "queued")
+        self.assertEqual(self.page(None, "content", [post()])["state"], "done")
+        self.assertEqual(self.launch.call_args.args[0]["cursor"], "3")
+        self.assertEqual(self.summary()["saved"], 1)
+
+    def test_trailing_cursor_only_pages_end_scan_without_losing_resume_position(self):
+        self.start()
+        runs.tick()
+        self.page("p1", "content", [post()])
+        self.assertEqual(self.page("p2", "empty")["state"], "queued")
+        result = self.page("p3", "empty")
+        self.assertEqual(result["state"], "done")
+        self.assertIn("空页", result["message"])
+        self.assertEqual(self.summary()["action"], "next")
+        self.advance()
+        runs.tick()
+        self.assertEqual(self.launch.call_count, 4)
+        self.assertEqual(self.summary()["saved"], 1)
+
+    def test_empty_then_content_resets_streak_and_explicit_end_discards_phantom_cursor(self):
+        self.start()
+        runs.tick()
+        self.page("p1", "empty")
+        self.page("p2", "content", [post()])
+        self.assertEqual(self.page("p3", "empty")["state"], "queued")
+        self.assertEqual(self.page("p4", "end")["state"], "done")
+        self.assertEqual(self.summary()["action"], "timeline")
+        self.assertEqual(self.summary()["saved"], 1)
+
     def test_spending_last_request_stops_with_next_cursor_intact(self):
         self.start()
         runs.tick()
