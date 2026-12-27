@@ -2,7 +2,8 @@
 
 import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
-import { api, dateLabel, mutate } from "./client";
+import { Cooldowns, QueueActivity } from "./QueueActivity";
+import { api, mutate } from "./client";
 import { JobRow, TargetRow } from "./CrawlRows";
 import {
   matchPrivate,
@@ -17,14 +18,14 @@ import { iconButton, primary, textButton } from "./styles";
 
 const filters = {
   all: "全部",
-  active: "进行中",
+  active: "未完成",
   paused: "待处理",
   done: "已完成",
   targets: "账号",
 };
 const empty = {
   all: "还没有抓取任务",
-  active: "没有进行中的任务",
+  active: "没有排队或执行中的任务",
   retry: "没有等待自动重试的任务",
   paused: "没有待处理的任务",
   done: "还没有完成的任务",
@@ -148,95 +149,6 @@ function Intake({ data, busy, submit }) {
   );
 }
 
-const routeNames = { statuses: "帖子", replies: "帖子和回复", media: "媒体" };
-
-function ProviderCooldown({ until }) {
-  return (
-    <div
-      role="status"
-      className="flex items-start gap-2 border-b border-line bg-amber-500/10 px-4 py-3 text-[13px] leading-5"
-    >
-      <Icon
-        icon="lucide:timer"
-        size={18}
-        className="mt-0.5 shrink-0 text-amber-700 dark:text-amber-400"
-      />
-      <div className="min-w-0">
-        <div className="flex flex-wrap items-baseline gap-x-2">
-          <strong className="text-sm">全局限流等待</strong>
-          <span>
-            截至{" "}
-            <time dateTime={until} className="tabular-nums">
-              {new Date(until).toLocaleString("zh-CN", { hour12: false })}
-            </time>
-          </span>
-        </div>
-        <p className="mt-1">
-          所有 FxEmbed
-          官方和自建来源请求均已暂停，手动重试也需等待。到期后系统会自动探测，已存内容仍可阅读。
-        </p>
-      </div>
-    </div>
-  );
-}
-
-function RouteCooldowns({ routes }) {
-  const active = (routes ?? [])
-    .filter((route) => Date.parse(route.until) > Date.now())
-    .sort((a, b) => Date.parse(a.until) - Date.parse(b.until));
-  if (!active.length) return null;
-  const next = active[0].until;
-  return (
-    <details className="group/cooling border-b border-line text-[13px] leading-5 text-secondary">
-      <summary className="flex min-h-11 list-none flex-wrap items-center gap-1.5 px-4 hover:bg-hover">
-        <Icon icon="lucide:timer" size={16} />
-        <span className="font-medium text-content">
-          {active.length} 个接口冷却中
-        </span>
-        <span className="ml-auto">
-          最早探测{" "}
-          <time
-            dateTime={next}
-            className="tabular-nums"
-            title={dateLabel(next, true)}
-          >
-            {new Date(next).toLocaleTimeString("zh-CN", { hour12: false })}
-          </time>
-        </span>
-        <Icon
-          icon="lucide:chevron-down"
-          size={16}
-          className="motion-safe:transition-transform group-open/cooling:rotate-180"
-        />
-      </summary>
-      <div className="px-4 pb-3">
-        <p>
-          这些接口连续出错，系统会在冷却后探测是否恢复。等待不消耗重试次数，已存内容不变，其他接口继续工作。
-        </p>
-        <dl className="mt-2 space-y-1.5 border-l-2 border-line pl-3">
-          {active.map(({ source, route, pagination, until }) => (
-            <div
-              key={[source, route, pagination].join("-")}
-              className="flex flex-wrap justify-between gap-x-3"
-            >
-              <dt className="font-medium text-content">
-                {source === "mirror" ? "自建" : "官方"} · {routeNames[route]} ·{" "}
-                {pagination ? "翻页" : "首页"}
-              </dt>
-              <dd>
-                最早探测{" "}
-                <time dateTime={until} className="tabular-nums">
-                  {dateLabel(until, true)}
-                </time>
-              </dd>
-            </div>
-          ))}
-        </dl>
-      </div>
-    </details>
-  );
-}
-
 function summary({ queued, added, duplicates, excluded }) {
   return (
     [
@@ -267,8 +179,12 @@ function useDashboard(filter, page) {
         const data = await api(path, { signal: controller.signal });
         for (const until of [
           data.providerCoolingUntil,
+          ...(data.routeCooldowns ?? []).map((route) => route.until),
+          data.activity?.nextRetryAt,
+          data.activity?.nextQueuedAt,
           data.privateFx?.nextAt,
           data.privateFx?.bindingNextAt,
+          ...(data.privateFx?.targets ?? []).map((item) => item.run?.nextAt),
         ]) {
           const wait = Date.parse(until) - Date.now();
           if (wait > 0) delay = Math.min(delay, Math.max(wait, 250));
@@ -413,7 +329,13 @@ export function Crawl({ onChange }) {
           className="flex min-h-12 scroll-mt-14 items-center justify-between gap-2 px-4 pt-1"
         >
           <h2 className="text-[17px] font-bold">
-            {targets ? "定时同步" : "抓取队列"}
+            {targets
+              ? "定时同步"
+              : privateOnly
+                ? "需登录"
+                : retrying
+                  ? "等待重试"
+                  : "抓取队列"}
             {data && (
               <span className="ml-1.5 text-sm font-normal text-secondary">
                 {targets
@@ -463,10 +385,19 @@ export function Crawl({ onChange }) {
             </button>
           ))}
         </div>
-        {providerUntil ? (
-          <ProviderCooldown until={providerUntil} />
-        ) : (
-          <RouteCooldowns routes={data?.routeCooldowns} />
+        {data && ["all", "active", "retry"].includes(filter) && (
+          <QueueActivity
+            data={data}
+            until={providerUntil}
+            retrying={retrying}
+            toggle={() => switchTo(retrying ? "all" : "retry")}
+          />
+        )}
+        {data && filter !== "done" && (
+          <Cooldowns
+            until={providerUntil}
+            routes={privateOnly ? [] : data.routeCooldowns}
+          />
         )}
         {session && (
           <PrivateFilter
@@ -476,26 +407,6 @@ export function Crawl({ onChange }) {
             toggle={() => switchTo(privateOnly ? "all" : "private")}
           />
         )}
-        {data &&
-          (retrying ||
-            (retryCount > 0 && ["all", "active"].includes(filter))) && (
-            <button
-              type="button"
-              aria-pressed={retrying}
-              className="flex min-h-11 w-full items-center gap-2 border-b border-line px-4 text-sm text-link hover:bg-hover aria-pressed:bg-accent/10"
-              onClick={() => switchTo(retrying ? "all" : "retry")}
-            >
-              <Icon icon="lucide:clock" size={16} />
-              自动重试 {retryCount} 项
-              <span className="ml-auto text-[13px] text-secondary">
-                {retrying ? "显示全部" : "只看重试"}
-              </span>
-              <Icon
-                icon={retrying ? "lucide:x" : "lucide:chevron-right"}
-                size={16}
-              />
-            </button>
-          )}
         {error && (
           <div className="px-4">
             <ErrorBox text={error} retry={refresh} />
@@ -521,6 +432,7 @@ export function Crawl({ onChange }) {
                   <TargetRow
                     key={target.handle}
                     target={target}
+                    providerUntil={providerUntil}
                     openPrivate={openPrivate(target)}
                     busy={busy}
                     act={act}
