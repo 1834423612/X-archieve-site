@@ -9,7 +9,7 @@ from urllib.parse import urlsplit
 from psycopg.types.json import Jsonb
 
 from .ingest import guard, handle, queue
-from .sources import secondary_origin
+from .sources import public_interval, secondary_origin
 
 HOSTS = {"x.com", "www.x.com", "mobile.x.com", "twitter.com", "www.twitter.com", "mobile.twitter.com"}
 RESERVED = {
@@ -460,6 +460,8 @@ def dashboard(db, args):
         "page": page,
         "pages": pages,
         "interval": interval(),
+        "officialInterval": public_interval(True),
+        "mirrorInterval": public_interval(False) if secondary_origin() else None,
         "dualSource": bool(secondary_origin()),
         "providerCoolingUntil": global_limit["retry_at"].isoformat() if global_limit else None,
         "routeCooldowns": timestamps(db.execute(

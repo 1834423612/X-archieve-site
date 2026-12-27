@@ -124,12 +124,17 @@ function Intake({ data, busy, submit }) {
           {data?.paidFallback && (
             <p>公开来源持续出错时，服务器可能改用 TwitterAPI.io，产生费用。</p>
           )}
-          {data?.dualSource && (
+          {data?.officialInterval ? (
+            <p>
+              FxEmbed 官方最短间隔 {Number(data.officialInterval.toFixed(3))} 秒
+              {data.dualSource && <>，自建最短间隔 {data.mirrorInterval} 秒</>}。
+              剩余额度偏低时自动放慢，触发限流后所有公开任务共同等待。
+            </p>
+          ) : data?.dualSource ? (
             <p>
               FxEmbed 官方与自建来源各自间隔 {data.interval} 秒，共享限流冷却。
-              同批账号每两项一组，单帖仍逐条处理。
             </p>
-          )}
+          ) : null}
           {data && (
             <p>
               {!data.dualSource && <>同批任务错开 {data.interval} 秒，</>}

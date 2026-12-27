@@ -300,6 +300,16 @@ const listingNames = {
   by_ids: "单帖查询（四）",
 };
 
+function limitedListing(item) {
+  return (
+    item.kind === "timeline" &&
+    item.run?.state === "done" &&
+    ["statuses", "profile_statuses", "media", "articles", "profile_articles"].includes(
+      item.run.listing,
+    )
+  );
+}
+
 function RunProgress({ item, session, providerUntil, compact }) {
   const { run } = item;
   const binding = firstBinding(item);
@@ -312,7 +322,8 @@ function RunProgress({ item, session, providerUntil, compact }) {
     !exhausted &&
     blocked !== "session";
   const when = latest(run.nextAt, nextAt, providerUntil);
-  const tone = ["failed", "quota"].includes(run.state)
+  const partial = limitedListing(item);
+  const tone = partial || ["failed", "quota"].includes(run.state)
     ? "text-amber-700 dark:text-amber-400"
     : isActive(item)
       ? "text-link"
@@ -326,7 +337,9 @@ function RunProgress({ item, session, providerUntil, compact }) {
             ? "等待第 " + run.retries + " 次重试"
             : run.state === "quota" && !exhausted
               ? "已停止"
-              : (runLabels[run.state] ?? "进度更新中")}
+              : partial
+                ? "部分完成"
+                : (runLabels[run.state] ?? "进度更新中")}
       </span>
       {compact && (
         <>
@@ -686,6 +699,8 @@ function RunReview({ session, item, auth, providerUntil }) {
                 : "本次验证计入 1 次额度。")}
             {binding && quota ? (
               "当前仅能绑定，时间线需在额度恢复后手动继续。"
+            ) : limitedListing(item) ? (
+              "本次优先复查本人回复，保留其他列表的断点。每次切换接口和重试均计入额度。"
             ) : (
               <>
                 {item.action === "next"

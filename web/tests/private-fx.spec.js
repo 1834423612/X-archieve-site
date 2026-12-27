@@ -67,6 +67,30 @@ test("补查进度显示本人回复和独立列表，不触发额外授权", as
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(320);
   expect(calls).toEqual([]);
 });
+test("普通列表结束后说明回复覆盖范围，查看进度不会重新授权", async ({ page }) => {
+  const { main, filter, calls, dialog } = await dashboard(
+    page,
+    {
+      targets: [
+        {
+          ...profile,
+          author: boundAuthor,
+          action: "next",
+          run: { ...run, state: "done", listing: "statuses" },
+        },
+        post,
+      ],
+    },
+    { signedIn: true },
+  );
+  await filter.click();
+  const row = account(main);
+  await expect(row).toContainText("部分完成");
+  await row.click();
+  await expect(dialog).toContainText("优先复查本人回复");
+  await expect(dialog).not.toContainText("从下一页继续");
+  expect(calls).toEqual([]);
+});
 const first = { ...profile, freeBinding: true };
 const run = {
   state: "running",

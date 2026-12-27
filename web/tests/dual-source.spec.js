@@ -1,6 +1,6 @@
 import { expect, test } from "@playwright/test";
 
-async function openCrawl(page, dualSource, snapshots) {
+async function openCrawl(page, dualSource, snapshots, limits = {}) {
   const jobs = snapshots.map((mirror, i) => ({
     id: String(i + 1),
     target: mirror?.state === "handoff" ? "83090" : "author" + i,
@@ -26,6 +26,7 @@ async function openCrawl(page, dualSource, snapshots) {
           syncSeconds: 3600,
           pageBudget: 25,
           dualSource,
+          ...limits,
         },
       });
     return route.fulfill({
@@ -67,6 +68,17 @@ test("双源显示每个来源的间隔与补抓结果，任务进度保持独�
   expect(
     await page.evaluate(() => document.documentElement.scrollWidth),
   ).toBeLessThanOrEqual(320);
+});
+
+test("单独列出官方和自建节流，提示剩余额度生效", async ({ page }) => {
+  const main = await openCrawl(page, true, [null], {
+    officialInterval: 0.5,
+    mirrorInterval: 6,
+  });
+  await main.locator("summary").filter({ hasText: "双源" }).click();
+  await expect(main.getByText(/官方最短间隔 0.5 秒/)).toBeVisible();
+  await expect(main.getByText(/自建最短间隔 6 秒/)).toBeVisible();
+  await expect(main.getByText(/剩余额度/)).toBeVisible();
 });
 
 test("未启用双源时仍按原有间隔说明抓取节奏", async ({ page }) => {
