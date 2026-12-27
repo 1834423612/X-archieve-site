@@ -67,7 +67,13 @@ DATABASE_URL='postgresql://user:password@db.example.com:5432/archive?sslmode=ver
 | muse-xkit 已保存的时间线 | 在「导入文件」选择其时间线 JSON，或运行下方的 `import-json` | 可直接读带末尾状态行的原始导出。保留 FxEmbed 帖子的来源和附件，RSS 摘要标为不完整。 |
 | 本项目交换格式 | 网页导入 JSON，或 `.venv/bin/python -m worker.cli import-json examples/first-import.json` | 归档正文、回复、引用和媒体任务；平台 ID 必须是字符串 |
 
-时间线默认从 FxEmbed 的公开接口读取。它接收提交的帖子 ID 或账号，下载图片和视频时，相应 CDN 会看到下载服务器的 IP。日常浏览已验证的附件不向 X、FxEmbed 或图标服务发送请求。上游拒绝访问、帖子消失或限流时，任务会记录原因并暂停，既有档案继续可读。[公开时间线接口](https://docs.fxembed.com/api/twitter/operations/2profilehandlestatuses/) · [公开单帖接口](https://docs.fxembed.com/api/twitter/operations/2statusid/)
+时间线默认从 FxEmbed 的公开接口读取。它接收提交的帖子 ID 或账号，下载图片和视频时，相应 CDN 会看到下载服务器的 IP。日常浏览已验证的附件不向 X、FxEmbed 或图标服务发送请求。上游拒绝访问、帖子消失或限流时，既有档案继续可读。[公开时间线接口](https://docs.fxembed.com/api/twitter/operations/2profilehandlestatuses/) · [公开单帖接口](https://docs.fxembed.com/api/twitter/operations/2statusid/)
+
+在「抓取管理」点击「自动重试」查看下一次尝试时间、已读页数和上一次错误。FxEmbed 时间线和单帖任务遇到临时错误时，每页最多尝试 12 次。第 5 次失败后保留原游标，依次等待约 15 分钟、30 分钟、1 小时、2 小时、4 小时、8 小时和 8 小时。实际时间还取决于错峰、上游冷却和队列长度。达到上限后，历史页和单帖保留供检查，仍在追踪的账号继续定期检查新帖。主动暂停的任务不会被自动唤醒。
+
+「归档作者」中的「来源异常」集中显示已观察到访问变化的账号。个人页可单独查看受影响的帖子。只有明确的封禁或删除信息才显示对应标签。单帖返回 404 或 410 可能有多种原因，仍保留备份。时间线漏帖、翻页失败和 HTTP 500 不会触发删除判断。状态来自正常抓取中的观测，系统不会额外逐条轮询已存帖子。
+
+若来源提供本人的 `pinned_tweet_id` 或 `pinned_tweet_ids_str`，作者主页默认「帖子」栏会将对应的已存帖子置顶。明确的空列表表示取消置顶。缺失字段保留上次明确的结果，社区置顶、推荐和时间线顺序均不参与判断。
 
 单帖任务优先使用 FxEmbed 的 `/2/conversation/{id}`。会话第一页返回 404、服务错误或内容不可用时，可依次尝试 `/2/status/{id}` 和 `/status/{id}`。这些都是 FxEmbed 公开端点。后两者只能保存单帖。账号同步不逐条展开评论。要补抓某条帖子的回复，请另外提交该帖链接。程序不读浏览器登录信息。
 
@@ -82,7 +88,13 @@ set -a; source .env; set +a
 .venv/bin/python -m worker.cli import-collection /path/to/like.js
 ```
 
-站内喜欢、书签和分享链接用于本地档案。单帖永久删除会写入排除日志并解除所有版本的文件引用。其他帖子或头像仍在使用的文件继续保留。完全相同的图片可按作者设置后续跳过规则，已经归档的图片保持可读。
+### 清理帖子和查看存储
+
+在「管理归档 → 按作者清理帖子」搜索作者，也可直接从作者主页点「清理作者帖子」。选择作者本人发布的内容，按类型或关键词过滤，每批最多跨页选择 100 条。「预览删除」会列出共享文件、预计释放的空间和受影响的离线包。核对后再确认删除。预览 5 分钟后失效，帖子版本、标记、相关媒体或有效离线包发生变化时需要重新预览。
+
+删除会撤销相关离线包，移除本地正文和所有版本的媒体引用。排除日志保留帖子与作者 ID、原始时间、版本摘要、媒体 SHA-256 和去掉查询串的来源路径摘要。后续抓取跳过已排除的 ID。「整理归档」允许手动解除排除，重新抓取才会有正文。旧的单帖与重复媒体清理接口仍服务于各自的确认界面，只有按作者清理接口会校验预览令牌。
+
+在「媒体库」或「管理归档」展开「归档存储」，可查看按 SHA-256 去重的文件量、共享引用、复用节省空间及 R2 和本地的已校验副本占用。统计包含头像和横幅。相同字节的不同来源共用文件，最后一个引用消失后由后台清理存储副本。副本统计不包含等待清理的文件、ZIP 包及 CDN 缓存。
 
 ## 历史搜索与采集进度
 
@@ -99,6 +111,8 @@ set -a; source .env; set +a
 使用自定义域名时，将 [媒体 Worker](cloudflare/media.mjs) 的 `ARCHIVE` 绑定到私有 R2 桶，`ORIGIN` 配置为 HTTPS 域名，`SIGNING_SECRET` 作为 Worker 密钥保存。将相同的域名和密钥分别写入后端环境的 `R2_SIGNED_ORIGIN` 和 `R2_SIGNING_SECRET`。使用独立的高强度随机密钥，不要复用 R2 写入凭据。仅给 Worker 绑定域名，不公开桶或 r2.dev 端点。原生 S3 预签名链接仅适用于 [R2 S3 API 域名](https://developers.cloudflare.com/r2/api/s3/presigned-urls/)。
 
 通过 `./scripts/run` 启动可同时载入服务端配置。单独构建前端时只需提供 `ARCHIVE_API_ORIGIN` 与 `R2_SIGNED_ORIGIN`。读取已验证的附件时，站内接口会签发 15 分钟有效的链接，持有链接的人可在有效期内读取单个文件。域名支持 GET、HEAD 和单区间 Range，不支持上传和列目录。下载按钮通过站内代理提供文件。去掉签名配置并重启后可恢复全量代理。
+
+媒体 Worker 每次先验证签名，再通过 [Workers Cache API](https://developers.cloudflare.com/workers/runtime-apis/cache/) 复用同一上传对象的完整内容、元数据或分段。边缘缓存有效期设为 30 天，节点可能提前驱逐内容。响应头 `X-Archive-Cache` 显示本次读取是否命中。浏览器仍收到 `private, no-store`。本站删除后不再签发新链接，旧链接在签名到期前仍可能命中缓存。缓存键含本次上传的唯一标识，重新上传的副本使用新路径。
 
 ### 写入与校验
 
