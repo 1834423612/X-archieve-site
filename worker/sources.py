@@ -1,6 +1,7 @@
 """Read public posts from documented providers. Never sends a personal X session."""
 
 import json
+import math
 import os
 import re
 import threading
@@ -18,7 +19,26 @@ from .media import UpstreamError
 
 
 class SourceError(ValueError):
-    pass
+    def __init__(self, message, code="source_unavailable", *, retryable=False):
+        super().__init__(message)
+        self.code = code
+        self.retryable = retryable
+
+
+def can_try_alternative(exc):
+    """Only public, equivalent first-page requests can use another route."""
+    if isinstance(exc, UpstreamError):
+        return not exc.retry_after and (exc.status == 404 or 500 <= exc.status < 600)
+    return isinstance(exc, (OSError, urllib3.exceptions.HTTPError)) or (
+        isinstance(exc, SourceError) and exc.retryable
+    )
+
+
+def response_code(body):
+    raw = body.get("code", 200)
+    if not re.fullmatch(r"[1-5][0-9]{2}", str(raw)):
+        raise SourceError("Invalid provider code", "invalid_response", retryable=True)
+    return int(raw)
 
 
 class PartialPage(SourceError):
@@ -75,7 +95,7 @@ def request_json(endpoint, params, headers):
                     wait = (
                         int(raw)
                         if raw.isdecimal()
-                        else int(parsedate_to_datetime(raw).timestamp() - time.time())
+                        else math.ceil(parsedate_to_datetime(raw).timestamp() - time.time())
                     )
                 except (TypeError, ValueError, OverflowError):
                     wait = 0
@@ -84,9 +104,14 @@ def request_json(endpoint, params, headers):
             data = response.read(limit + 1)
             if len(data) > limit:
                 raise SourceError("Provider page exceeded limit")
-            obj = json.loads(data)
+            try:
+                obj = json.loads(data)
+            except (ValueError, RecursionError) as exc:
+                raise SourceError(
+                    "Invalid provider JSON", "invalid_response", retryable=True
+                ) from exc
             if not isinstance(obj, dict):
-                raise SourceError("Invalid provider page")
+                raise SourceError("Invalid provider page", "invalid_response", retryable=True)
             return obj
 
 
@@ -252,35 +277,34 @@ def public_profile(name):
     origins = [primary]
     if mirror and mirror != primary:
         if not re.fullmatch(r"https://[a-z0-9-]+(?:\.[a-z0-9-]+)+", mirror):
-            raise SourceError("Invalid configured profile origin")
+            raise SourceError("Invalid configured profile origin", "profile_origin_invalid")
         origins.append(mirror)
     for origin in origins:
         try:
             body = request_json(origin + "/2/profile/" + name, {}, {})
-            code = int(body.get("code", 200))
+            code = response_code(body)
+            if code == 204:
+                raise SourceError("Empty public profile", "invalid_response", retryable=True)
             if code != 200:
                 raise UpstreamError(code)
-        except UpstreamError as exc:
+            profile = body.get("profile") or body.get("user")
+            if not isinstance(profile, dict) or not profile:
+                raise SourceError("Missing public profile", "invalid_response", retryable=True)
+            if profile.get("protected"):
+                raise SourceError("Private profile owner", "profile_protected")
             if (
-                origin == origins[-1]
-                or exc.retry_after
-                or not (exc.status == 404 or 500 <= exc.status < 600)
+                is_recommendation(profile)
+                or str(profile.get("screen_name", "")).lower() != name.lower()
             ):
+                raise SourceError("Profile owner mismatched", "profile_mismatch")
+            try:
+                identifier(profile.get("id"))
+            except ValueError as exc:
+                raise SourceError("Invalid profile owner ID", "profile_mismatch") from exc
+        except (UpstreamError, SourceError, OSError, urllib3.exceptions.HTTPError) as exc:
+            if origin == origins[-1] or not can_try_alternative(exc):
                 raise
             continue
-        except (OSError, urllib3.exceptions.HTTPError):
-            if origin == origins[-1]:
-                raise
-            continue
-        profile = body.get("profile") or body.get("user") or {}
-        if (
-            not isinstance(profile, dict)
-            or is_recommendation(profile)
-            or profile.get("protected")
-            or str(profile.get("screen_name", "")).lower() != name.lower()
-        ):
-            raise SourceError("Profile owner unavailable or mismatched")
-        identifier(profile.get("id"))
         return profile
 
 
@@ -315,9 +339,9 @@ def public_status(target, cursor, conversation):
         last = bool(cursor) or conversation.ranking == "recency" or name == routes[-1][0]
         try:
             data = request_json("https://api.fxtwitter.com/" + path + target, params, {})
-            code = int(data.get("code", 200))
+            code = response_code(data)
             if code == 204:
-                raise SourceError("Empty provider page")
+                raise SourceError("Empty provider page", "status_unavailable")
             if code != 200:
                 raise UpstreamError(code)
             row = data.get(key)
@@ -326,26 +350,28 @@ def public_status(target, cursor, conversation):
                 conversation.endpoint = name
                 return data, []
             if not isinstance(row, dict) or row.get("id") != target:
-                raise SourceError("Requested post unavailable")
+                raise SourceError("Requested post unavailable", "status_unavailable")
             items = convert(row, False)
             if not items:
-                raise SourceError("Requested post unavailable")
+                raise SourceError("Requested post unavailable", "status_unavailable")
             for item in items:
                 normalize(item)
             root = items[0]
             if not ((root.get("text") or "").strip() or root.get("media") or root.get("article")):
                 if not root.get("createdAt"):
-                    raise SourceError("Empty provider record")
+                    raise SourceError("Empty provider record", "status_unavailable")
                 root["complete"] = False
         except UpstreamError as exc:
-            if last or exc.retry_after or (exc.status != 404 and not 500 <= exc.status < 600):
+            if last or not can_try_alternative(exc):
                 raise
             continue
         except (*PARSE_ERRORS, urllib3.exceptions.HTTPError) as exc:
             if last:
-                if isinstance(exc, (OSError, urllib3.exceptions.HTTPError)):
+                if isinstance(exc, (SourceError, OSError, urllib3.exceptions.HTTPError)):
                     raise
-                raise SourceError("Requested post unavailable") from exc
+                raise SourceError(
+                    "Invalid provider record", "invalid_response", retryable=True
+                ) from exc
             continue
         conversation.endpoint = name
         count = row.get("replies")
@@ -397,24 +423,19 @@ def resolve_anchor(name, pid, pinned_id=None):
         or author.get("protected")
         or (pinned_id and uid != pinned_id)
     ):
-        raise SourceError("Anchor author mismatch")
+        raise SourceError("Anchor author mismatch", "anchor_mismatch")
     return uid, items
 
 
-def anchored_page(uid, cursor, route):
+def anchored_page(uid, cursor, route, *, by_handle=None):
     """Each listing owns its cursor. Switch only on an unavailable first page."""
     candidates = [route] if route else ["replies", "statuses", "media"]
+    target = by_handle or "id:" + uid
     for variant in candidates:
         try:
-            items, next_cursor = fetch_page("fxembed", "timeline", "id:" + uid, cursor, profile=variant)
-        except UpstreamError as exc:
-            if (
-                route
-                or cursor
-                or variant == "media"
-                or exc.retry_after
-                or (exc.status != 404 and not 500 <= exc.status < 600)
-            ):
+            items, next_cursor = fetch_page("fxembed", "timeline", target, cursor, profile=variant)
+        except (UpstreamError, SourceError, OSError, urllib3.exceptions.HTTPError) as exc:
+            if route or cursor or variant == "media" or not can_try_alternative(exc):
                 raise
             continue
         return items, next_cursor, variant
@@ -436,7 +457,9 @@ def fetch_page(source, mode, target, cursor, window=None, *, conversation=None, 
             data.get("replies"), list
         ):
             if cursor:
-                raise SourceError("Missing replies on continuation")
+                raise SourceError(
+                    "Missing replies on continuation", "missing_replies", retryable=True
+                )
             return items, None
         conversation.has_replies = True
         rows = conversation_rows(target, data["replies"], data.get("thread"), conversation.previous)
@@ -450,10 +473,12 @@ def fetch_page(source, mode, target, cursor, window=None, *, conversation=None, 
         if profile == "replies":
             params["with_replies"] = "true"
         data = request_json("https://api.fxtwitter.com/2/" + path, params, {})
-        if data.get("code", 200) not in (200, 204):
-            raise UpstreamError(int(data["code"]))
-        rows = data.get("results")
-        next_cursor = (data.get("cursor") or {}).get("bottom")
+        code = response_code(data)
+        if code not in (200, 204):
+            raise UpstreamError(code)
+        rows = data.get("results", [] if code == 204 else None)
+        tokens = data.get("cursor") or {}
+        next_cursor = tokens.get("bottom") if isinstance(tokens, dict) else tokens
     elif source == "twitterapi":
         key = os.getenv("TWITTERAPI_IO_KEY")
         if not key:
@@ -489,13 +514,15 @@ def fetch_page(source, mode, target, cursor, window=None, *, conversation=None, 
     else:
         raise SourceError("Unknown provider")
     if not isinstance(rows, list) or (mode == "status" and not conversation and not rows):
-        raise SourceError("Missing provider result array")
+        raise SourceError(
+            "Missing provider result array", "invalid_response", retryable=source == "fxembed"
+        )
     failures = []
     if next_cursor is not None and (
         not isinstance(next_cursor, str) or len(next_cursor) > 8192 or "\x00" in next_cursor
     ):
-        if not conversation:
-            raise SourceError("Invalid provider cursor")
+        if source != "fxembed":
+            raise SourceError("Invalid provider cursor", "invalid_cursor")
         failures.append((digest("invalid_cursor"), None, None, "invalid_cursor"))
         next_cursor = None
     for row in rows:
@@ -571,5 +598,5 @@ def fetch_page(source, mode, target, cursor, window=None, *, conversation=None, 
             for item in items
         )
     ):
-        raise SourceError("Requested post unavailable")
+        raise SourceError("Requested post unavailable", "status_unavailable")
     return items, next_cursor or None
