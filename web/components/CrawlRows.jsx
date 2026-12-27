@@ -50,8 +50,10 @@ const states = {
   post_suspended: "来源显示原作者已被停用，本站仍保留备份。",
   post_unavailable: "原帖暂时不可用，本站仍保留备份。",
   post_restricted: "来源限制了此帖的访问，本站保留已存内容。",
-  profile_protected:
-    "此账号已设置保护。公开来源无法读取，请使用有权限的本地只读工具。",
+  profile_protected: "此账号已设置保护，公开来源无法读取。",
+  profile_login_required: "查看此账号需要登录。",
+  post_login_required: "查看此帖需要登录。",
+  post_protected: "原帖受保护，公开来源无法读取。",
   anchor_mismatch: "帖子作者与账号不匹配，请使用该账号本人发布的原帖。",
   timeline_owner_mismatch: "时间线未能确认本人发布的内容，已跳过无关帖子。",
   status_unavailable: "来源未返回所请求的帖子。请确认原帖仍然可见。",
@@ -299,7 +301,23 @@ function State({ value, partial }) {
   );
 }
 
-export function JobRow({ job, busy, act, providerUntil }) {
+function LoginFlag({ open }) {
+  return (
+    open && (
+      <button
+        type="button"
+        aria-haspopup="dialog"
+        className={textButton + " min-h-9"}
+        onClick={open}
+      >
+        <Icon icon="lucide:lock-keyhole" size={14} />
+        需登录
+      </button>
+    )
+  );
+}
+
+export function JobRow({ job, busy, act, providerUntil, openPrivate }) {
   const active = ["ready", "leased"].includes(job.state);
   const partial =
     ["media_only", "posts_only", "partial_scan"].includes(job.progress) ||
@@ -382,6 +400,7 @@ export function JobRow({ job, busy, act, providerUntil }) {
           · 已读 {job.pages} 页
         </p>
         <MirrorResult mirror={job.mirror} />
+        <LoginFlag open={openPrivate} />
         {job.mode === "status" && <Replies job={job} />}
         {job.mode === "timeline" && job.archivedPosts != null && (
           <p>
@@ -458,7 +477,7 @@ export function JobRow({ job, busy, act, providerUntil }) {
   );
 }
 
-export function TargetRow({ target, busy, act, onFailures }) {
+export function TargetRow({ target, busy, act, onFailures, openPrivate }) {
   const prefix = "/targets/" + encodeURIComponent(target.handle) + "/";
   const disabled = target.state === "disabled";
   const failed = ["paused", "dead_letter"].includes(target.state);
@@ -470,6 +489,7 @@ export function TargetRow({ target, busy, act, onFailures }) {
           <Identity author={target.author} handle={target.handle} />
           <State value={target.state} />
         </div>
+        <LoginFlag open={openPrivate} />
         <p>
           {providerName(target.source)} ·{" "}
           {target.lastSuccess

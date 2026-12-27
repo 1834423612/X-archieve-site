@@ -4,6 +4,12 @@ import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
 import { api, dateLabel, mutate } from "./client";
 import { JobRow, TargetRow } from "./CrawlRows";
+import {
+  matchPrivate,
+  PrivateDialog,
+  PrivateFilter,
+  PrivateList,
+} from "./PrivateFx";
 import Icon from "./Icon";
 import { ErrorBox, Loading } from "./Shared";
 import { iconButton, primary, textButton } from "./styles";
@@ -299,7 +305,15 @@ function useDashboard(filter, page) {
 export function Crawl({ onChange }) {
   const [filter, setFilter] = useState("all");
   const [page, setPage] = useState(1);
-  const { data, error, updated, refresh } = useDashboard(filter, page);
+  const privateOnly = filter === "private";
+  const { data, error, updated, refresh } = useDashboard(
+    privateOnly ? "all" : filter,
+    page,
+  );
+  const [privateId, setPrivateId] = useState(null);
+  const session = data?.privateFx;
+  const selected = session?.targets.find((item) => item.id === privateId);
+  const openPrivate = matchPrivate(session?.targets, setPrivateId);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState(null);
   const toolbar = useRef(null);
@@ -378,9 +392,11 @@ export function Crawl({ onChange }) {
               <span className="ml-1.5 text-sm font-normal text-secondary">
                 {targets
                   ? rows.length
-                  : retrying
-                    ? retryCount
-                    : data.counts[filter]}
+                  : privateOnly
+                    ? session?.targets.length
+                    : retrying
+                      ? retryCount
+                      : data.counts[filter]}
               </span>
             )}
           </h2>
@@ -426,6 +442,14 @@ export function Crawl({ onChange }) {
         ) : (
           <RouteCooldowns routes={data?.routeCooldowns} />
         )}
+        {session && (
+          <PrivateFilter
+            session={session}
+            providerUntil={providerUntil}
+            selected={privateOnly}
+            toggle={() => switchTo(privateOnly ? "all" : "private")}
+          />
+        )}
         {data &&
           (retrying ||
             (retryCount > 0 && ["all", "active"].includes(filter))) && (
@@ -453,6 +477,16 @@ export function Crawl({ onChange }) {
         )}
         {!data ? (
           !error && <Loading />
+        ) : privateOnly ? (
+          session ? (
+            <PrivateList
+              session={session}
+              providerUntil={providerUntil}
+              open={setPrivateId}
+            />
+          ) : (
+            <p className="p-4 text-secondary">个人会话暂不可用。</p>
+          )
         ) : rows.length ? (
           <ul>
             {targets
@@ -460,6 +494,7 @@ export function Crawl({ onChange }) {
                   <TargetRow
                     key={target.handle}
                     target={target}
+                    openPrivate={openPrivate(target)}
                     busy={busy}
                     act={act}
                     onFailures={() => switchTo("paused")}
@@ -469,6 +504,7 @@ export function Crawl({ onChange }) {
                   <JobRow
                     key={job.id}
                     job={job}
+                    openPrivate={openPrivate(job)}
                     busy={busy}
                     act={act}
                     providerUntil={providerUntil}
@@ -487,7 +523,7 @@ export function Crawl({ onChange }) {
             </p>
           </div>
         )}
-        {!targets && data?.pages > 1 && (
+        {!targets && !privateOnly && data?.pages > 1 && (
           <div className="flex items-center justify-center gap-5 py-4 text-sm text-secondary">
             <button
               className={textButton}
@@ -507,6 +543,15 @@ export function Crawl({ onChange }) {
           </div>
         )}
       </section>
+      {selected && (
+        <PrivateDialog
+          key={selected.id}
+          item={selected}
+          session={session}
+          providerUntil={providerUntil}
+          close={() => setPrivateId(null)}
+        />
+      )}
     </>
   );
 }
