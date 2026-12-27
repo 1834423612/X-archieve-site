@@ -5,6 +5,7 @@ from contextvars import ContextVar
 
 import urllib3
 
+from . import provider_limit
 from .database import connect
 from .media import UpstreamError
 
@@ -100,14 +101,16 @@ def watch(secondary, route, cursor, owner):
     incident, lease = _before(key)
     try:
         yield
-    except (UpstreamError, OSError, urllib3.exceptions.HTTPError) as exc:
-        if not isinstance(exc, UpstreamError) or (
-            not exc.retry_after and (exc.status == 408 or 500 <= exc.status < 600)
+    except (UpstreamError, OSError, urllib3.exceptions.HTTPError, provider_limit.Waiting, ValueError) as exc:
+        if isinstance(exc, (OSError, urllib3.exceptions.HTTPError)) or (
+            isinstance(exc, UpstreamError) and not exc.retry_after
+            and (exc.status == 408 or 500 <= exc.status < 600)
         ):
             _failed(key, owner, exc, lease)
         elif lease:
-            # The probe reached the provider, but access or quotas prevented
-            # a health check. Its lease must not look like an extra cooldown.
+            # A global wait can prevent dispatch, and explicit denials or
+            # invalid results cannot prove route health. Release only our own
+            # probe lease without changing the provider's actual deadline.
             with connect() as db:
                 db.execute(
                     "UPDATE timeline_health SET probing=false,retry_at=now() WHERE "

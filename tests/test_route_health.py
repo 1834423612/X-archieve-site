@@ -2,7 +2,7 @@ from contextlib import nullcontext
 from unittest import TestCase
 from unittest.mock import patch
 
-from worker import jobs, route_health, sources
+from worker import jobs, provider_limit, route_health, sources
 from worker.crawl import dashboard
 from worker.database import connect
 from worker.ingest import queue
@@ -212,6 +212,40 @@ class RouteHealthTests(TestCase):
             self.read("99")
         self.assertEqual(dashboard(self.db, {})["providerCoolingUntil"], until)
         self.assertFalse(dashboard(self.db, {})["routeCooldowns"])
+
+    def test_unsent_or_denied_probe_releases_only_its_temporary_lease(self):
+        self.outage()
+        deadline = self.db.execute(
+            "INSERT INTO provider_cooldowns VALUES ('fxembed', now()+interval '15 seconds') RETURNING retry_at"
+        ).fetchone()["retry_at"]
+        for exc in (
+            provider_limit.Waiting(deadline),
+            sources.SourceError("Denied", "profile_protected"),
+            sources.SourceError("Bad response", "invalid_response", retryable=True),
+        ):
+            with self.subTest(error=type(exc).__name__):
+                self.db.execute("UPDATE timeline_health SET retry_at=now()-interval '1 second'")
+                self.transport.side_effect = exc
+                with self.assertRaises(type(exc)):
+                    self.read("17")
+                row = self.db.execute(
+                    "SELECT probing,level,retry_at>clock_timestamp() blocked FROM timeline_health"
+                ).fetchone()
+                self.assertEqual(row, {"probing": False, "level": 1, "blocked": False})
+                self.assertEqual(dashboard(self.db, {})["providerCoolingUntil"], deadline.isoformat())
+
+    def test_late_denial_cannot_cancel_another_workers_probe(self):
+        self.outage()
+        self.db.execute("UPDATE timeline_health SET retry_at=now()-interval '1 second'")
+
+        def superseded(*args):
+            self.db.execute("UPDATE timeline_health SET retry_at=clock_timestamp()+interval '60 seconds'")
+            raise sources.SourceError("Denied", "profile_protected")
+
+        self.transport.side_effect = superseded
+        with self.assertRaises(sources.SourceError):
+            self.read("17")
+        self.assertTrue(dashboard(self.db, {})["routeCooldowns"][0]["probing"])
 
     def test_one_owner_and_auth_or_rate_errors_do_not_trip_shared_breaker(self):
         for code in (500, 500, 500, 500, 404, 401, 403, 429, 410):
