@@ -1,5 +1,6 @@
 import logging
 import os
+import signal
 import tempfile
 import threading
 import uuid
@@ -981,19 +982,36 @@ def queue_lanes():
 def main():
     from .backup import recover_exclusions
 
+    shutdown = False
+
+    def request_shutdown(*_):
+        nonlocal shutdown
+        shutdown = True
+
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, request_shutdown)
     migrate()
     recover_exclusions()
-    primary, *background = queue_lanes()
+    if shutdown:
+        return
+
+    # The standalone entry point needs the same drain guarantee as worker.dev.
+    # Finish leased downloads and ZIPs before the process can exit.
     stopped = threading.Event()
-    pool = [
-        threading.Thread(target=run_queue, args=(lane, stopped), name=lane, daemon=True)
-        for lane in background
-    ]
-    for thread in pool:
-        thread.start()
-    run_queue(primary, stopped)
-    if pool:
-        raise RuntimeError("Archive queue stopped unexpectedly")
+    workers = []
+    try:
+        for lane in queue_lanes():
+            worker = threading.Thread(target=run_queue, args=(lane, stopped), name=lane)
+            worker.start()
+            workers.append(worker)
+        while not shutdown and not stopped.wait(0.2):
+            pass
+        if not shutdown:
+            raise RuntimeError("Archive queue stopped unexpectedly")
+    finally:
+        stopped.set()
+        for worker in workers:
+            worker.join()
 
 
 if __name__ == "__main__":
