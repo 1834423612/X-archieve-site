@@ -7,7 +7,7 @@ from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 
-from psycopg import OperationalError
+from psycopg import OperationalError, sql
 from psycopg.types.json import Jsonb
 
 from .database import ROOT, connect, migrate
@@ -51,22 +51,39 @@ def fence(db, j, *, lock=True):
         raise LostLease()
 
 
+# Only an explicit one-shot claim can process all work. Service lanes are
+# disjoint even when downloads share the scheduler thread.
+_LANES = {
+    "all": sql.SQL("TRUE"),
+    "archive": sql.SQL("job_type <> 'reading_export'"),
+    "source": sql.SQL("job_type NOT IN ('download','reading_export')"),
+    "download": sql.SQL("job_type='download'"),
+    "export": sql.SQL("job_type='reading_export'"),
+}
+
+
 def claim(db, *, lane="all"):
-    db.execute("""UPDATE jobs SET state='dead_letter',lease_owner=NULL,lease_until=NULL,last_error_code='lease_expired'
-                  WHERE state='leased' AND lease_until<now() AND attempts>=max_attempts""")
+    jobs = _LANES[lane]
+    # Expired-lease cleanup must not wait for a different lane's final commit.
+    db.execute(
+        sql.SQL("""WITH expired AS (
+            SELECT job_id FROM jobs WHERE {} AND state='leased'
+              AND lease_until<now() AND attempts>=max_attempts FOR UPDATE SKIP LOCKED)
+            UPDATE jobs SET state='dead_letter',lease_owner=NULL,lease_until=NULL,
+                last_error_code='lease_expired' FROM expired WHERE jobs.job_id=expired.job_id""").format(jobs)
+    )
     return db.execute(
-        """WITH candidate AS (
-        SELECT job_id FROM jobs WHERE attempts<max_attempts AND
+        sql.SQL("""WITH candidate AS (
+        SELECT job_id FROM jobs WHERE {} AND attempts<max_attempts AND
           ((state='ready' AND run_after<=now()) OR (state='leased' AND lease_until<now()))
-          AND (%s::text='all' OR (job_type='download')=(%s::text='download'))
           AND NOT EXISTS (SELECT FROM provider_cooldowns WHERE provider=jobs.payload->>'source'
                           AND retry_at>now())
         ORDER BY CASE WHEN job_type IN ('download','gc') THEN 0 ELSE 1 END,priority,run_after,job_id
         FOR UPDATE SKIP LOCKED LIMIT 1)
         UPDATE jobs j SET state='leased',lease_token=lease_token+1,lease_until=now()+interval '15 minutes',
           lease_owner=%s,attempts=attempts+1,updated_at=now()
-        FROM candidate c WHERE j.job_id=c.job_id RETURNING j.*""",
-        (lane, lane, uuid.uuid4().hex),
+        FROM candidate c WHERE j.job_id=c.job_id RETURNING j.*""").format(jobs),
+        (uuid.uuid4().hex,),
     ).fetchone()
 
 
@@ -896,7 +913,9 @@ def tick(*, lane="all", stopped=None):
     job = failure = None
     try:
         with connect() as db:
-            if lane != "download":
+            # Maintenance takes the archive writer lock. Dedicated lanes can
+            # claim work even when another transaction is updating the archive.
+            if lane in ("all", "archive", "source"):
                 schedule(db)
                 reap_uploads(db)
                 reap_exports(db)
@@ -956,7 +975,7 @@ def run_queue(lane, stopped):
 
 def queue_lanes():
     count = max(0, min(4, int(os.getenv("ARCHIVE_MEDIA_WORKERS", "0"))))
-    return ["source", *(["download"] * count)] if count else ["all"]
+    return ["source" if count else "archive", "export"] + ["download"] * count
 
 
 def main():
@@ -964,17 +983,17 @@ def main():
 
     migrate()
     recover_exclusions()
-    primary, *downloads = queue_lanes()
+    primary, *background = queue_lanes()
     stopped = threading.Event()
     pool = [
-        threading.Thread(target=run_queue, args=(lane, stopped), daemon=True)
-        for lane in downloads
+        threading.Thread(target=run_queue, args=(lane, stopped), name=lane, daemon=True)
+        for lane in background
     ]
     for thread in pool:
         thread.start()
     run_queue(primary, stopped)
     if pool:
-        raise RuntimeError("Media worker stopped unexpectedly")
+        raise RuntimeError("Archive queue stopped unexpectedly")
 
 
 if __name__ == "__main__":
