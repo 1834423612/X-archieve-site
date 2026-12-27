@@ -422,7 +422,8 @@ def dashboard(db, args):
         "dualSource": bool(secondary_origin()),
         "providerCoolingUntil": global_limit["retry_at"].isoformat() if global_limit else None,
         "routeCooldowns": timestamps(db.execute(
-            """SELECT source,route,pagination,retry_at AS "until" FROM timeline_health
+            """SELECT source,route,pagination,retry_at AS "until",level,
+                      last_error_code AS "lastError",probing FROM timeline_health
                WHERE retry_at>now() ORDER BY retry_at,source,route,pagination"""
         ).fetchall()),
         "syncSeconds": max(60, int(os.getenv("ARCHIVE_SYNC_SECONDS", "3600"))),

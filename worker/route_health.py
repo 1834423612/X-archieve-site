@@ -9,7 +9,9 @@ from .database import connect
 from .media import UpstreamError
 
 _enabled = ContextVar("monitor_public_timelines", default=False)
-DELAYS = (300, 900, 1800, 3600)
+# Short, local circuit breaker. An explicit rate limit is separately enforced
+# by provider_limit and may block these probes for much longer.
+DELAYS = (60, 120, 180, 300)
 _KEY = "source=%s AND route=%s AND pagination=%s"
 
 
@@ -39,19 +41,27 @@ def _before(key):
             key,
         ).fetchone()
         if not row:
-            return False
+            return False, None
         if row["cooling"]:
             raise Cooling(row["retry_at"])
         if row["retry_at"]:
-            db.execute(
-                "UPDATE timeline_health SET retry_at=clock_timestamp()+interval '90 seconds' WHERE "
-                + _KEY,
+            lease = db.execute(
+                "UPDATE timeline_health SET probing=true,retry_at=clock_timestamp()+interval '90 seconds' WHERE "
+                + _KEY
+                + " RETURNING retry_at",
                 key,
-            )
-        return True
+            ).fetchone()["retry_at"]
+            return True, lease
+        return True, None
 
 
-def _failed(key, owner):
+def _failed(key, owner, exc, lease):
+    if isinstance(exc, UpstreamError):
+        code = f"http_{exc.status}"
+    elif isinstance(exc, (TimeoutError, urllib3.exceptions.TimeoutError)):
+        code = "timeout"
+    else:
+        code = "network"
     with connect() as db:
         db.execute(
             "INSERT INTO timeline_health(source,route,pagination) VALUES (%s,%s,%s) ON CONFLICT DO NOTHING",
@@ -62,6 +72,9 @@ def _failed(key, owner):
             "FROM timeline_health WHERE " + _KEY + " FOR UPDATE",
             key,
         ).fetchone()
+        if row["retry_at"] != lease:
+            # Ignore an older request finishing after a newer probe began.
+            return
         level = row["level"]
         owners = [] if not level and row["stale"] else row["owners"]
         if owner not in owners and len(owners) < 3:
@@ -70,11 +83,11 @@ def _failed(key, owner):
             level = min(level + 1, len(DELAYS))
         delay = DELAYS[level - 1] if level else None
         db.execute(
-            """UPDATE timeline_health SET owners=%s,level=%s,
+            """UPDATE timeline_health SET owners=%s,level=%s,last_error_code=%s,probing=false,
                      last_failure=clock_timestamp(),retry_at=clock_timestamp()+make_interval(secs=>%s)
                      WHERE """
             + _KEY,
-            (owners, level, delay, *key),
+            (owners, level, code, delay, *key),
         )
 
 
@@ -84,18 +97,31 @@ def watch(secondary, route, cursor, owner):
         yield
         return
     key = ("mirror" if secondary else "official", route, bool(cursor))
-    incident = _before(key)
+    incident, lease = _before(key)
     try:
         yield
     except (UpstreamError, OSError, urllib3.exceptions.HTTPError) as exc:
         if not isinstance(exc, UpstreamError) or (
             not exc.retry_after and (exc.status == 408 or 500 <= exc.status < 600)
         ):
-            _failed(key, owner)
-        # A caller-specific refusal or provider Retry-After is handled by
-        # the normal job logic and does not establish route recovery.
+            _failed(key, owner, exc, lease)
+        elif lease:
+            # The probe reached the provider, but access or quotas prevented
+            # a health check. Its lease must not look like an extra cooldown.
+            with connect() as db:
+                db.execute(
+                    "UPDATE timeline_health SET probing=false,retry_at=now() WHERE "
+                    + _KEY
+                    + " AND retry_at=%s",
+                    (*key, lease),
+                )
         raise
     else:
         if incident:
             with connect() as db:
-                db.execute("DELETE FROM timeline_health WHERE " + _KEY, key)
+                db.execute(
+                    "DELETE FROM timeline_health WHERE "
+                    + _KEY
+                    + " AND retry_at IS NOT DISTINCT FROM %s",
+                    (*key, lease),
+                )

@@ -132,11 +132,58 @@ class RouteHealthTests(TestCase):
         with self.assertRaises(route_health.Cooling):
             self.read("18")
         self.assertEqual(self.transport.call_count, 4)
-        self.assertTrue(
-            self.db.execute(
-                "select retry_at>clock_timestamp()+interval '9 minutes' as later from timeline_health where route='statuses' and pagination"
-            ).fetchone()["later"]
+        self.assertEqual(self.local_delay(), 120)
+        for delay in (180, 300, 300):
+            self.db.execute("update timeline_health set retry_at=now()-interval '1 second'")
+            with self.assertRaises(UpstreamError):
+                self.read("19")
+            self.assertEqual(self.local_delay(), delay)
+
+    def local_delay(self):
+        return self.db.execute(
+            "select round(extract(epoch from retry_at-last_failure)) as delay from timeline_health where route='statuses' and pagination"
+        ).fetchone()["delay"]
+
+    def test_local_errors_are_labelled_and_only_one_probe_can_run(self):
+        self.outage()
+        self.assertEqual(self.local_delay(), 60)
+        info = dashboard(self.db, {})["routeCooldowns"][0]
+        self.assertEqual(info["lastError"], "http_500")
+        self.assertFalse(info["probing"])
+        self.assertIsNone(dashboard(self.db, {})["providerCoolingUntil"])
+        self.db.execute("update timeline_health set retry_at=now()-interval '1 second'")
+
+        def inspect(*args):
+            self.assertTrue(dashboard(self.db, {})["routeCooldowns"][0]["probing"])
+            with self.assertRaises(route_health.Cooling):
+                self.read("16")
+            return {"results": []}
+
+        self.transport.side_effect = inspect
+        self.read("15")
+        self.assertFalse(dashboard(self.db, {})["routeCooldowns"])
+
+    def test_network_and_timeout_are_not_provider_limits(self):
+        for error, expected in [(TimeoutError(), "timeout"), (OSError(), "network")]:
+            self.db.execute("DELETE FROM timeline_health")
+            self.transport.side_effect = error
+            for uid in ("10", "11", "12"):
+                with self.assertRaises(OSError):
+                    self.read(uid)
+            self.assertEqual(dashboard(self.db, {})["routeCooldowns"][0]["lastError"], expected)
+
+    def test_provider_deadline_is_independent_of_local_recovery(self):
+        self.db.execute(
+            "insert into provider_cooldowns values ('fxembed', now()+interval '2 hours')"
         )
+        until = dashboard(self.db, {})["providerCoolingUntil"]
+        self.outage()
+        self.db.execute("update timeline_health set retry_at=now()-interval '1 second'")
+        self.transport.side_effect = UpstreamError(503, 7200)
+        with self.assertRaises(UpstreamError):
+            self.read("99")
+        self.assertEqual(dashboard(self.db, {})["providerCoolingUntil"], until)
+        self.assertFalse(dashboard(self.db, {})["routeCooldowns"])
 
     def test_one_owner_and_auth_or_rate_errors_do_not_trip_shared_breaker(self):
         for code in (500, 500, 500, 500, 404, 401, 403, 429, 410):
