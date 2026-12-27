@@ -14,6 +14,7 @@ import { Feed, PostDetail } from "./Timeline";
 import { Crawl } from "./Crawl";
 import Exports from "./Exports";
 import { Manage } from "./Manage";
+import StorageUsage from "./StorageUsage";
 import { useResource, queryPath } from "./client";
 import { cameFromFeed } from "./reading-position";
 import { iconButton } from "./styles";
@@ -353,6 +354,7 @@ export default function Reader({ section, id, filters }) {
         />
         <main id="reading" className="min-w-0 focus:outline-none" tabIndex={-1}>
           {!section && <Composer done={done} />}
+          {section === "media" && <StorageUsage revision={revision} />}
           {section === "crawl" ? (
             <Crawl onChange={() => setStatusRevision((r) => r + 1)} />
           ) : section === "exports" ? (

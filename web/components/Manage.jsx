@@ -5,6 +5,7 @@ import Link from "next/link";
 import Icon from "./Icon";
 import { providerName } from "./CrawlRows";
 import Organize from "./Organize";
+import StorageUsage from "./StorageUsage";
 import { button, field, muted, panel, primary, textButton } from "./styles";
 import { dateLabel, mutate } from "./client";
 import { ErrorBox, Loading } from "./Shared";
@@ -417,6 +418,11 @@ function TaskList({ jobs, coverage = [], refresh }) {
 }
 
 export function Manage({ status, refresh }) {
+  const [storageRevision, setStorageRevision] = useState(0);
+  function refreshAfterCleanup() {
+    setStorageRevision((n) => n + 1);
+    refresh();
+  }
   const active = status.data?.jobs.some((job) =>
     ["ready", "leased"].includes(job.state),
   );
@@ -447,6 +453,7 @@ export function Manage({ status, refresh }) {
           className="shrink-0 text-secondary"
         />
       </Link>
+      <StorageUsage revision={storageRevision} />
       <Intake
         refresh={refresh}
         paidSearchConfigured={status.data?.paidSearchConfigured}
@@ -554,7 +561,7 @@ export function Manage({ status, refresh }) {
         </>
       )}
       <div className="px-4">
-        <Organize refresh={refresh} />
+        <Organize refresh={refreshAfterCleanup} />
       </div>
     </>
   );
