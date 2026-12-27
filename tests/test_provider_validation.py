@@ -12,6 +12,23 @@ from worker.sources import (
 
 
 class ProviderValidation(unittest.TestCase):
+    def test_malformed_url_in_display_text_does_not_drop_the_page_or_leak_into_evidence(self):
+        text = "https://example.com：后面是正文"
+        page = {
+            "results": [{
+                "id": "77", "text": text,
+                "author": {"id": "9", "screen_name": "reader"},
+                "extra": "https://[invalid?signature=private",
+            }],
+            "cursor": {"bottom": "next"},
+        }
+        with patch("worker.sources.request_json", return_value=page):
+            rows, cursor = fetch_page("fxembed", "timeline", "id:9", "page", profile="media")
+        self.assertEqual(cursor, "next")
+        self.assertEqual(rows[0]["text"], text)
+        self.assertIsNone(rows[0]["_evidence"]["extra"])
+        self.assertNotIn("private", str(rows[0]["_evidence"]))
+
     def test_unavailable_first_listing_can_fall_back_but_cursor_is_not_portable(self):
         with patch("worker.sources.request_json", side_effect=[{}, {"results": []}]) as request:
             self.assertEqual(anchored_page("9", None, None), ([], None, "statuses"))

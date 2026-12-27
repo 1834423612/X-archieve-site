@@ -94,7 +94,13 @@ def sanitize(value, nested=False):
     if isinstance(value, list):
         return [sanitize(v, True) for v in value if not is_recommendation(v)]
     if isinstance(value, str) and value.startswith(("https://", "http://")):
-        url = urlsplit(value)
+        # Captions may begin with a URL immediately followed by punctuation
+        # (including a full-width colon). Keep the normalized post text, but
+        # never record an unparseable URL in the auxiliary evidence.
+        try:
+            url = urlsplit(value)
+        except ValueError:
+            return None
         if url.username or url.password:
             return None
         if SENSITIVE.search(url.query):
