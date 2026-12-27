@@ -189,6 +189,52 @@ class ReplyRecovery(TestCase):
         self.http.assert_not_called()
         self.assertEqual(self.job()["last_error_code"], "reply_scope_changed")
 
+    def recheck_time(self):
+        row, = crawl.dashboard(self.db, {"filter": "partial"})["jobs"]
+        return row["recheckAfter"]
+
+    def test_expired_provider_pause_allows_a_lone_recheck_to_probe(self):
+        self.seed()
+        self.age(1801)
+        self.db.execute("INSERT INTO provider_cooldowns VALUES ('fxembed',now()-interval '1 second')")
+        jobs.schedule(self.db)
+        self.assertEqual(self.job()["state"], "ready")
+        self.assertEqual(self.job()["payload"]["replyRechecks"], 1)
+        self.assertIsNotNone(self.db.execute("SELECT FROM provider_cooldowns").fetchone())
+
+    def test_dashboard_never_promises_a_recheck_before_provider_pause_ends(self):
+        self.seed()
+        self.age(1801)
+        pause = self.db.execute(
+            "INSERT INTO provider_cooldowns VALUES ('fxembed',now()+interval '1 hour') RETURNING retry_at"
+        ).fetchone()["retry_at"]
+        self.assertEqual(self.recheck_time(), pause.isoformat())
+        jobs.schedule(self.db)
+        self.assertEqual(self.job()["state"], "succeeded")
+
+    def test_dashboard_suppresses_recheck_without_queue_or_public_access(self):
+        self.seed()
+        self.assertIsNotNone(self.recheck_time())
+        with patch.dict("os.environ", {"ARCHIVE_REPLY_QUEUE_LIMIT": "0"}):
+            self.assertIsNone(self.recheck_time())
+        mark_protected(self.db, "7", "sample")
+        self.assertIsNone(self.recheck_time())
+        self.age(1801)
+        jobs.schedule(self.db)
+        self.assertIsNone(jobs.claim(self.db))
+
+    def test_dashboard_has_no_recheck_when_an_older_snapshot_already_covers_count(self):
+        crawl.enqueue(self.db, [("status", "70")])
+        self.fetch(page(direct=("71", "72")))
+        crawl.enqueue(self.db, [("status", "70")], refresh=True)
+        self.fetch(page())
+        self.db.execute("UPDATE jobs SET run_after=now()")
+        self.fetch(page())
+        self.assertIsNone(self.recheck_time())
+        self.age(1801)
+        jobs.schedule(self.db)
+        self.assertIsNone(jobs.claim(self.db))
+
     def test_recheck_does_not_commit_a_result_after_the_target_becomes_protected(self):
         self.seed()
         self.age(6000)
@@ -221,6 +267,8 @@ class ReplyRecovery(TestCase):
         jobs.schedule(self.db)
         self.assertIsNone(jobs.claim(self.db))
         self.assertEqual(self.http.call_count, 8)
+        self.db.execute("INSERT INTO provider_cooldowns VALUES ('fxembed',now()+interval '1 hour')")
+        self.assertIsNone(self.recheck_time())
         self.assertEqual(
             self.db.execute("SELECT reply_state FROM source_progress").fetchone()[
                 "reply_state"

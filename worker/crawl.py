@@ -6,9 +6,10 @@ import uuid
 from datetime import datetime
 from urllib.parse import urlsplit
 
+from psycopg import sql
 from psycopg.types.json import Jsonb
 
-from . import private_targets, source_diagnostics
+from . import private_targets, public_recovery, reply_queue, source_diagnostics
 from .ingest import guard, handle, queue
 from .sources import public_interval, secondary_origin
 
@@ -450,8 +451,16 @@ def dashboard(db, args, *, private=None):
     total = activity["retrying"] if selected == "retry" else counts[selected]
     pages = max(1, (total + PAGE_SIZE - 1) // PAGE_SIZE)
     page = min(int(page), pages)
+    # Keep the eligibility lookups out of the full queue count and the other
+    # tabs. CASE preserves NULL once the final attempt has already run.
+    recheck = sql.SQL("NULL::timestamptz")
+    if selected in ("all", "partial") and counts["partial"] and reply_queue.limit():
+        recheck = sql.SQL("""
+            CASE WHEN r.bucket='partial' AND {eligible}
+                 THEN CASE WHEN {due}<c.retry_at THEN c.retry_at ELSE {due} END END
+        """).format(eligible=public_recovery.RECHECK_ELIGIBLE, due=public_recovery.RECHECK_AT)
     jobs = db.execute(
-        visible
+        sql.SQL(visible
         + f""", recent AS (SELECT * FROM visible
         WHERE (%s OR bucket=ANY(%s) OR (%s AND retry))
         ORDER BY updated_at DESC,job_id DESC LIMIT %s OFFSET %s)
@@ -461,14 +470,7 @@ def dashboard(db, args, *, private=None):
              CASE WHEN r.bucket='partial' AND t.state='waiting' THEN t.next_sync END AS "nextSync",
              j.payload->'replyRechecks' AS "replyRechecks",
              j.payload->>'coverageCheck' AS "coverageCheck",
-             CASE WHEN r.bucket='partial' AND r.mode='status' AND r.provider='fxembed'
-                  AND p.state='endpoint_exhausted' AND p.cursor IS NULL
-                  AND (p.reported_replies>p.direct_reply_count OR
-                       (p.reported_replies IS NULL AND NOT j.payload ? 'replyRechecks'))
-                 THEN r.updated_at+CASE coalesce(j.payload->>'replyRechecks','0')
-                     WHEN '0' THEN interval '30 minutes'
-                     WHEN '1' THEN interval '6 hours'
-                     WHEN '2' THEN interval '24 hours' END END AS "recheckAfter",
+             {{recheck}} AS "recheckAfter",
              j.payload ? 'replyQueue' AS "replyQueue", j.payload->'replyExpected' AS "replyExpected",
              h.retry_at AS "routeCoolingUntil",
              r.updated_at AS "updatedAt",{run_after} AS "runAfter",j.attempts,j.max_attempts AS "maxAttempts",
@@ -493,7 +495,7 @@ def dashboard(db, args, *, private=None):
       LEFT JOIN targets t ON r.mode<>'status' AND t.handle=r.target
       LEFT JOIN current_authors a ON a.id=CASE WHEN r.mode='status' THEN root.author_user_id
           ELSE coalesce(j.payload->>'anchorUserId',j.payload->>'userId',t.user_id) END
-      ORDER BY r.updated_at DESC,r.job_id DESC""",
+      ORDER BY r.updated_at DESC,r.job_id DESC""").format(recheck=recheck),
         (
             *hidden,
             selected == "all",

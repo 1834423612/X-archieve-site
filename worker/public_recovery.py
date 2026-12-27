@@ -82,6 +82,27 @@ def still_public(db, job_id):
     )
 
 
+# Aliases j (job) and p (progress) are shared by the scheduler and dashboard.
+# The dashboard applies this only after pagination. Available worker slots
+# can change between polls, so the displayed date is the earliest admission.
+RECHECK_AT = sql.SQL("""(j.updated_at+CASE coalesce(j.payload->>'replyRechecks','0')
+    WHEN '0' THEN interval '30 minutes'
+    WHEN '1' THEN interval '6 hours'
+    WHEN '2' THEN interval '24 hours' END)""")
+RECHECK_ELIGIBLE = sql.SQL("""
+    j.job_type='status' AND j.state='succeeded' AND j.payload->>'source'='fxembed'
+    AND p.state='endpoint_exhausted' AND p.cursor IS NULL
+    AND p.reply_state IN ('partial','status_only')
+    AND (p.reported_replies>p.direct_reply_count OR
+         (p.reported_replies IS NULL AND NOT j.payload ? 'replyRechecks'))
+    AND NOT EXISTS (SELECT FROM reply_candidates c WHERE c.post_id=j.payload->>'id'
+         AND c.reported>c.requested AND c.reported>p.reported_replies AND c.observed_at>j.updated_at)
+    AND NOT EXISTS (SELECT FROM source_progress a WHERE a.target=j.payload->>'id'
+         AND a.mode='status' AND a.provider='fxembed' AND a.direct_reply_count>=p.reported_replies)
+    AND {}
+""").format(_PUBLIC_POST)
+
+
 def recheck_conversation(db, maximum):
     """Use one spare comment slot for the latest snapshot of a proven gap.
 
@@ -98,25 +119,12 @@ def recheck_conversation(db, maximum):
               FROM jobs j
               JOIN posts root ON root.post_id=j.payload->>'id'
               JOIN source_progress p ON p.scope=coalesce(j.payload->>'scope',j.job_id::text)||':fxembed'
-             WHERE j.job_type='status' AND j.state='succeeded' AND j.payload->>'source'='fxembed'
-               AND p.state='endpoint_exhausted' AND p.cursor IS NULL
-               AND p.reply_state IN ('partial','status_only')
-               AND (p.reported_replies>p.direct_reply_count OR
-                    (p.reported_replies IS NULL AND NOT j.payload ? 'replyRechecks'))
-               AND j.updated_at<=now()-CASE coalesce(j.payload->>'replyRechecks','0')
-                    WHEN '0' THEN interval '30 minutes'
-                    WHEN '1' THEN interval '6 hours'
-                    WHEN '2' THEN interval '24 hours' END
-               AND NOT EXISTS (SELECT FROM provider_cooldowns WHERE provider='fxembed')
+             WHERE {} AND {}<=now()
+               AND NOT EXISTS (SELECT FROM provider_cooldowns WHERE provider='fxembed' AND retry_at>now())
                AND NOT EXISTS (SELECT FROM jobs r WHERE r.job_type='status'
                     AND r.payload ? 'replyRechecks' AND r.state IN ('ready','leased'))
                AND (SELECT count(*) FROM jobs WHERE payload ? 'replyQueue'
                     AND state IN ('ready','leased'))<%s
-               AND NOT EXISTS (SELECT FROM reply_candidates c WHERE c.post_id=j.payload->>'id'
-                    AND c.reported>c.requested AND c.reported>p.reported_replies AND c.observed_at>j.updated_at)
-               AND NOT EXISTS (SELECT FROM source_progress a WHERE a.target=j.payload->>'id'
-                    AND a.mode='status' AND a.provider='fxembed' AND a.direct_reply_count>=p.reported_replies)
-               AND {}
              ORDER BY j.updated_at,j.job_id LIMIT 1 FOR UPDATE OF j SKIP LOCKED
         ), resumed AS (
             UPDATE jobs j SET state='ready', attempts=0, last_error_code=NULL,
@@ -126,6 +134,6 @@ def recheck_conversation(db, maximum):
               FROM candidate c WHERE j.job_id=c.job_id RETURNING c.scope
         )
         UPDATE source_progress p SET seen=ARRAY[]::text[] FROM resumed WHERE p.scope=resumed.scope
-        """).format(_PUBLIC_POST),
+        """).format(RECHECK_ELIGIBLE, RECHECK_AT),
         (maximum,),
     )
