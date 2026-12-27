@@ -18,6 +18,7 @@ const filters = {
 const empty = {
   all: "还没有抓取任务",
   active: "没有进行中的任务",
+  retry: "没有等待自动重试的任务",
   paused: "没有待处理的任务",
   done: "还没有完成的任务",
   targets: "还没有同步账号",
@@ -235,6 +236,8 @@ export function Crawl({ onChange }) {
   }
   const targets = filter === "targets";
   const rows = targets ? data?.targets : data?.jobs;
+  const retrying = filter === "retry";
+  const retryCount = data?.retryCount ?? 0;
   function paginate(next) {
     setPage(next);
     toolbar.current?.scrollIntoView({ block: "start" });
@@ -268,7 +271,11 @@ export function Crawl({ onChange }) {
             {targets ? "定时同步" : "抓取队列"}
             {data && (
               <span className="ml-1.5 text-sm font-normal text-secondary">
-                {targets ? rows.length : data.counts[filter]}
+                {targets
+                  ? rows.length
+                  : retrying
+                    ? retryCount
+                    : data.counts[filter]}
               </span>
             )}
           </h2>
@@ -309,6 +316,26 @@ export function Crawl({ onChange }) {
             </button>
           ))}
         </div>
+        {data &&
+          (retrying ||
+            (retryCount > 0 && ["all", "active"].includes(filter))) && (
+            <button
+              type="button"
+              aria-pressed={retrying}
+              className="flex min-h-11 w-full items-center gap-2 border-b border-line px-4 text-sm text-link hover:bg-hover aria-pressed:bg-accent/10"
+              onClick={() => switchTo(retrying ? "all" : "retry")}
+            >
+              <Icon icon="lucide:clock" size={16} />
+              自动重试 {retryCount} 项
+              <span className="ml-auto text-[13px] text-secondary">
+                {retrying ? "显示全部" : "只看重试"}
+              </span>
+              <Icon
+                icon={retrying ? "lucide:x" : "lucide:chevron-right"}
+                size={16}
+              />
+            </button>
+          )}
         {error && (
           <div className="px-4">
             <ErrorBox text={error} retry={refresh} />

@@ -10,6 +10,7 @@ import { button, field, primary, textButton } from "./styles";
 
 const states = {
   ready: "排队中",
+  retry: "等待重试",
   leased: "抓取中",
   paused: "已暂停",
   dead_letter: "重试已用尽",
@@ -32,15 +33,19 @@ const states = {
   http_401: "来源需要身份验证。",
   http_402: "来源要求付费。",
   http_403: "来源拒绝访问。",
+  http_408: "来源接收请求超时。",
   http_404: "来源未返回目标内容。",
   http_410: "来源已不再提供此内容。",
   http_429: "来源限流，重试仍会等待冷却结束。",
-  http_500: "上游暂时无法生成这一页，已保存的内容仍可阅读。",
+  http_500: "来源暂时无法返回这一页，已存内容仍可阅读。",
   http_502: "来源网关未返回有效数据。",
   http_503: "来源服务暂时不可用。",
   http_504: "来源网关等待超时。",
   SourceError: "旧任务未记录具体原因，重试后将重新核验来源与作者。",
   profile_mismatch: "资料中的账号和提交的账号不一致，请核对用户名。",
+  profile_suspended: "来源已将此账号停用，本站保留已存内容。",
+  post_deleted: "来源显示原帖已删除，本站保留已存内容。",
+  post_restricted: "来源限制了此帖的访问，本站保留已存内容。",
   profile_protected:
     "此账号已设置保护。公开来源无法读取，请使用有权限的本地只读工具。",
   anchor_mismatch: "帖子作者与账号不匹配，请使用该账号本人发布的原帖。",
@@ -246,7 +251,7 @@ function Identity({ author, handle, fallback, href }) {
 }
 
 function State({ value, partial }) {
-  const color = ["leased", "syncing"].includes(value)
+  const color = ["leased", "syncing", "retry"].includes(value)
     ? "text-link bg-accent/10"
     : partial || ["paused", "dead_letter"].includes(value)
       ? "bg-amber-500/10 text-amber-700 dark:text-amber-400"
@@ -315,7 +320,7 @@ export function JobRow({ job, busy, act }) {
             )}
           </div>
           <State
-            value={job.state}
+            value={job.autoRetry ? "retry" : job.state}
             partial={job.state === "succeeded" && partial}
           />
         </div>
@@ -354,16 +359,32 @@ export function JobRow({ job, busy, act }) {
             }
           >
             {errorText(job.error)}
-            {active && job.state === "ready" && !manual && " 将自动重试。"}
           </p>
         )}
         {canVerifyAuthor(job) && (
           <VerifyAuthor handle={job.target} busy={busy} act={act} />
         )}
-        {(job.state === "ready" || job.error === "http_429") &&
+        {job.autoRetry ? (
+          <p className="mt-1 font-medium text-link">
+            第 {job.attempts + 1} 次尝试
+            {Date.parse(job.runAfter) > Date.now() ? (
+              <>
+                {" "}
+                · 最早{" "}
+                <time dateTime={job.runAfter}>
+                  {dateLabel(job.runAfter, true)}
+                </time>
+              </>
+            ) : (
+              " · 已进入队列"
+            )}
+          </p>
+        ) : (
+          (job.state === "ready" || job.error === "http_429") &&
           Date.parse(job.runAfter) > Date.now() && (
             <p>最早执行时间 {dateLabel(job.runAfter, true)}</p>
-          )}
+          )
+        )}
         <div className="mt-1 flex items-start justify-between gap-2">
           <JobDetails job={job} />
           {job.state !== "succeeded" && (
