@@ -5,7 +5,7 @@ import { useEffect, useRef, useState } from "react";
 import { downloadZip, labels, working } from "./AuthorExport";
 import { api, dateLabel, mutate, queryPath, useResource } from "./client";
 import Icon from "./Icon";
-import { Avatar, Empty, ErrorBox, Loading } from "./Shared";
+import { AuthorName, Avatar, Empty, ErrorBox, Loading } from "./Shared";
 import {
   button,
   dialogStyle,
@@ -103,7 +103,9 @@ function AuthorPicker({ close, submit, busy, error }) {
             >
               <Avatar author={a} />
               <span className="min-w-0 flex-1">
-                <b className="block truncate">{a.name}</b>
+                <b className="block truncate">
+                  <AuthorName author={a} />
+                </b>
                 <span className="block truncate text-secondary">
                   {a.handle && "@" + a.handle}
                   {a.count != null && " · " + a.count + " 条"}
@@ -157,7 +159,9 @@ function Package({ job, submit, busy, update }) {
           href={"/authors/" + encodeURIComponent(job.accountId)}
           className="flex min-w-0 gap-1 leading-5"
         >
-          <b className="truncate hover:underline">{job.author.name}</b>
+          <b className="truncate hover:underline">
+            <AuthorName author={job.author} />
+          </b>
           {job.author.handle && (
             <span className="truncate text-secondary">
               @{job.author.handle}

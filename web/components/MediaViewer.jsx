@@ -4,7 +4,7 @@ import Link from "next/link";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import ArchiveVideo from "./ArchiveVideo";
 import { localMedia, mutate, dateLabel, useResource } from "./client";
-import { Avatar, Loading, ErrorBox } from "./Shared";
+import { AuthorName, Avatar, Loading, ErrorBox } from "./Shared";
 import Icon from "./Icon";
 
 const control =
@@ -35,7 +35,9 @@ function PostPanel({ post, close, actions, collapsed }) {
           >
             <Avatar author={author} />
             <span className="min-w-0 leading-5">
-              <b className="block truncate hover:underline">{author.name}</b>
+              <b className="block truncate hover:underline">
+                <AuthorName author={author} />
+              </b>
               {author.handle && (
                 <span className="block truncate text-secondary">
                   @{author.handle}
@@ -106,7 +108,9 @@ function PostPanel({ post, close, actions, collapsed }) {
             <Avatar author={reply.author} />
             <div className="min-w-0 flex-1 leading-5">
               <p className="truncate">
-                <b>{reply.author.name}</b>{" "}
+                <b>
+                  <AuthorName author={reply.author} />
+                </b>{" "}
                 <span className="text-secondary">
                   {reply.author.handle && "@" + reply.author.handle + " · "}
                   {dateLabel(reply.createdAt)}

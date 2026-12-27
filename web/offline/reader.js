@@ -15,6 +15,24 @@
     link.href = "#post-" + id;
     return link;
   }
+  function authorName(author) {
+    const name = element("strong", author.name || "未知作者");
+    if (author.protected) {
+      const ns = "http://www.w3.org/2000/svg";
+      const badge = document.createElementNS(ns, "svg");
+      badge.setAttribute("viewBox", "0 0 24 24");
+      badge.setAttribute("class", "ms-1 inline-block size-[1.1em] align-[-0.15em]");
+      badge.setAttribute("role", "img");
+      badge.setAttribute("aria-label", "受保护账号");
+      const lock = document.createElementNS(ns, "path");
+      lock.setAttribute("fill", "currentColor");
+      lock.setAttribute("fill-rule", "evenodd");
+      lock.setAttribute("d", "M5.5 10V7.5a6.5 6.5 0 1 1 13 0V10h.5a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-9a2 2 0 0 1 2-2zm2.5 0h8V7.5a4 4 0 0 0-8 0z");
+      badge.append(lock);
+      name.append(badge);
+    }
+    return name;
+  }
   function card(p) {
     const item = element("article", null, "space-y-2 px-4 py-3");
     const meta = element("header", null, "flex items-center gap-2");
@@ -24,12 +42,16 @@
       meta.append(avatar);
     }
     const info = element("div");
-    info.append(element("strong", p.author.name));
+    info.append(authorName(p.author));
     if (p.author.handle) info.append(element("span", " @" + p.author.handle, "text-sm text-secondary"));
     const when = p.eventAt ? new Date(p.eventAt).toLocaleString("zh-CN") : "时间未知";
     info.append(element("div", when, "text-xs text-secondary"));
     meta.append(info);
-    if (p.kind === "repost") item.append(element("p", (p.owner.name || "未知作者") + " 转帖", "text-sm text-secondary"));
+    if (p.kind === "repost") {
+      const repost = element("p", null, "text-sm text-secondary");
+      repost.append(authorName(p.owner), " 转帖");
+      item.append(repost);
+    }
     item.append(meta, element("p", p.text || "", "whitespace-pre-wrap wrap-anywhere"));
     if (p.article) {
       const article = element("details", null, "rounded-lg border border-line p-3");

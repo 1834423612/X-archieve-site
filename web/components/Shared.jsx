@@ -6,6 +6,37 @@ import Icon from "./Icon";
 import { button, primary, textButton } from "./styles";
 import { localMedia } from "./client";
 
+export function AuthorName({ author, children, wrap = false }) {
+  const name = children ?? author?.name;
+  if (author?.protected !== true && author?.remoteState !== "protected")
+    return name;
+  const badge = (
+    <span
+      className="ms-1 inline-flex shrink-0 align-[-0.15em]"
+      role="img"
+      aria-label="受保护账号"
+      title="受保护账号"
+    >
+      <Icon icon="archive:lock" size="1.1em" />
+    </span>
+  );
+  if (wrap)
+    return (
+      <span dir="auto">
+        {name}
+        {badge}
+      </span>
+    );
+  return (
+    <span className="inline-flex max-w-full min-w-0 items-center align-bottom">
+      <span dir="auto" className="truncate">
+        {name}
+      </span>
+      {badge}
+    </span>
+  );
+}
+
 export function Avatar({ author, small = false, large = false }) {
   const url = localMedia(author.avatar);
   const colors = [

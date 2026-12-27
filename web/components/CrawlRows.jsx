@@ -5,7 +5,7 @@ import { useState } from "react";
 import { anchorRequest, canVerifyAuthor } from "./crawl-anchor.mjs";
 import { dateLabel } from "./client";
 import Icon from "./Icon";
-import { Avatar } from "./Shared";
+import { AuthorName, Avatar } from "./Shared";
 import { button, field, primary, textButton } from "./styles";
 
 const states = {
@@ -248,7 +248,9 @@ function Identity({ author, handle, fallback, href }) {
   const content = (
     <>
       {name && name !== "@" + user && (
-        <b className="mr-1.5 text-content">{name}</b>
+        <b className="mr-1.5 text-content">
+          <AuthorName author={author} />
+        </b>
       )}
       {user ? (
         <span
@@ -256,7 +258,9 @@ function Identity({ author, handle, fallback, href }) {
             name && name !== "@" + user ? "font-normal text-secondary" : ""
           }
         >
-          @{user}
+          <AuthorName author={name && name !== "@" + user ? null : author}>
+            @{user}
+          </AuthorName>
         </span>
       ) : (
         fallback

@@ -10,6 +10,7 @@ import {
   useState,
 } from "react";
 import Icon from "./Icon";
+import { AuthorName } from "./Shared";
 import { Feed, PostDetail } from "./Timeline";
 import { Crawl } from "./Crawl";
 import Exports from "./Exports";
@@ -155,7 +156,11 @@ function TopBar({
                 aria-level={author ? undefined : 1}
                 className="truncate text-xl leading-6 font-extrabold"
               >
-                {author?.name || titles[section]}
+                {author?.name ? (
+                  <AuthorName author={author} />
+                ) : (
+                  titles[section]
+                )}
               </div>
               {typeof author?.count === "number" && (
                 <div className="text-[13px] leading-4 text-secondary">

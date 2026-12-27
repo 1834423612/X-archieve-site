@@ -9,7 +9,7 @@ import AuthorCleanup from "./AuthorCleanup";
 import StorageUsage from "./StorageUsage";
 import { button, field, muted, panel, primary, textButton } from "./styles";
 import { dateLabel, mutate } from "./client";
-import { ErrorBox, Loading } from "./Shared";
+import { AuthorName, ErrorBox, Loading } from "./Shared";
 
 const records =
   panel +
@@ -497,7 +497,9 @@ export function Manage({ status, refresh }) {
               {status.data.targets.map((t) => (
                 <li key={t.handle + ":" + t.source}>
                   <div>
-                    <b>@{t.handle}</b>
+                    <b>
+                      <AuthorName author={t.author}>@{t.handle}</AuthorName>
+                    </b>
                     <small>{providerName(t.source)}</small>
                   </div>
                   <span className="shrink-0 text-xs text-secondary">

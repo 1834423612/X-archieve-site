@@ -22,7 +22,7 @@ import {
   textButton,
 } from "./styles";
 import { api, dateLabel, mutate, queryPath, useResource } from "./client";
-import { Avatar, Empty, ErrorBox, Loading } from "./Shared";
+import { AuthorName, Avatar, Empty, ErrorBox, Loading } from "./Shared";
 import MediaGrid from "./MediaGrid";
 
 const related =
@@ -426,7 +426,7 @@ function Quote({ id, known }) {
                   <Avatar author={quoted.author} small />
                 </span>
                 <b className="min-w-0 truncate text-content">
-                  {quoted.author.name}
+                  <AuthorName author={quoted.author} />
                 </b>
                 {quoted.author.handle && (
                   <span className="min-w-0 truncate">
@@ -763,7 +763,8 @@ function PostCard({
         >
           {parent?.handle ? (
             <>
-              <span className="text-secondary">回复 </span>@{parent.handle}
+              <span className="text-secondary">回复 </span>
+              <AuthorName author={parent}>@{parent.handle}</AuthorName>
             </>
           ) : (
             "回复的帖子"
@@ -922,10 +923,13 @@ function PostCard({
               <Icon icon="lucide:repeat-2" size={16} />
               {post.owner?.id ? (
                 <Link
-                  className="truncate hover:underline"
+                  className="inline-flex min-w-0 items-center gap-1 hover:underline"
                   href={authorUrl(post.owner.id)}
                 >
-                  {post.owner.name} 转帖
+                  <span className="min-w-0 truncate">
+                    <AuthorName author={post.owner} />
+                  </span>
+                  <span className="shrink-0">转帖</span>
                 </Link>
               ) : (
                 "转帖"

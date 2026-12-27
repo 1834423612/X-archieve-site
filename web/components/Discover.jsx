@@ -3,7 +3,7 @@
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useRef, useState } from "react";
-import { Avatar, ErrorBox, Loading, Empty } from "./Shared";
+import { AuthorName, Avatar, ErrorBox, Loading, Empty } from "./Shared";
 import { queryPath, mutate, localMedia, dateLabel } from "./client";
 import Icon from "./Icon";
 import { primary, button, iconButton } from "./styles";
@@ -101,7 +101,9 @@ export function SearchBox({ filters, accounts, scoped = false }) {
             >
               <Avatar author={a} />
               <span className="truncate">
-                <b>{a.name}</b>
+                <b>
+                  <AuthorName author={a} />
+                </b>
                 {a.handle && a.name !== "@" + a.handle && (
                   <span className="block text-secondary">@{a.handle}</span>
                 )}
@@ -226,31 +228,27 @@ function SyncControl({ author: a, status, refresh, notify }) {
 
 const accountStates = {
   suspended: "原账号已封禁",
-  protected: "原账号已设为私密",
   unavailable: "原账号暂不可用",
 };
 
+function sourceIssue(a) {
+  return Object.hasOwn(accountStates, a.remoteState)
+    ? accountStates[a.remoteState]
+    : null;
+}
+
 function hasSourceIssue(a) {
-  return Object.hasOwn(accountStates, a.remoteState) || a.unavailablePosts > 0;
+  return !!sourceIssue(a) || a.unavailablePosts > 0;
 }
 
 function AuthorSource({ a, viewing = false }) {
   if (!viewing && !hasSourceIssue(a)) return null;
-  const state = Object.hasOwn(accountStates, a.remoteState)
-    ? accountStates[a.remoteState]
-    : null;
+  const state = sourceIssue(a);
   const path = authorPath(a);
   return (
     <div className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1 text-[13px] leading-5">
       <span className="inline-flex items-center gap-1 rounded-md bg-surface px-2 py-0.5 font-bold">
-        <Icon
-          icon={
-            a.remoteState === "protected"
-              ? "lucide:lock-keyhole"
-              : "lucide:circle-alert"
-          }
-          size={14}
-        />
+        <Icon icon="lucide:circle-alert" size={14} />
         {state || (a.unavailablePosts > 0 ? "部分原帖不可用" : "原站状态筛选")}
       </span>
       <span className="text-secondary">本站保留已有备份</span>
@@ -286,7 +284,9 @@ function AuthorRow({ a }) {
           prefetch={false}
           className="block leading-5 after:absolute after:inset-0 hover:[&>b]:underline"
         >
-          <b className="block truncate">{a.name}</b>
+          <b className="block truncate">
+            <AuthorName author={a} />
+          </b>
           {a.handle && (
             <span className="block truncate text-secondary">@{a.handle}</span>
           )}
@@ -427,7 +427,7 @@ export function Profile({ profile, filters, revision, actions }) {
             </div>
           </div>
           <h1 className="mt-3 text-xl leading-6 font-extrabold wrap-anywhere">
-            {a.name}
+            <AuthorName author={a} wrap />
           </h1>
           {a.handle && <p className="text-secondary">@{a.handle}</p>}
           <AuthorSource a={a} viewing={filters.remote === "unavailable"} />
@@ -520,9 +520,16 @@ export function Sidebar({ section, filters, actions, accounts, open }) {
                     <span className="min-w-0 flex-1 leading-5">
                       <b className="block truncate">
                         {target.author?.name &&
-                          target.author.name !== "@" + target.handle &&
-                          target.author.name + " "}
-                        @{target.handle}
+                        target.author.name !== "@" + target.handle ? (
+                          <>
+                            <AuthorName author={target.author} /> @
+                            {target.handle}
+                          </>
+                        ) : (
+                          <AuthorName author={target.author}>
+                            @{target.handle}
+                          </AuthorName>
+                        )}
                       </b>
                       <span className="block truncate text-[13px] text-secondary">
                         {target.lastSuccess

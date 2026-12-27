@@ -3,7 +3,7 @@
 import Link from "next/link";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import Icon from "./Icon";
-import { Avatar } from "./Shared";
+import { AuthorName, Avatar } from "./Shared";
 import { mutate } from "./client";
 import { button, iconButton, primary } from "./styles";
 
@@ -178,13 +178,20 @@ export function PostPopover({
 }
 
 export function AuthorCard({ author }) {
-  if (!author.id) return <b className="min-w-0 truncate">{author.name}</b>;
+  if (!author.id)
+    return (
+      <b className="min-w-0 truncate">
+        <AuthorName author={author} />
+      </b>
+    );
   return (
     <PostPopover
       preview
       name="作者资料"
-      label={author.name + "的作者资料"}
-      trigger={author.name}
+      label={
+        author.name + "的作者资料" + (author.protected ? "，受保护账号" : "")
+      }
+      trigger={<AuthorName author={author} />}
       triggerClass="min-w-0 truncate text-left font-bold hover:underline"
     >
       {(close) => (
@@ -193,7 +200,7 @@ export function AuthorCard({ author }) {
             <Avatar author={author} large />
           </div>
           <h3 className="mt-3 text-[17px] font-bold wrap-anywhere">
-            {author.name}
+            <AuthorName author={author} wrap />
           </h3>
           {author.handle && (
             <p className="text-secondary wrap-anywhere">@{author.handle}</p>

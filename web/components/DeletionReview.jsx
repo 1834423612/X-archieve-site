@@ -3,7 +3,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { api, mutate } from "./client";
 import { button, dialogStyle, muted, primary } from "./styles";
-import { Loading } from "./Shared";
+import { AuthorName, Loading } from "./Shared";
 import { formatBytes } from "./StorageUsage";
 
 function matchesSelection(returned, ids) {
@@ -115,7 +115,7 @@ export default function DeletionReview({
       <p className="mt-2 wrap-anywhere">
         将从本站删除{" "}
         <b>
-          {author.name}
+          <AuthorName author={author} wrap />
           {author.handle && " @" + author.handle}
         </b>{" "}
         的 {ids.length} 条帖子。

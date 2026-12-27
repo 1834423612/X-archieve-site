@@ -10,7 +10,7 @@ import {
   primary,
   textButton,
 } from "./styles";
-import { Avatar, ErrorBox, Loading } from "./Shared";
+import { AuthorName, Avatar, ErrorBox, Loading } from "./Shared";
 import Icon from "./Icon";
 import DeletionReview from "./DeletionReview";
 
@@ -23,7 +23,9 @@ function Identity({ author }) {
     <>
       <Avatar author={author} small />
       <span className="min-w-0 flex-1 text-left leading-5">
-        <b className="block truncate">{author.name}</b>
+        <b className="block truncate">
+          <AuthorName author={author} />
+        </b>
         <span className="block truncate text-sm text-secondary">
           {author.handle ? "@" + author.handle : author.id}
         </span>
