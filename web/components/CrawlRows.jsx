@@ -1,24 +1,26 @@
 "use client";
 
-import Link from "next/link";
 import { useState } from "react";
 import { anchorRequest, canVerifyAuthor } from "./crawl-anchor.mjs";
 import { dateLabel } from "./client";
 import Icon from "./Icon";
-import { AuthorName, Avatar } from "./Shared";
+import { AuthorIdentity } from "./Shared";
 import { button, field, primary, textButton } from "./styles";
 
 const states = {
   ready: "排队中",
   retry: "等待重试",
   cooling: "接口冷却中",
-  limited: "限流等待",
+  limited: "全局限流",
+  rate: "来源限流",
   leased: "抓取中",
-  paused: "已暂停",
+  manual: "手动暂停",
+  paused: "待处理",
+  checkpoint: "待继续",
   dead_letter: "重试已用尽",
   succeeded: "已完成",
   waiting: "等待同步",
-  syncing: "同步中",
+  syncing: "已安排同步",
   disabled: "已暂停",
   endpoint_exhausted: "已读至来源末尾",
   recent_scan: "已衔接上次同步",
@@ -30,7 +32,7 @@ const states = {
   partial_scan: "已保留断点，普通帖子和媒体分开补抓。",
   unparsed_records: "部分记录无法解析，已保留可读取的内容。",
   invalid_cursor: "来源的分页游标已失效。",
-  lease_expired: "任务超时，请重试。",
+  lease_expired: "上次抓取超时。",
   provider_fallback: "已切换到备用来源。",
   http_401: "来源需要身份验证。",
   http_402: "来源要求付费。",
@@ -38,14 +40,15 @@ const states = {
   http_408: "来源接收请求超时。",
   http_404: "来源未返回目标内容。",
   http_410: "来源已不再提供此内容。",
-  http_429: "来源限流，重试仍会等待冷却结束。",
-  http_500: "来源暂时无法返回这一页，已存内容仍可阅读。",
+  http_429: "上次请求触发了来源限流。",
+  http_500: "来源暂时无法返回这一页。",
   http_502: "来源网关未返回有效数据。",
   http_503: "来源服务暂时不可用。",
   http_504: "来源网关等待超时。",
   SourceError: "旧任务未记录具体原因，重试后将重新核验来源与作者。",
   profile_mismatch: "资料中的账号和提交的账号不一致，请核对用户名。",
-  profile_suspended: "来源已将此账号停用，本站保留已存内容。",
+  profile_suspended: "上次查询显示，来源已将此账号停用。本站保留已存内容。",
+  profile_unconfirmed: "公开来源暂时无法确认账号状态。",
   post_deleted: "来源显示原帖已删除，本站保留已存内容。",
   post_suspended: "来源显示原作者已被停用，本站仍保留备份。",
   post_unavailable: "原帖暂时不可用，本站仍保留备份。",
@@ -90,9 +93,59 @@ export const providerName = (p) =>
 function errorText(error) {
   if (/^http_\d{3}$/.test(error))
     return (
-      "HTTP " + error.slice(5) + " · " + (states[error] || "来源请求失败。")
+      (states[error] || "来源请求失败。").replace(/。$/, "") +
+      "（HTTP " +
+      error.slice(5) +
+      "）"
     );
-  return states[error] || error;
+  return Object.hasOwn(states, error)
+    ? states[error]
+    : "上次抓取未完成，错误代码见任务详情。";
+}
+
+const clock = new Intl.DateTimeFormat("zh-CN", {
+  hour: "2-digit",
+  minute: "2-digit",
+  second: "2-digit",
+  hour12: false,
+});
+
+function localTime(value) {
+  const date = new Date(value);
+  const today = date.toDateString() === new Date().toDateString();
+  return (today ? "" : dateLabel(value) + " ") + clock.format(date);
+}
+
+function RunTime({ value }) {
+  return (
+    <time
+      dateTime={value}
+      title={dateLabel(value, true)}
+      className="inline-block tabular-nums"
+    >
+      {localTime(value)}
+    </time>
+  );
+}
+
+function latest(now, ...times) {
+  return times.reduce(
+    (next, value) =>
+      Date.parse(value) > (next ? Date.parse(next) : now) ? value : next,
+    null,
+  );
+}
+
+function jobStatus(job, providerUntil, now) {
+  if (job.state === "paused" && job.error === "manual_pause") return "manual";
+  if (job.state === "paused" && job.error === "page_budget")
+    return "checkpoint";
+  if (job.state !== "ready") return job.state;
+  if (job.provider === "fxembed" && Date.parse(providerUntil) > now)
+    return "limited";
+  if (Date.parse(job.routeCoolingUntil) > now) return "cooling";
+  if (job.error === "http_429" && Date.parse(job.runAfter) > now) return "rate";
+  return job.autoRetry ? "retry" : "ready";
 }
 
 function MirrorResult({ mirror }) {
@@ -205,100 +258,170 @@ function VerifyAuthor({ handle, busy, act }) {
   );
 }
 
-function JobDetails({ job }) {
+function JobDetails({ job, status, providerUntil, children }) {
   return (
-    <details className="mt-1 text-[13px] text-secondary">
-      <summary className="w-fit py-1 hover:text-link">任务详情</summary>
-      <div className="space-y-0.5 border-l-2 border-line pl-3">
-        <p>
-          任务 #{job.id} · 本页已尝试 {job.attempts} / {job.maxAttempts} 次
-        </p>
-        {job.requestedFrom && job.requestedUntil && (
-          <p>
-            请求日期（UTC）{job.requestedFrom.slice(0, 10)} 至{" "}
-            {job.requestedUntil.slice(0, 10)} 前
+    <div className="mt-1 grid grid-cols-[1fr_auto] items-start gap-x-2">
+      <details className="group/job col-span-full row-start-1">
+        <summary className="flex min-h-10 w-fit items-center gap-1 text-[13px] hover:text-link">
+          任务详情
+          <Icon
+            icon="lucide:chevron-down"
+            size={15}
+            className="motion-safe:transition-transform group-open/job:rotate-180"
+          />
+        </summary>
+        <div className="space-y-1 border-t border-line py-2 tabular-nums">
+          <p className="font-medium text-content">
+            任务 #{job.id}
+            {job.maxAttempts != null && job.state !== "succeeded" && (
+              <>
+                {" "}
+                · 本页已尝试 {job.attempts} / {job.maxAttempts} 次
+              </>
+            )}
           </p>
-        )}
-        {job.observedFrom && job.observedUntil && (
-          <p>
-            已观察帖子（UTC）{job.observedFrom.slice(0, 19).replace("T", " ")}{" "}
-            至 {job.observedUntil.slice(0, 19).replace("T", " ")}
-          </p>
-        )}
-        {job.endpoint && <p>接口 {job.endpoint}</p>}
-        {job.error &&
-          !["manual_pause", "route_cooling"].includes(job.error) && (
-            <p>上次状态码 {job.error}</p>
+          {status === "limited" && (
+            <p>最早于 {localTime(providerUntil)} 检查 FxEmbed 是否解除限流。</p>
           )}
-        <p>更新于 {dateLabel(job.updatedAt, true)}</p>
-      </div>
-    </details>
+          {job.state === "ready" &&
+            Date.parse(job.routeCoolingUntil) > Date.now() && (
+              <p>
+                官方接口连续出错，最早于 {localTime(job.routeCoolingUntil)}{" "}
+                自动检查是否恢复。
+              </p>
+            )}
+          {delayedStates.includes(status) && (
+            <p>等待不消耗尝试次数。来源恢复后，任务按队列顺序执行。</p>
+          )}
+          {status === "retry" && (
+            <p>重试只针对当前页，成功后下一页重新计数。</p>
+          )}
+          {job.requestedFrom && job.requestedUntil && (
+            <p>
+              请求日期（UTC）{job.requestedFrom.slice(0, 10)} 至{" "}
+              {job.requestedUntil.slice(0, 10)} 前
+            </p>
+          )}
+          {job.observedFrom && job.observedUntil && (
+            <p>
+              已读帖子（UTC）{job.observedFrom.slice(0, 19).replace("T", " ")}{" "}
+              至 {job.observedUntil.slice(0, 19).replace("T", " ")}
+            </p>
+          )}
+          {job.endpoint && <p>接口 {job.endpoint}</p>}
+          {job.error &&
+            !["manual_pause", "route_cooling"].includes(job.error) && (
+              <p>上次状态码 {job.error}</p>
+            )}
+          <p>更新于 {dateLabel(job.updatedAt, true)}</p>
+        </div>
+      </details>
+      {children}
+    </div>
   );
+}
+
+function JobNotice({ job, status, earliest }) {
+  if (status === "manual") return <p>进度已保留，任务不会自动恢复。</p>;
+  if (status === "checkpoint") return <p>{states.page_budget}</p>;
+  if (["paused", "dead_letter"].includes(status)) {
+    return (
+      <div className="mt-1 space-y-0.5">
+        {job.error && job.error !== "route_cooling" && (
+          <p className="text-content">
+            {errorText(job.error)}
+            {job.error === "profile_unconfirmed" &&
+              canVerifyAuthor(job) &&
+              "若 X 上仍可见，可用本人原帖核对。"}
+          </p>
+        )}
+        {status === "dead_letter" && <p>本轮自动重试已结束，可手动重试。</p>}
+      </div>
+    );
+  }
+  if (job.state !== "ready") return null;
+  const schedule =
+    "mt-1 flex flex-wrap items-baseline gap-x-1.5 font-medium text-content";
+  if (delayedStates.includes(status)) {
+    return (
+      <p className={schedule}>
+        <span>{status === "cooling" ? "接口" : "额度"}恢复后自动继续</span>
+        <span className="text-secondary">
+          最早 <RunTime value={earliest} />
+        </span>
+      </p>
+    );
+  }
+  if (status === "retry") {
+    return (
+      <>
+        {job.error && job.error !== "route_cooling" && (
+          <p className="mt-0.5">{errorText(job.error)}</p>
+        )}
+        <p className={schedule}>
+          <span>
+            {earliest ? (
+              <>
+                最早 <RunTime value={earliest} /> 自动重试
+              </>
+            ) : (
+              "自动重试已进入队列"
+            )}
+          </span>
+          <span className="text-secondary">第 {job.attempts + 1} 次尝试</span>
+        </p>
+      </>
+    );
+  }
+  if (earliest)
+    return (
+      <p>
+        最早 <RunTime value={earliest} /> 自动开始
+      </p>
+    );
+  return null;
 }
 
 const row =
-  "flex gap-3 border-b border-line px-4 py-3 text-[13px] leading-5 wrap-anywhere text-secondary hover:bg-hover";
+  "border-b border-line px-4 py-3 text-[13px] leading-5 wrap-anywhere text-secondary hover:bg-hover";
 const glyph =
   "grid size-10 shrink-0 place-items-center rounded-full bg-surface text-content";
-const title = "text-[15px] font-bold text-content";
+function authorHref(author) {
+  return author?.id ? "/authors/" + encodeURIComponent(author.id) : null;
+}
 
-function Identity({ author, handle, fallback, href }) {
-  const user = author?.handle || handle;
-  const name = author?.name;
-  const content = (
-    <>
-      {name && name !== "@" + user && (
-        <b className="mr-1.5 text-content">
-          <AuthorName author={author} />
-        </b>
-      )}
-      {user ? (
-        <span
-          className={
-            name && name !== "@" + user ? "font-normal text-secondary" : ""
-          }
-        >
-          <AuthorName author={name && name !== "@" + user ? null : author}>
-            @{user}
-          </AuthorName>
-        </span>
-      ) : (
-        fallback
-      )}
-    </>
-  );
-  const url =
-    href || (author?.id && "/authors/" + encodeURIComponent(author.id));
-  return url ? (
-    <Link
-      className={title + " block truncate hover:underline"}
-      href={url}
-      prefetch={false}
-    >
-      {content}
-    </Link>
-  ) : (
-    <span className={title + " block truncate"}>{content}</span>
-  );
+const delayedStates = ["limited", "cooling", "rate"];
+const warning = "text-amber-800 [[data-theme=dark]_&]:text-amber-400";
+function stateAppearance(value, partial) {
+  if (partial) return ["circle-alert", warning];
+  if (delayedStates.includes(value)) return ["timer", warning];
+  if (["paused", "dead_letter"].includes(value))
+    return ["circle-alert", "text-danger"];
+  if (["manual", "disabled", "checkpoint"].includes(value))
+    return ["circle-pause", "text-secondary"];
+  if (value === "succeeded")
+    return [
+      "circle-check",
+      "text-emerald-700 [[data-theme=dark]_&]:text-emerald-400",
+    ];
+  if (value === "retry") return ["rotate-cw", "text-link"];
+  if (value === "leased") return [null, "text-link"];
+  return ["clock", "text-secondary"];
 }
 
 function State({ value, partial }) {
-  const color = ["leased", "syncing", "retry"].includes(value)
-    ? "text-link bg-accent/10"
-    : partial || ["paused", "dead_letter", "cooling", "limited"].includes(value)
-      ? "bg-amber-500/10 text-amber-700 dark:text-amber-400"
-      : value === "succeeded"
-        ? "bg-emerald-500/10 text-emerald-700 dark:text-emerald-400"
-        : "text-secondary bg-surface";
+  const [icon, color] = stateAppearance(value, partial);
   return (
     <span
       className={
-        "inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-xs font-medium " +
+        "inline-flex shrink-0 items-center gap-1 text-[13px] font-medium " +
         color
       }
     >
-      {value === "leased" && (
-        <span className="size-1.5 rounded-full bg-current motion-safe:animate-pulse" />
+      {value === "leased" ? (
+        <span className="mr-0.5 size-2 rounded-full bg-current motion-safe:animate-pulse" />
+      ) : (
+        <Icon icon={"lucide:" + icon} size={14} />
       )}
       {partial ? "部分完成" : states[value] || value}
     </span>
@@ -326,70 +449,51 @@ export function JobRow({ job, busy, act, providerUntil, openPrivate }) {
   const partial =
     ["media_only", "posts_only", "partial_scan"].includes(job.progress) ||
     ["partial", "status_only"].includes(job.replyState);
-  const manual = job.error === "manual_pause";
-  const limited =
-    job.state === "ready" && job.provider === "fxembed" && providerUntil;
-  const cooling =
-    limited ||
-    (job.state === "ready" && Date.parse(job.routeCoolingUntil) > Date.now());
-  const earliest =
-    limited && !(Date.parse(job.runAfter) >= Date.parse(providerUntil))
-      ? providerUntil
-      : job.runAfter;
-  const canContinue = job.error === "page_budget";
+  const now = Date.now();
+  const status = jobStatus(job, providerUntil, now);
+  const earliest = latest(
+    now,
+    job.runAfter,
+    job.routeCoolingUntil,
+    job.provider === "fxembed" ? providerUntil : null,
+  );
   const label = active
-    ? "暂停"
-    : manual
-      ? "恢复"
-      : canContinue
-        ? "继续"
-        : "重试";
+    ? "暂停任务"
+    : status === "manual"
+      ? "恢复任务"
+      : status === "checkpoint"
+        ? "继续抓取"
+        : "手动重试";
   const name = job.mode === "status" ? "帖子 " + job.target : "@" + job.target;
-  const icon = {
-    status: "lucide:messages-square",
-    timeline: "lucide:user-round",
-    window: "lucide:calendar-range",
-  }[job.mode];
   return (
     <li className={row}>
-      {job.author || job.mode !== "status" ? (
-        <Avatar author={job.author || { handle: job.target }} />
-      ) : (
-        <span className={glyph}>
-          <Icon icon={icon} size={21} />
-        </span>
-      )}
-      <div className="min-w-0 flex-1">
-        <div className="flex items-start justify-between gap-2">
-          <div className="min-w-0">
-            <Identity
-              author={job.author}
-              handle={job.mode !== "status" ? job.target : null}
-              fallback={name}
-              href={
-                job.saved && job.mode === "status"
-                  ? "/posts/" + encodeURIComponent(job.target)
-                  : null
-              }
-            />
-            {job.mode === "status" && job.author?.handle && (
-              <p className="truncate">{name}</p>
-            )}
-          </div>
+      <AuthorIdentity
+        author={job.author}
+        handle={job.mode !== "status" ? job.target : null}
+        fallback={name}
+        fallbackAvatar={
+          job.mode === "status" ? (
+            <span className={glyph}>
+              <Icon icon="lucide:messages-square" size={21} />
+            </span>
+          ) : null
+        }
+        href={
+          job.saved && job.mode === "status"
+            ? "/posts/" + encodeURIComponent(job.target)
+            : authorHref(job.author)
+        }
+        trailing={
           <State
-            value={
-              limited
-                ? "limited"
-                : cooling
-                  ? "cooling"
-                  : job.autoRetry
-                    ? "retry"
-                    : job.state
-            }
+            value={status}
             partial={job.state === "succeeded" && partial}
           />
-        </div>
-        <p>
+        }
+      >
+        {job.mode === "status" && job.author?.handle && (
+          <p className="truncate">{name}</p>
+        )}
+        <p className="tabular-nums">
           {job.recoveryRoute && (
             <b className="mr-2 text-link">
               {job.recoveryRoute === "media" ? "补抓媒体" : "补抓帖子"}
@@ -401,7 +505,7 @@ export function JobRow({ job, busy, act, providerUntil, openPrivate }) {
             : job.mode === "timeline" && !endpoints[job.endpoint]
               ? " · 账号时间线"
               : ""}{" "}
-          · 已读 {job.pages} 页
+          · <span className="whitespace-nowrap">已读 {job.pages} 页</span>
         </p>
         <MirrorResult mirror={job.mirror} />
         <LoginFlag open={openPrivate} />
@@ -418,81 +522,68 @@ export function JobRow({ job, busy, act, providerUntil, openPrivate }) {
         {job.state === "succeeded" &&
           !job.replyState &&
           states[job.progress] && <p>{states[job.progress]}</p>}
-        {job.error && !manual && !cooling && job.error !== "route_cooling" && (
-          <p
-            className={
-              "mt-1 " +
-              (canContinue || active ? "text-secondary" : "text-danger")
-            }
-          >
-            {errorText(job.error)}
-          </p>
-        )}
+        <JobNotice job={job} status={status} earliest={earliest} />
         {canVerifyAuthor(job) && (
           <VerifyAuthor handle={job.target} busy={busy} act={act} />
         )}
-        {cooling ? (
-          <p className="mt-1">
-            最早执行{" "}
-            <time dateTime={earliest} className="tabular-nums">
-              {dateLabel(earliest, true)}
-            </time>
-          </p>
-        ) : job.autoRetry ? (
-          <p className="mt-1 font-medium text-link">
-            第 {job.attempts + 1} 次尝试
-            {Date.parse(job.runAfter) > Date.now() ? (
-              <>
-                {" "}
-                · 最早{" "}
-                <time dateTime={job.runAfter}>
-                  {dateLabel(job.runAfter, true)}
-                </time>
-              </>
-            ) : (
-              " · 已进入队列"
-            )}
-          </p>
-        ) : (
-          (job.state === "ready" || job.error === "http_429") &&
-          Date.parse(job.runAfter) > Date.now() && (
-            <p>最早执行时间 {dateLabel(job.runAfter, true)}</p>
-          )
-        )}
-        <div className="mt-1 flex items-start justify-between gap-2">
-          <JobDetails job={job} />
-          {job.state !== "succeeded" && (
+        <JobDetails job={job} status={status} providerUntil={providerUntil}>
+          {(active || ["paused", "dead_letter"].includes(job.state)) && (
             <button
-              className={button + " shrink-0"}
+              type="button"
+              className={button + " col-start-2 row-start-1 mt-0.5 shrink-0"}
               disabled={busy}
               onClick={() =>
                 act(
                   "/jobs/" + job.id + (active ? "/pause" : "/retry"),
-                  active ? "任务已暂停。" : "任务已重新排队。",
+                  active
+                    ? "任务已暂停，进度已保留。"
+                    : job.provider === "fxembed" &&
+                        Date.parse(providerUntil) > now
+                      ? "任务已重新排队，限流解除后自动继续。"
+                      : "任务已重新排队，按原进度继续。",
                 )
               }
             >
               {label}
             </button>
           )}
-        </div>
-      </div>
+        </JobDetails>
+      </AuthorIdentity>
     </li>
   );
 }
 
-export function TargetRow({ target, busy, act, onFailures, openPrivate }) {
+export function TargetRow({
+  target,
+  busy,
+  act,
+  onFailures,
+  openPrivate,
+  providerUntil,
+}) {
   const prefix = "/targets/" + encodeURIComponent(target.handle) + "/";
   const disabled = target.state === "disabled";
   const failed = ["paused", "dead_letter"].includes(target.state);
+  const pending = ["waiting", "ready"].includes(target.state);
+  const now = Date.now();
+  const limited =
+    !disabled &&
+    !failed &&
+    target.source === "fxembed" &&
+    Date.parse(providerUntil) > now;
+  const next = latest(
+    now,
+    pending && target.nextSync,
+    limited && providerUntil,
+  );
   return (
     <li className={row}>
-      <Avatar author={target.author || { handle: target.handle }} />
-      <div className="min-w-0 flex-1">
-        <div className="flex items-center justify-between gap-2">
-          <Identity author={target.author} handle={target.handle} />
-          <State value={target.state} />
-        </div>
+      <AuthorIdentity
+        author={target.author}
+        handle={target.handle}
+        href={authorHref(target.author)}
+        trailing={<State value={limited ? "limited" : target.state} />}
+      >
         <LoginFlag open={openPrivate} />
         <p>
           {providerName(target.source)} ·{" "}
@@ -500,8 +591,22 @@ export function TargetRow({ target, busy, act, onFailures, openPrivate }) {
             ? "上次同步 " + dateLabel(target.lastSuccess, true)
             : "尚无同步记录"}
         </p>
-        {["waiting", "ready"].includes(target.state) && target.nextSync && (
-          <p>下次同步 {dateLabel(target.nextSync, true)}</p>
+        {disabled ? (
+          <p>已停止定时检查新帖，恢复同步后继续。</p>
+        ) : failed ? (
+          <p>上次同步中断，请查看待处理任务。</p>
+        ) : limited ? (
+          <p>
+            额度恢复后自动继续，最早 <RunTime value={next} />
+          </p>
+        ) : pending && next ? (
+          <p>
+            下次同步 <RunTime value={next} />
+          </p>
+        ) : target.state === "syncing" ? (
+          <p>任务已加入抓取队列，可在「进行中」查看进度。</p>
+        ) : (
+          <p>已到同步时间，等待安排任务。</p>
         )}
         <div className="mt-2 flex flex-wrap items-center justify-end gap-4">
           {failed ? (
@@ -510,7 +615,7 @@ export function TargetRow({ target, busy, act, onFailures, openPrivate }) {
             </button>
           ) : (
             <>
-              {target.state === "waiting" && (
+              {target.state === "waiting" && !limited && (
                 <button
                   className={textButton}
                   disabled={busy}
@@ -534,7 +639,7 @@ export function TargetRow({ target, busy, act, onFailures, openPrivate }) {
             </>
           )}
         </div>
-      </div>
+      </AuthorIdentity>
     </li>
   );
 }

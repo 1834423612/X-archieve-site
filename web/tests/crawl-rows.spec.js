@@ -1,0 +1,301 @@
+import { expect, test } from "@playwright/test";
+
+const now = "2026-01-15T11:30:00Z";
+const soon = "2026-01-15T11:33:14Z";
+const later = "2026-01-15T11:45:27Z";
+
+test.use({ timezoneId: "Asia/Shanghai" });
+
+async function dashboard(page, jobs, options = {}) {
+  await page.clock.setFixedTime(new Date(now));
+  const changes = [];
+  const data = {
+    jobs: jobs.map((job, index) => ({
+      id: String(index + 1),
+      mode: "timeline",
+      provider: "fxembed",
+      state: "ready",
+      attempts: 0,
+      maxAttempts: 12,
+      pages: 0,
+      updatedAt: now,
+      ...job,
+    })),
+    targets: [],
+    counts: {
+      all: jobs.length,
+      active: jobs.filter(
+        (job) => !job.state || ["ready", "leased"].includes(job.state),
+      ).length,
+      paused: jobs.filter((job) =>
+        ["paused", "dead_letter"].includes(job.state),
+      ).length,
+      done: jobs.filter((job) => job.state === "succeeded").length,
+    },
+    retryCount: jobs.filter((job) => job.autoRetry).length,
+    page: 1,
+    pages: 1,
+    interval: 6,
+    syncSeconds: 3600,
+    pageBudget: 25,
+    ...options,
+  };
+  await page.route("**/api/**", (route) => {
+    const req = route.request();
+    const path = new URL(req.url()).pathname;
+    if (req.method() === "POST") {
+      changes.push(path);
+      return route.fulfill({ json: {} });
+    }
+    if (path === "/api/crawl") return route.fulfill({ json: data });
+    return route.fulfill({
+      json: {
+        accounts: [],
+        posts: 0,
+        jobs: [],
+        targets: [],
+        verifiedMedia: 0,
+        discoveredMedia: 0,
+      },
+    });
+  });
+  await page.goto("/crawl");
+  const main = page.getByRole("main");
+  const row = (handle) =>
+    main.getByRole("listitem").filter({ hasText: "@" + handle });
+  return { main, row, changes };
+}
+
+test("只把正在执行的任务标为抓取中，区分排队和自动重试", async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 780 });
+  const { row } = await dashboard(page, [
+    { target: "tomorrow", runAfter: "2026-01-16T02:30:00Z" },
+    {
+      target: "retrying",
+      autoRetry: true,
+      attempts: 4,
+      pages: 9,
+      error: "http_500",
+      runAfter: soon,
+    },
+    {
+      target: "working",
+      state: "leased",
+      attempts: 5,
+      pages: 9,
+      error: "http_500",
+    },
+    { target: "restarted", error: "http_500", runAfter: now },
+    { target: "bad", error: "PreviousException", state: "paused" },
+  ]);
+  await expect(row("tomorrow")).toContainText("排队中");
+  await expect(row("tomorrow").locator("time")).toHaveText(/1月16日.*10:30:00/);
+  const retry = row("retrying");
+  await expect(retry).toContainText("已读 9 页");
+  await expect(retry).toContainText("自动重试");
+  await expect(retry.locator("time")).toHaveText("19:33:14");
+  await expect(retry).toContainText("第 5 次尝试");
+  await expect(retry).not.toContainText("限流");
+  await expect(retry.getByRole("button", { name: "重试" })).toHaveCount(0);
+  await expect(row("working")).toContainText("抓取中");
+  await expect(row("restarted")).toContainText("排队中");
+  for (const name of ["working", "restarted", "bad"]) {
+    const item = row(name);
+    expect(await item.innerText()).not.toMatch(
+      /HTTP 500|PreviousException|自动重试/,
+    );
+    const details = item.getByText("任务详情", { exact: true });
+    await details.focus();
+    await page.keyboard.press("Enter");
+    await expect(
+      item.getByText(name === "bad" ? /PreviousException/ : /http_500/),
+    ).toBeVisible();
+    await page.keyboard.press("Enter");
+  }
+  expect(
+    await page.evaluate(() => document.documentElement.scrollWidth),
+  ).toBeLessThanOrEqual(320);
+});
+
+test("接口故障、来源限流与任务自身的等待时间分别说明", async ({
+  page,
+  baseURL,
+}) => {
+  await page
+    .context()
+    .addCookies([{ url: baseURL, name: "archive_theme", value: "dark" }]);
+  const { row } = await dashboard(page, [
+    {
+      target: "timeline",
+      routeCoolingUntil: soon,
+      runAfter: later,
+      error: "http_500",
+      attempts: 2,
+      autoRetry: true,
+    },
+    {
+      target: "limited",
+      provider: "twitterapi",
+      runAfter: soon,
+      error: "http_429",
+      attempts: 2,
+      autoRetry: true,
+    },
+    {
+      target: "normal",
+      runAfter: soon,
+      error: "http_500",
+      attempts: 2,
+      autoRetry: true,
+    },
+  ]);
+  const delayed = row("timeline");
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
+  await expect(delayed).toContainText("接口冷却中");
+  await expect(delayed).toContainText("恢复后自动继续");
+  await expect(delayed.locator("time:visible")).toHaveText("19:45:27");
+  await delayed.getByText("任务详情").click();
+  await expect(delayed).toContainText("19:33:14");
+  await expect(delayed).toContainText("等待不消耗");
+  await expect(delayed).toContainText("本页已尝试 2 / 12 次");
+  await expect(row("limited")).toContainText("来源限流");
+  await expect(row("limited")).not.toContainText("全局");
+  await expect(row("normal")).toContainText("自动重试");
+  await expect(row("normal")).not.toContainText(/接口冷却|来源限流/);
+});
+
+test("全局限流不覆盖手动暂停、用尽次数或等待续抓的任务", async ({ page }) => {
+  await page.setViewportSize({ width: 360, height: 820 });
+  const { row, changes, main } = await dashboard(
+    page,
+    [
+      { target: "shared", pages: 2, runAfter: soon },
+      {
+        target: "manual",
+        state: "paused",
+        error: "manual_pause",
+        runAfter: later,
+      },
+      {
+        target: "stopped",
+        state: "dead_letter",
+        attempts: 12,
+        pages: 7,
+        error: "http_500",
+      },
+      { target: "more", state: "paused", error: "page_budget", pages: 25 },
+      {
+        target: "saved",
+        state: "succeeded",
+        pages: 2,
+        progress: "endpoint_exhausted",
+      },
+    ],
+    {
+      providerCoolingUntil: later,
+      targets: [
+        { handle: "shared", source: "fxembed", state: "syncing" },
+        { handle: "manual", source: "fxembed", state: "disabled" },
+      ],
+    },
+  );
+  await expect(row("shared")).toContainText("全局限流");
+  await expect(row("shared").locator("time:visible")).toHaveAttribute(
+    "datetime",
+    later,
+  );
+  await expect(row("manual")).toContainText("手动暂停");
+  await expect(row("manual")).toContainText("不会自动恢复");
+  await expect(row("stopped")).toContainText("本轮自动重试已结束");
+  await expect(row("saved")).toContainText("已完成");
+  await expect(row("saved").getByRole("button", { name: "暂停" })).toHaveCount(
+    0,
+  );
+  for (const [handle, action, expected] of [
+    ["manual", "恢复", "/api/jobs/2/retry"],
+    ["stopped", "重试", "/api/jobs/3/retry"],
+    ["more", "继续", "/api/jobs/4/retry"],
+  ]) {
+    await expect(row(handle).locator("time:visible")).toHaveCount(0);
+    await row(handle).getByRole("button", { name: action }).click();
+    await expect.poll(() => changes.at(-1)).toEqual(expected);
+    await expect(
+      main.getByText("任务已重新排队，限流解除后自动继续。"),
+    ).toBeVisible();
+  }
+  await main.getByRole("button", { name: "账号", exact: true }).click();
+  await expect(row("shared")).toContainText("全局限流");
+  await expect(row("manual")).not.toContainText("全局限流");
+  await expect(
+    row("manual").getByRole("button", { name: "恢复同步" }),
+  ).toBeVisible();
+});
+
+test("来源无法确认账号时提供原帖验证，不推断账号已停用", async ({ page }) => {
+  const { row } = await dashboard(page, [
+    {
+      target: "unknown",
+      state: "paused",
+      error: "profile_unconfirmed",
+      attempts: 1,
+    },
+    {
+      target: "confirmed",
+      state: "paused",
+      error: "profile_suspended",
+      attempts: 1,
+    },
+  ]);
+  const item = row("unknown");
+  await expect(item).toContainText("公开来源暂时无法确认账号状态");
+  await expect(item).not.toContainText(/停用|封禁|需登录/);
+  await item.getByText("用公开帖子确认作者").click();
+  await expect(
+    item.getByRole("textbox", { name: "@unknown 的公开帖子链接" }),
+  ).toBeVisible();
+  await expect(row("confirmed")).toContainText("来源已将此账号停用");
+  await expect(row("confirmed").getByText("用公开帖子确认作者")).toHaveCount(0);
+});
+
+test("手机上昵称、保护标志和账号只显示一次，任务详情独占正文宽度", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 320, height: 820 });
+  const author = {
+    id: "42",
+    handle: "archive_reader",
+    protected: true,
+    name: "书架上的长篇连载与插画合集，持续更新中",
+  };
+  const { row } = await dashboard(page, [
+    {
+      target: "1234567890123456789",
+      mode: "status",
+      state: "dead_letter",
+      author,
+      saved: true,
+      attempts: 12,
+      error: "http_500",
+      pages: 2,
+    },
+  ]);
+  const item = row(author.handle);
+  await expect(
+    item.getByText("@" + author.handle, { exact: true }),
+  ).toHaveCount(1);
+  await expect(item.getByRole("img", { name: "受保护账号" })).toHaveCount(1);
+  await expect(item.getByRole("link")).toHaveAttribute(
+    "href",
+    "/posts/1234567890123456789",
+  );
+  await item.getByText("任务详情").click();
+  const area = await item.getByText(/本页已尝试/).boundingBox();
+  const action = await item
+    .getByRole("button", { name: "手动重试" })
+    .boundingBox();
+  expect(area.y).toBeGreaterThanOrEqual(action.y + action.height);
+  expect(area.width).toBeGreaterThan(200);
+  expect(
+    await page.evaluate(() => document.documentElement.scrollWidth),
+  ).toBeLessThanOrEqual(320);
+});
