@@ -12,7 +12,7 @@ import urllib3
 from psycopg import OperationalError, sql
 from psycopg.types.json import Jsonb
 
-from . import provider_limit, reply_queue, route_health
+from . import provider_limit, public_recovery, reply_queue, route_health
 from .database import ROOT, connect, migrate
 from .export_jobs import build_export, reap_exports, wait_for_export
 from .ingest import digest, guard, ingest_page, queue, save_public_profile
@@ -292,6 +292,7 @@ def schedule(db):
         queue(db, "timeline", run, p)
         db.execute("UPDATE targets SET state='syncing' WHERE handle=%s", (target["handle"],))
     schedule_healthy_media(db)
+    public_recovery.resume_checkpoints(db)
     reply_queue.dispatch(db)
 
 
@@ -998,8 +999,10 @@ def collect_page(db, j, *, early_profile=False):
         p["stallRetried"] = True
         db.execute("UPDATE jobs SET payload=%s WHERE job_id=%s", (Jsonb(p), j["job_id"]))
         defer_history(db, j, p, state, retry=retry)
-    elif anchored and at_limit and not p.get("recoveryRoute"):
+    elif anchored and at_limit:
         defer_history(db, j, p, state, retry=True)
+    elif conversation and at_limit and not stalled:
+        release(db, j, "ready", delay=300, error=state, reset=True)
     elif stalled or at_limit:
         release(db, j, "paused", error=state)
     elif not more or recent_end:
