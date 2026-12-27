@@ -211,15 +211,26 @@ def _advance(db, run, payload, response, uid, more):
     page_tag = None
     cycle = False
     empty = filtered = False
+    skipped = None
     if timeline:
         ids = [r.get("id") for r in response["results"] if isinstance(r, dict)]
         # A guest-style timeline may emit fresh cursors long past the last
         # post. A page of filtered rows is different from a cursor-only page.
-        empty = not ids and response.get("pageState") == "empty"
-        filtered = not ids and not empty
-        page_tag = (
-            _digest(str(sorted(str(i) for i in ids))) if ids else ("empty" if empty else "filtered")
+        skipped = (
+            response.get("filterKind")
+            if not ids and response.get("pageState") == "filtered"
+            else None
         )
+        empty = not ids and (response.get("pageState") == "empty" or skipped == "no_posts")
+        filtered = not ids and not empty
+        if ids:
+            page_tag = _digest(str(sorted(str(i) for i in ids)))
+        elif empty:
+            page_tag = "empty"
+        elif skipped in ("reposts", "excluded", "unparsed"):
+            page_tag = skipped
+        else:
+            page_tag = "filtered"
         if run["page_tag"] == page_tag:
             repeat = run["repeats"] + 1
         bottom = (response.get("cursor") or {}).get("bottom")
@@ -246,6 +257,16 @@ def _advance(db, run, payload, response, uid, more):
         # End just this scan. An operator can continue beyond the two empty
         # pages. Do not erase the cursor or assert a complete account backup.
         state, message = "done", "连续两页为空页，本轮结束。已保留断点，可继续检查更早的帖子。"
+    elif filtered and more and skipped in ("reposts", "excluded"):
+        # Advancing cursors with real (but excluded) posts are progress.
+        # Do not treat a history of reposts as repeated copies of one page.
+        message = (
+            "本页只有转帖。" if skipped == "reposts" else "本页没有目标作者的原帖。"
+        ) + "继续查看更早的帖子。"
+    elif skipped == "unparsed" and more:
+        message = "本页包含暂时无法识别的记录。"
+        if repeat >= 2:
+            state, message = "retry", "连续多页包含无法识别的记录，稍后继续核对。"
     elif filtered and repeat >= 5 and more:
         state, message = "retry", "连续多页没有符合条件的帖子，稍后继续翻页。"
     elif cycle or (not empty and not filtered and repeat >= 2 and more):

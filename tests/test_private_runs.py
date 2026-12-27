@@ -380,6 +380,40 @@ class AccountRuns(TestCase):
         self.assertEqual(self.launch.call_args.args[0]["cursor"], "3")
         self.assertEqual(self.summary()["saved"], 1)
 
+    def test_reposts_or_excluded_rows_are_real_pages_and_do_not_spend_retries(self):
+        self.start()
+        runs.tick()
+        for kind in ("reposts", "excluded"):
+            for i in range(7):
+                self.advance()
+                self.launch.return_value = {
+                    "code": 200,
+                    "results": [],
+                    "pageState": "filtered",
+                    "filterKind": kind,
+                    "cursor": {"bottom": kind + str(i)},
+                }
+                runs.tick()
+                self.assertEqual(self.summary()["run"]["state"], "queued")
+        self.assertEqual(self.page(None, "content", [post()])["state"], "done")
+        self.assertEqual(self.summary()["saved"], 1)
+
+    def test_notice_only_pages_preserve_next_cursor_and_end_without_retrying(self):
+        self.start()
+        runs.tick()
+        for i in range(2):
+            self.advance()
+            self.launch.return_value = {
+                "code": 200,
+                "results": [],
+                "pageState": "filtered",
+                "filterKind": "no_posts",
+                "cursor": {"bottom": "notice" + str(i)},
+            }
+            runs.tick()
+        self.assertEqual(self.summary()["run"]["state"], "done")
+        self.assertEqual(self.summary()["action"], "next")
+
     def test_trailing_cursor_only_pages_end_scan_without_losing_resume_position(self):
         self.start()
         runs.tick()
