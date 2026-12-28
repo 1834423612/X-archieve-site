@@ -2,6 +2,8 @@
 
 把仍可访问的帖子、作者资料、图片和视频保存在自己的 PostgreSQL 和对象存储中。阅读页面只访问归档服务。备份站独立运行，使用 Next.js、Tailwind CSS 和本地打包的 Iconify 图标。部分归档组件源自 [TweetNook](https://github.com/GezerWezer/TweetNook)，详见[署名说明](web/TWEETNOOK-NOTICE.md)。
 
+要放到常开服务器上，请看[宝塔 Linux 面板部署指南](docs/baota-deployment.md)。内含生产构建、HTTPS 反代、整站登录、开机自启、迁移和回滚。
+
 ## 在 WSL Ubuntu 启动
 
 需要 Node.js 22.13+ 或 24、npm、Python 3.11+、venv，以及 PostgreSQL 客户端命令。在 Linux x64 上，启动脚本可以在项目内安装独立 PostgreSQL。已有 PostgreSQL 16+ 时，将 `DATABASE_URL` 指向本项目专用的空数据库即可。
@@ -21,6 +23,14 @@ cp -n .env.example .env
 ```dotenv
 DATABASE_URL='postgresql://user:password@db.example.com:5432/archive?sslmode=verify-full&sslrootcert=system&connect_timeout=10'
 ```
+
+### 休眠、断网和意外退出
+
+电脑休眠期间不能对外服务。唤醒后，抓取页会在重新可见、联网或恢复页面时重新读取队列。若提交任务时连接中断，输入会保留，先核对队列再决定是否重提。程序不会自动重放未确认的写入。
+
+后台由一个轻量守护进程管理，API 和队列仍在同一个工作进程中。守护进程每 10 秒通过私有套接字检查响应。已启动的服务连续约 90 秒无响应时先请求正常退出，最多再等 60 秒才强制回收。初次启动单独留出 15 分钟给迁移。异常退出按 1 至 30 秒退避重启。手动停止时给在途工作最多 15 分钟收尾。
+
+服务会分别观察每个队列的轮询进度和下载、离线包续约。检测到休眠后先给工作线程恢复时间。用 `curl -fsS http://127.0.0.1:3000/api/health` 检查本机 API 和数据库，启用密码时加 `-u xarchive` 后按提示输入。返回 `{"status":"ok"}` 表明此时可读，外部来源冷却、已有任务租约或对象存储故障仍可能影响抓取。
 
 ### 手机通过 Tailscale 访问
 
@@ -169,7 +179,7 @@ set -a; source .env; set +a
 
 使用自定义域名时，将 [媒体 Worker](cloudflare/media.mjs) 的 `ARCHIVE` 绑定到私有 R2 桶，`ORIGIN` 配置为 HTTPS 域名，`SIGNING_SECRET` 作为 Worker 密钥保存。将相同的域名和密钥分别写入后端环境的 `R2_SIGNED_ORIGIN` 和 `R2_SIGNING_SECRET`。使用独立的高强度随机密钥，不要复用 R2 写入凭据。仅给 Worker 绑定域名，不公开桶或 r2.dev 端点。原生 S3 预签名链接仅适用于 [R2 S3 API 域名](https://developers.cloudflare.com/r2/api/s3/presigned-urls/)。
 
-通过 `./scripts/run` 启动可同时载入服务端配置。单独构建前端时只需提供 `ARCHIVE_API_ORIGIN` 与 `R2_SIGNED_ORIGIN`。读取已验证的附件时，站内接口会签发 15 分钟有效的链接，持有链接的人可在有效期内读取单个文件。域名支持 GET、HEAD 和单区间 Range，不支持上传和列目录。下载按钮通过站内代理提供文件。去掉签名配置并重启后可恢复全量代理。
+通过 `./scripts/run` 启动可同时载入服务端配置。按宝塔指南部署时，使用 `./scripts/run --build` 将前端配置为通过私有套接字访问 API。仅在使用独立的 HTTP 后端时才需要手动指定 `ARCHIVE_API_ORIGIN`。读取已验证的附件时，站内接口会签发 15 分钟有效的链接，持有链接的人可在有效期内读取单个文件。域名支持 GET、HEAD 和单区间 Range，不支持上传和列目录。下载按钮通过站内代理提供文件。调整 `R2_SIGNED_ORIGIN` 后重新构建并重启生产服务。
 
 媒体 Worker 每次先验证签名，再通过 [Workers Cache API](https://developers.cloudflare.com/workers/runtime-apis/cache/) 复用同一上传对象的完整内容、元数据或分段。边缘缓存有效期设为 30 天，节点可能提前驱逐内容。响应头 `X-Archive-Cache` 显示本次读取是否命中。浏览器仍收到 `private, no-store`。本站删除后不再签发新链接，旧链接在签名到期前仍可能命中缓存。缓存键含本次上传的唯一标识，重新上传的副本使用新路径。
 

@@ -15,11 +15,14 @@
 
 ## 1. 准备服务器和代码
 
+先确认能通过 SSH 或受保护的面板终端管理服务器。若面板地址以 `http://` 开头，不要通过它输入密码、粘贴配置或上传备份。请先启用可信的面板 HTTPS，或使用受保护的 SSH 连接。下面标注为服务器命令的步骤都在这台 Linux 服务器的终端完成。
+
 在本地项目根目录把已提交的源码打成包。检查包中没有私人文件，再通过安全的文件传输通道上传到服务器的 `/root/xarchive-source.tar.gz`。这个包只用于部署代码，数据库、媒体和本机配置需要单独处理。
 
 ```bash
 git rev-parse HEAD
 git archive --format=tar.gz -o ../xarchive-source.tar.gz HEAD
+tar -tzf ../xarchive-source.tar.gz
 ```
 
 以下服务器管理命令使用 root。先安装基础工具。选择 [Node.js 官方的 24.x 版本](https://nodejs.org/dist/latest-v24.x/)，按 `uname -m` 返回的架构选 Linux x64 或 arm64 的 `.tar.xz`，核对官方校验值后上传为 `/root/node24.tar.xz`。如已系统安装 Node 24 且下面的 PATH 能找到它，可以跳过解压 Node 的两行。
@@ -63,12 +66,12 @@ runuser -u postgres -- createdb --owner=xarchive xarchive
 
 ```bash
 cd /opt/xarchive
-runuser -u xarchive -- cp -n .env.example .env
+runuser -u xarchive -- touch .env
 chmod 600 .env
 runuser -u xarchive -- nano .env
 ```
 
-找到对应项，取消行首的 `#`，每个键只保留一行。下列大写占位内容都要替换。用密码管理器生成独立的 32 位以上随机字母数字串作为站点密码，最低要求 24 字符。不要把密码写入命令行、systemd 单元、工单或聊天。
+把下面的配置填入文件，每个键只保留一行。已有文件只修改对应项。替换示例域名和两个密码占位符。用密码管理器生成独立的 32 至 64 位随机字母数字串作为站点密码，最低要求 24 字符。不要把密码写入命令行、systemd 单元、工单或聊天。在 nano 里按 Ctrl+O、回车保存，再按 Ctrl+X 退出。
 
 ```dotenv
 DATABASE_URL='postgresql://xarchive:REPLACE_DB_PASSWORD@127.0.0.1:5432/xarchive'
@@ -227,7 +230,7 @@ location / {
 
 公网访问只允许配置的域名。让 Nginx 按实际连接覆盖转发头，保留浏览器提交的 Origin 和用户名密码。不要将所有请求的 Origin 强行写成可信域名。参考 [Nginx 反代请求头与缓冲](https://nginx.org/en/docs/http/ngx_http_proxy_module.html)。
 
-本方案关闭 Tailscale 入口，也在公网禁用个人 Fx 登录态管理。需要该功能时使用受信任的本地管理入口，不能靠放开公网 `/api/private-fx` 解决。不要同时启动两套后台。
+生产启动脚本会忽略 `ARCHIVE_TAILSCALE_HOSTS`，不改变机器上的 Tailscale 设置。公网禁用个人 Fx 登录态管理。需要该功能时使用受信任的本地管理入口，不能靠放开公网 `/api/private-fx` 解决。不要同时启动两套后台。
 
 保存后用宝塔的 Nginx 配置检查功能，检查通过再重载。宝塔以后修改反代设置可能重写配置，变更后应重新验收。
 
@@ -258,6 +261,14 @@ journalctl -u xarchive-backend.service -u xarchive-web.service -n 80 --no-pager
 
 仅在受保护的终端查看日志。分享故障信息前隐藏密码、数据库链接、令牌、签名媒体链接和个人数据。
 
+### 意外中断后会怎样
+
+systemd 负责开机启动及服务进程异常退出后的重启。后台内部单独检测 API 与队列线程。短暂断网时保留进度并重新连接，已保存的内容和排队任务仍在数据库中。若一个进程意外退出，进行中的任务可能要等原有租约过期后才能被接管。不要手动改任务表或再开一个后台。
+
+通过 TCP 直连数据库的连接池在签出时会替换闲置超过 120 秒的连接。对于未设置相应超时的远端会话，仅在本服务连接上设置 12 秒锁等待、15 分钟事务内空闲、30 分钟普通空闲超时。这些设置不会改变全库配置。详见 [PostgreSQL 会话超时](https://www.postgresql.org/docs/current/runtime-config-client.html)。已有非零会话限制会保留。
+
+若主机停机或休眠，站点在主机恢复前无法提供服务。单机重启也无法应对整台机器或存储永久丢失。请另存异地备份并定期做空库恢复演练。
+
 ## 迁移已有归档
 
 1. **先停旧后台。** 等正在处理的任务写完。保留源机器和原始数据，确认新站正常后再处理旧环境。若正在使用本指南的服务，先停止前端，再停止后台。
@@ -287,7 +298,7 @@ archive_cli() {
 }
 ```
 
-在源服务器的同一终端生成并核验备份。每次选择新的文件名。若源端是本机开发环境，使用原环境的配置及 [README 的备份命令](../README.md#写入与校验)。
+在源服务器的同一终端生成并核验备份。每次选择新的文件名。若源端是本机开发环境，使用原环境的配置及 [README 的备份命令](../README.md#写入与校验)。直接运行 `python -m worker.cli` 不会读取根目录 `.env`，请先确保进程环境指向正确的数据库和存储。
 
 ```bash
 archive_cli backup /mnt/backup/xarchive/archive-before-upgrade.zip
