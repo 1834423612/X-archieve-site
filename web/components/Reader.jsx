@@ -476,7 +476,12 @@ export default function Reader({ section, id, filters }) {
                 </>
               )
             ) : section === "posts" ? (
-              <PostDetail id={id} revision={revision} retry={refresh} />
+              <PostDetail
+                id={id}
+                eventId={filters.eventId}
+                revision={revision}
+                retry={refresh}
+              />
             ) : (
               <Feed
                 section={section}

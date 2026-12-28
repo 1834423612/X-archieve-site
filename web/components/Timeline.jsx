@@ -8,7 +8,7 @@ import { previewText, textParts } from "./post-text.mjs";
 import Share from "./Share";
 import { actionIcon, PostMenu } from "./PostMenus";
 import { AuthorCard, AuthorHover, AuthorLink } from "./AuthorCard";
-import { postAuthor, postByline, RepostHeader } from "./Repost";
+import { postAuthor, postByline, postEventUrl, postUrl, RepostHeader } from "./Repost";
 import {
   readFeed,
   saveFeed,
@@ -44,7 +44,6 @@ import MediaGrid from "./MediaGrid";
 
 const related =
   "inline-flex items-center gap-1.5 py-1 text-[13px] text-link hover:underline";
-const postUrl = (id) => "/posts/" + encodeURIComponent(id);
 const authorUrl = (id) => "/authors/" + encodeURIComponent(id);
 const emptyLabels = {
   bookmarks: ["还没有书签", "点击帖子下方的书签图标，保存稍后想读的内容。"],
@@ -620,7 +619,7 @@ function usePostActions({ post, detail, replyCount }) {
       toggle={toggle}
     />
   );
-  const href = postUrl(post.id);
+  const href = postEventUrl(post);
   function renderActions(mode) {
     const stage = mode === "stage";
     const panel = mode === "panel";
@@ -718,7 +717,7 @@ function PostCard({
   const cleanup = useInlineCleanup();
   const selected = cleanup?.has(post.id);
   if (cleanup?.isRemoved(post.replyTo)) parent = null;
-  const href = postUrl(post.id);
+  const href = postEventUrl(post);
   const metrics = post.metrics || {};
   const { renderActions, error, bookmark, share } = usePostActions({
     post,
@@ -1233,10 +1232,10 @@ export function Feed({ section, id, filters, revision, retry }) {
   );
 }
 
-export function PostDetail({ id, revision, retry }) {
+export function PostDetail({ id, eventId, revision, retry }) {
   const { admin } = useSession();
   const cleanup = useInlineCleanup();
-  const resource = useReadingResource(postUrl(id), revision);
+  const resource = useReadingResource(postUrl(id, eventId), revision);
   const { data: original, error, restored } = resource;
   const data =
     original && !cleanup?.isRemoved(id)

@@ -13,6 +13,7 @@ import Icon from "./Icon";
 import { enterView } from "./reading-position";
 import ArchiveVideo from "./ArchiveVideo";
 import MediaViewer, { MediaPostActions } from "./MediaViewer";
+import { clipKey } from "./Repost";
 import { useInlineCleanup } from "./InlineCleanup";
 import { localMedia } from "./client";
 import useMediaAvailability, { mediaStatusLabel } from "./useMediaAvailability";
@@ -427,7 +428,7 @@ export default function MediaGrid({
   return (
     <div
       ref={videoFeed && managed ? resume : undefined}
-      data-media-post={videoFeed && managed ? post.id : undefined}
+      data-media-post={videoFeed && managed ? clipKey(post) : undefined}
       className={tile ? "relative size-full" : "mt-3 min-w-0 cursor-default"}
       data-count={items.length}
       onClick={(e) => e.stopPropagation()}

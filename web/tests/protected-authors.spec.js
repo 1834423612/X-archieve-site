@@ -1,5 +1,6 @@
 import { expect, test } from "./reader-fixture";
 import { join } from "node:path";
+import { clip } from "./clip";
 
 const author = {
   id: "10",
@@ -73,6 +74,103 @@ const identified = {
   text: "已确认原作者的转帖",
   media: [],
 };
+const firstRepost = { ...shared, eventId: "71" };
+const secondRepost = {
+  ...shared,
+  eventId: "9007199254740993",
+  owner: { ...author, id: "21", name: "第二位转帖人", handle: "second" },
+};
+
+test("多人转帖共用原帖，站内详情保留所选转帖人，分享只复制原帖", async ({
+  page,
+  context,
+}) => {
+  const original = { ...shared, owner: publicAuthor, kind: "original", eventId: "73" };
+  const posts = [firstRepost, secondRepost, original];
+  const details = [];
+  await page.route("**/api/feed*", (route) =>
+    route.fulfill({ json: { posts, nextCursor: null } }),
+  );
+  await page.route("**/api/posts/32*", (route) => {
+    const eventId = new URL(route.request().url()).searchParams.get("eventId");
+    details.push(eventId);
+    const post = posts.find((p) => p.eventId === eventId) ?? original;
+    return route.fulfill({ json: { post, replies: [], versions: [] } });
+  });
+  await page.route("**/api/media/*", (route) =>
+    route.fulfill({
+      contentType: "image/svg+xml",
+      body: '<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"/>',
+    }),
+  );
+  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+  await page.setViewportSize({ width: 1360, height: 940 });
+  await page.goto("/?kind=all");
+  const rows = page.locator('article[data-post-id="32"]');
+  const second = rows.nth(1);
+  const path = "/posts/32?eventId=" + secondRepost.eventId;
+  await expect(rows).toHaveCount(3);
+  await expect(second.getByText(secondRepost.owner.name)).toBeVisible();
+  await expect(second.getByLabel("查看已归档回复")).toHaveAttribute(
+    "href", path + "#replies",
+  );
+  await expect(rows.last().getByLabel("查看已归档回复")).toHaveAttribute(
+    "href", "/posts/32#replies",
+  );
+  await second.getByRole("button", { name: "查看图片 1" }).click();
+  const panel = page.getByLabel("帖子和回复");
+  await expect(panel.getByText(secondRepost.owner.name)).toBeVisible();
+  await expect.poll(() => details).toContain(secondRepost.eventId);
+  await panel.getByLabel("打开帖子").click();
+  await expect(page).toHaveURL(path);
+  const focused = page.locator("#focused-post");
+  await expect(focused.getByText(secondRepost.owner.name)).toBeVisible();
+  await page.reload();
+  await expect(focused.getByText(secondRepost.owner.name)).toBeVisible();
+  await focused.getByRole("button", { name: "分享帖子" }).click();
+  await page.getByRole("button", { name: "复制本地链接" }).click();
+  await expect(page.getByText("本地链接已复制。")).toBeVisible();
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(
+    new URL("/posts/32", page.url()).href,
+  );
+  await page.keyboard.press("Escape");
+  await page.goBack();
+  await rows.first().getByText(shared.text).click();
+  await expect(page).toHaveURL("/posts/32?eventId=71");
+  await expect(focused.getByText(firstRepost.owner.name)).toBeVisible();
+  await expect(focused.getByText(secondRepost.owner.name)).toHaveCount(0);
+});
+
+test("同一视频的两条转帖上下切换，转帖人和前往帖子链接同步", async ({ page }) => {
+  const media = [{ ...shared.media[0], kind: "video" }];
+  const posts = [firstRepost, secondRepost].map((post) => ({ ...post, media }));
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.route("**/api/feed*", (route) =>
+    route.fulfill({ json: { posts, nextCursor: null } }),
+  );
+  await page.route("**/api/media/*", (route) =>
+    route.fulfill({ contentType: "video/webm", body: clip }),
+  );
+  await page.goto("/?kind=repost");
+  await page.locator("article video").first().hover();
+  await page.getByRole("button", { name: "展开视频" }).first().click();
+  const viewer = page.getByRole("dialog", { name: "媒体查看器" });
+  await expect(viewer.getByText(firstRepost.owner.name)).toBeVisible();
+  await page.keyboard.press("ArrowDown");
+  await expect(viewer.getByText(secondRepost.owner.name)).toBeVisible();
+  const path = "/posts/32?eventId=" + secondRepost.eventId;
+  await expect(viewer.getByText(shared.text)).toHaveAttribute("href", path);
+  await viewer.getByRole("button", { name: "播放设置" }).click();
+  await expect(page.getByRole("link", { name: "前往帖子" })).toHaveAttribute(
+    "href", path,
+  );
+  await page.getByRole("button", { name: "完成", exact: true }).click();
+  // Closing settings restores focus to a player control. Arrow keys there
+  // operate the control rather than moving to a different video.
+  await viewer.focus();
+  await page.keyboard.press("ArrowUp");
+  await expect(viewer.getByText(firstRepost.owner.name)).toBeVisible();
+});
 
 for (const width of [390, 1440]) {
   test(

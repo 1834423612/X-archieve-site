@@ -3,6 +3,27 @@ import Icon from "./Icon";
 import { AuthorName } from "./Shared";
 import { dateLabel } from "./client";
 
+// An event identifies a particular person's repost. Marks, deletion and
+// shared links still use the canonical post ID.
+function repostEvent(post) {
+  return post?.kind === "repost" && /^[1-9]\d{0,18}$/.test(post.eventId)
+    ? post.eventId
+    : null;
+}
+
+export function postUrl(id, eventId) {
+  return "/posts/" + encodeURIComponent(id) + (eventId ? "?eventId=" + eventId : "");
+}
+
+export function postEventUrl(post) {
+  return postUrl(post.id, repostEvent(post));
+}
+
+export function clipKey(post) {
+  const eventId = repostEvent(post);
+  return eventId ? "repost-" + eventId : post?.id;
+}
+
 // Replies and swipe previews need the original handle even when it is
 // already used as the primary label in the byline.
 export function postAuthor(post) {

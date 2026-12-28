@@ -1115,7 +1115,7 @@ function Player({ src, item, viewer, compact, onExpand, suspended, playback }) {
           {settings && expanded && (
             <VideoSettings
               {...{ video, src, rate, speeds }}
-              postId={viewer?.postId}
+              postHref={viewer?.postHref}
               close={() => setSettings(false)}
             />
           )}

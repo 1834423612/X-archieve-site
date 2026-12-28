@@ -5,7 +5,7 @@ import { useRouter } from "next/navigation";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import ArchiveVideo from "./ArchiveVideo";
 import { AuthorHover, AuthorLink } from "./AuthorCard";
-import { postAuthor, postByline, RepostHeader } from "./Repost";
+import { clipKey, postAuthor, postByline, postEventUrl, RepostHeader } from "./Repost";
 import { downloadUrl, localMedia, mutate, dateLabel, useResource } from "./client";
 import {
   AuthorName,
@@ -27,7 +27,6 @@ import styles from "./MediaViewer.module.css";
 const control =
   "grid size-9 shrink-0 place-items-center rounded-full bg-black/75 text-white backdrop-blur-sm hover:bg-zinc-800/95 focus-visible:outline-white max-[899px]:size-10 max-[899px]:bg-[#222e39]/95";
 const wide = "(min-width: 900px)";
-const postUrl = (id) => "/posts/" + encodeURIComponent(id);
 
 export function MediaPostActions({ post, tile = false, onRemoved }) {
   const cleanup = useInlineCleanup();
@@ -114,7 +113,7 @@ export function MediaPostActions({ post, tile = false, onRemoved }) {
 // Prefer the next video when browsing clips. Never pick another slide of
 // a deleted post, a nested quote, or a card outside the current list.
 function successor(posts, post, index, removed) {
-  const at = posts.findIndex((p) => p.id === post.id);
+  const at = posts.findIndex((p) => clipKey(p) === clipKey(post));
   if (at < 0) return;
   if (!removed.includes(post.id)) return { post, index };
   const remaining = [
@@ -165,7 +164,7 @@ function MediaByline({ post, close, overlay }) {
     return <span className={className}>{content}</span>;
   const href = author.id
     ? "/authors/" + encodeURIComponent(author.id)
-    : postUrl(post.id);
+    : postEventUrl(post);
   return overlay ? (
     <Link href={href} prefetch={false} className={className}>
       {content}
@@ -183,7 +182,7 @@ function MediaByline({ post, close, overlay }) {
 }
 
 function PostPanel({ post, close, actions, collapsed }) {
-  const { data, error } = useResource(postUrl(post.id));
+  const { data, error } = useResource(postEventUrl(post));
   const { createdAt } = postByline(post);
   const metrics = post.metrics || {};
   return (
@@ -197,7 +196,7 @@ function PostPanel({ post, close, actions, collapsed }) {
         <div className="flex items-center gap-2">
           <MediaByline post={post} close={close} />
           <Link
-            href={postUrl(post.id)}
+            href={postEventUrl(post)}
             aria-label="打开帖子"
             title="打开帖子"
             onClick={close}
@@ -216,7 +215,7 @@ function PostPanel({ post, close, actions, collapsed }) {
         )}
         {(!post.repostAuthor || createdAt) && (
           <Link
-            href={postUrl(post.id)}
+            href={postEventUrl(post)}
             onClick={close}
             className="my-4 block text-secondary hover:underline"
           >
@@ -263,7 +262,7 @@ function PostPanel({ post, close, actions, collapsed }) {
           return (
             <Link
               key={reply.id}
-              href={postUrl(reply.id)}
+              href={postEventUrl(reply)}
               prefetch={false}
               onClick={close}
               className="flex gap-2 border-b border-line px-4 py-3 hover:bg-hover"
@@ -748,7 +747,7 @@ function PostDock({ post, hidden, onRemoved, children }) {
       aria-hidden={hidden}
     >
       <div className="mx-auto w-full max-w-[560px]">
-        <div className="min-w-0 pb-3" key={post.id}>
+        <div className="min-w-0 pb-3" key={clipKey(post)}>
           <RepostHeader post={post} compact overlay />
           <div className="flex items-center gap-3">
             <MediaByline post={post} overlay />
@@ -757,7 +756,7 @@ function PostDock({ post, hidden, onRemoved, children }) {
         </div>
         {(post.text || post.article) && (
           <Link
-            href={postUrl(post.id)}
+            href={postEventUrl(post)}
             prefetch={false}
             dir="auto"
             className="mb-3 line-clamp-2 text-base leading-[21px] whitespace-pre-line text-white drop-shadow wrap-anywhere"
@@ -903,7 +902,7 @@ export default function MediaViewer(view) {
         "article[data-reading-item]",
       )?.parentElement;
       const node = list?.querySelector(
-        '[data-media-post="' + CSS.escape(next.post.id) + '"]',
+        '[data-media-post="' + CSS.escape(clipKey(next.post)) + '"]',
       );
       if (
         node &&
@@ -1103,7 +1102,7 @@ export default function MediaViewer(view) {
               const active = i === index;
               return (
                 <div
-                  key={(post?.id || "") + "-" + slide.id}
+                  key={(clipKey(post) || "") + "-" + slide.id}
                   inert={!active}
                   aria-hidden={!active}
                   className="absolute top-0 size-full"
@@ -1132,7 +1131,7 @@ export default function MediaViewer(view) {
                         setHidden,
                         settings: more,
                         setSettings: setMore,
-                        postId: post?.id,
+                        postHref: post?.id ? postEventUrl(post) : null,
                       }}
                     />
                   ) : (
@@ -1224,7 +1223,7 @@ export default function MediaViewer(view) {
       </div>
       {panel && (
         <PostPanel
-          key={post.id}
+          key={clipKey(post)}
           collapsed={collapsed || controlsHidden}
           post={post}
           close={() => dismiss(true)}

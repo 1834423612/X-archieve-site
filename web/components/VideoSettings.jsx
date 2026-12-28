@@ -8,7 +8,7 @@ const row = "flex min-h-14 items-center gap-4 px-2 text-[15px] font-medium";
 export default function VideoSettings({
   video,
   src,
-  postId,
+  postHref,
   rate,
   speeds,
   close,
@@ -121,8 +121,8 @@ export default function VideoSettings({
           请输入 1 到 120 的整数秒数
         </p>
       )}
-      {postId && (
-        <a className={row} href={"/posts/" + encodeURIComponent(postId)}>
+      {postHref && (
+        <a className={row} href={postHref}>
           <Icon icon="lucide:panel-left" />
           前往帖子
         </a>

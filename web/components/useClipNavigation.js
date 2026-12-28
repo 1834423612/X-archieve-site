@@ -1,5 +1,6 @@
 import { createRef, useEffect, useMemo, useRef, useState } from "react";
 import { localMedia } from "./client";
+import { clipKey } from "./Repost";
 import useMediaAvailability from "./useMediaAvailability";
 
 // Subscribe only while the dialog is open. This shares pending IDs with the
@@ -28,17 +29,19 @@ function useAvailablePosts(posts) {
 // recommendations must never be pulled into the viewer by following links.
 function neighbors(posts, current, media, index) {
   const seen = new Set();
+  const active = clipKey(current);
   let prev,
     found = false;
   for (const post of posts || [current]) {
-    if (seen.has(post?.id)) continue;
-    seen.add(post?.id);
-    const items = post?.id === current?.id ? media : post.media || [];
+    const key = clipKey(post);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const items = key === active ? media : post.media || [];
     for (const [i, item] of items.entries()) {
       if (item.kind !== "video" || !localMedia(item.url)) continue;
       const target = { post, index: i };
       if (found) return { prev, next: target };
-      if (post?.id === current?.id && i === index) found = true;
+      if (key === active && i === index) found = true;
       else prev = target;
     }
   }
@@ -51,7 +54,7 @@ export default function useClipNavigation(view, focus) {
   const [selection, select] = useState({ index: initial });
   const { index, other } = selection;
   const post = other
-    ? (posts.find((p) => p.id === other.id) ?? other)
+    ? (posts.find((p) => clipKey(p) === clipKey(other)) ?? other)
     : view.post;
   const items = other ? post.media : view.items;
   const [pending, setPending] = useState(null);
@@ -68,10 +71,11 @@ export default function useClipNavigation(view, focus) {
 
   function go(target) {
     setPending(null);
-    const other = target.post?.id !== view.post?.id ? target.post : undefined;
-    if (other && !sessions.current.has(other.id)) {
+    const key = clipKey(target.post);
+    const other = key !== clipKey(view.post) ? target.post : undefined;
+    if (other && !sessions.current.has(key)) {
       sessions.current.set(
-        other.id,
+        key,
         other.media.map(() => createRef()),
       );
     }
@@ -79,7 +83,7 @@ export default function useClipNavigation(view, focus) {
     select({
       index: target.index,
       other,
-      playback: other && sessions.current.get(other.id),
+      playback: other && sessions.current.get(key),
     });
   }
   function step(delta) {

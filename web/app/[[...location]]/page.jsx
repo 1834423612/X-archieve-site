@@ -71,6 +71,11 @@ export default async function Page({ params, searchParams }) {
   }
   if (section === "authors" && raw.remote === "unavailable")
     filters.remote = "unavailable";
+  if (section === "posts" && raw.eventId !== undefined) {
+    if (typeof raw.eventId !== "string" || !/^[1-9]\d{0,18}$/.test(raw.eventId))
+      notFound();
+    filters.eventId = raw.eventId;
+  }
   if (section === "authors" && id && !filters.kind && !filters.remote)
     filters.kind = "original";
   if (filters.kind === "all") delete filters.kind;
