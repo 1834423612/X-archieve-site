@@ -26,9 +26,11 @@ from .media import open_object, readable
 from .organize import organize
 from .personal_imports import imports as personal_imports
 from .signed_media import signed_url
+from .site_password import change_password
 from .xkit_import import import_document
 
 app = Flask(__name__)
+site_auth.auth.post("/password")(change_password)
 app.register_blueprint(site_auth.auth)
 app.register_blueprint(personal_imports)
 app.register_blueprint(organize)
