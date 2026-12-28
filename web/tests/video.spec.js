@@ -508,6 +508,43 @@ test("大屏来回切换时保留本次播放记录，未看过的相邻片段�
   await expect(first).toHaveJSProperty("paused", true);
 });
 
+test("桌面视频单击收起侧栏并保留暂停，双击以播放器中心为界，切片取消待定单击", async ({
+  page,
+}) => {
+  const inline = (await feed(page)).first();
+  await inline.locator("video").hover();
+  await inline.getByRole("button", { name: "展开视频" }).click();
+  const viewer = page.getByRole("dialog", { name: "媒体查看器" });
+  const panel = viewer.locator("aside");
+  const video = viewer.locator("video");
+  const controls = viewer.locator("[data-controls]");
+  await viewer.getByRole("button", { name: "暂停", exact: true }).click();
+  await video.evaluate((v) => {
+    v.currentTime = 2;
+  });
+  const rect = await video.boundingBox();
+  const position = { x: Math.round(rect.width / 2 + 56), y: 220 };
+  await video.dblclick({ position });
+  await expect(video).toHaveJSProperty("currentTime", 12);
+  await expect(panel).toBeVisible();
+  await video.click({ position });
+  await expect(panel).toBeHidden();
+  await expect(controls).toHaveCSS("opacity", "0");
+  await video.hover();
+  await video.dblclick({ position: { x: 90, y: 210 } });
+  await expect(video).toHaveJSProperty("currentTime", 2);
+  await expect(video).toHaveJSProperty("paused", true);
+  await expect(controls).toHaveCSS("opacity", "0");
+  await video.click();
+  await expect(panel).toBeVisible();
+  await video.click();
+  await viewer.getByRole("button", { name: "下一个视频" }).click();
+  await expect(video).toHaveAttribute("src", "/api/media/202");
+  await page.waitForTimeout(350);
+  await expect(panel).toBeVisible();
+  await expect(controls).toHaveCSS("opacity", "1");
+});
+
 test("浏览器原生倍速和暂停操作同步到控制栏，离开视野后不强制重播", async ({
   page,
 }) => {
