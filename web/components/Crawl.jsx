@@ -13,7 +13,7 @@ import {
   PrivateDialog,
   PrivateFilter,
   PrivateList,
-  usePrivateAccess,
+  usePrivateActions,
 } from "./PrivateFx";
 import Icon from "./Icon";
 import { ErrorBox, Loading } from "./Shared";
@@ -300,11 +300,7 @@ export function Crawl({ onChange }) {
   const [privateId, setPrivateId] = useState(null);
   const session = data?.privateFx;
   const selected = session?.targets.find((item) => item.id === privateId);
-  const auth = usePrivateAccess(
-    selected?.id ?? (privateOnly ? "list" : null),
-    session,
-    refresh,
-  );
+  const privateActions = usePrivateActions(session, refresh);
   const previousRun = useRef(null);
   useEffect(() => {
     if (!session) return;
@@ -630,8 +626,7 @@ export function Crawl({ onChange }) {
               session={session}
               providerUntil={providerUntil}
               open={setPrivateId}
-              auth={selected ? null : auth}
-              busy={busy}
+              busy={busy || !!privateActions.pending}
               retryPublic={(id) =>
                 act("/jobs/" + id + "/retry", "已交回公开队列重试。")
               }
@@ -714,7 +709,7 @@ export function Crawl({ onChange }) {
           item={selected}
           session={session}
           providerUntil={providerUntil}
-          auth={auth}
+          actions={privateActions}
           close={() => setPrivateId(null)}
         />
       )}
