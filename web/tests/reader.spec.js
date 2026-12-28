@@ -559,6 +559,41 @@ test("桌面分享菜单随内容向上展开且不越界，手机切换底部�
   await expect(page).toHaveURL(/\/$/);
 });
 
+test("分享菜单保存中可重新打开，进入详情撤回后旧请求不会覆盖新选择", async ({ page }) => {
+  const { calls } = await archive(page);
+  const firstWrite = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  await page.route("**/api/posts/100/marks", async (route) => {
+    started.resolve();
+    await firstWrite.promise;
+    return route.fallback();
+  }, { times: 1 });
+  await page.goto("/");
+  const card = page.getByRole("article").first();
+  const share = page.getByRole("dialog", { name: "分享帖子" });
+  const menu = card.getByRole("button", { name: "分享帖子" });
+  try {
+    await menu.click();
+    await share.getByRole("button", { name: "保存到书签" }).click();
+    await started.promise;
+    await expect(share).toBeHidden();
+    await menu.click();
+    await expect(share.getByRole("button", { name: "从书签移除" })).toBeEnabled();
+    await page.keyboard.press("Escape");
+    await card.click({ position: { x: 5, y: 20 } });
+    await expect(page).toHaveURL(/\/posts\/100$/);
+    await card.getByRole("button", { name: "移除书签" }).click();
+    await expect(card.getByRole("button", { name: "加入书签" })).toBeEnabled();
+    expect(calls.filter((c) => c.method === "PUT")).toHaveLength(0);
+  } finally {
+    firstWrite.resolve();
+  }
+  await expect.poll(() => calls.filter((c) => c.method === "PUT").map((c) => c.body))
+    .toEqual([{ bookmarked: true }, { bookmarked: false }]);
+  await page.getByRole("link", { name: "返回时间线" }).click();
+  await expect(card.getByRole("button", { name: "加入书签" })).toHaveAttribute("aria-pressed", "false");
+});
+
 test("首页记住媒体库，分享面板复制本地链接并切换书签", async ({
   page,
   context,
