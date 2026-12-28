@@ -153,7 +153,7 @@ def recheck_conversation(db, maximum):
         ), resumed AS (
             UPDATE jobs j SET state='ready', attempts=0, last_error_code=NULL,
                 priority=150, updated_at=now(),run_after=now(),
-                payload=(j.payload-'mirrorCursor'-'replyTraversal')||jsonb_build_object(
+                payload=(j.payload-'mirrorCursor'-'mirrorIssuer'-'replyTraversal')||jsonb_build_object(
                     'replyRechecks', c.visits+1, 'ranking','likes','replyOwnerId',c.author_user_id)
               FROM candidate c WHERE j.job_id=c.job_id RETURNING c.scope
         )

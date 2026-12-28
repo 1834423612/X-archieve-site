@@ -679,6 +679,20 @@ class MirrorTests(TestCase):
                 self.assertEqual(failure.exception.status, 429)
             self.assertEqual(raw.call_count, 1)
 
+    def test_reply_cursor_never_moves_to_a_reconfigured_guest_domain(self):
+        self.transport.return_value = {
+            "status": {**row("71"), "replies": 1}, "replies": [], "cursor": {"bottom": "private-token"}
+        }
+        queue(self.db, "status", "post", {"source": "fxembed", "id": "71"})
+        jobs.process(self.db, self.take())
+        self.db.execute("UPDATE jobs SET run_after=now()")
+        with patch.dict("os.environ", {"FXEMBED_SECONDARY_ORIGIN": "https://other.example.org"}):
+            job = jobs.claim(self.db, lane="source")
+            with self.assertRaises(sources.SourceError) as denied:
+                jobs.process(self.db, job)
+        self.assertEqual(denied.exception.code, "profile_origin_invalid")
+        self.transport.assert_called_once()
+
     def test_mirrored_reply_cursor_stays_with_its_issuer(self):
         self.transport.side_effect = [
             UpstreamError(500),

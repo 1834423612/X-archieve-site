@@ -697,39 +697,39 @@ def _status_request(origin, path, key, target, params):
     return data, items
 
 
-def _supplement_comments(mirror, path, key, target, params, original, items):
+def _supplement_comments(primary, alternate, path, key, target, params, original, items):
     """A successful post may still omit the requested comment array."""
     cursor = original.get("cursor")
     bottom = cursor.get("bottom") if isinstance(cursor, dict) else cursor
     if bottom:
-        return original, OFFICIAL
+        return original, primary
     replies = original.get("replies")
     if isinstance(replies, list) and (
         replies or original.get("thread") or params["ranking_mode"] != "recency"
     ):
-        return original, OFFICIAL
+        return original, primary
     try:
-        with _public_origin(mirror):
-            data, rows = _status_request(mirror, path, key, target, params)
+        with _public_origin(alternate):
+            data, rows = _status_request(alternate, path, key, target, params)
     except provider_limit.Waiting:
-        return original, OFFICIAL
+        return original, primary
     except (UpstreamError, SourceError, OSError, urllib3.exceptions.HTTPError) as exc:
         if (
             isinstance(exc, SourceError)
             and exc.code in ("post_deleted", "post_suspended", "post_unavailable")
             and not getattr(exc, "retry_after", 0)
         ):
-            return original, OFFICIAL
+            return original, primary
         if not getattr(exc, "waiting", False) and not can_try_alternative(exc):
             raise
-        return original, OFFICIAL
+        return original, primary
     if rows[0]["author"]["id"] != items[0]["author"]["id"] or not isinstance(
         data.get("replies"), list
     ):
-        return original, OFFICIAL
+        return original, primary
     # Keep the original focal post. All comment state, including its cursor,
     # belongs to the source that actually supplied the replies.
-    return {**data, key: original[key]}, mirror
+    return {**data, key: original[key]}, alternate
 
 
 def public_status(target, cursor, conversation):
@@ -804,11 +804,11 @@ def public_status(target, cursor, conversation):
                 if type(count) is int and 0 <= count < 2**63:
                     conversation.reported = count
                     if (
-                        count > 0 and params and not cursor and origin == OFFICIAL
-                        and mirror and origins[0] == OFFICIAL and not attempt.delay
+                        count > 0 and params and not cursor and len(origins) == 2
+                        and origin == origins[0] and not attempt.delay
                     ):
                         data, origin = _supplement_comments(
-                            mirror, path, key, target, params, data, items
+                            origin, origins[1], path, key, target, params, data, items
                         )
             conversation.endpoint = name
             conversation.mirror = origin != OFFICIAL

@@ -203,6 +203,22 @@ class PublicPost(TestCase):
                     sources.fetch_page("fxembed", "status", "10", None)
                 self.assertEqual(self.http.call_count, 2)
 
+    def test_mirror_first_can_complete_omitted_comments_without_repeating_a_valid_cursor(self):
+        for bottom in (None, "guest-page"):
+            self.http.reset_mock()
+            self.http.side_effect = [
+                {"status": post(replies=3, text="guest"), "cursor": {"bottom": bottom}},
+                {"status": post(), "replies": [post("11", replying_to={"status": "10"})],
+                 "cursor": {"bottom": "official-page"}},
+            ]
+            conversation = sources.Conversation(prefer_mirror=True)
+            items, cursor = sources.fetch_page("fxembed", "status", "10", None, conversation=conversation)
+            self.assertEqual(items[0]["text"], "guest")
+            self.assertEqual([r["id"] for r in items], ["10"] if bottom else ["10", "11"])
+            self.assertEqual(cursor, bottom or "official-page")
+            self.assertEqual(conversation.mirror, bool(bottom))
+            self.assertEqual(self.http.call_count, 1 if bottom else 2)
+
     def test_missing_comment_array_can_use_mirror_but_never_discard_the_primary_post(self):
         original = {"status": post(replies=1, text="full origin text")}
         for mirror in (

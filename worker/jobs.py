@@ -770,6 +770,10 @@ def collect_page(db, j, *, early_profile=False):
         if mode == "status" and p["source"] == "fxembed"
         else None
     )
+    if conversation and conversation.mirror and p.get("mirrorIssuer") != digest(
+        [secondary_origin(), target, conversation.ranking]
+    ):
+        raise SourceError("Conversation origin changed", "profile_origin_invalid")
     failed = []
     try:
         if anchored or verify_owner:
@@ -945,6 +949,9 @@ def collect_page(db, j, *, early_profile=False):
     if conversation:
         if conversation.mirror:
             p["mirror"] = {"state": "handoff", "added": 0}
+            p["mirrorIssuer"] = digest([secondary_origin(), target, conversation.ranking])
+        else:
+            p.pop("mirrorIssuer", None)
         if conversation.mirror or p.pop("mirrorCursor", None):
             p["mirrorCursor"] = conversation.mirror
             db.execute("UPDATE jobs SET payload=%s WHERE job_id=%s", (Jsonb(p), j["job_id"]))
