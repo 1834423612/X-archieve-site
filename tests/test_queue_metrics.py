@@ -266,10 +266,106 @@ class QueueMetrics(TestCase):
         self.assertEqual(
             (pool["requests"], pool["savedPages"], pool["added"]), (2, 2, 2)
         )
+        self.assertEqual(
+            (
+                pool["measuredPages"],
+                pool["duplicates"],
+                pool["excluded"],
+                pool["emptyPages"],
+            ),
+            (2, 1, 0, 0),
+        )
         self.assertEqual(data["completed"], 0)
         self.assertEqual(self.rows[0]["requestStats"]["sources"]["pool"]["added"], 2)
         for value in ("SECRET-HEADER", "p1." + "z" * 48):
             self.assertNotIn(value, json.dumps([data, self.rows]))
+
+    def test_pool_counts_unique_top_level_ids_even_if_quoted_first(self):
+        self.enterContext(
+            patch(
+                "worker.pool_client._headers", return_value={"Authorization": "fixture"}
+            )
+        )
+        self.enterContext(patch("worker.pool_client.enabled", return_value=True))
+        self.db.execute("INSERT INTO exclusions(post_id) VALUES ('103')")
+        base = {
+            "id": "100",
+            "text": "first",
+            "author": {"id": "9", "screen_name": "fixture"},
+        }
+        quoted = {**base, "id": "101"}
+        context = {**base, "id": "102"}
+        ignored = {**base, "id": "103"}
+        self.transport.side_effect = [
+            response(
+                data={
+                    "results": [
+                        {**base, "quote": quoted},
+                        quoted,
+                        quoted,
+                        {**base, "id": "104", "quote": context},
+                        ignored,
+                    ],
+                    "poolPage": "p1." + "y" * 48,
+                }
+            ),
+            response(
+                data={"results": [base, base, ignored], "poolPage": "p1." + "z" * 48}
+            ),
+            response(data={"results": []}),
+        ]
+        for i in range(3):
+            job = self.job if not i else jobs.claim(self.db, lane="pool")
+            with queue_metrics.track(job), sources.pool_primary():
+                jobs.process_mirror(self.db, job, pool=True)
+            self.read()  # exercise additive flushes to the same counters
+        stats = self.read()
+        for pool in (
+            stats["sources"]["pool"],
+            self.rows[0]["requestStats"]["sources"]["pool"],
+        ):
+            self.assertEqual(
+                (pool["savedPages"], pool["measuredPages"], pool["emptyPages"]),
+                (3, 3, 1),
+            )
+            self.assertEqual(
+                (pool["added"], pool["duplicates"], pool["excluded"]), (3, 1, 2)
+            )
+        # The context-only quote was still saved, but not counted as a listing result.
+        saved = self.db.execute(
+            "SELECT post_id FROM posts WHERE NOT is_stub ORDER BY post_id"
+        ).fetchall()
+        self.assertEqual([r["post_id"] for r in saved], ["100", "101", "102", "104"])
+        self.assertEqual(
+            self.db.execute(
+                "SELECT payload->'pool'->'added' AS n FROM jobs WHERE job_id=%s",
+                (self.job["job_id"],),
+            ).fetchone()["n"],
+            3,
+        )
+
+    def test_pre_migration_totals_do_not_pretend_old_pages_were_measured(self):
+        self.db.execute("""INSERT INTO queue_source_minutes VALUES
+           (date_trunc('minute',now()),'pool',6,0,0,6,3,now(),'replies',200,true)""")
+        self.enterContext(
+            patch(
+                "worker.pool_client._headers", return_value={"Authorization": "fixture"}
+            )
+        )
+        self.transport.return_value = response(data={"results": []})
+        with queue_metrics.track(self.job), sources.pool_primary():
+            jobs.process_mirror(self.db, self.job, pool=True)
+        pool = self.read()["sources"]["pool"]
+        self.assertEqual((pool["savedPages"], pool["added"]), (7, 3))
+        self.assertEqual(
+            (
+                pool["measuredPages"],
+                pool["emptyPages"],
+                pool["duplicates"],
+                pool["excluded"],
+            ),
+            (1, 1, 0, 0),
+        )
 
     def test_rolled_back_pool_writes_and_expired_windows_never_inflate_saved_counts(
         self,
@@ -294,6 +390,15 @@ class QueueMetrics(TestCase):
         pool = data["sources"]["pool"]
         self.assertEqual(
             (pool["requests"], pool["savedPages"], pool["added"]), (1, 0, 0)
+        )
+        self.assertEqual(
+            (
+                pool["measuredPages"],
+                pool["emptyPages"],
+                pool["duplicates"],
+                pool["excluded"],
+            ),
+            (0, 0, 0, 0),
         )
         self.db.execute(
             "UPDATE queue_source_minutes SET minute=minute-interval '16 minutes'"

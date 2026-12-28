@@ -1225,17 +1225,25 @@ def process_mirror(db, j, *, pool=False):
                 if type(count) is int and 0 <= count < 2**63:
                     p[key] = count
         elif uid:
-            before = added
+            new_count = duplicates = excluded = 0
             if items:
                 # Don't overwrite a better snapshot or revive an exclusion.
-                known = {
-                    r["post_id"]
-                    for r in db.execute(
-                        """SELECT post_id FROM posts WHERE post_id=ANY(%s) AND NOT is_stub
-                       UNION SELECT post_id FROM exclusions WHERE post_id=ANY(%s)""",
-                        ([i["id"] for i in items],) * 2,
-                    )
-                }
+                known, removed = set(), set()
+                for row in db.execute(
+                    """SELECT post_id,false AS removed FROM posts WHERE post_id=ANY(%s) AND NOT is_stub
+                       UNION ALL SELECT post_id,true FROM exclusions WHERE post_id=ANY(%s)""",
+                    ([i["id"] for i in items],) * 2,
+                ):
+                    known.add(row["post_id"])
+                    if row["removed"]:
+                        removed.add(row["post_id"])
+                # Classify unique list entries before saving context. A quote can
+                # appear earlier on this very page than its standalone post.
+                listed = {item["id"] for item in items if not item.get("_context")}
+                new_count = len(listed - known)
+                excluded = len(listed & removed)
+                duplicates = len(listed) - new_count - excluded
+                added += new_count
                 fresh = []
                 include = False
                 for item in items:
@@ -1244,7 +1252,6 @@ def process_mirror(db, j, *, pool=False):
                     if include and item["id"] not in known:
                         fresh.append(item)
                         known.add(item["id"])
-                        added += int(not item.get("_context"))
                 if fresh:
                     ingest_page(
                         db,
@@ -1256,7 +1263,7 @@ def process_mirror(db, j, *, pool=False):
                     reply_queue.observe(db, j, uid, fresh)
             if items is not None:
                 state = "supplement"
-                queue_metrics.saved_listing(added - before)
+                queue_metrics.saved_listing(new_count, duplicates=duplicates, excluded=excluded)
             if not pool:
                 mirror_progress.save(
                     db, uid, variant, saved, items, next_token, added, retry=retry, limited=limited,

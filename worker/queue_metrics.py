@@ -16,6 +16,15 @@ from psycopg.types.json import Jsonb
 from .database import connect
 
 _SOURCES = {"fxembed": "official", "fxembed_mirror": "mirror", "fxembed_pool": "pool"}
+_LISTING = {
+    "saved_pages": "savedPages",
+    "added": "added",
+    "measured_pages": "measuredPages",
+    "empty_pages": "emptyPages",
+    "duplicate_posts": "duplicates",
+    "excluded_posts": "excluded",
+}
+_NO_LISTING = dict.fromkeys(_LISTING, 0)
 _batch = ContextVar("public_queue_metrics", default=None)
 _lock = threading.Lock()
 _writer = threading.Lock()
@@ -52,7 +61,7 @@ def track(job):
         if samples:
             if not committed:
                 for sample in samples:
-                    sample["saved_pages"] = sample["added"] = 0
+                    sample.update(_NO_LISTING)
             with _lock:
                 _pending.extend(samples)
             flush()
@@ -99,8 +108,7 @@ def finished(attempt, ok):
             "status": status,
             "ok": ok,
             "limited": not ok and (status == 429 or bool(attempt.delay)),
-            "saved_pages": 0,
-            "added": 0,
+            **_NO_LISTING,
         }
     )
 
@@ -120,17 +128,28 @@ def reject_supplement():
         last["ok"] = False
 
 
-def saved_listing(added):
+def saved_listing(added, *, duplicates=0, excluded=0):
     """Mark just this list's committed delta. Never sum the cumulative pool cursor."""
     last = _last_pool_response()
     if last and last["route"] in ("statuses", "replies", "media"):
-        last.update(saved_pages=1, added=added)
+        last.update(
+            saved_pages=1,
+            added=added,
+            measured_pages=1,
+            empty_pages=int(added + duplicates + excluded == 0),
+            duplicate_posts=duplicates,
+            excluded_posts=excluded,
+        )
 
 
 def _merge(table, key):
     return sql.SQL("""
-        INSERT INTO {table} AS dst
-        SELECT {key},source,requests,failed,limited,saved_pages,added,last_at,last_route,last_status,last_ok
+        INSERT INTO {table} AS dst (
+            {key},source,requests,failed,limited,saved_pages,added,last_at,last_route,last_status,last_ok,
+            measured_pages,empty_pages,duplicate_posts,excluded_posts
+        )
+        SELECT {key},source,requests,failed,limited,saved_pages,added,last_at,last_route,last_status,last_ok,
+            measured_pages,empty_pages,duplicate_posts,excluded_posts
         FROM totals WHERE {key} IS NOT NULL ORDER BY {key},source
         ON CONFLICT ({key},source) DO UPDATE SET
             requests=dst.requests+excluded.requests,
@@ -138,6 +157,10 @@ def _merge(table, key):
             limited=dst.limited+excluded.limited,
             saved_pages=dst.saved_pages+excluded.saved_pages,
             added=dst.added+excluded.added,
+            measured_pages=dst.measured_pages+excluded.measured_pages,
+            empty_pages=dst.empty_pages+excluded.empty_pages,
+            duplicate_posts=dst.duplicate_posts+excluded.duplicate_posts,
+            excluded_posts=dst.excluded_posts+excluded.excluded_posts,
             last_at=greatest(dst.last_at,excluded.last_at),
             last_route=CASE WHEN excluded.last_at>=dst.last_at THEN excluded.last_route ELSE dst.last_route END,
             last_status=CASE WHEN excluded.last_at>=dst.last_at THEN excluded.last_status ELSE dst.last_status END,
@@ -149,11 +172,14 @@ _WRITE = sql.SQL("""
     WITH samples AS (
         SELECT * FROM jsonb_to_recordset(%s) AS s(
             job_id bigint,at timestamptz,source text,route text,status smallint,ok boolean,
-            limited boolean,saved_pages int,added int)
+            limited boolean,saved_pages int,added int,measured_pages int,empty_pages int,
+            duplicate_posts int,excluded_posts int)
     ), totals AS (
         SELECT date_trunc('minute',at) AS minute,job_id,source,
             count(*) requests,count(*) FILTER (WHERE NOT ok) failed,count(*) FILTER (WHERE limited) limited,
             sum(saved_pages) saved_pages,sum(added) added,max(at) last_at,
+            sum(measured_pages) measured_pages,sum(empty_pages) empty_pages,
+            sum(duplicate_posts) duplicate_posts,sum(excluded_posts) excluded_posts,
             (array_agg(route ORDER BY at DESC))[1] last_route,
             (array_agg(status ORDER BY at DESC))[1] last_status,
             (array_agg(ok ORDER BY at DESC))[1] last_ok
@@ -252,8 +278,7 @@ def _counts():
         "succeeded": 0,
         "failed": 0,
         "limited": 0,
-        "savedPages": 0,
-        "added": 0,
+        **dict.fromkeys(_LISTING.values(), 0),
     }
 
 
@@ -278,8 +303,8 @@ def _accumulate(total, row, minute=None):
         counts["succeeded"] += row["requests"] - row["failed"]
         counts["failed"] += row["failed"]
         counts["limited"] += row["limited"]
-        counts["savedPages"] += row["saved_pages"]
-        counts["added"] += row["added"]
+        for column, field in _LISTING.items():
+            counts[field] += row.get(column, 0)
     for stats in (total, source):
         if not stats["lastAt"] or row["last_at"] > stats["lastAt"]:
             stats.update(
