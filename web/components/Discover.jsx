@@ -3,6 +3,8 @@
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useRef, useState } from "react";
+import { createPortal } from "react-dom";
+import { useProfileDock } from "./MobileProfileBar";
 import {
   AuthorIdentity,
   AuthorName,
@@ -192,7 +194,7 @@ function matchesAuthor(a, q) {
   );
 }
 
-function SyncControl({ author: a, status, refresh, notify }) {
+function SyncControl({ author: a, status, refresh, notify, dock }) {
   const [pending, setPending] = useState(false);
   const targets = status.data?.targets;
   if (!a.handle || !Array.isArray(targets)) return null;
@@ -239,7 +241,7 @@ function SyncControl({ author: a, status, refresh, notify }) {
       setPending(false);
     }
   }
-  return (
+  const control = (
     <button
       type="button"
       className={
@@ -255,6 +257,7 @@ function SyncControl({ author: a, status, refresh, notify }) {
       {pending ? "处理中" : label}
     </button>
   );
+  return dock ? createPortal(control, dock) : control;
 }
 
 const accountStates = {
@@ -413,26 +416,32 @@ export function Authors({ accounts, actions, filters }) {
 
 export function Profile({ profile, filters, revision, actions }) {
   const router = useRouter();
+  const { profile: region, dock } = useProfileDock(profile.data?.account?.id);
   if (profile.error)
     return <ErrorBox text={profile.error} retry={actions.refresh} />;
   if (!profile.data) return <Loading />;
   const a = profile.data.account;
   const banner = localMedia(a.banner);
   const links = [
-    ["original", "帖子"],
-    ["reply", "回复"],
-    ["repost", "转帖"],
-    ["article", "文章"],
-    ["media", "媒体"],
-  ].map(([kind, label]) => [
+    ["original", "帖子", "panels-top-left"],
+    ["reply", "回复", "message-circle"],
+    ["repost", "转帖", "repeat-2"],
+    ["article", "文章", "newspaper"],
+    ["media", "媒体", "images"],
+  ].map(([kind, label, icon]) => [
     kind,
-    label,
+    <>
+      <Icon icon={"lucide:" + icon} size={19} className="min-[680px]:hidden" />
+      <span className={kind === filters.kind ? "max-[679px]:ml-1.5" : "max-[679px]:sr-only"}>
+        {label}
+      </span>
+    </>,
     queryPath(authorPath(a), { ...filters, kind }),
   ]);
   return (
     <>
-      <section aria-label="作者资料" className="border-b border-line">
-        <div className="aspect-[5/2] w-full bg-outline">
+      <section ref={region} aria-label="作者资料">
+        <div data-profile-cover className="aspect-[5/2] w-full bg-outline">
           {banner && (
             <img src={banner} alt="" className="size-full object-cover" />
           )}
@@ -442,10 +451,10 @@ export function Profile({ profile, filters, revision, actions }) {
             <div className="relative -mt-[12.5%] aspect-square w-1/4 overflow-hidden rounded-full border-4 border-canvas bg-canvas">
               <Avatar author={a} large />
             </div>
-            <div className="flex items-center gap-2 pt-3">
+            <div data-sync-anchor className="flex min-h-[52px] items-center gap-2 pt-3">
               <AuthorCleanupButton author={a} />
               <button
-                className={iconButton + " border border-outline text-content"}
+                className={iconButton + " border border-outline text-content max-[679px]:hidden"}
                 title="搜索作者帖子"
                 aria-label="搜索作者帖子"
                 onClick={() =>
@@ -456,7 +465,7 @@ export function Profile({ profile, filters, revision, actions }) {
               >
                 <Icon icon="lucide:search" size={18} />
               </button>
-              <SyncControl author={a} {...actions} />
+              <SyncControl author={a} {...actions} dock={dock} />
             </div>
           </div>
           <h1 className="mt-3 text-xl leading-6 font-extrabold wrap-anywhere">
@@ -469,8 +478,10 @@ export function Profile({ profile, filters, revision, actions }) {
           )}
           <AuthorExport key={a.id} accountId={a.id} />
         </div>
-        <Tabs label="作者时间线" tabs={links} active={filters.kind} />
       </section>
+      <div className="border-b border-line max-[679px]:sticky max-[679px]:top-[calc(56px+env(safe-area-inset-top))] max-[679px]:z-20 max-[679px]:bg-canvas/95 max-[679px]:backdrop-blur-md max-[679px]:[&_a[aria-current]]:flex-[1.7] max-[679px]:[&_.tab-line]:bg-content">
+        <Tabs label="作者时间线" tabs={links} active={filters.kind} />
+      </div>
       {filters.remote && (
         <h2 className="flex items-center gap-2 border-b border-line bg-surface px-4 py-3 font-bold">
           <Icon icon="lucide:archive" size={18} />
