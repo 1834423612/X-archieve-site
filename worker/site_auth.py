@@ -14,6 +14,7 @@ from threading import BoundedSemaphore
 from flask import Blueprint, g, jsonify, request
 from werkzeug.security import check_password_hash, generate_password_hash
 
+from . import site_profile
 from .database import ROOT, connect
 
 auth = Blueprint("site_auth", __name__, url_prefix="/api/auth")
@@ -196,10 +197,15 @@ def _browser_sessions(db, *, lock=False):
     ).fetchall()
 
 
-def _account_list(rows):
+def _account_list(db, rows):
     return {
         "currentId": rows[0]["id"],
-        "accounts": [{k: row[k] for k in ("id", "username", "role")} for row in rows],
+        "accounts": [
+            site_profile.display(
+                db, {k: row[k] for k in ("id", "username", "role")}, parked=index != 0
+            )
+            for index, row in enumerate(rows)
+        ],
     }
 
 
@@ -286,7 +292,27 @@ def _validate_request():
 def session():
     user = current_user()
     with connect() as db:
-        return {"user": user, "setupRequired": not _has_admin(db)}
+        return {
+            "user": site_profile.display(db, user),
+            "setupRequired": not _has_admin(db),
+        }
+
+
+@auth.route("/profile", methods=["GET", "PATCH"])
+def profile():
+    user = current_user()
+    if not user:
+        return {"error": "请先登录。"}, 401
+    if request.args:
+        return {"error": "请使用当前账号的资料设置。"}, 400
+    with connect() as db:
+        if request.method == "PATCH":
+            if request.headers.get("X-Archive-User") != str(user["id"]):
+                return {"error": "请从当前账号页面操作。"}, 400
+            return site_profile.save(
+                db, user["id"], _cookie_digest(), request.get_json()
+            )
+        return site_profile.settings(db, user["id"])
 
 
 @auth.post("/register")
@@ -315,7 +341,7 @@ def device_accounts():
     if request.method in ("GET", "HEAD"):
         with connect() as db:
             rows = _browser_sessions(db)
-            return _account_list(rows) if rows else _changed()
+            return _account_list(db, rows) if rows else _changed()
     if request.path.endswith("/add"):
         return _credentials(register=False, add=True)
     data = request.get_json()
@@ -335,7 +361,7 @@ def device_accounts():
             db.execute(
                 "DELETE FROM site_sessions WHERE token_hash=%s", (target["token_hash"],)
             )
-            return _account_list([r for r in rows if r["id"] != uid])
+            return _account_list(db, [r for r in rows if r["id"] != uid])
         _park(db, rows[0])
         return _activate(db, target)
 
