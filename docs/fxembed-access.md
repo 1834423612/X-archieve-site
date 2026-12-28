@@ -1,6 +1,6 @@
 # 用本机 FxEmbed 手动查询受保护账号
 
-普通采集仍使用匿名的 `fxtw-api.kjch.net` 和 `api.fxtwitter.com`。个人会话仅供 WSL 本机的 FxEmbed 工具使用，不上传到公开 Worker，不使用 X 付费开发者 API。**帖子和媒体归入现有备份站。能访问本站的所有人都能查看和导出，包括经已配置的 Tailscale 地址访问的人。** 账号名旁的锁表示 X 上的保护状态，不提供站内访问控制。
+普通采集使用匿名的 `fxtw-api.kjch.net`、`api.fxtwitter.com` 和启用后的[独立小号池](fxembed-pool.md)。个人主号仅供 WSL 本机的 FxEmbed 工具使用，不上传到公开 Worker，不使用 X 付费开发者 API。**帖子和媒体归入现有备份站。能访问本站的所有人都能查看和导出，包括经已配置的 Tailscale 地址访问的人。** 账号名旁的锁表示 X 上的保护状态，不提供站内访问控制。
 
 ## 站内操作
 
