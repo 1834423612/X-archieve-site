@@ -2,14 +2,13 @@
 
 import Link from "next/link";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import Icon from "./Icon";
 import { useSession } from "./SessionGate";
 import PersonalDelete from "./PersonalDelete";
-import AuthorCleanupButton from "./AuthorCleanupButton";
 import { useInlineCleanup } from "./InlineCleanup";
-import { AuthorName, Avatar } from "./Shared";
 import { mutate } from "./client";
-import { button, iconButton, primary } from "./styles";
+import { iconButton } from "./styles";
 
 export const actionIcon =
   "inline-flex size-9 shrink-0 items-center justify-center rounded-full transition-colors duration-200 hover:bg-accent/10 hover:text-accent focus-visible:bg-accent/10 focus-visible:text-accent";
@@ -40,7 +39,14 @@ export function PostPopover({
   useEffect(() => {
     if (!mode) return;
     const dismiss = (event) => {
-      if (event.key === "Escape" && mode === "preview") close();
+      if (
+        event.key === "Escape" &&
+        mode === "preview" &&
+        !panel.current?.querySelector("dialog[open]")
+      ) {
+        event.preventDefault();
+        close();
+      }
     };
     const outside = (event) => {
       if (
@@ -50,12 +56,15 @@ export function PostPopover({
         close();
     };
     window.addEventListener("resize", close);
-    if (mode === "preview") window.addEventListener("scroll", close);
+    const scrolled = (e) => {
+      if (!panel.current?.contains(e.target)) close();
+    };
+    if (mode === "preview") document.addEventListener("scroll", scrolled, true);
     document.addEventListener("keydown", dismiss);
     document.addEventListener("pointerdown", outside);
     return () => {
       window.removeEventListener("resize", close);
-      window.removeEventListener("scroll", close);
+      document.removeEventListener("scroll", scrolled, true);
       document.removeEventListener("keydown", dismiss);
       document.removeEventListener("pointerdown", outside);
     };
@@ -70,23 +79,36 @@ export function PostPopover({
     if (!mode) return;
     const el = panel.current;
     if (el.open) el.close();
-    if (mode === "pinned") el.showModal();
-    else {
-      // A pointer preview must not steal focus from a search field.
-      el.inert = true;
-      el.show();
-      el.inert = false;
+    if (mode === "pinned") {
+      el.showModal();
+      if (preview)
+        el.querySelector('a[href^="/authors/"]')?.focus({
+          preventScroll: true,
+        });
     }
+    // show() runs dialog focusing steps even when inert. A mouse preview
+    // must leave the reader's caret or keyboard focus exactly where it was.
+    else el.open = true;
     // Clipboard fallback, retry messages and an author preview can resize an
     // open panel. Keep the edge nearest the trigger attached to it.
     function position() {
       const anchor = target.current?.getBoundingClientRect();
       if (!anchor || !el.open) return;
-      const { offsetHeight: height, offsetWidth: width } = el;
-      const x = preview ? anchor.left - 16 : anchor.right - width;
-      const y = preview ? anchor.bottom + 6 : anchor.top;
-      const above = preview ? anchor.top - height - 6 : anchor.bottom - height;
-      const up = y + height + 8 > innerHeight && above >= 8;
+      const width = el.offsetWidth;
+      const x = preview
+        ? anchor.left + (anchor.width - width) / 2
+        : anchor.right - width;
+      const y = preview ? anchor.bottom + 10 : anchor.top;
+      const roomAbove = anchor.top - 18;
+      const roomBelow = innerHeight - y - 8;
+      // Keep the anchor exposed, even with a long bio on a short screen.
+      const up = preview
+        ? roomBelow < 440 && roomAbove > roomBelow
+        : el.offsetHeight > roomBelow && anchor.bottom - el.offsetHeight >= 8;
+      if (preview && matchMedia("(min-width: 640px)").matches)
+        el.style.maxHeight = Math.max(96, up ? roomAbove : roomBelow) + "px";
+      const height = el.offsetHeight;
+      const above = preview ? anchor.top - height - 10 : anchor.bottom - height;
       el.style.setProperty(
         "--menu-start",
         up ? "inset(100% 0 0)" : "inset(0 0 100%)",
@@ -112,129 +134,93 @@ export function PostPopover({
     clearTimeout(timer.current);
     if (mode === "preview") timer.current = setTimeout(close, 200);
   }
+  const anchor = {
+    ref: target,
+    "aria-haspopup": "dialog",
+    "aria-expanded": !!mode,
+    onPointerEnter(event) {
+      clearTimeout(timer.current);
+      if (
+        preview &&
+        !mode &&
+        event.pointerType === "mouse" &&
+        matchMedia("(min-width: 640px) and (any-hover: hover)").matches
+      )
+        timer.current = setTimeout(() => open("preview"), 350);
+    },
+    onPointerLeave: leave,
+    onPointerCancel: leave,
+    onKeyDown(event) {
+      if (!preview || event.key !== "ArrowDown") return;
+      event.preventDefault();
+      open("pinned");
+    },
+  };
+  const popup = mode && (
+    <dialog
+      ref={panel}
+      aria-label={name}
+      onClose={(event) => {
+        if (!event.currentTarget.open) setMode(null);
+      }}
+      onPointerEnter={() => clearTimeout(timer.current)}
+      onPointerLeave={leave}
+      onClick={(e) => {
+        if (preview) e.stopPropagation();
+        if (e.target !== panel.current) return;
+        const b = e.currentTarget.getBoundingClientRect();
+        if (
+          e.clientX < b.left ||
+          e.clientX > b.right ||
+          e.clientY < b.top ||
+          e.clientY > b.bottom
+        )
+          close();
+      }}
+      className={
+        "archive-popover fixed inset-x-0 top-auto bottom-0 z-40 m-0 max-h-[85dvh] w-full max-w-full cursor-auto overflow-y-auto overscroll-contain rounded-t-2xl bg-canvas pb-[env(safe-area-inset-bottom)] text-left text-[15px] leading-5 font-normal text-content shadow-[0_0_15px_rgb(101_119_134/0.2),0_0_3px_1px_rgb(101_119_134/0.15)] sm:inset-auto sm:top-(--menu-y) sm:left-(--menu-x) sm:pb-0 sm:backdrop:bg-transparent " +
+        (preview
+          ? "z-[70]! border border-outline/80 sm:w-[324px] sm:rounded-2xl sm:shadow-[0_8px_28px_rgb(0_0_0/0.13)]"
+          : "sm:w-max sm:min-w-[165px] sm:max-w-[320px] sm:rounded-xl")
+      }
+    >
+      <div className="flex items-center justify-between gap-3 px-4 py-2 sm:hidden">
+        <h2 className="font-bold">{name}</h2>
+        <button
+          type="button"
+          className={iconButton}
+          aria-label={"关闭" + (name === "分享帖子" ? "分享" : name)}
+          onClick={close}
+        >
+          <Icon icon="lucide:x" size={18} />
+        </button>
+      </div>
+      {children(close)}
+    </dialog>
+  );
   return (
     <>
-      <button
-        ref={target}
-        className={triggerClass}
-        aria-label={label}
-        aria-haspopup="dialog"
-        aria-expanded={!!mode}
-        title={preview ? undefined : label}
-        type="button"
-        onPointerEnter={(event) => {
-          clearTimeout(timer.current);
-          if (
-            preview &&
-            !mode &&
-            event.pointerType === "mouse" &&
-            matchMedia("(min-width: 640px) and (hover: hover)").matches
-          )
-            timer.current = setTimeout(() => open("preview"), 350);
-        }}
-        onPointerLeave={leave}
-        onClick={() => open("pinned")}
-      >
-        {trigger}
-      </button>
-      {mode && (
-        <dialog
-          ref={panel}
-          aria-label={name}
-          onClose={(event) => {
-            if (!event.currentTarget.open) setMode(null);
-          }}
-          onPointerEnter={() => clearTimeout(timer.current)}
-          onPointerLeave={leave}
-          onClick={(e) => {
-            if (e.target !== panel.current) return;
-            const b = e.currentTarget.getBoundingClientRect();
-            if (
-              e.clientX < b.left ||
-              e.clientX > b.right ||
-              e.clientY < b.top ||
-              e.clientY > b.bottom
-            )
-              close();
-          }}
-          className={
-            "archive-popover fixed inset-x-0 top-auto bottom-0 z-40 m-0 max-h-[85dvh] w-full max-w-full cursor-auto overflow-y-auto overscroll-contain rounded-t-2xl bg-canvas pb-[env(safe-area-inset-bottom)] text-left text-[15px] leading-5 font-normal text-content shadow-[0_0_15px_rgb(101_119_134/0.2),0_0_3px_1px_rgb(101_119_134/0.15)] sm:inset-auto sm:top-(--menu-y) sm:left-(--menu-x) sm:pb-0 sm:backdrop:bg-transparent " +
-            (preview
-              ? "sm:w-[300px] sm:rounded-2xl"
-              : "sm:w-max sm:min-w-[165px] sm:max-w-[320px] sm:rounded-xl")
-          }
+      {typeof trigger === "function" ? (
+        trigger(anchor)
+      ) : (
+        <button
+          {...anchor}
+          className={triggerClass}
+          aria-label={label}
+          title={preview ? undefined : label}
+          type="button"
+          onClick={() => open("pinned")}
         >
-          <div className="flex items-center justify-between gap-3 px-4 py-2 sm:hidden">
-            <h2 className="font-bold">{name}</h2>
-            <button
-              type="button"
-              className={iconButton}
-              aria-label={"关闭" + (name === "分享帖子" ? "分享" : name)}
-              onClick={close}
-            >
-              <Icon icon="lucide:x" size={18} />
-            </button>
-          </div>
-          {children(close)}
-        </dialog>
+          {trigger}
+        </button>
       )}
+      {popup && preview
+        ? createPortal(
+            popup,
+            target.current?.closest("dialog[open]") || document.body,
+          )
+        : popup}
     </>
-  );
-}
-
-export function AuthorCard({ author }) {
-  if (!author.id)
-    return (
-      <b className="min-w-0 truncate">
-        <AuthorName author={author} />
-      </b>
-    );
-  return (
-    <PostPopover
-      preview
-      name="作者资料"
-      label={
-        author.name + "的作者资料" + (author.protected ? "，受保护账号" : "")
-      }
-      trigger={<AuthorName author={author} />}
-      triggerClass="min-w-0 truncate text-left font-bold hover:underline"
-    >
-      {(close) => (
-        <div className="p-4 pt-2 sm:pt-4">
-          <div className="size-16 [&>span]:text-2xl">
-            <Avatar author={author} large />
-          </div>
-          <h3 className="mt-3 text-[17px] font-bold wrap-anywhere">
-            <AuthorName author={author} wrap />
-          </h3>
-          {author.handle && (
-            <p className="text-secondary wrap-anywhere">@{author.handle}</p>
-          )}
-          {author.bio && (
-            <p className="mt-3 whitespace-pre-wrap wrap-anywhere">
-              {author.bio}
-            </p>
-          )}
-          <div className="mt-4 flex flex-wrap gap-2">
-            <Link
-              className={primary}
-              onClick={close}
-              href={"/authors/" + encodeURIComponent(author.id)}
-            >
-              作者主页
-            </Link>
-            <Link
-              className={button}
-              onClick={close}
-              href={"/search?author=" + encodeURIComponent(author.id)}
-            >
-              搜索此作者
-            </Link>
-            <AuthorCleanupButton author={author} />
-          </div>
-        </div>
-      )}
-    </PostPopover>
   );
 }
 
@@ -319,7 +305,9 @@ export function PostMenu({ post, detail }) {
             查看历史版本
           </Link>
           {admin && /^\d+$/.test(id) && <Recapture id={id} />}
-          {!admin && <PersonalDelete post={post} className={menuItem + " text-danger"} />}
+          {!admin && (
+            <PersonalDelete post={post} className={menuItem + " text-danger"} />
+          )}
           {cleanup && (
             <>
               <button

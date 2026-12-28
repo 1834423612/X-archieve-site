@@ -4,6 +4,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import ArchiveVideo from "./ArchiveVideo";
+import { AuthorHover, AuthorLink } from "./AuthorCard";
 import { localMedia, mutate, dateLabel, useResource } from "./client";
 import {
   AuthorName,
@@ -142,7 +143,8 @@ function PostPanel({ post, close, actions, collapsed }) {
     >
       <div className="border-b border-line px-4 pt-3">
         <div className="flex items-center gap-2">
-          <Link
+          <AuthorLink
+            author={author}
             href={
               author.id
                 ? "/authors/" + encodeURIComponent(author.id)
@@ -162,7 +164,7 @@ function PostPanel({ post, close, actions, collapsed }) {
                 </span>
               )}
             </span>
-          </Link>
+          </AuthorLink>
           <Link
             href={postUrl(post.id)}
             aria-label="打开帖子"
@@ -232,12 +234,14 @@ function PostPanel({ post, close, actions, collapsed }) {
               onClick={close}
               className="flex gap-2 border-b border-line px-4 py-3 hover:bg-hover"
             >
-              <Avatar author={reply.author} />
+              <AuthorHover author={reply.author} className="h-fit shrink-0">
+                <Avatar author={reply.author} />
+              </AuthorHover>
               <div className="min-w-0 flex-1 leading-5">
                 <p className="truncate">
-                  <b>
+                  <AuthorHover author={reply.author} as="b">
                     <AuthorName author={reply.author} />
-                  </b>{" "}
+                  </AuthorHover>{" "}
                   <span className="text-secondary">
                     {reply.author.handle && "@" + reply.author.handle + " · "}
                     {dateLabel(reply.createdAt)}

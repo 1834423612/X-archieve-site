@@ -6,7 +6,8 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import Icon from "./Icon";
 import { previewText, textParts } from "./post-text.mjs";
 import Share from "./Share";
-import { actionIcon, AuthorCard, PostMenu } from "./PostMenus";
+import { actionIcon, PostMenu } from "./PostMenus";
+import { AuthorCard, AuthorHover, AuthorLink } from "./AuthorCard";
 import {
   readFeed,
   saveFeed,
@@ -440,12 +441,14 @@ function Quote({ id, known }) {
           {quoted ? (
             <>
               <div className="flex h-6 items-center gap-1 pr-8 text-secondary">
-                <span className="shrink-0 [&>span]:size-6! [&>span]:text-xs!">
-                  <Avatar author={quoted.author} small />
-                </span>
-                <b className="min-w-0 truncate text-content">
-                  <AuthorName author={quoted.author} />
-                </b>
+                <AuthorHover author={quoted.author} className="inline-flex min-w-0 items-center gap-1">
+                  <span className="shrink-0 [&>span]:size-6! [&>span]:text-xs!">
+                    <Avatar author={quoted.author} small />
+                  </span>
+                  <b className="min-w-0 truncate text-content">
+                    <AuthorName author={quoted.author} />
+                  </b>
+                </AuthorHover>
                 {quoted.author.handle && (
                   <span className="min-w-0 truncate">
                     @{quoted.author.handle}
@@ -722,13 +725,13 @@ function PostCard({
     ),
   };
   const avatar = author.id ? (
-    <Link
-      href={authorUrl(author.id)}
+    <AuthorLink
+      author={author}
       className="shrink-0 rounded-full transition-[filter] duration-200 hover:brightness-90"
       aria-label="查看作者主页"
     >
       <Avatar author={author} />
-    </Link>
+    </AuthorLink>
   ) : (
     <Avatar author={author} />
   );
@@ -747,7 +750,8 @@ function PostCard({
       >
         <AuthorCard author={author} />
         {author.handle && (
-          <span
+          <AuthorHover
+            author={author}
             className={
               "min-w-0 truncate text-secondary " +
               (!detail
@@ -756,7 +760,7 @@ function PostCard({
             }
           >
             @{author.handle}
-          </span>
+          </AuthorHover>
         )}
         {!detail && (
           <>
@@ -950,15 +954,15 @@ function PostCard({
             >
               <Icon icon="lucide:repeat-2" size={16} />
               {post.owner?.id ? (
-                <Link
+                <AuthorLink
                   className="inline-flex min-w-0 items-center gap-1 hover:underline"
-                  href={authorUrl(post.owner.id)}
+                  author={post.owner}
                 >
                   <span className="min-w-0 truncate">
                     <AuthorName author={post.owner} />
                   </span>
                   <span className="shrink-0">转帖</span>
-                </Link>
+                </AuthorLink>
               ) : (
                 "转帖"
               )}
