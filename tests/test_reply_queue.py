@@ -245,9 +245,11 @@ class ReplyQueueTest(TestCase):
         self.db.execute("UPDATE jobs SET payload=payload-'replyQueue' WHERE payload->>'id'='14'")
         exclude(self.db, "15")
         self.assertEqual(public_recovery.finish_unavailable_replies(self.db), 1)
-        self.assertEqual(self.children()[0]["payload"]["replySourceState"], "http_404")
-        self.assertEqual(self.db.execute("""SELECT payload->>'id' AS id FROM jobs
-                          WHERE job_type='status' AND state='succeeded'""").fetchall(), [{"id": "10"}])
+        closed = self.db.execute(
+            """SELECT payload->>'id' AS id,payload->>'replySourceState' AS source_state
+               FROM jobs WHERE job_type='status' AND state='succeeded'"""
+        ).fetchall()
+        self.assertEqual(closed, [{"id": "10", "source_state": "http_404"}])
         self.assertEqual(self.db.execute("SELECT cursor FROM source_progress WHERE target='13'").fetchone()["cursor"],
                          "cursor")
 
