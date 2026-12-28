@@ -68,6 +68,24 @@ class ProductionLauncherTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout)[0], ["-m", "worker.dev"])
 
+    def test_site_admin_proxy_knows_the_launcher_mode_without_private_credentials(self):
+        (self.root / "web/.next").mkdir()
+        (self.root / "web/.next/BUILD_ID").write_text("test")
+        for mode in ("--frontend-only", "--build", "--production-web"):
+            with self.subTest(mode=mode):
+                result = self.launch(
+                    mode, ARCHIVE_PRODUCTION="1" if mode == "--frontend-only" else "0",
+                    ARCHIVE_REQUIRE_LOGIN="0", FXEMBED_GATE_TOKEN_FILE="private-file",
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                _, env = json.loads(result.stdout)
+                self.assertEqual(env["ARCHIVE_PRODUCTION"], "0" if mode == "--frontend-only" else "1")
+                self.assertEqual(env["ARCHIVE_REQUIRE_LOGIN"], "1")
+                self.assertEqual(env["ARCHIVE_PUBLIC_ORIGIN"], "https://archive.example.org")
+                self.assertNotIn("FXEMBED_GATE_TOKEN_FILE", env)
+                self.assertNotIn("ARCHIVE_PASSWORD", env)
+                self.assertNotIn("DATABASE_URL", env)
+
     def test_build_and_backend_use_same_socket_and_keep_secrets_out_of_node(self):
         result = self.launch("--production-backend")
         self.assertEqual(result.returncode, 0, result.stderr)
