@@ -170,6 +170,9 @@ def claim(db, *, lane="all"):
           CASE
             WHEN jobs.payload->>'forceNext'='single' THEN least(priority,70)
             WHEN jobs.payload->>'forceNext'='batch' THEN least(priority,80)
+            -- Admission above still requires an expired lease and an eligible
+            -- source. Resume interrupted work ahead of ordinary sync traffic.
+            WHEN jobs.state='leased' THEN least(priority,85)
             WHEN jobs.last_error_code='source_check' THEN least(priority,90)
             -- A steady stream of account syncs must not starve the bounded
             -- comment queue. Only age due work, never relax admission gates.

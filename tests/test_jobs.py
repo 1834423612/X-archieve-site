@@ -8,6 +8,23 @@ from worker.media import UpstreamError
 
 
 class JobTests(unittest.TestCase):
+    def test_resume_expired_lease_before_backlog_without_overriding_manual_work(self):
+        with connect() as db:
+            for name in ("backlog", "interrupted", "manual"):
+                queue(db, "timeline", "resume:" + name, {"handle": name, "source": "fxembed"})
+            db.execute("""UPDATE jobs SET state='leased', lease_owner='lost', lease_token=7,
+                lease_until=now()-interval '1 minute' WHERE payload->>'handle'='interrupted'""")
+            db.execute("""UPDATE jobs SET payload=payload||'{"forceNext":"single"}'::jsonb
+                WHERE payload->>'handle'='manual'""")
+            self.assertEqual(claim(db, lane="source")["payload"]["handle"], "manual")
+            resumed = claim(db, lane="source")
+            self.assertEqual(resumed["payload"]["handle"], "interrupted")
+            self.assertEqual(resumed["lease_token"], 8)
+            self.assertNotEqual(resumed["lease_owner"], "lost")
+            self.assertEqual(claim(db, lane="source")["payload"]["handle"], "backlog")
+            self.assertIsNone(claim(db, lane="source"))
+            db.rollback()
+
     def test_parallel_downloads_never_pick_a_source_job_or_delay_a_timeline(self):
         with connect() as db:
             queue(db, "timeline", "test:account", {"handle": "folio", "source": "fxembed"})
