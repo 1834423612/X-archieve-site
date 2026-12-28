@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import { Value } from "./QueuePerformance";
 import Icon from "./Icon";
 
 const routeNames = {
@@ -94,13 +95,21 @@ function Deadline({ until, relative = false }) {
 
 export function TimelineRequests({ rows }) {
   if (!rows?.length) return null;
-  const failed = rows.filter((r) => r.http >= 400 || r.code >= 400).length;
+  const failed = rows.filter(
+    (r) =>
+      r.http >= 400 ||
+      r.code >= 400 ||
+      r.limitSignal ||
+      (r.reason && !r.supplement),
+  ).length;
   const partial = rows.filter((r) => r.supplement).length;
   return (
     <details className="group/log border-b border-line text-[13px] leading-5 text-secondary">
       <summary className="flex min-h-11 list-none items-center gap-2 px-4 hover:bg-hover">
         <Icon icon="lucide:activity" size={16} />
-        <span className="font-medium text-content">请求记录</span>
+        <span className="font-medium text-content">
+          匿名列表 · <span>请求记录</span>
+        </span>
         <span className="ml-auto tabular-nums">
           最近 {rows.length} 次 ·{" "}
           {failed
@@ -112,11 +121,11 @@ export function TimelineRequests({ rows }) {
         <Icon
           icon="lucide:chevron-down"
           size={15}
-          className="transition-transform group-open/log:rotate-180"
+          className="motion-safe:transition-transform group-open/log:rotate-180"
         />
       </summary>
       <p className="px-4 pb-2">
-        仅显示本次服务启动后的公开列表请求，不含账号和分页令牌。
+        仅显示本次服务启动后的官方和自建匿名列表请求。小号池见「来源表现」。不含账号和分页令牌。
       </p>
       <div
         className="max-h-72 divide-y divide-line overflow-y-auto overscroll-contain px-4 tabular-nums"
@@ -189,13 +198,60 @@ function sourceAppearance({ disabled, until, pool, count, waiting }) {
 }
 
 function SourceState(props) {
-  const { label, pool, disabled, until } = props;
+  const { label, pool, disabled, until, work, live } = props;
   const [summary, dot] = sourceAppearance(props);
+  if (live) {
+    const topic = work?.handle
+      ? "@" + work.handle
+      : work?.mode === "status"
+        ? "单帖任务"
+        : "列表任务";
+    const status = work
+      ? "抓取中" + (props.count > 1 ? " " + props.count : "")
+      : props.waiting && !until && !disabled
+        ? "部分等待"
+        : summary;
+    return (
+      <div className="min-w-0 text-center tabular-nums">
+        <div className="flex items-center justify-center gap-1 font-medium">
+          <span
+            className={
+              "size-2 shrink-0 rounded-full motion-safe:transition-colors " +
+              (work ? "bg-accent" : dot)
+            }
+          />
+          {label} · {status}
+        </div>
+        <div className="flex min-w-0 justify-center gap-1 text-secondary">
+          {work ? (
+            <>
+              <span title={topic} className="truncate">
+                {topic}
+              </span>
+              {work.pages > 0 && (
+                <span className="shrink-0">
+                  <Value>{work.pages}</Value> 页
+                </span>
+              )}
+            </>
+          ) : until && !disabled ? (
+            <Deadline until={until} />
+          ) : disabled ? (
+            "—"
+          ) : props.waiting ? (
+            "其余可用"
+          ) : (
+            "暂无任务"
+          )}
+        </div>
+      </div>
+    );
+  }
   return (
-    <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 tabular-nums">
+    <div className="flex min-w-0 flex-wrap items-baseline justify-center gap-x-1 tabular-nums">
       <span
         className={
-          "inline-flex items-center gap-1.5 font-medium " +
+          "inline-flex items-center gap-1 text-balance font-medium sm:gap-1.5 " +
           (disabled ? "text-secondary" : "text-content")
         }
       >
@@ -220,6 +276,7 @@ export function Cooldowns({
   poolEnabled,
   poolUntil,
   runningSources,
+  currentWork,
 }) {
   if (until && !dualSource && poolEnabled == null)
     return (
@@ -249,7 +306,9 @@ export function Cooldowns({
     .filter((r) => Date.parse(r.until) > Date.now())
     .map((r) => {
       const limit = r.source === "mirror" ? mirrorUntil : until;
-      return Date.parse(limit) > Date.parse(r.until) ? { ...r, until: limit } : r;
+      return Date.parse(limit) > Date.parse(r.until)
+        ? { ...r, until: limit }
+        : r;
     })
     .sort((a, b) => Date.parse(a.until) - Date.parse(b.until));
   const hasPool = poolEnabled != null;
@@ -263,12 +322,14 @@ export function Cooldowns({
       role="group"
       aria-label="公开来源状态"
       className={
-        "grid grid-cols-2 gap-x-3 gap-y-1.5 border-b border-line px-4 py-2.5 text-[13px] leading-5 " +
-        (dualSource && hasPool ? "sm:grid-cols-3" : "")
+        "grid gap-x-1 gap-y-1.5 border-b border-line px-3 py-2.5 text-[12px] leading-5 sm:px-4 sm:text-[13px] " +
+        (dualSource && hasPool ? "grid-cols-3" : "grid-cols-2")
       }
     >
       <SourceState
         label="官方"
+        live={!!currentWork}
+        work={currentWork?.official}
         count={runningSources?.official}
         until={until}
         waiting={active.some((r) => r.source === "official")}
@@ -276,15 +337,19 @@ export function Cooldowns({
       {dualSource && (
         <SourceState
           label="自建"
+          live={!!currentWork}
+          work={currentWork?.mirror}
           count={runningSources?.mirror}
           until={mirrorUntil}
           waiting={active.some((r) => r.source === "mirror")}
         />
       )}
       {hasPool && (
-        <div className={dualSource ? "col-span-full sm:col-span-1" : ""}>
+        <div className="min-w-0">
           <SourceState
             label="小号池"
+            live={!!currentWork}
+            work={currentWork?.pool}
             pool
             disabled={!poolEnabled}
             count={runningSources?.pool}
@@ -318,7 +383,7 @@ function RouteWaits({ active, limited }) {
   const next = active.find((r) => !r.probing)?.until;
   return (
     <details className="group/cooling border-b border-line text-[13px] leading-5 text-secondary">
-      <summary className="flex min-h-12 cursor-pointer list-none items-center gap-2.5 px-4 py-2 hover:bg-hover">
+      <summary className="flex min-h-11 cursor-pointer list-none items-center gap-2 px-4 hover:bg-hover">
         <Icon
           icon="lucide:timer"
           size={17}
@@ -328,17 +393,12 @@ function RouteWaits({ active, limited }) {
           <b className="font-semibold text-content">
             本站暂缓 {active.length} 类请求
           </b>
-          <span className="block">
-            {limited
-              ? "多账号请求失败，探测时间已计入来源限流"
-              : "多账号请求失败，其他接口继续工作"}
-          </span>
         </span>
         <span className="text-right">
           {next ? (
             <>
-              最早探测
-              <span className="block font-medium text-content">
+              最早探测{" "}
+              <span className="font-medium text-content">
                 <Deadline until={next} relative />
               </span>
             </>
@@ -354,6 +414,9 @@ function RouteWaits({ active, limited }) {
       </summary>
       <div className="px-4 pb-3">
         <p>
+          {limited
+            ? "多账号请求失败，探测时间已计入来源限流。"
+            : "多账号请求失败，其他接口继续工作。"}
           多个账号访问同一类列表时连续失败，等待时间由本站设置。
           {limited
             ? "若来源仍限流，将等限流解除后再探测。"
@@ -449,8 +512,183 @@ function QueueNote({ activity, until, retrying }) {
   return <>当前没有进行中的公开抓取。</>;
 }
 
-export function QueueActivity({ data, retrying, toggle, until }) {
+function LiveActivity({ data, filter, select, until, opening }) {
   const a = data.activity;
+  const b = data.breakdown;
+  const total = a.running + a.retrying + a.queued;
+  const diff = total - (opening?.total ?? total);
+  const change =
+    diff === 0
+      ? "与打开时持平"
+      : "比打开时" + (diff > 0 ? "多 " : "少 ") + Math.abs(diff) + " 项";
+  const options = [
+    [
+      "running",
+      "抓取中",
+      a.running,
+      a.running
+        ? Object.values(data.runningSources ?? {}).filter((n) => n > 0).length +
+          " 个来源在用"
+        : a.queued + a.retrying
+          ? "等待调度"
+          : "空闲",
+    ],
+    [
+      "queued",
+      "排队中",
+      a.queued,
+      <>
+        首次 {b.fresh} · 续抓 {b.continuing}
+      </>,
+    ],
+    [
+      "retry",
+      "等待重试",
+      a.retrying,
+      b.retryCooling ? "接口等待 " + b.retryCooling : "到期 " + b.retryDue,
+    ],
+  ];
+  return (
+    <div
+      role="group"
+      aria-label="公开抓取进度"
+      className="border-b border-line tabular-nums"
+    >
+      <div className="grid grid-cols-[.91fr_1.12fr_1fr] divide-x divide-line py-2 sm:grid-cols-3">
+        {options.map(([key, label, n, description]) => (
+          <button
+            type="button"
+            key={key}
+            aria-label={
+              (key === "retry" ? "自动重试" : "查看" + label) +
+              " " +
+              n +
+              " 项，" +
+              (filter === key ? "显示全部" : "仅看" + label + "的任务")
+            }
+            aria-pressed={filter === key}
+            onClick={() => select(key)}
+            className="flex min-h-15 flex-col items-center justify-center gap-0.5 px-0.5 py-1 hover:bg-hover aria-pressed:bg-accent/10 aria-pressed:text-link motion-safe:transition-colors"
+          >
+            <span className="flex items-center gap-1 text-[13px] font-medium sm:text-sm">
+              <b
+                className={
+                  "text-xl leading-7 font-extrabold sm:text-[22px] " +
+                  (key === "running" && n ? "text-link" : "")
+                }
+              >
+                <Value>{n}</Value>
+              </b>{" "}
+              {label}
+            </span>
+            <span className="text-[12px] leading-5 text-secondary sm:text-[13px]">
+              {description}
+            </span>
+          </button>
+        ))}
+      </div>
+      <details className="group/why text-[13px] leading-5 text-secondary">
+        <summary className="flex min-h-9 list-none items-center gap-1 px-4 hover:bg-hover">
+          <span className="flex flex-1 flex-wrap gap-x-1.5">
+            {until ? (
+              "正在等来源恢复"
+            ) : (
+              <>
+                <span>
+                  队列共 <Value>{total}</Value> 项
+                </span>
+                <span>· {change}</span>
+              </>
+            )}
+          </span>
+          <span className="text-link">队列明细</span>
+          <Icon
+            icon="lucide:chevron-down"
+            size={14}
+            className="motion-safe:transition-transform group-open/why:rotate-180"
+          />
+        </summary>
+        <div className="space-y-2 px-4 pt-1 pb-3">
+          {opening && (
+            <p>
+              打开时共 {opening.total} 项，抓取 {opening.running}、排队{" "}
+              {opening.queued}、重试 {opening.retrying}
+              。转为待补齐或暂停后会移出队列。
+            </p>
+          )}
+          <table
+            className="w-full text-right tabular-nums"
+            aria-label="等待原因"
+          >
+            <thead>
+              <tr>
+                {["当前状态", "接口等待", "到期等调度", "未到时间"].map((h) => (
+                  <th
+                    scope="col"
+                    className="pb-1 font-normal first:text-left"
+                    key={h}
+                  >
+                    {h}
+                  </th>
+                ))}
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-line border-y border-line text-content">
+              <tr>
+                <th scope="row" className="py-1.5 text-left">
+                  排队中
+                </th>
+                <td>{b.queuedCooling}</td>
+                <td>{b.queuedDue}</td>
+                <td>{Math.max(0, a.queued - b.queuedCooling - b.queuedDue)}</td>
+              </tr>
+              <tr>
+                <th scope="row" className="py-1.5 text-left">
+                  等待重试
+                </th>
+                <td>{b.retryCooling}</td>
+                <td>{b.retryDue}</td>
+                <td>{b.retryScheduled}</td>
+              </tr>
+            </tbody>
+          </table>
+          <p>等待按原来源计算。其他来源可提前接手，同一账号依次执行。</p>
+          <p>
+            排队和重试中，{b.accounts} 个账号有 {b.timelines} 项列表任务（含{" "}
+            {b.history} 项历史补抓），另有 {b.replies} 项评论补查。
+          </p>
+          <p>
+            主列表每轮最多 {data.pageBudget} 页。
+            {data.poolEnabled &&
+              "小号池逐页保存进度，切换任务后会从自己的断点续抓。"}
+            点击「抓取中」查看正在执行的任务。
+          </p>
+        </div>
+      </details>
+    </div>
+  );
+}
+
+export function QueueActivity({
+  data,
+  opening,
+  retrying,
+  toggle,
+  until,
+  filter,
+  select,
+}) {
+  const a = data.activity;
+  if (a && data.breakdown)
+    return (
+      <LiveActivity
+        data={data}
+        filter={filter}
+        select={select}
+        until={until}
+        opening={opening}
+      />
+    );
   if (!a)
     return retrying || data.retryCount > 0 ? (
       <button

@@ -1,0 +1,227 @@
+import { expect, test } from "@playwright/test";
+
+const sample = (id) => ({
+  id: String(id),
+  target: "user" + id,
+  mode: "timeline",
+  state: "ready",
+  provider: "fxembed",
+  pages: id,
+  queueStage: "continue",
+  hasProgress: true,
+  attempts: 0,
+  maxAttempts: 12,
+  requestSource: "official",
+});
+async function setup(page) {
+  const jobs = Array.from({ length: 16 }, (_, i) => sample(i + 1));
+  const live = {
+    jobs,
+    watched: [],
+    counts: { all: 60, active: 50, done: 10 },
+    interval: 6,
+    pageBudget: 25,
+    syncSeconds: 3600,
+    targets: [],
+    page: 1,
+    pages: 2,
+    dualSource: true,
+    poolEnabled: true,
+    runningSources: { official: 1, pool: 1 },
+    currentWork: {
+      official: { handle: "user1", pages: 1, id: "1", mode: "timeline" },
+      pool: { handle: "aLongHandle1234", pages: 29, id: "2", mode: "timeline" },
+    },
+    activity: { running: 2, queued: 30, retrying: 18 },
+    breakdown: {
+      fresh: 4,
+      continuing: 26,
+      queuedDue: 10,
+      queuedCooling: 20,
+      retryCooling: 11,
+      retryScheduled: 4,
+      retryDue: 3,
+      history: 15,
+      replies: 6,
+      timelines: 40,
+      accounts: 15,
+    },
+    metrics: {
+      windowMinutes: 15,
+      asOf: new Date().toISOString(),
+      created: 33,
+      completed: 27,
+      requests: 117,
+      succeeded: 103,
+      failed: 14,
+      sources: {
+        official: { requests: 44, succeeded: 36, failed: 8, limited: 1 },
+        mirror: { requests: 13, succeeded: 10, failed: 3, limited: 0 },
+        pool: {
+          requests: 60,
+          succeeded: 57,
+          failed: 3,
+          limited: 1,
+          savedPages: 41,
+          added: 12,
+          duplicates: 42,
+          excluded: 4,
+          emptyPages: 3,
+          measuredPages: 18,
+          lastAt: "2026-02-11T15:30:00Z",
+          lastRoute: "statuses",
+          lastOk: false,
+          lastStatus: 500,
+        },
+      },
+      trend: Array.from({ length: 15 }, (_, i) => ({
+        at: new Date(Date.now() - 60000 * (14 - i)).toISOString(),
+        requests: i + 1,
+        succeeded: i,
+        failed: 1,
+      })),
+    },
+  };
+  const queries = [];
+  await page.route("**/api/**", async (r) => {
+    const u = new URL(r.request().url());
+    if (u.pathname === "/api/crawl") {
+      queries.push(u.searchParams);
+      return r.fulfill({ json: live });
+    }
+    return r.fulfill({
+      json: { posts: 0, accounts: [], jobs: [], targets: [] },
+    });
+  });
+  await page.goto("/crawl");
+  await expect(page.locator('[data-job-id="1"]')).toBeVisible();
+  return { live, queries };
+}
+test("任务维持阅读位置、跟踪跨页并且不遗留过时状态", async ({ page }) => {
+  const { live, queries } = await setup(page);
+  const row = page.locator('[data-job-id="6"]');
+  await row.locator("summary").first().click();
+  await row.evaluate((e) =>
+    window.scrollBy(0, e.getBoundingClientRect().y - 140),
+  );
+  const y = await row.evaluate((e) => e.getBoundingClientRect().y);
+  live.jobs = [sample(22), ...live.jobs.slice().reverse()].filter(
+    (j) => j.id !== "6",
+  );
+  live.watched = [
+    {
+      ...sample(6),
+      pages: 67,
+      state: "leased",
+      queueStage: "running",
+      requestSource: "pool",
+    },
+  ];
+  await page
+    .getByRole("button", { name: "刷新抓取状态" })
+    .evaluate((b) => b.click());
+  await expect(row).toContainText("67 页");
+  await expect(row.locator("details[open]")).toHaveCount(1);
+  expect(queries.at(-1).get("watch").split(",")).toContain("6");
+  expect(
+    Math.abs((await row.evaluate((e) => e.getBoundingClientRect().y)) - y),
+  ).toBeLessThan(10);
+  await row.getByRole("button", { name: /跟踪任务/ }).click();
+  await page.getByRole("button", { name: /查看跟踪/ }).click();
+  await expect(page.locator("[data-job-id]")).toHaveCount(1);
+  await expect(row).toBeVisible();
+  await page.reload();
+  await expect(row).toBeVisible();
+  await expect(page.locator("[data-job-id]")).toHaveCount(1);
+  await row.getByRole("button", { name: /取消跟踪/ }).click();
+  await expect(row).toHaveCount(0);
+});
+for (const width of [320, 390, 1376]) {
+  test("来源表现和新入队完成独立核对 " + width, async ({ page }) => {
+    await page.setViewportSize({ width, height: 900 });
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    const { queries } = await setup(page);
+    const main = page.getByRole("main");
+    await expect(
+      main.getByRole("group", { name: "公开抓取进度" }),
+    ).toContainText("续抓 26");
+    if (width < 1070)
+      await page.getByRole("button", { name: /查看来源表现/ }).click();
+    const performance = page.getByRole("region", { name: "来源表现" });
+    await expect(performance).toBeVisible();
+    await expect(performance).toContainText("95%");
+    await expect(performance).toContainText("41 页");
+    await expect(performance).toContainText("新增 12");
+    await expect(performance).toContainText("新入队");
+    await expect(performance).toContainText("完成");
+    await expect(performance).toContainText("已有 42 条次");
+    await expect(performance).toContainText("空页 3");
+    await performance.getByRole("button", { name: "小号池请求详情" }).click();
+    await expect(
+      performance.getByRole("region", { name: "小号池最近请求" }),
+    ).toContainText("帖子列表 · 失败（500）");
+    await expect(
+      main.getByRole("group", { name: "公开来源状态" }),
+    ).toContainText("@aLongHandle1234");
+    await expect(
+      main.getByRole("group", { name: "公开来源状态" }),
+    ).toContainText("29 页");
+    expect(
+      await page.evaluate(() => document.documentElement.scrollWidth),
+    ).toBeLessThanOrEqual(width);
+    await main.getByRole("button", { name: /查看排队/ }).click();
+    await expect.poll(() => queries.at(-1).get("filter")).toEqual("queued");
+    await expect(main.getByText(/首次 4/).first()).toBeVisible();
+  });
+}
+
+test("打开页时的队列基数跨筛选保持，主动选择新动态才刷新排序", async ({
+  page,
+}) => {
+  const { live } = await setup(page);
+  const title = page.getByRole("group", { name: "公开抓取进度" });
+  await expect(title).toContainText("队列共 50 项");
+  live.activity.queued -= 3;
+  live.watched = [live.jobs.at(-1)];
+  live.jobs = [sample(40), ...live.jobs.slice(0, -1)];
+  await page.getByRole("button", { name: "刷新抓取状态" }).click();
+  await expect(title).toContainText("比打开时少 3 项");
+  const first = page.locator("[data-job-id]").first();
+  await expect(first).toHaveAttribute("data-job-id", "1");
+  await page.getByRole("button", { name: "1 项新动态" }).click();
+  await expect(first).toHaveAttribute("data-job-id", "40");
+  await title.getByRole("button", { name: /查看排队/ }).click();
+  await expect(title.getByRole("button", { name: /查看排队/ })).toHaveAttribute(
+    "aria-pressed",
+    "true",
+  );
+  await expect(title).toContainText("比打开时少 3 项");
+  await title.locator("summary").click();
+  await expect(title.getByText(/小号池逐页保存进度/)).toBeVisible();
+});
+test("跟踪上限、短暂刷新失败与取消操作不会遗留过时的行", async ({ page }) => {
+  await setup(page);
+  const rows = page.locator("[data-job-id]");
+  for (let i = 0; i < 5; i++)
+    await rows
+      .nth(i)
+      .getByRole("button", { name: /跟踪任务/ })
+      .click();
+  await expect(
+    rows.nth(5).getByRole("button", { name: /已跟踪 5 项/ }),
+  ).toBeDisabled();
+  await page.getByRole("button", { name: /查看跟踪/ }).click();
+  await expect(rows).toHaveCount(5);
+  await page.route("**/api/crawl?**", (r) =>
+    r.fulfill({ status: 500, json: { error: "测试中断" } }),
+  );
+  await rows
+    .first()
+    .getByRole("button", { name: /取消跟踪/ })
+    .click();
+  await expect(rows).toHaveCount(4);
+  await expect(page.getByRole("region", { name: "来源表现" })).toContainText(
+    "更新中断",
+  );
+  await expect(rows.first()).toHaveAttribute("data-job-id", "2");
+});

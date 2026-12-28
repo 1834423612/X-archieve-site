@@ -617,8 +617,9 @@ function JobProgress({ job }) {
       )}
       {job.queueStage === "continue" &&
         job.hasProgress &&
+        !job.pages &&
         !poolFirst &&
-        " · 已存断点"}
+        " · 已有进度"}
       {job.replyQueue && job.replyExpected > 0 && (
         <> · 来源记录 {job.replyExpected} 条评论</>
       )}
@@ -635,7 +636,9 @@ function JobProgress({ job }) {
           (poolFirst ? "font-semibold text-content" : "text-secondary")
         }
       >
-        <span className="whitespace-nowrap">小号池 · 已读 {pool.pages} 页</span>
+        <span className="whitespace-nowrap">
+          小号池 · 已读 {pool.pages ?? 0} 页
+        </span>
         <span className="whitespace-nowrap">本轮新增 {pool.added} 条</span>
       </p>
       <p>
@@ -732,7 +735,9 @@ export function JobRow({
         {active && (job.coverageCheck || job.replyRechecks > 0) && (
           <p className="text-link">
             {job.coverageCheck
-              ? "本轮优先补查帖子和本人回复"
+              ? job.poolProgress
+                ? "补查范围 · 帖子和本人回复"
+                : "本轮优先补查帖子和本人回复"
               : "第 " + job.replyRechecks + " 次补查缺失评论"}
           </p>
         )}

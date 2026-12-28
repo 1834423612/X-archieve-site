@@ -1,0 +1,396 @@
+"use client";
+
+import { useEffect, useState, useRef } from "react";
+import { createPortal } from "react-dom";
+import Icon from "./Icon";
+
+const names = { official: "官方", mirror: "自建", pool: "小号池" };
+const number = (n) => (n ?? 0).toLocaleString("zh-CN");
+const percent = ({ requests, succeeded }) =>
+  requests
+    ? (succeeded === requests
+        ? "100"
+        : Math.min(99.9, Math.round((succeeded * 1000) / requests) / 10)) + "%"
+    : "—";
+const clock = (value) =>
+  new Date(value).toLocaleTimeString("zh-CN", { hour12: false });
+const amber = "text-amber-800 [[data-theme=dark]_&]:text-amber-400";
+
+export function Value({ children }) {
+  const ref = useRef(null);
+  const prior = useRef(children);
+  useEffect(() => {
+    const node = ref.current;
+    if (prior.current === children) return;
+    prior.current = children;
+    if (
+      !node ||
+      !node.animate ||
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches
+    )
+      return;
+    const anim = node.animate(
+      [
+        { opacity: 0.6, transform: "translateY(2px)" },
+        { opacity: 1, transform: "translateY(0)" },
+      ],
+      { duration: 200, easing: "cubic-bezier(.16,1,.3,1)" },
+    );
+    return () => anim.cancel();
+  }, [children]);
+  return (
+    <span ref={ref} className="inline-block tabular-nums">
+      {children}
+    </span>
+  );
+}
+
+function RequestHistory({ metrics }) {
+  const [at, setAt] = useState(null);
+  const list = metrics.trend ?? [];
+  const pick = list.find((x) => x.at === at);
+  const max = Math.max(1, ...list.map((x) => x.requests));
+  if (!list.length) return null;
+  return (
+    <div className="mt-3" onMouseLeave={() => setAt(null)}>
+      <div
+        className="flex h-16 items-end gap-0.5"
+        role="group"
+        aria-label="逐分钟查看请求结果"
+      >
+        {list.map((m) => (
+          <button
+            type="button"
+            key={m.at}
+            onMouseEnter={() => setAt(m.at)}
+            onFocus={() => setAt(m.at)}
+            onClick={() => setAt(m.at)}
+            onBlur={() => setAt(null)}
+            onKeyDown={(e) => {
+              if (e.key === "Escape") setAt(null);
+            }}
+            aria-label={
+              clock(m.at) +
+              " 成功 " +
+              m.succeeded +
+              " 次，失败 " +
+              m.failed +
+              " 次"
+            }
+            className={
+              "flex h-full min-w-0 flex-1 flex-col justify-end rounded-sm px-0.5 motion-safe:transition-colors hover:bg-surface " +
+              (pick && m.at !== at ? "opacity-50" : "")
+            }
+          >
+            <span
+              className="w-full rounded-t-sm bg-amber-500 motion-safe:transition-[height] motion-safe:duration-200"
+              style={{ height: (100 * m.failed) / max + "%" }}
+            />
+            <span
+              className={
+                "w-full motion-safe:transition-[height] motion-safe:duration-200 " +
+                (m.requests > 0 ? "bg-accent" : "bg-outline min-h-0.5") +
+                (m.failed ? "" : " rounded-t-sm")
+              }
+              style={{ height: (100 * m.succeeded) / max + "%" }}
+            />
+          </button>
+        ))}
+      </div>
+      <div className="mt-2 flex min-h-5 items-center justify-between gap-2 text-xs text-secondary tabular-nums">
+        <span>{pick ? clock(pick.at).slice(0, 5) : "时段合计"}</span>
+        <span className="ml-auto inline-flex items-center gap-1.5">
+          <span className="size-2 rounded-sm bg-accent" />
+          成功 {number((pick ?? metrics).succeeded)}
+        </span>
+        <span className="inline-flex items-center gap-1.5">
+          <span className="size-2 rounded-sm bg-amber-500" />
+          失败 {number((pick ?? metrics).failed)}
+        </span>
+      </div>
+    </div>
+  );
+}
+
+const routeLabel = {
+  profile: "账号资料",
+  replies: "帖子和回复",
+  statuses: "帖子列表",
+  media: "媒体",
+  articles: "文章",
+  conversation: "会话",
+  status: "单帖",
+  thread: "讨论串",
+};
+function Report({ data, stale, children }) {
+  const m = data.metrics;
+  const { pool } = m.sources;
+  const [source, setSource] = useState(null);
+  const detail = m.sources[source];
+  return (
+    <section aria-label="来源表现" className="text-sm tabular-nums">
+      <div className="p-4">
+        <div className="flex items-baseline justify-between">
+          <h2 className="text-[19px] font-extrabold">来源表现</h2>
+          <span className={"text-[13px] " + (stale ? amber : "text-secondary")}>
+            {stale ? "更新中断" : "近 " + m.windowMinutes + " 分钟"}
+          </span>
+        </div>
+        <div className="mt-3 flex items-baseline justify-between gap-2">
+          <span>
+            <b className="text-[22px] font-extrabold">
+              <Value>{number(m.requests)}</Value>
+            </b>{" "}
+            次请求
+          </span>
+          <span className="text-[13px] text-secondary">
+            成功率 <b className="text-content">{percent(m)}</b>
+          </span>
+        </div>
+        <RequestHistory metrics={m} />
+        <table className="mt-4 w-full text-right text-[13px]">
+          <thead className="text-secondary">
+            <tr>
+              {["来源", "成功 / 请求", "成功率", "限流"].map((title) => (
+                <th
+                  className="pb-2 font-normal first:text-left"
+                  key={title}
+                  scope="col"
+                >
+                  {title}
+                </th>
+              ))}
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-line border-y border-line">
+            {["official", "mirror", "pool"].map((k) => {
+              const s = m.sources[k];
+              if (
+                !s ||
+                (k === "mirror" && !data.dualSource && !s.requests) ||
+                (k === "pool" && !data.poolEnabled && !s.requests)
+              )
+                return null;
+              return (
+                <tr key={k}>
+                  <th
+                    className={
+                      "text-left font-bold " +
+                      (k === source || k === "pool" ? "text-link" : "")
+                    }
+                    scope="row"
+                  >
+                    <button
+                      type="button"
+                      aria-expanded={source === k}
+                      aria-label={names[k] + "请求详情"}
+                      className="inline-flex min-h-10 items-center gap-0.5 hover:text-link"
+                      onClick={() => setSource(source === k ? null : k)}
+                    >
+                      {names[k]}
+                      <Icon
+                        icon="lucide:chevron-down"
+                        size={13}
+                        className={
+                          "text-secondary motion-safe:transition-transform " +
+                          (source === k ? "rotate-180" : "")
+                        }
+                      />
+                    </button>
+                  </th>
+                  <td>
+                    {number(s.succeeded)}{" "}
+                    <span className="text-secondary">
+                      / {number(s.requests)}
+                    </span>
+                  </td>
+                  <td className="font-semibold">
+                    <Value>{percent(s)}</Value>
+                  </td>
+                  <td className={s.limited ? amber : "text-secondary"}>
+                    {s.limited}
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+        {detail && (
+          <div
+            className="border-b border-line py-2.5 text-[13px] leading-5 text-secondary"
+            role="region"
+            aria-label={names[source] + "最近请求"}
+          >
+            <p>
+              <b className="text-content">{names[source]}</b>　失败{" "}
+              {number(detail.failed)} 次，其中限流或要求等待{" "}
+              {number(detail.limited)} 次。
+            </p>
+            {detail.lastAt ? (
+              <p>
+                {clock(detail.lastAt)} ·{" "}
+                {routeLabel[detail.lastRoute] ?? "最近请求"} ·{" "}
+                <span className={detail.lastOk ? "text-content" : amber}>
+                  {detail.lastOk ? "成功" : "失败"}
+                  {detail.lastStatus ? "（" + detail.lastStatus + "）" : ""}
+                </span>
+              </p>
+            ) : (
+              <p>此时段暂无请求明细。</p>
+            )}
+          </div>
+        )}
+        {data.poolEnabled && pool && (
+          <div className="pt-3">
+            <div className="flex flex-wrap items-center justify-between gap-1">
+              <span className="font-bold">小号池列表</span>
+              <span className="text-[13px] text-secondary">
+                {pool.lastAt
+                  ? "最近请求 " + clock(pool.lastAt)
+                  : "窗口内还没有请求"}
+              </span>
+            </div>
+            <p className="mt-1">
+              已处理{" "}
+              <b>
+                <Value>{number(pool.savedPages)}</Value> 页
+              </b>
+              ，新增{" "}
+              <b>
+                <Value>{number(pool.added)}</Value> 条帖子
+              </b>
+            </p>
+            {pool.measuredPages > 0 ? (
+              <p className="mt-1 text-[13px] leading-5 text-secondary">
+                {pool.measuredPages < pool.savedPages && (
+                  <span className="block">
+                    其中 {number(pool.measuredPages)} 页有判重明细
+                  </span>
+                )}
+                已有 {number(pool.duplicates)} 条次 · 排除{" "}
+                {number(pool.excluded)} 条次 ·{" "}
+                <span className="whitespace-nowrap">
+                  空页 {number(pool.emptyPages)}
+                </span>
+              </p>
+            ) : (
+              pool.savedPages > 0 &&
+              !pool.added && (
+                <p className="mt-1 text-[13px] leading-5 text-secondary">
+                  已读取列表，本时段未发现可新增的帖子。
+                </p>
+              )
+            )}
+          </div>
+        )}
+      </div>
+      <div className="border-t border-line p-4">
+        <h3 className="font-bold text-[15px]">任务流转</h3>
+        <div className="mt-2 flex flex-wrap gap-x-5 gap-y-1">
+          <span>
+            新入队{" "}
+            <b>
+              <Value>{number(m.created)}</Value>
+            </b>
+          </span>
+          <span>
+            已完成{" "}
+            <b>
+              <Value>{number(m.completed)}</Value>
+            </b>
+          </span>
+        </div>
+        <p className="mt-1.5 text-[13px] leading-5 text-secondary">
+          自动同步和评论补查会增加队列。翻页和待补齐任务不计入已完成。
+        </p>
+        <details className="group/metric mt-1 text-[13px] leading-5 text-secondary">
+          <summary className="flex min-h-9 w-fit list-none items-center gap-1 text-link">
+            统计说明{" "}
+            <Icon
+              icon="lucide:chevron-down"
+              size={14}
+              className="motion-safe:transition-transform group-open/metric:rotate-180"
+            />
+          </summary>
+          <p>
+            按分钟统计归档站已返回结果的公开请求。一次请求可能触发多次上游读取，限流属于失败。成功返回不代表有新帖。新增只计小号池在列表中首次保存的帖子，含本人回复。
+          </p>
+          <p className="mt-1">
+            统计截至 {clock(m.asOf)}
+            ，批量写入会延迟几秒。不含个人主号、媒体下载和离线包。已完成按当前任务状态估算，重新入队后可能减少。
+          </p>
+          <p className="mt-1">
+            判重按每页本人帖子计算。同一帖跨页出现会重复计次。空页指没有本人帖子的列表页。
+          </p>
+        </details>
+      </div>
+      {children && <div className="border-t border-line">{children}</div>}
+    </section>
+  );
+}
+
+export function QueuePerformance({ data, stale, children }) {
+  const [panel, setPanel] = useState(null);
+  const [open, setOpen] = useState(false);
+  useEffect(() => {
+    const media = window.matchMedia("(min-width: 1070px)");
+    const align = () =>
+      setPanel(
+        media.matches ? document.getElementById("crawl-performance") : null,
+      );
+    align();
+    media.addEventListener("change", align);
+    return () => media.removeEventListener("change", align);
+  }, []);
+  if (!data?.metrics) return children;
+  const report = (
+    <Report data={data} stale={stale}>
+      {children}
+    </Report>
+  );
+  if (panel) return createPortal(report, panel);
+  const { pool } = data.metrics.sources;
+  return (
+    <div className="border-b border-line min-[1070px]:hidden">
+      <button
+        type="button"
+        className="flex min-h-11 w-full items-center gap-2 px-4 text-left text-[13px] hover:bg-hover"
+        onClick={() => setOpen((v) => !v)}
+        aria-expanded={open}
+        aria-label={open ? "收起来源表现" : "查看来源表现"}
+      >
+        <Icon
+          icon="lucide:chart-no-axes-column"
+          size={16}
+          className="shrink-0 text-link"
+        />
+        <span className="flex min-w-0 flex-1 flex-wrap gap-x-1.5 py-1.5 tabular-nums">
+          <b className="max-[420px]:w-full">
+            {stale ? "更新中断" : "近 " + data.metrics.windowMinutes + " 分钟"}
+            {data.poolEnabled && pool?.requests > 0 && " · 小号池"}
+          </b>
+          {data.poolEnabled && pool?.requests ? (
+            <span className="flex flex-wrap gap-x-1">
+              <span>成功 {percent(pool)}</span>
+              <span>· {number(pool.savedPages)} 页</span>
+              <span>· 新增 {number(pool.added)} 条</span>
+            </span>
+          ) : (
+            <span>
+              新入队 {data.metrics.created} · 已完成 {data.metrics.completed}
+            </span>
+          )}
+        </span>
+        <Icon
+          icon="lucide:chevron-down"
+          size={16}
+          className={
+            "shrink-0 text-secondary motion-safe:transition-transform " +
+            (open ? "rotate-180" : "")
+          }
+        />
+      </button>
+      {open && report}
+    </div>
+  );
+}

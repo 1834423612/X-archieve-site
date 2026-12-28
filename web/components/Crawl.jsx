@@ -3,7 +3,9 @@
 import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
 import { Cooldowns, QueueActivity, TimelineRequests } from "./QueueActivity";
-import { api, mutate } from "./client";
+import { useQueueData } from "./useQueueData";
+import { QueuePerformance } from "./QueuePerformance";
+import { mutate } from "./client";
 import { useViewState } from "./useViewMemory";
 import { JobRow, TargetRow } from "./CrawlRows";
 import {
@@ -28,6 +30,9 @@ const filters = {
 const empty = {
   all: "还没有抓取任务",
   active: "没有排队或执行中的任务",
+  queued: "没有排队中的任务",
+  running: "目前没有正在抓取的任务",
+  tracked: "当前没有跟踪中的任务",
   retry: "没有等待自动重试的任务",
   paused: "没有待处理的任务",
   partial: "当前没有已知缺口",
@@ -41,13 +46,13 @@ function Intake({ data, busy, submit }) {
   const locked = busy || count < 1 || count > 50;
   return (
     <form
-      className="px-4 pt-4 pb-3"
+      className="grid grid-cols-[auto_1fr] items-center gap-y-1 px-4 pt-3 pb-1.5"
       onSubmit={async (e) => {
         e.preventDefault();
         if (!locked && (await submit(text))) setText("");
       }}
     >
-      <div className="flex items-start gap-3">
+      <div className="col-span-full flex items-start gap-3">
         <label
           htmlFor="crawl-input"
           className="grid size-10 shrink-0 cursor-text place-items-center rounded-full bg-content text-canvas"
@@ -57,8 +62,8 @@ function Intake({ data, busy, submit }) {
         <div className="group min-w-0 flex-1">
           <textarea
             id="crawl-input"
-            className="block max-h-56 min-h-12 w-full resize-none bg-transparent pt-1.5 text-[17px] leading-6 text-content caret-accent placeholder:text-secondary focus-visible:outline-none sm:text-[19px] [field-sizing:content]"
-            rows={2}
+            className="block max-h-56 min-h-10 w-full resize-none bg-transparent pt-1.5 text-[17px] leading-6 text-content caret-accent placeholder:text-secondary focus-visible:outline-none sm:text-[19px] [field-sizing:content]"
+            rows={1}
             aria-label="帖子链接或账号"
             aria-describedby="crawl-hint"
             placeholder="粘贴帖子链接或 @用户名"
@@ -80,47 +85,51 @@ function Intake({ data, busy, submit }) {
           />
           <p
             id="crawl-hint"
-            className="mt-1 border-b border-line pb-3 text-[13px] text-secondary group-focus-within:border-accent"
+            className="border-b border-line pb-2 text-[13px] text-secondary group-focus-within:border-accent"
           >
-            每行一项，最多 50 项。自动去重，账号定时同步。
+            每行一项，最多 50 项。自动去重，定时同步账号。
           </p>
-          <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
-            <Link href="/manage" className={textButton}>
-              <Icon icon="lucide:file-up" size={17} />
-              导入文件
-            </Link>
-            <div className="ml-auto flex items-center gap-3">
-              {count > 0 && (
-                <span
-                  className={
-                    "text-[13px] tabular-nums " +
-                    (count > 50 ? "text-danger" : "text-secondary")
-                  }
-                >
-                  {count}/50
-                </span>
-              )}
-              <button type="submit" disabled={locked} className={primary}>
-                加入队列
-              </button>
-            </div>
-          </div>
         </div>
       </div>
-      <details className="mt-2 text-[13px] leading-5 text-secondary">
-        <summary className="flex min-h-9 w-fit list-none items-center gap-1.5 hover:text-link">
+      <div className="z-10 col-start-2 row-start-2 flex flex-wrap items-center justify-end gap-x-1 self-start justify-self-end sm:gap-x-4">
+        <Link href="/manage" className={textButton}>
+          <Icon icon="lucide:file-up" size={17} />
+          导入文件
+        </Link>
+        <div className="flex items-center gap-1 sm:gap-3">
+          {count > 0 && (
+            <span
+              className={
+                "text-[13px] tabular-nums " +
+                (count > 50 ? "text-danger" : "text-secondary")
+              }
+            >
+              {count}/50
+            </span>
+          )}
+          <button type="submit" disabled={locked} className={primary}>
+            加入队列
+          </button>
+        </div>
+      </div>
+      <details className="col-start-1 row-start-2 text-[13px] leading-5 text-secondary open:col-span-full">
+        <summary className="flex min-h-10 w-fit list-none items-center gap-1.5 hover:text-link">
           <Icon icon="lucide:globe-2" size={15} />
           {(data?.dualSource || data?.poolEnabled) && (
             <span className="shrink-0 font-medium text-link">
-              {data.dualSource && data.poolEnabled ? "三源" : "双源"}并行 ·
+              {data.dualSource && data.poolEnabled ? "三源" : "双源"}并行
             </span>
           )}
-          {data?.paidFallback
-            ? "FxEmbed · 已启用付费备用来源"
-            : "公开来源与隐私"}
+          <span
+            className={
+              data?.dualSource || data?.poolEnabled ? "hidden sm:inline" : ""
+            }
+          >
+            公开来源与隐私
+          </span>
           <Icon icon="lucide:chevron-down" size={14} />
         </summary>
-        <div className="space-y-1.5 pt-1 pl-5">
+        <div className="space-y-1.5 py-2">
           <p>
             抓取时向 FxEmbed 提交帖子 ID
             或账号，下载媒体时内容分发服务会收到服务器
@@ -136,9 +145,7 @@ function Intake({ data, busy, submit }) {
               。剩余额度偏低时自动放慢。
             </p>
           ) : data?.dualSource ? (
-            <p>
-              FxEmbed 官方与自建来源各自间隔 {data.interval} 秒。
-            </p>
+            <p>FxEmbed 官方与自建来源各自间隔 {data.interval} 秒。</p>
           ) : null}
           {data?.dualSource && (
             <p>
@@ -165,6 +172,11 @@ function Intake({ data, busy, submit }) {
           </p>
         </div>
       </details>
+      {data?.paidFallback && (
+        <p className="col-span-full text-[13px] text-secondary">
+          FxEmbed · 已启用付费备用来源
+        </p>
+      )}
     </form>
   );
 }
@@ -183,89 +195,28 @@ function summary({ queued, added, duplicates, excluded }) {
 }
 
 const defaultView = { filter: "all", page: 1 };
+const emptyPins = [];
+function validPins(value) {
+  return (
+    Array.isArray(value) &&
+    value.length <= 5 &&
+    new Set(value).size === value.length &&
+    value.every((id) => typeof id === "string" && /^[1-9]\d{0,18}$/.test(id))
+  );
+}
 function validQueueView(value) {
   return (
     typeof value?.filter === "string" &&
     (Object.hasOwn(filters, value.filter) ||
-      ["private", "retry"].includes(value.filter)) &&
+      ["private", "retry", "queued", "running", "tracked"].includes(
+        value.filter,
+      )) &&
     Number.isInteger(value.page) &&
     value.page >= 1 &&
     value.page <= 9999999 &&
-    (!["targets", "private"].includes(value.filter) || value.page === 1)
+    (!["targets", "private", "tracked"].includes(value.filter) ||
+      value.page === 1)
   );
-}
-
-function useDashboard(filter, page, ready) {
-  const [snapshot, setSnapshot] = useState(null);
-  const [revision, setRevision] = useState(0);
-  const path =
-    "/crawl?filter=" +
-    (filter === "targets" ? "all" : filter) +
-    "&page=" +
-    page;
-  useEffect(() => {
-    if (!ready) return;
-    const controller = new AbortController();
-    let timer;
-    async function load() {
-      let delay = 8000;
-      try {
-        const data = await api(path, { signal: controller.signal });
-        for (const until of [
-          data.providerCoolingUntil,
-          data.mirrorCoolingUntil,
-          data.poolEnabled && data.poolCoolingUntil,
-          ...(data.routeCooldowns ?? []).map((route) => route.until),
-          data.activity?.nextRetryAt,
-          data.activity?.nextQueuedAt,
-          data.privateFx?.nextAt,
-          data.privateFx?.bindingNextAt,
-          ...(data.privateFx?.targets ?? []).map((item) => item.run?.nextAt),
-        ]) {
-          const wait = Date.parse(until) - Date.now();
-          if (wait > 0) delay = Math.min(delay, Math.max(wait, 250));
-        }
-        if (
-          data.privateFx?.activeId ||
-          [data.privateFx?.blocked, data.privateFx?.bindingBlocked].some(
-            (reason) => reason === "busy" || reason === "interval",
-          )
-        )
-          delay = Math.min(delay, 2000);
-        if (!controller.signal.aborted)
-          setSnapshot({ path, data, updated: new Date() });
-      } catch (error) {
-        if (!controller.signal.aborted)
-          setSnapshot((prev) => ({
-            ...(prev?.path === path ? prev : null),
-            path,
-            error: error.message,
-          }));
-      } finally {
-        if (!controller.signal.aborted)
-          timer = setTimeout(() => {
-            if (!document.hidden) load();
-          }, delay);
-      }
-    }
-    const visible = () => {
-      if (!document.hidden) {
-        clearTimeout(timer);
-        setRevision((r) => r + 1);
-      }
-    };
-    load();
-    document.addEventListener("visibilitychange", visible);
-    return () => {
-      controller.abort();
-      clearTimeout(timer);
-      document.removeEventListener("visibilitychange", visible);
-    };
-  }, [path, revision, ready]);
-  return {
-    ...(snapshot?.path === path ? snapshot : null),
-    refresh: () => setRevision((r) => r + 1),
-  };
 }
 
 export function Crawl({ onChange }) {
@@ -275,11 +226,48 @@ export function Crawl({ onChange }) {
     validQueueView,
   );
   const privateOnly = filter === "private";
-  const { data, error, updated, refresh } = useDashboard(
-    privateOnly ? "all" : filter,
-    page,
-    ready,
+  const [pins, setPins, pinsReady] = useViewState(
+    "crawl-pins",
+    emptyPins,
+    validPins,
+    { sessionOnly: true },
   );
+  const tracked = filter === "tracked";
+  const {
+    data,
+    summary: previous,
+    opening,
+    error,
+    updated,
+    refresh,
+    refreshing,
+    outside,
+  } = useQueueData(filter, page, ready && pinsReady, pins);
+  function track(job) {
+    const id = String(job.id);
+    const pinned = pins.includes(id);
+    const full = !pinned && pins.length >= 5;
+    const label = pinned
+      ? "取消跟踪任务"
+      : full
+        ? "已跟踪 5 项，请先取消一项"
+        : "跟踪任务";
+    return (
+      <button
+        type="button"
+        className={iconButton + " aria-pressed:text-link disabled:opacity-40"}
+        disabled={full}
+        aria-label={label + " " + id}
+        title={label}
+        aria-pressed={pinned}
+        onClick={() =>
+          setPins(pinned ? pins.filter((k) => k !== id) : [...pins, id])
+        }
+      >
+        <Icon icon={pinned ? "lucide:pin-off" : "lucide:pin"} size={17} />
+      </button>
+    );
+  }
   useEffect(() => {
     // The server clamps old page numbers when a live queue shrinks.
     if (data?.page > 0 && data.page < page)
@@ -311,6 +299,7 @@ export function Crawl({ onChange }) {
   }
   async function act(path, message, body = {}, reportError) {
     if (busy) return false;
+    let latest = false;
     setBusy(true);
     setNotice(null);
     try {
@@ -325,6 +314,7 @@ export function Crawl({ onChange }) {
         switchTo(result.added && !result.queued ? "targets" : "all");
       }
       setNotice({ text: message || summary(result) });
+      latest = path === "/crawl" && !!(result.queued || result.added);
       onChange?.();
       return true;
     } catch (e) {
@@ -333,29 +323,58 @@ export function Crawl({ onChange }) {
       return false;
     } finally {
       setBusy(false);
-      refresh();
+      refresh(latest);
     }
   }
+  // Keep the live summary mounted while another tab's rows are loading.
+  const dashboard = data ?? previous;
   const targets = filter === "targets";
-  const rows = targets ? data?.targets : data?.jobs;
+  const rows = targets
+    ? data?.targets
+    : tracked
+      ? data?.jobs?.filter((job) => pins.includes(String(job.id)))
+      : data?.jobs;
   const retrying = filter === "retry";
-  const retryCount = data?.retryCount ?? 0;
+  const viewName =
+    {
+      all: "全部记录",
+      active: "未完成",
+      paused: "待处理",
+      done: "已完成",
+      partial: "待补齐",
+      queued: "排队中",
+      running: "抓取中",
+      retry: "等待重试",
+      tracked: "跟踪任务",
+      targets: "定时同步",
+      private: "需登录",
+    }[filter] ?? "抓取队列";
+  const count =
+    targets || tracked
+      ? rows?.length
+      : privateOnly
+        ? session?.targets.length
+        : retrying
+          ? dashboard?.retryCount
+          : (dashboard?.activity?.[filter] ?? dashboard?.counts?.[filter]);
   const providerUntil =
-    Date.parse(data?.providerCoolingUntil) > Date.now()
-      ? data.providerCoolingUntil
+    Date.parse(dashboard?.providerCoolingUntil) > Date.now()
+      ? dashboard.providerCoolingUntil
       : null;
   const mirrorUntil =
-    data?.dualSource && Date.parse(data.mirrorCoolingUntil) > Date.now()
-      ? data.mirrorCoolingUntil
+    dashboard?.dualSource &&
+    Date.parse(dashboard.mirrorCoolingUntil) > Date.now()
+      ? dashboard.mirrorCoolingUntil
       : null;
   const poolUntil =
-    data?.poolEnabled && Date.parse(data.poolCoolingUntil) > Date.now()
-      ? data.poolCoolingUntil
+    dashboard?.poolEnabled &&
+    Date.parse(dashboard.poolCoolingUntil) > Date.now()
+      ? dashboard.poolCoolingUntil
       : null;
   const allWaiting =
     providerUntil &&
-    (!data.dualSource || mirrorUntil) &&
-    (!data.poolEnabled || poolUntil);
+    (!dashboard.dualSource || mirrorUntil) &&
+    (!dashboard.poolEnabled || poolUntil);
   function paginate(next) {
     setView({ filter, page: next });
     toolbar.current?.scrollIntoView({ block: "start" });
@@ -364,7 +383,7 @@ export function Crawl({ onChange }) {
     <>
       <section className="border-b border-line" aria-label="添加抓取任务">
         <Intake
-          data={data}
+          data={dashboard}
           busy={busy}
           submit={(text) => act("/crawl", null, { text })}
         />
@@ -385,39 +404,58 @@ export function Crawl({ onChange }) {
           ref={toolbar}
           className="flex min-h-12 scroll-mt-14 items-center justify-between gap-2 px-4 pt-1"
         >
-          <h2 className="text-[17px] font-bold">
-            {targets
-              ? "定时同步"
-              : privateOnly
-                ? "需登录"
-                : retrying
-                  ? "等待重试"
-                  : "抓取队列"}
-            {data && (
-              <span className="ml-1.5 text-sm font-normal text-secondary">
-                {targets
-                  ? rows.length
-                  : privateOnly
-                    ? session?.targets.length
-                    : retrying
-                      ? retryCount
-                      : data.counts[filter]}
-              </span>
-            )}
+          <h2 className="shrink-0 text-base font-bold sm:text-[17px]">
+            {viewName}
+            <span className="ml-1.5 text-[13px] font-normal tabular-nums text-secondary">
+              {count?.toLocaleString("zh-CN")}
+            </span>
           </h2>
-          <div className="flex items-center gap-1 text-[13px] text-secondary">
-            {updated && (
-              <span>
-                更新于 {updated.toLocaleTimeString("zh-CN", { hour12: false })}
-              </span>
+          <div className="flex min-w-0 items-center gap-0.5 text-[13px] text-secondary">
+            {outside > 0 && !error ? (
+              <button
+                type="button"
+                className="min-h-10 truncate px-1 font-semibold text-link hover:underline"
+                title="按最新进度重新排序"
+                onClick={() => refresh(true)}
+              >
+                {outside} 项新动态
+              </button>
+            ) : (
+              updated && (
+                <span className="truncate tabular-nums max-[360px]:hidden">
+                  <span className="max-[450px]:hidden">
+                    {error ? "上次更新 " : "更新于 "}
+                  </span>
+                  {updated.toLocaleTimeString("zh-CN", { hour12: false })}
+                </span>
+              )
             )}
             <button
+              type="button"
+              aria-label={
+                tracked ? "退出跟踪" : "查看跟踪任务 " + pins.length + " 项"
+              }
+              aria-pressed={tracked}
+              title="查看跟踪任务（最多 5 项）"
+              className="flex min-h-10 shrink-0 items-center gap-1 rounded-full px-2 hover:bg-surface aria-pressed:font-bold aria-pressed:text-link"
+              onClick={() => switchTo(tracked ? "all" : "tracked")}
+            >
+              <Icon icon="lucide:pin" size={15} />
+              <span>跟踪 {pins.length || ""}</span>
+            </button>
+            <button
+              type="button"
               className={iconButton}
               aria-label="刷新抓取状态"
               title="刷新抓取状态"
-              onClick={refresh}
+              onClick={() => refresh()}
+              disabled={refreshing}
             >
-              <Icon icon="lucide:refresh-cw" size={17} />
+              <Icon
+                icon="lucide:refresh-cw"
+                className={refreshing ? "motion-safe:animate-spin" : ""}
+                size={17}
+              />
             </button>
           </div>
         </div>
@@ -451,26 +489,35 @@ export function Crawl({ onChange }) {
             这里只列出仍缺少帖子或回复的最新记录。补查启动后，任务会移到「未完成」。
           </p>
         )}
-        {data && ["all", "active", "retry"].includes(filter) && (
-          <QueueActivity
-            data={data}
-            until={allWaiting}
-            retrying={retrying}
-            toggle={() => switchTo(retrying ? "all" : "retry")}
-          />
-        )}
-        {data && filter !== "done" && (
+        {dashboard &&
+          ["all", "active", "retry", "queued", "running"].includes(filter) && (
+            <QueueActivity
+              data={dashboard}
+              opening={opening}
+              until={allWaiting}
+              retrying={retrying}
+              filter={filter}
+              select={(key) => switchTo(filter === key ? "all" : key)}
+              toggle={() => switchTo(retrying ? "all" : "retry")}
+            />
+          )}
+        {dashboard && filter !== "done" && (
           <Cooldowns
             until={providerUntil}
-            dualSource={data.dualSource && !privateOnly}
+            dualSource={dashboard.dualSource && !privateOnly}
             mirrorUntil={mirrorUntil}
-            poolEnabled={privateOnly ? undefined : data.poolEnabled}
+            poolEnabled={privateOnly ? undefined : dashboard.poolEnabled}
             poolUntil={privateOnly ? null : poolUntil}
-            runningSources={data.runningSources}
-            routes={privateOnly ? [] : data.routeCooldowns}
+            runningSources={dashboard.runningSources}
+            currentWork={privateOnly ? null : dashboard.currentWork}
+            routes={privateOnly ? [] : dashboard.routeCooldowns}
           />
         )}
-        {!privateOnly && <TimelineRequests rows={data?.timelineRequests} />}
+        <QueuePerformance data={dashboard} stale={!!error}>
+          {!privateOnly && (
+            <TimelineRequests rows={dashboard?.timelineRequests} />
+          )}
+        </QueuePerformance>
         {session && (
           <PrivateFilter
             session={session}
@@ -483,6 +530,18 @@ export function Crawl({ onChange }) {
           <div className="px-4">
             <ErrorBox text={error} retry={refresh} />
           </div>
+        )}
+        {tracked && pins.length > 0 && data && rows.length < pins.length && (
+          <button
+            className={textButton}
+            onClick={() =>
+              setPins(
+                pins.filter((id) => rows.some((job) => String(job.id) === id)),
+              )
+            }
+          >
+            清除 {pins.length - rows.length} 项不可见的跟踪记录
+          </button>
         )}
         {!data ? (
           !error && <Loading />
@@ -516,6 +575,7 @@ export function Crawl({ onChange }) {
                   <JobRow
                     key={job.id}
                     job={job}
+                    tracking={track(job)}
                     dualSource={data.dualSource || data.poolEnabled}
                     openPrivate={openPrivate(job)}
                     busy={busy}
@@ -534,11 +594,13 @@ export function Crawl({ onChange }) {
           <div className="mx-auto max-w-[360px] px-6 py-10">
             <h3 className="text-[19px] font-bold">{empty[filter]}</h3>
             <p className="mt-2 text-sm text-secondary">
-              {targets
-                ? "在上方输入 @用户名，即可定时检查新帖。"
-                : filter === "all"
-                  ? "在上方粘贴 X 链接。抓取开始后，可在这里查看来源、进度和评论。"
-                  : "切换到「全部」查看其他抓取任务。"}
+              {tracked
+                ? "点击任务旁的图钉，最多同时跟踪 5 项。跟踪不改变执行顺序。"
+                : targets
+                  ? "在上方输入 @用户名，即可定时检查新帖。"
+                  : filter === "all"
+                    ? "在上方粘贴 X 链接。抓取开始后，可在这里查看来源、进度和评论。"
+                    : "切换到「全部」查看其他抓取任务。"}
             </p>
           </div>
         )}

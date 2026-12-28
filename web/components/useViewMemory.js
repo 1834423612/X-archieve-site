@@ -15,17 +15,22 @@ function preference(key, validate) {
   }
 }
 
-export function useViewState(key, fallback, validate) {
+export function useViewState(
+  key,
+  fallback,
+  validate,
+  { sessionOnly = false } = {},
+) {
   const [value, setValue] = useState(fallback);
   const [bound, bind] = useState(null);
   useLayoutEffect(() => {
-    const view = enterView();
-    setValue(view.fields.get(key) ?? preference(key, validate) ?? fallback);
+    const view = sessionOnly ? null : enterView();
+    setValue(view?.fields.get(key) ?? preference(key, validate) ?? fallback);
     bind({ view, key });
-  }, [key, fallback, validate]);
+  }, [key, fallback, validate, sessionOnly]);
   useLayoutEffect(() => {
     if (bound?.key !== key) return;
-    bound.view.fields.set(key, value);
+    bound.view?.fields.set(key, value);
     if (!validate?.(value)) return;
     try {
       sessionStorage.setItem("archive.ui." + key, JSON.stringify(value));

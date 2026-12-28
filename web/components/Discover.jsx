@@ -578,7 +578,9 @@ export function Sidebar({ section, filters, actions, accounts, open }) {
           </Link>
         </section>
       )}
-      {data && (
+      {section === "crawl" ? (
+        <div id="crawl-performance" className={container + " empty:hidden"} />
+      ) : data && (
         <section className={container}>
           <h2 className={heading}>归档动态</h2>
           {[
