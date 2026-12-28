@@ -53,6 +53,223 @@ class MirrorTests(TestCase):
         self.assertIsNone(jobs.claim(self.db, lane="mirror"))
         self.assertIn("mirror", jobs.queue_lanes())
 
+    def test_healthy_bound_accounts_work_on_both_hosts_without_waiting_for_a_failure(self):
+        self.stalled()
+        self.db.execute("UPDATE jobs SET last_error_code=NULL,attempts=0")
+        self.db.execute("""INSERT INTO targets(handle,source,state,user_id)
+                        VALUES ('next','fxembed','syncing','91')""")
+        queue(
+            self.db,
+            "timeline",
+            "another",
+            {"handle": "next", "source": "fxembed", "scope": "another", "anchorUserId": "91"},
+        )
+        a = jobs.claim(self.db, lane="source")
+        b = self.take()
+        self.assertNotEqual(a["payload"]["handle"], b["payload"]["handle"])
+        self.assertTrue(b["lease_owner"].startswith("mirror-"))
+        self.assertIsNone(jobs.claim(self.db, lane="source"))
+        self.assertEqual(b["attempts"], 0)
+
+    def test_unrelated_official_limit_still_allows_guest_work_and_independent_pagination(self):
+        self.stalled()
+        self.db.execute("insert into provider_cooldowns values ('fxembed',now()+interval '1 hour')")
+        self.db.execute("insert into public_supplements values ('9',now()-interval '2 hours')")
+        self.db.execute("update jobs set run_after=now()+interval '20 minutes'")
+        self.transport.return_value = {"results": [row("110")], "cursor": {"bottom": "guest-a"}}
+        self.assertIsNone(jobs.claim(self.db, lane="source"))
+        jobs.process_mirror(self.db, self.take())
+        self.transport.return_value = {"results": [row("111")]}
+        jobs.process_mirror(self.db, self.take())
+        self.assertEqual(self.transport.call_args.args[1]["cursor"], "guest-a")
+        self.assertIsNone(jobs.claim(self.db, lane="mirror"))
+        self.assertEqual(feed(self.db, {})["total"], 2)
+        checkpoint = self.db.execute("""select attempts, run_after>now() deferred, cursor
+                from jobs join source_progress on scope='abc:fxembed' where dedupe_key='abc'""").fetchone()
+        self.assertEqual(checkpoint, dict(attempts=3, deferred=True, cursor="private-cursor"))
+
+    def test_mirror_failure_retries_same_guest_cursor_not_head_and_never_charges_primary(self):
+        self.stalled()
+        self.cool_primary()
+        self.transport.side_effect = [
+            {"results": [row("120")], "cursor": {"bottom": "stay-here"}},
+            UpstreamError(500),
+            {"results": [row("121")]},
+        ]
+        jobs.process_mirror(self.db, self.take())
+        jobs.process_mirror(self.db, self.take())
+        self.assertIsNone(jobs.claim(self.db, lane="mirror"))
+        self.db.execute("update public_mirror_progress set retry_at=now()")
+        jobs.process_mirror(self.db, self.take())
+        self.assertEqual(
+            [c.args[1].get("cursor") for c in self.transport.call_args_list],
+            [None, "stay-here", "stay-here"],
+        )
+        self.assertIsNone(jobs.claim(self.db, lane="mirror"))
+        self.db.execute("delete from timeline_health")
+        job = jobs.claim(self.db, lane="source")
+        self.assertEqual(job["attempts"], 4)
+        self.transport.side_effect = None
+        self.transport.return_value = {"results": [row("120"), row("122")]}
+        jobs.process(self.db, job)
+        self.assertEqual(self.transport.call_args.args[1]["cursor"], "private-cursor")
+        self.assertEqual(feed(self.db, {})["total"], 3)
+
+    def test_guest_progress_shared_across_backlog_jobs_but_not_lists(self):
+        self.stalled()
+        self.cool_primary()
+        self.transport.return_value = {"results": [row("114")], "cursor": {"bottom": "guest-n"}}
+        jobs.process_mirror(self.db, self.take())
+        self.db.execute("update jobs set state='paused',last_error_code='manual_pause'")
+        queue(
+            self.db,
+            "timeline",
+            "new",
+            {
+                "source": "fxembed",
+                "scope": "new",
+                "handle": "folio",
+                "anchorUserId": "9",
+                "profileRoute": "media",
+                "backlog": True,
+            },
+        )
+        self.transport.return_value = {"results": [row("115")]}
+        jobs.process_mirror(self.db, self.take())
+        self.assertIsNone(self.transport.call_args.args[1]["cursor"])
+        self.assertTrue(self.transport.call_args.args[0].endswith("/media"))
+        self.db.execute("update jobs set state='ready',last_error_code='http_500' where dedupe_key='abc'")
+        jobs.process_mirror(self.db, self.take())
+        self.assertEqual(self.transport.call_args.args[1]["cursor"], "guest-n")
+
+    def test_post_only_queues_use_both_hosts_and_continuations_wait_for_their_issuer(self):
+        for pid in ("201", "202"):
+            queue(self.db, "status", "post-" + pid, {"source": "fxembed", "id": pid})
+        first = jobs.claim(self.db, lane="source")
+        other = self.take()
+        self.assertNotEqual(first["payload"]["id"], other["payload"]["id"])
+        self.assertEqual(other["attempts"], 1)
+        pid = other["payload"]["id"]
+        self.transport.return_value = {
+            "status": {**row(pid), "replies": 1},
+            "replies": [],
+            "cursor": {"bottom": "only-on-mirror"},
+        }
+        jobs.process(self.db, other)
+        self.assertTrue(self.transport.call_args.args[0].startswith(MIRROR))
+        self.db.execute("update jobs set run_after=now()")
+        self.db.execute(
+            "insert into provider_cooldowns values ('fxembed_mirror',now()+interval '5 minutes')"
+        )
+        self.assertIsNone(jobs.claim(self.db, lane="source"))
+        self.assertIsNone(jobs.claim(self.db, lane="mirror"))
+        self.db.execute("update provider_cooldowns set provider='fxembed'")
+        task = jobs.claim(self.db, lane="source")
+        self.assertEqual(task["job_id"], other["job_id"])
+        self.transport.return_value = {
+            "status": None,
+            "replies": [{**row("203"), "replying_to": {"status": pid}}],
+        }
+        jobs.process(self.db, task)
+        self.assertTrue(self.transport.call_args.args[0].startswith(MIRROR))
+        self.assertEqual(self.transport.call_args.args[1]["cursor"], "only-on-mirror")
+
+    def test_real_limit_gates_same_target_and_not_unrelated_work_on_healthy_host(self):
+        self.stalled()
+        self.transport.side_effect = UpstreamError(429, 700)
+        jobs.process_mirror(self.db, self.take())
+        self.assertIsNone(jobs.claim(self.db, lane="source"))
+        queue(self.db, "status", "other", {"source": "fxembed", "id": "302"})
+        job = jobs.claim(self.db, lane="source")
+        self.assertEqual(job["payload"]["id"], "302")
+        self.assertEqual(
+            self.db.execute("select provider from provider_cooldowns").fetchone()["provider"],
+            "fxembed_mirror",
+        )
+
+    def test_refused_or_private_targets_do_not_enter_mixed_post_queue(self):
+        for i, p in enumerate(
+            [{"privateUid": "9"}, {"mark": "liked"}, {"replyQueue": True, "userId": "9"}]
+        ):
+            queue(self.db, "status", "q" + str(i), {"source": "fxembed", "id": str(100 + i), **p})
+        self.db.execute("insert into protected_authors(user_id,handle) values ('9','folio')")
+        self.assertIsNone(jobs.claim(self.db, lane="mirror"))
+
+    def test_mirror_wait_before_dispatch_leaves_primary_eligible(self):
+        self.stalled()
+        j = self.take()
+        j["_mirrorLease"] = True
+        until = self.db.execute("select now()+interval '30 minutes' as until").fetchone()["until"]
+        jobs.handle_failure(self.db, j, jobs.provider_limit.Waiting(until))
+        self.assertIsNotNone(jobs.claim(self.db, lane="source"))
+
+    def test_healthy_replies_and_ordinary_lists_use_independent_issuer_positions(self):
+        self.stalled()
+        self.db.execute("""update jobs set attempts=0,last_error_code=null,
+            payload=payload||'{"profileRoute":"replies"}'::jsonb""")
+        self.transport.side_effect = [
+            {"results": [row("501")], "cursor": {"bottom": "guest-1"}},
+            {"results": [row("502")], "cursor": {"bottom": "reply-2"}},
+            {"results": [row("503")], "cursor": {"bottom": "guest-2"}},
+        ]
+        jobs.process_mirror(self.db, self.take())
+        self.assertIsNone(jobs.claim(self.db, lane="mirror"))
+        jobs.process(self.db, jobs.claim(self.db, lane="source"))
+        self.db.execute("update jobs set run_after=now()")
+        # All steps in this test run inside one transaction, so now() is frozen.
+        self.db.execute("update source_progress set updated_at=clock_timestamp()")
+        jobs.process_mirror(self.db, self.take())
+        self.assertEqual(
+            [
+                (args.args[0].split("/2/")[0], args.args[1].get("cursor"))
+                for args in self.transport.call_args_list
+            ],
+            [(MIRROR, None), (PRIMARY, "private-cursor"), (MIRROR, "guest-1")],
+        )
+        self.assertEqual(
+            self.db.execute("select cursor from source_progress").fetchone()["cursor"], "reply-2"
+        )
+        self.assertEqual(feed(self.db, {})["total"], 3)
+
+    def test_primary_retry_after_keeps_only_its_owner_off_the_mirror(self):
+        self.stalled()
+        task = jobs.claim(self.db, lane="source")
+        jobs.handle_failure(self.db, task, UpstreamError(503, 320))
+        self.db.execute("update jobs set run_after=now()")
+        self.assertIsNone(jobs.claim(self.db, lane="mirror"))
+        queue(self.db, "status", "clear", {"source": "fxembed", "id": "501"})
+        self.assertEqual(self.take()["payload"]["id"], "501")
+
+    def test_unbound_access_refusal_never_replays_on_the_other_host(self):
+        enqueue(self.db, [("handle", "folio")])
+        jobs.schedule(self.db)
+        j = self.take()
+        self.transport.side_effect = UpstreamError(403)
+        with self.assertRaises(UpstreamError) as denied:
+            jobs.process_mirror(self.db, j)
+        jobs.handle_failure(self.db, j, denied.exception)
+        self.assertIsNone(jobs.claim(self.db, lane="source"))
+        self.assertIsNone(jobs.claim(self.db, lane="mirror"))
+        self.assertEqual(self.transport.call_count, 1)
+
+    def test_mirror_checks_a_new_head_incrementally_after_empty_change(self):
+        self.stalled()
+        self.cool_primary()
+        self.transport.return_value = {"results": [row("101"), row("102")]}
+        jobs.process_mirror(self.db, self.take())
+        self.assertIsNone(jobs.claim(self.db, lane="mirror"))
+        self.db.execute("update public_mirror_progress set retry_at=now()")
+        self.transport.return_value = {
+            "results": [row("103"), row("101"), row("102")],
+            "cursor": {"bottom": "joined"},
+        }
+        jobs.process_mirror(self.db, self.take())
+        self.assertIsNone(jobs.claim(self.db, lane="mirror"))
+        self.assertEqual(feed(self.db, {})["total"], 3)
+        self.assertEqual(
+            self.db.execute("select page from public_mirror_progress").fetchone()["page"], None
+        )
+
     def test_mirror_profile_handoff_is_not_an_attempt_or_new_job(self):
         enqueue(self.db, [("handle", "folio")])
         jobs.schedule(self.db)
@@ -69,6 +286,58 @@ class MirrorTests(TestCase):
         self.assertEqual(self.transport.call_args.args[0], PRIMARY + "/2/profile/id:9/statuses")
         self.assertEqual(feed(self.db, {})["total"], 1)
         self.assertTrue(dashboard(self.db, {})["dualSource"])
+
+    def test_bound_mirror_head_denial_including_retry_after_never_hands_off(self):
+        self.stalled()
+        self.db.execute("delete from source_progress")
+        self.db.execute("update jobs set attempts=0,last_error_code=null")
+        task = self.take()
+        self.transport.side_effect = UpstreamError(403, 180)
+        with self.assertRaises(UpstreamError) as denied:
+            jobs.process_mirror(self.db, task)
+        jobs.handle_failure(self.db, task, denied.exception)
+        row = self.db.execute("select state,last_error_code from jobs").fetchone()
+        self.assertEqual(row, {"state": "paused", "last_error_code": "http_403"})
+        self.assertEqual(
+            self.db.execute("select provider from provider_cooldowns").fetchone()["provider"],
+            "fxembed_mirror",
+        )
+
+    def test_protection_between_mirrored_comment_pages_prevents_dispatch_even_on_primary(self):
+        queue(self.db, "status", "post", {"id": "73", "source": "fxembed"})
+        self.transport.return_value = {
+            "status": {**row("73"), "replies": 2},
+            "replies": [],
+            "cursor": {"bottom": "secret-next"},
+        }
+        jobs.process(self.db, self.take())
+        self.db.execute("update jobs set run_after=now()")
+        self.db.execute("insert into protected_authors(user_id,handle) values ('9','folio')")
+        self.assertIsNone(jobs.claim(self.db, lane="mirror"))
+        task = jobs.claim(self.db, lane="source")
+        jobs.process(self.db, task)
+        self.assertEqual(self.transport.call_count, 1)
+        self.assertEqual(self.db.execute("select state from jobs").fetchone()["state"], "paused")
+        self.assertEqual(
+            self.db.execute("select cursor from source_progress").fetchone()["cursor"], "secret-next"
+        )
+
+    def test_manual_post_and_known_owner_cannot_lease_on_both_hosts(self):
+        queue(self.db, "status", "post", {"id": "73", "source": "fxembed"})
+        self.transport.return_value = {"status": row("73"), "replies": []}
+        jobs.process(self.db, self.take())
+        self.stalled()
+        job = jobs.claim(self.db, lane="source")
+        self.assertEqual(job["job_type"], "timeline")
+        queue(self.db, "status", "recheck", {"id": "73", "source": "fxembed"})
+        self.assertIsNone(jobs.claim(self.db, lane="mirror"))
+
+    def test_unsent_mirror_first_post_refunds_lease_and_does_not_hold_primary(self):
+        queue(self.db, "status", "post", {"id": "73", "source": "fxembed"})
+        task = self.take()
+        until = self.db.execute("select now()+interval '30 minutes' as until").fetchone()["until"]
+        jobs.handle_failure(self.db, task, jobs.provider_limit.Waiting(until, provider="fxembed_mirror"))
+        self.assertEqual(jobs.claim(self.db, lane="source")["attempts"], 1)
 
     def test_anonymous_mirror_can_only_supply_a_hint_until_exact_public_identity(self):
         enqueue(self.db, [("handle", "folio")])
@@ -222,6 +491,7 @@ class MirrorTests(TestCase):
                          VALUES ('official','statuses',true,1,now()+interval '60 seconds')""")
 
     def test_mirror_can_advance_its_own_cursor_only_while_primary_is_cooling(self):
+        self.enterContext(patch.dict("os.environ", {"ARCHIVE_PAGES_PER_RUN":"3"}))
         self.stalled()
         self.transport.return_value = {"results": [row("101")], "cursor": {"bottom": "guest-1"}}
         jobs.process_mirror(self.db, self.take())
@@ -246,6 +516,11 @@ class MirrorTests(TestCase):
         record = dashboard(self.db, {})["jobs"][0]
         self.assertEqual(record["mirror"]["added"], 3)
         self.assertNotIn("guest-", str(record))
+        self.db.execute("update public_mirror_progress set retry_at=now()")
+        self.transport.return_value={"results":[row("104")]}
+        jobs.process_mirror(self.db,self.take())
+        self.assertEqual(self.transport.call_args.args[1]["cursor"],"guest-3")
+        self.assertEqual(feed(self.db,{})["total"],4)
 
     def test_mirror_never_continues_a_downgraded_response(self):
         self.stalled()
@@ -267,12 +542,31 @@ class MirrorTests(TestCase):
         self.assertIsNone(jobs.claim(self.db, lane="mirror"))
         self.assertEqual(feed(self.db, {})["total"], 1)
 
-    def test_mirror_continuation_rechecks_host_and_honors_global_pause(self):
+    def test_guest_empty_page_can_pass_one_filter_boundary_without_an_infinite_loop(self):
+        self.stalled()
+        self.cool_primary()
+        self.transport.side_effect = [
+            {"results": [], "cursor": {"bottom": "sparse"}},
+            {"results": [row("55")], "cursor": {"bottom": "after"}},
+            {"results": [], "cursor": {"bottom": "last"}},
+            {"results": [], "cursor": {"bottom": "stop"}},
+        ]
+        for _ in range(4):
+            jobs.process_mirror(self.db, self.take())
+        self.assertIsNone(jobs.claim(self.db, lane="mirror"))
+        self.assertEqual(feed(self.db, {})["total"], 1)
+        self.assertEqual(
+            [c.args[1].get("cursor") for c in self.transport.call_args_list],
+            [None, "sparse", "after", "last"],
+        )
+        self.assertNotIn("sparse", str(dashboard(self.db, {})))
+
+    def test_mirror_continuation_rechecks_host_and_honors_mirror_pause(self):
         self.stalled()
         self.cool_primary()
         self.transport.return_value = {"results": [row("111")], "cursor": {"bottom": "guest-a"}}
         jobs.process_mirror(self.db, self.take())
-        self.db.execute("INSERT INTO provider_cooldowns VALUES ('fxembed',now()+interval '5 minutes')")
+        self.db.execute("INSERT INTO provider_cooldowns VALUES ('fxembed_mirror',now()+interval '5 minutes')")
         self.assertIsNone(jobs.claim(self.db, lane="mirror"))
         self.db.execute("DELETE FROM provider_cooldowns")
         with patch.dict("os.environ", {"FXEMBED_SECONDARY_ORIGIN": "https://other.example.org"}):
@@ -314,7 +608,7 @@ class MirrorTests(TestCase):
                 )
         self.transport.assert_not_called()
 
-    def test_rate_limit_applies_to_both(self):
+    def test_rate_limit_applies_to_same_job_on_both_hosts(self):
         self.stalled()
         self.transport.side_effect = UpstreamError(429, 700)
         jobs.process_mirror(self.db, self.take())

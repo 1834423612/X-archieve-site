@@ -13,7 +13,13 @@ import urllib3
 from psycopg import OperationalError, Pipeline, sql
 from psycopg.types.json import Jsonb
 
-from . import provider_limit, public_recovery, reply_queue, route_health
+from . import (
+    mirror_progress,
+    provider_limit,
+    public_recovery,
+    reply_queue,
+    route_health,
+)
 from .database import ROOT, connect, migrate
 from .export_jobs import build_export, reap_exports, wait_for_export
 from .ingest import digest, guard, ingest_page, queue, save_public_profile
@@ -69,26 +75,7 @@ _LANES = {
     "source": sql.SQL("job_type NOT IN ('download','reading_export')"),
     "download": sql.SQL("job_type='download'"),
     "export": sql.SQL("job_type='reading_export'"),
-    "mirror": sql.SQL("""job_type='timeline' AND payload->>'source'='fxembed'
-        AND state='ready' AND NOT payload ?| ARRAY['anchorPostId','privateUid']
-        AND EXISTS (SELECT FROM targets t WHERE t.handle=jobs.payload->>'handle'
-            AND t.state IN ('syncing','waiting','ready') AND t.source='fxembed'
-            AND NOT EXISTS (SELECT FROM protected_authors a WHERE a.user_id=t.user_id)
-            AND ((t.user_id IS NULL AND NOT jobs.payload ? 'mirror') OR
-                t.user_id IS NOT NULL AND
-                (jobs.last_error_code ~ '^http_5[0-9]{2}$' OR jobs.last_error_code IN
-                    ('ReadTimeoutError','TimeoutError','ConnectTimeoutError','http_408'))
-                AND (NOT EXISTS (SELECT FROM public_supplements s WHERE s.user_id=t.user_id
-                     AND s.checked_at>now()-interval '24 hours')
-                  OR (jobs.payload ? 'supplementPage'
-                    AND EXISTS (SELECT FROM public_supplements s WHERE s.user_id=t.user_id
-                              AND s.checked_at>now()-interval '15 minutes')
-                    AND EXISTS (SELECT FROM timeline_health h
-                              WHERE h.source='official' AND h.route=jobs.payload->>'profileRoute'
-                              AND h.retry_at>now() AND NOT h.probing
-                              AND h.pagination=EXISTS (SELECT FROM source_progress sp
-                                  WHERE sp.scope=coalesce(jobs.payload->>'scope',jobs.job_id::text)||':fxembed'
-                                  AND sp.cursor IS NOT NULL))))))"""),
+    "mirror": mirror_progress.CANDIDATES,
 }
 
 
@@ -106,11 +93,11 @@ def claim(db, *, lane="all"):
             SELECT FROM jobs busy WHERE busy.job_id<>jobs.job_id
             AND busy.state='leased' AND busy.lease_until>clock_timestamp()
             AND busy.job_type IN ('status','timeline','window') AND (
-                busy.payload->>'handle'=jobs.payload->>'handle'
+                coalesce(busy.payload->>'handle',busy.payload->>'replyHandle')=
+                   coalesce(jobs.payload->>'handle',jobs.payload->>'replyHandle')
                 OR busy.payload->>'id'=jobs.payload->>'id'
                 OR busy.payload->>'scope'=jobs.payload->>'scope'
-                OR coalesce(busy.payload->>'anchorUserId',busy.payload->>'userId')=
-                   coalesce(jobs.payload->>'anchorUserId',jobs.payload->>'userId')))""")
+                OR public_job_owner(busy.payload)=public_job_owner(jobs.payload)))""")
     # Expired-lease cleanup must not wait for a different lane's final commit.
     db.execute(
         sql.SQL("""WITH expired AS (
@@ -120,16 +107,18 @@ def claim(db, *, lane="all"):
                 last_error_code='lease_expired' FROM expired WHERE jobs.job_id=expired.job_id""").format(jobs)
     )
     health_join = health_rank = sql.SQL("")
+    provider = sql.SQL("jobs.payload->>'source'")
+    due = sql.SQL("((jobs.state='ready' AND run_after<=now()) OR (jobs.state='leased' AND lease_until<now()))")
+    if lane in ("mirror", "source", "archive", "all"):
+        jobs += mirror_progress.AVAILABLE
     if lane == "mirror":
-        # A supplement must not take the first probe from the primary lane.
-        jobs += sql.SQL(" AND NOT EXISTS (SELECT FROM provider_cooldowns WHERE provider='fxembed')")
-        jobs += sql.SQL(""" AND NOT EXISTS (
-            SELECT FROM timeline_health h WHERE h.source='mirror' AND h.retry_at>now()
-            AND h.pagination=(jobs.payload ? 'supplementPage')
-            AND h.route=CASE WHEN jobs.payload->>'profileRoute' IN ('media','articles')
-                 THEN jobs.payload->>'profileRoute' ELSE 'statuses' END
-            AND EXISTS (SELECT FROM targets t WHERE t.handle=jobs.payload->>'handle' AND t.user_id IS NOT NULL))""")
+        health_join, health_rank = mirror_progress.JOINS, mirror_progress.RANK
+        due = sql.SQL("TRUE") + mirror_progress.ELIGIBLE
+        provider = sql.SQL("'fxembed_mirror'")
     elif lane in ("source", "archive", "all"):
+        provider = sql.SQL("CASE WHEN {} THEN 'fxembed_mirror' ELSE jobs.payload->>'source' END").format(
+            mirror_progress.PINNED
+        )
         # Skip an entire failing list before the lease or attempts change.
         # A first page with no fixed route can still use a healthy alternative.
         health_join = sql.SQL(""" LEFT JOIN timeline_health h ON h.source='official'
@@ -152,16 +141,15 @@ def claim(db, *, lane="all"):
             END,""")
     return db.execute(
         sql.SQL("""WITH candidate AS (
-        SELECT job_id FROM jobs {} WHERE {} AND attempts<max_attempts AND
-          ((state='ready' AND run_after<=now()) OR (state='leased' AND lease_until<now()))
-          AND NOT EXISTS (SELECT FROM provider_cooldowns WHERE provider=jobs.payload->>'source'
+        SELECT jobs.job_id FROM jobs {} WHERE {} AND attempts<max_attempts AND {}
+          AND NOT EXISTS (SELECT FROM provider_cooldowns WHERE provider={}
                           AND retry_at>now())
         ORDER BY CASE WHEN job_type IN ('download','gc') THEN 0 ELSE 1 END,priority,{} run_after,job_id
         FOR UPDATE OF jobs SKIP LOCKED LIMIT 1)
         UPDATE jobs j SET state='leased',lease_token=lease_token+1,lease_until=now()+interval '15 minutes',
-          lease_owner=%s,attempts=attempts+%s,updated_at=now()
-        FROM candidate c WHERE j.job_id=c.job_id RETURNING j.*""").format(health_join, jobs, health_rank),
-        (uuid.uuid4().hex, int(lane != "mirror")),
+          lease_owner=%s,attempts=attempts+CASE WHEN %s AND j.job_type='timeline' THEN 0 ELSE 1 END,updated_at=now()
+        FROM candidate c WHERE j.job_id=c.job_id RETURNING j.*""").format(health_join, jobs, due, provider, health_rank),
+        (("mirror-" if lane == "mirror" else "") + uuid.uuid4().hex, lane == "mirror"),
     ).fetchone()
 
 
@@ -649,6 +637,9 @@ def collect_page(db, j, *, early_profile=False):
     scope = p.get("scope", str(j["job_id"])) + ":" + p.get("source", "fxembed")
     progress = db.execute("SELECT * FROM source_progress WHERE scope=%s", (scope,)).fetchone() or {}
     mode = j["job_type"]
+    if mode == "status" and mirror_progress.private_post(db, p):
+        release(db, j, "paused", error=mirror_progress.post_stop_reason(p))
+        return
     if mode == "status" and not reply_queue.allowed(db, p, j["job_id"]):
         release(db, j, "paused", error="reply_scope_changed")
         return
@@ -774,6 +765,7 @@ def collect_page(db, j, *, early_profile=False):
             reported=p.get("replyExpected") if p.get("replyQueue") else None,
             previous=set(progress.get("reply_ids") or []),
             mirror=bool(progress.get("cursor") and p.get("mirrorCursor")),
+            prefer_mirror=bool((j.get("lease_owner") or "").startswith("mirror-") and not progress.get("cursor")),
         )
         if mode == "status" and p["source"] == "fxembed"
         else None
@@ -802,6 +794,9 @@ def collect_page(db, j, *, early_profile=False):
     guard(db)
     fence(db, j)
     if checkpoint_stopped(db, j):
+        return
+    if mode == "status" and mirror_progress.private_post(db, p):
+        release(db, j, "paused", error=mirror_progress.post_stop_reason(p))
         return
     if mode == "status" and (p.get("replyQueue") or p.get("replyRechecks") or p.get("checkpointOwner")):
         if not reply_queue.allowed(db, p, j["job_id"]):
@@ -1038,7 +1033,7 @@ def collect_page(db, j, *, early_profile=False):
         recent_end = True
         at_limit = False
     if mode == "timeline":
-        # The primary advanced. Never resume a supplement from a past outage.
+        # Legacy inline supplements are now stored separately per author and listing.
         p.pop("supplementPage", None)
         db.execute("UPDATE jobs SET payload=%s WHERE job_id=%s", (Jsonb(p), j["job_id"]))
     if invalid_cursor:
@@ -1091,23 +1086,6 @@ def collect_page(db, j, *, early_profile=False):
         )
 
 
-def _supplement_next(previous, uid, variant, items, token):
-    """At most two follow-ups. Never propagate a repeated page or cursor."""
-    ids = sorted({i["id"] for i in items if not i.get("_context")})
-    if not ids or not token or variant not in ("statuses", "media"):
-        return None
-    pages = previous.get("pages", [])
-    cursors = previous.get("cursors", [])
-    if len(pages) >= 2 or digest(ids) in pages or digest(token) in cursors:
-        return None
-    return {
-        "issuer": digest([secondary_origin(), "id:" + uid, variant]),
-        "token": token,
-        "pages": [*pages, digest(ids)],
-        "cursors": [*cursors, digest(token)],
-    }
-
-
 def process_mirror(db, j):
     """Prepare an independent account or fill gaps without changing its official cursor."""
     if checkpoint_stopped(db, j):
@@ -1115,7 +1093,7 @@ def process_mirror(db, j):
     p = j["payload"]
     name = p["handle"]
     target = db.execute(
-        """SELECT user_id, EXISTS(SELECT FROM protected_authors a WHERE a.user_id=t.user_id) AS protected
+        """SELECT user_id, EXISTS(SELECT FROM protected_authors a WHERE a.user_id=t.user_id OR a.handle=t.handle) AS protected
            FROM targets t WHERE handle=%s""", (name,)
     ).fetchone()
     if not target:
@@ -1123,11 +1101,13 @@ def process_mirror(db, j):
     uid = target["user_id"]
     expected = p.get("anchorUserId") or p.get("userId")
     profile = items = cooldown = None
-    page = p.pop("supplementPage", {})
-    prior = p.get("mirror") or {}
-    continuation = False
+    p.pop("supplementPage", None)
+    page, saved = {}, {}
     next_token = None
+    retry, limited = False, 0
     state, added = "unavailable", 0
+    route = p.get("profileRoute")
+    variant = route if route in ("media", "articles") else "statuses"
     try:
         if target["protected"]:
             raise SourceError("Protected profile", "profile_protected")
@@ -1137,46 +1117,50 @@ def process_mirror(db, j):
             profile = public_profile(name, secondary_only=True)
         else:
             # Never reuse a primary cursor, even for the same numeric user ID.
-            route = p.get("profileRoute")
-            variant = route if route in ("media","articles") else "statuses"
-            token = None
-            if page and db.execute(
-                """SELECT 1 FROM public_supplements WHERE user_id=%s
-                   AND checked_at > now()-interval '15 minutes'""", (uid,)
-            ).fetchone():
-                continuation = True
-                added = prior.get("added", 0)
-                token = MirrorPage(page.get("issuer"), page.get("token"))
-            else:
-                page = {}
+            saved = mirror_progress.checkpoint(db, uid, variant)
+            page = saved.get("page") or {}
+            added = page.get("added", 0)
+            token = MirrorPage(page.get("issuer"), page.get("token")) if page else None
             rows, next_token = fetch_page(
                 "fxembed", "timeline", "id:" + uid, token, profile=variant, secondary=True
             )
             items = owned_timeline(rows, uid, with_replies=False)
     except UpstreamError as exc:
+        if exc.status in (401, 402, 403):
+            exc.provider = "fxembed_mirror"
+            scope = p.get("scope", str(j["job_id"])) + ":fxembed"
+            # A refusal must never launch a new equivalent request. An
+            # independent, already open official traversal can still finish.
+            if not uid or db.execute(
+                "SELECT FROM source_progress WHERE scope=%s AND cursor IS NOT NULL", (scope,)
+            ).fetchone() is None:
+                raise
         if exc.status == 429 or exc.retry_after:
-            cooldown = exc.retry_after or provider_limit.DELAYS[0]
+            limited = exc.retry_after or provider_limit.DELAYS[0]
             state = "limited"
-            if getattr(exc, "limit_recorded", False):
-                cooldown = None
+            if not getattr(exc, "limit_recorded", False):
+                cooldown = limited
+        else:
+            retry = exc.status == 408 or 500 <= exc.status < 600
     except SourceError as exc:
+        retry = getattr(exc, "retryable", False)
         if not uid and exc.code == "profile_unconfirmed":
             # Let the official worker check the exact numeric profile. Never
             # bind, request a timeline by ID or infer access from a mirror hint.
             state = "unconfirmed"
             if getattr(exc, "remote_uid", None):
                 p["profileHint"] = exc.remote_uid
-        if exc.code in ("profile_protected", "profile_login_required", "profile_mismatch"):
+        if exc.code in ("profile_protected", "profile_login_required", "profile_restricted", "profile_mismatch"):
             raise
     except (ValueError, OSError, urllib3.exceptions.HTTPError):
-        pass
+        retry = True
     guard(db)
     fence(db, j)
     if checkpoint_stopped(db, j):
         return
     current = db.execute(
         """SELECT user_id,state FROM targets t WHERE handle=%s AND source='fxembed'
-           AND NOT EXISTS(SELECT FROM protected_authors a WHERE a.user_id=t.user_id)
+           AND NOT EXISTS(SELECT FROM protected_authors a WHERE a.user_id=t.user_id OR a.handle=t.handle)
            FOR UPDATE""", (name,)
     ).fetchone()
     if current and current["state"] in ("syncing", "waiting", "ready") and current["user_id"] == uid:
@@ -1188,18 +1172,7 @@ def process_mirror(db, j):
                 if type(count) is int and 0 <= count < 2**63:
                     p[key] = count
         elif uid:
-            # Even a 429 consumes this account's daily mirror check. Once the
-            # shared cooldown expires the primary must get the next attempt.
-            if not continuation:
-                db.execute(
-                    """INSERT INTO public_supplements(user_id) VALUES (%s)
-                              ON CONFLICT(user_id) DO UPDATE SET checked_at=clock_timestamp()""",
-                    (uid,),
-                )
             if items:
-                resume = _supplement_next(page, uid, variant, items, next_token)
-                if resume:
-                    p["supplementPage"] = resume
                 # Don't overwrite a better snapshot or revive an exclusion.
                 known = {
                     r["post_id"]
@@ -1227,14 +1200,21 @@ def process_mirror(db, j):
                         profile_ids={uid},
                     )
                     reply_queue.observe(db, j, uid, fresh)
+            if items is not None:
                 state = "supplement"
+            mirror_progress.save(
+                db, uid, variant, saved, items, next_token, added, retry=retry, limited=limited,
+                budget=max(1, int(os.getenv("ARCHIVE_PAGES_PER_RUN", "25"))),
+            )
     if cooldown:
         db.execute(
-            """INSERT INTO provider_cooldowns VALUES ('fxembed',clock_timestamp()+make_interval(secs=>%s))
+            """INSERT INTO provider_cooldowns VALUES ('fxembed_mirror',clock_timestamp()+make_interval(secs=>%s))
                      ON CONFLICT(provider) DO UPDATE SET retry_at=greatest(provider_cooldowns.retry_at,excluded.retry_at)""",
             (cooldown,),
         )
-    if continuation and state == "unavailable" and added:
+    if limited:
+        mirror_progress.hold(db, p, "fxembed_mirror")
+    if page and state == "unavailable" and added:
         state = "supplement"
     p["mirror"] = {"state": state, "added": added}
     # The primary still owns the retry budget, timestamps, error and cursor.
@@ -1346,11 +1326,12 @@ def handle_failure(db, j, exc):
     if isinstance(exc, provider_limit.Waiting):
         # No page was requested. Keep the previous error and all checkpoints,
         # and refund exactly the attempt taken by the primary lease.
+        until = None if j.get("_mirrorLease") or exc.provider == "fxembed_mirror" else exc.until
         db.execute(
             """UPDATE jobs SET state='ready',lease_owner=NULL,lease_until=NULL,
                attempts=greatest(attempts-%s,0),run_after=greatest(run_after,%s),
                updated_at=clock_timestamp() WHERE job_id=%s""",
-            (int(not j.get("_mirrorLease")),exc.until,j["job_id"]),
+            (int(not j.get("_mirrorLease")), until, j["job_id"]),
         )
         return
     if isinstance(exc, route_health.Cooling):
@@ -1398,6 +1379,7 @@ def handle_failure(db, j, exc):
         ).fetchone()["saved"]
     explicit_wait = getattr(exc, "retry_after", 0)
     delay = explicit_wait or min(3600, 15 * 2 ** min(j["attempts"], 8))
+    provider = getattr(exc, "provider", None) or j["payload"].get("source")
     if (
         (status == 429 or getattr(exc, "retry_after", 0))
         and j["payload"].get("source")
@@ -1406,8 +1388,10 @@ def handle_failure(db, j, exc):
         db.execute(
             """INSERT INTO provider_cooldowns VALUES (%s,clock_timestamp()+make_interval(secs=>%s))
                ON CONFLICT(provider) DO UPDATE SET retry_at=greatest(provider_cooldowns.retry_at,excluded.retry_at)""",
-            (j["payload"]["source"], delay),
+            (provider, delay),
         )
+    if explicit_wait or status == 429:
+        mirror_progress.hold(db, j["payload"], provider)
     p = j["payload"]
     timeline = j["job_type"] == "timeline" and p.get("source") == "fxembed"
     exhausted = j["attempts"] >= j["max_attempts"]
@@ -1553,7 +1537,7 @@ def tick(*, lane="all", stopped=None):
                 if stopped is not None and stopped.is_set():
                     return False
                 job = claim(db, lane=lane)
-            if job and lane == "mirror":
+            if job and lane == "mirror" and job["job_type"] == "timeline":
                 job["_mirrorLease"] = True
             if stopped is not None and stopped.is_set():
                 # The stop may have arrived while the claim was waiting on a lock.
@@ -1563,7 +1547,7 @@ def tick(*, lane="all", stopped=None):
             return False
         try:
             with connect() as db, route_health.monitor(), provider_limit.monitor():
-                if lane == "mirror":
+                if job.get("_mirrorLease"):
                     process_mirror(db, job)
                 elif job.get("job_type") in ("timeline", "status") and secondary_origin():
                     with heartbeat(job):

@@ -434,7 +434,7 @@ def dashboard(db, args, *, private=None):
       LEFT JOIN timeline_health h ON h.source='official' AND h.retry_at>now()
           AND h.route=j.payload->>'profileRoute' AND h.pagination=(p.cursor IS NOT NULL)
           AND r.active_provider='fxembed' AND r.mode='timeline' AND r.job_state='ready'"""
-    run_after = "greatest(j.run_after,c.retry_at,h.retry_at)"
+    run_after = "greatest(j.run_after,c.retry_at,h.retry_at,public_hold_until(j.payload))"
     # Only ready jobs need progress and cooldown lookups. Keep both groups in
     # one snapshot so a lease change cannot count a task twice.
     for row in db.execute(
