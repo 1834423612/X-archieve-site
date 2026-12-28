@@ -227,6 +227,13 @@ _READ = """
         SELECT handle,user_id FROM remote_accounts WHERE reason='protected' AND resolved_at IS NULL
     ), visible AS (
         SELECT j.job_id,j.created_at,j.updated_at,j.state,
+               -- Only classify new work by its creation markers. A running sync
+               -- can gain backlog, and a direct post can gain replyRechecks.
+               CASE WHEN j.job_type='status' AND j.payload->>'replyQueue'='true' THEN 'replies'
+                    WHEN j.job_type='timeline' AND j.payload ? 'recoveryRoute' THEN 'history'
+                    WHEN j.job_type='timeline' AND j.payload ?& ARRAY['anchors','userId']
+                         AND NOT j.payload ? 'anchorPostId' THEN 'sync'
+                    ELSE 'other' END AS origin,
                coalesce(j.payload->>'scope',j.job_id::text)||':fxembed' AS scope
         FROM jobs j CROSS JOIN bounds b
         -- Resolve the same owner as public_job_owner in bulk rather than calling
@@ -248,7 +255,7 @@ _READ = """
                             AND r.reason='restricted' AND r.resolved_at IS NULL)
             AND NOT EXISTS (SELECT FROM exclusions e WHERE e.post_id=j.payload->>'id')
     ), recent AS (
-        SELECT j.created_at,j.updated_at,
+        SELECT j.created_at,j.updated_at,j.origin,
             j.state='succeeded' AND NOT coalesce(
                 p.state IN ('media_only','posts_only','partial_scan') OR p.reply_state='partial'
                 OR (p.reply_state='status_only' AND p.reported_replies IS DISTINCT FROM 0),false
@@ -257,10 +264,10 @@ _READ = """
         LEFT JOIN source_progress p ON j.state='succeeded' AND p.scope=j.scope
         WHERE j.updated_at>=b.since
     ), activity AS (
-        SELECT date_trunc('minute',created_at) AS minute,count(*) AS created,0 AS completed
-        FROM recent,bounds WHERE created_at>=since GROUP BY 1
+        SELECT date_trunc('minute',created_at) AS minute,origin,count(*) AS created,0 AS completed
+        FROM recent,bounds WHERE created_at>=since GROUP BY 1,2
         UNION ALL
-        SELECT date_trunc('minute',updated_at),0,count(*) FROM recent WHERE complete GROUP BY 1
+        SELECT date_trunc('minute',updated_at),NULL,0,count(*) FROM recent WHERE complete GROUP BY 1
     )
     SELECT statement_timestamp() AS asof, since,
         (SELECT jsonb_agg(m) FROM queue_source_minutes m WHERE m.minute>=since
@@ -318,6 +325,9 @@ def _accumulate(total, row, minute=None):
 
 def dashboard(db, jobs):
     """One snapshot. Trends use current task state, not a tally of successful reads."""
+    # This module also records reads from sources, which reply_queue imports.
+    from . import reply_queue
+
     by_id = {int(job["id"]): job for job in jobs}
     data = db.execute(_READ, {"minutes": WINDOW - 1, "ids": list(by_id)}).fetchone()
     trend = {}
@@ -332,10 +342,14 @@ def dashboard(db, jobs):
         asOf=data["asof"].isoformat(),
         trend=list(trend.values()),
         created=0,
+        createdBy=dict.fromkeys(("sync", "replies", "history", "other"), 0),
+        replyQueueLimit=reply_queue.limit(),
         completed=0,
     )
     for row in data["activity"] or []:
         if row["minute"] in trend:
+            if row["origin"]:
+                totals["createdBy"][row["origin"]] += row["created"]
             for field in ("created", "completed"):
                 totals[field] += row[field]
                 trend[row["minute"]][field] += row[field]

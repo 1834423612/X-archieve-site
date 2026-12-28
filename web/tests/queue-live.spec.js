@@ -50,6 +50,8 @@ async function setup(page) {
       windowMinutes: 15,
       asOf: new Date().toISOString(),
       created: 33,
+      createdBy: { sync: 10, replies: 16, history: 2, other: 5 },
+      replyQueueLimit: 12,
       completed: 27,
       requests: 117,
       succeeded: 103,
@@ -154,6 +156,13 @@ for (const width of [320, 390, 1376]) {
     await expect(performance).toContainText("新增 12");
     await expect(performance).toContainText("新入队");
     await expect(performance).toContainText("完成");
+    const incoming = performance.getByRole("group", { name: "新入队来源" });
+    await expect(incoming).toContainText("账号同步 10");
+    await expect(incoming).toContainText("回复补查 16");
+    await expect(incoming).toContainText("历史补抓 2");
+    await expect(incoming).toContainText("手动或其他 5");
+    await expect(performance).toContainText("1 小时");
+    await expect(performance).toContainText("补位上限 12 项");
     await expect(performance).toContainText("已有 42 条次");
     await expect(performance).toContainText("空页 3");
     await performance.getByRole("button", { name: "小号池请求详情" }).click();
@@ -174,6 +183,22 @@ for (const width of [320, 390, 1376]) {
     await expect(main.getByText(/首次 4/).first()).toBeVisible();
   });
 }
+
+test("补查关闭和旧版统计都不展示虚构的补位额度或来源", async ({ page }) => {
+  const { live } = await setup(page);
+  const report = page.getByRole("region", { name: "来源表现" });
+  live.syncSeconds = 90;
+  live.metrics.replyQueueLimit = 0;
+  await page.getByRole("button", { name: "刷新抓取状态" }).click();
+  await expect(report).toContainText("90 秒");
+  await expect(report).toContainText("回复补查已关闭");
+  delete live.metrics.createdBy;
+  delete live.metrics.replyQueueLimit;
+  await page.getByRole("button", { name: "刷新抓取状态" }).click();
+  await expect(report.getByRole("group", { name: "新入队来源" })).toHaveCount(0);
+  await expect(report).not.toContainText("回复补查已关闭");
+  await expect(report).toContainText("新入队 33");
+});
 
 test("打开页时的队列基数跨筛选保持，主动选择新动态才刷新排序", async ({
   page,

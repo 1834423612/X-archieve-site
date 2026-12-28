@@ -68,6 +68,54 @@ class QueueMetrics(TestCase):
         queue_metrics.flush(force=True)
         return queue_metrics.dashboard(self.db, self.rows)
 
+    def test_new_public_jobs_are_attributed_once_even_after_a_retry_or_detach(self):
+        self.db.execute(
+            "UPDATE jobs SET created_at=now()-interval '1 day',attempts=3,updated_at=now()"
+        )
+        self.db.execute(
+            """INSERT INTO targets(handle,user_id,source,state,next_sync)
+               VALUES ('firstscan',NULL,'fxembed','ready',now()),
+                      ('scheduled','17','fxembed','waiting',now())"""
+        )
+        jobs.schedule(self.db)
+        # A main timeline can become history after a page limit, without a new job.
+        self.db.execute(
+            """UPDATE jobs SET payload=payload||'{"backlog":true}'::jsonb
+               WHERE payload->>'handle'='scheduled'"""
+        )
+        for kind, payload in (
+            (
+                "timeline",
+                {"handle": "firstscan", "backlog": True, "recoveryRoute": "media"},
+            ),
+            ("timeline", {"handle": "anchor", "anchors": [], "anchorPostId": "41"}),
+            ("status", {"id": "42", "replyQueue": True, "replyRechecks": 1}),
+            ("status", {"id": "43", "replyRechecks": 1}),
+            ("status", {"id": "44", "replyQueue": True, "privateUid": "71"}),
+            ("status", {"id": "45", "replyQueue": True}),
+        ):
+            queue(
+                self.db,
+                kind,
+                payload.get("id") or payload["handle"],
+                {"source": "fxembed", **payload},
+            )
+        self.db.execute("INSERT INTO exclusions(post_id) VALUES ('45')")
+        data = self.read()
+        self.assertEqual(data["created"], 6)
+        self.assertEqual(
+            data["createdBy"], {"sync": 2, "history": 1, "replies": 1, "other": 2}
+        )
+        self.assertEqual(sum(row["created"] for row in data["trend"]), 6)
+
+    def test_reply_queue_admission_limit_tracks_the_effective_setting(self):
+        for setting, expected in (("7", 7), ("0", 0), ("invalid", 0), ("105", 100)):
+            with (
+                self.subTest(setting=setting),
+                patch.dict("os.environ", {"ARCHIVE_REPLY_QUEUE_LIMIT": setting}),
+            ):
+                self.assertEqual(self.read()["replyQueueLimit"], expected)
+
     def test_real_attempts_follow_the_issuer_across_fallback_and_failure(self):
         self.transport.side_effect = [
             response(500, {"message": "DO-NOT-LOG"}),
@@ -173,6 +221,9 @@ class QueueMetrics(TestCase):
         )
         data = self.read()
         self.assertEqual(data["created"], 0)
+        self.assertEqual(
+            data["createdBy"], {"sync": 0, "history": 0, "replies": 0, "other": 0}
+        )
         self.assertEqual(self.rows[0]["requestStats"]["requests"], 0)
         # The anonymous traffic total stays stable, with no link back to a target.
         self.assertEqual(data["requests"], 1)

@@ -15,6 +15,18 @@ const percent = ({ requests, succeeded }) =>
 const clock = (value) =>
   new Date(value).toLocaleTimeString("zh-CN", { hour12: false });
 const amber = "text-amber-800 [[data-theme=dark]_&]:text-amber-400";
+const incomingLabels = {
+  sync: "账号同步",
+  replies: "回复补查",
+  history: "历史补抓",
+  other: "手动或其他",
+};
+
+function syncInterval(seconds) {
+  if (seconds % 3600 === 0) return number(seconds / 3600) + " 小时";
+  if (seconds % 60 === 0) return number(seconds / 60) + " 分钟";
+  return number(seconds) + " 秒";
+}
 
 export function Value({ children }) {
   const ref = useRef(null);
@@ -285,7 +297,12 @@ function Report({ data, stale, children }) {
         )}
       </div>
       <div className="border-t border-line p-4">
-        <h3 className="font-bold text-[15px]">任务流转</h3>
+        <div className="flex items-baseline justify-between">
+          <h3 className="text-[15px] font-bold">任务流转</h3>
+          <span className="text-[13px] text-secondary">
+            {stale ? "截至 " + clock(m.asOf) : "近 " + m.windowMinutes + " 分钟"}
+          </span>
+        </div>
         <div className="mt-2 flex flex-wrap gap-x-5 gap-y-1">
           <span>
             新入队{" "}
@@ -300,8 +317,38 @@ function Report({ data, stale, children }) {
             </b>
           </span>
         </div>
-        <p className="mt-1.5 text-[13px] leading-5 text-secondary">
-          自动同步和评论补查会增加队列。翻页和待补齐任务不计入已完成。
+        {m.createdBy && (
+          <div
+            role="group"
+            aria-label="新入队来源"
+            className="mt-2 grid grid-cols-2 gap-x-5 gap-y-1 border-y border-line py-2 text-[13px] text-secondary"
+          >
+            {Object.entries(incomingLabels).map(([key, label]) => (
+              <span
+                key={key}
+                className="flex items-baseline justify-between gap-1"
+              >
+                {label}{" "}
+                <b className="text-content">
+                  <Value>{number(m.createdBy[key])}</Value>
+                </b>
+              </span>
+            ))}
+          </div>
+        )}
+        <p className="mt-2 text-[13px] leading-5 text-secondary">
+          {data.syncSeconds > 0 && (
+            <>账号同步含首次抓取，常规间隔 {syncInterval(data.syncSeconds)}。</>
+          )}
+          {m.replyQueueLimit === 0 ? (
+            <>回复补查已关闭。</>
+          ) : m.replyQueueLimit > 0 ? (
+            <>
+              回复补查有空位时自动排入，补位上限 {number(m.replyQueueLimit)}{" "}
+              项（含执行中）。
+            </>
+          ) : null}
+          翻页、换源和重试沿用原任务，不计入新入队。
         </p>
         <details className="group/metric mt-1 text-[13px] leading-5 text-secondary">
           <summary className="flex min-h-9 w-fit list-none items-center gap-1 text-link">
@@ -314,6 +361,9 @@ function Report({ data, stale, children }) {
           </summary>
           <p>
             按分钟统计归档站已返回结果的公开请求。一次请求可能触发多次上游读取，限流属于失败。成功返回不代表有新帖。新增只计小号池在列表中首次保存的帖子，含本人回复。
+          </p>
+          <p className="mt-1">
+            新入队按创建时间统计。账号列表有缺口时，系统可另建历史补抓任务。单帖提交、用帖子定位账号和未标明来源的任务归入“手动或其他”。待补齐任务不计入已完成。
           </p>
           <p className="mt-1">
             统计截至 {clock(m.asOf)}
