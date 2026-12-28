@@ -30,20 +30,10 @@ def change_role(user_id):
         return {"error": "不能修改自己的用户类型，请由另一位管理员调整。"}, 409
 
     with site_auth.connect() as db:
-        # Serialize changes with other admins and initial setup. A different
-        # administrator must still be signed in and locked until commit, so
-        # simultaneous cross-demotions cannot remove the last administrator.
-        db.execute("SELECT pg_advisory_xact_lock(735399403)")
-        active = db.execute(
-            """SELECT u.role FROM site_users u JOIN site_sessions s ON s.user_id=u.id
-               WHERE u.id=%s AND s.token_hash=%s AND s.expires_at>clock_timestamp()
-               FOR SHARE OF u,s""",
-            (actor["id"], site_auth._cookie_digest()),
-        ).fetchone()
-        if not active:
-            return {"error": "登录已失效，请重新登录。"}, 401
-        if active["role"] != "admin":
-            return {"error": "当前账号已无管理员权限。"}, 403
+        # Another administrator must remain signed in and locked until commit.
+        # Simultaneous cross-demotions cannot remove the last administrator.
+        if denied := site_auth.lock_admin(db, actor):
+            return denied
 
         target = db.execute(
             "SELECT username,role FROM site_users WHERE id=%s FOR UPDATE", (user_id,)
