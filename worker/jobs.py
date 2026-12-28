@@ -538,7 +538,10 @@ def capture_replies(
         reported = conversation.reported
     if not conversation.has_replies:
         state = "status_only"
-    elif cursor or incomplete or repeated or (reported is not None and len(direct) < reported):
+    elif (
+        conversation.pool_supplement or cursor or incomplete or repeated
+        or (reported is not None and len(direct) < reported)
+    ):
         state = "partial"
     else:
         state = "endpoint_exhausted"
@@ -557,6 +560,7 @@ def capture_replies(
     supplement = bool(
         (conversation.has_replies or conversation.endpoint == "fxembed-v2-conversation")
         and conversation.ranking == "likes"
+        and not conversation.pool_supplement
         and not cursor
         and not incomplete
         and (repeated or (reported is not None and len(direct) < reported))

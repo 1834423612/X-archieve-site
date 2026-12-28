@@ -15,6 +15,7 @@ _monitored = ContextVar("monitor_provider_limit", default=False)
 _previous_error = ContextVar("previous_public_request_error", default=None)
 OFFICIAL = "fxembed"
 MIRROR = "fxembed_mirror"
+POOL = "fxembed_pool"
 # FxEmbed v2 publishes a per-IP minute window. These delays apply only
 # when the server does not give a usable deadline, one level per probe.
 # https://docs.fxembed.com/api/introduction/
@@ -225,14 +226,15 @@ def limited_body(body):
 class Request:
     """Admit one HTTP request after pacing, then report only its delay."""
 
-    def __init__(self, official):
+    def __init__(self, official, *, pool=False):
         self.official = official
-        self.provider = OFFICIAL if official else MIRROR
+        self.provider = OFFICIAL if official else POOL if pool else MIRROR
         self.durable = _monitored.get()
         self.probe = self.status = None
         self.delay = 0
         self.exhausted = False
         self.reset_hint = 0
+        self.pool_blocked = False
 
     def __enter__(self):
         if self.durable:
@@ -309,7 +311,7 @@ class Request:
                 if self.delay:
                     error.retry_after = self.delay
                     error.limit_recorded = self.durable
-            if self.durable:
+            if self.durable and (self.provider != POOL or (not error and self.status == 200)):
                 # A successful profile lookup does not spend the budget for a blocked
                 # first page. A failed request before a blocked fallback does count.
                 previous = None

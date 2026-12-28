@@ -1,0 +1,401 @@
+"""Synthetic fallback responses and temporary files only. Never load real service credentials."""
+
+import json
+import os
+from contextlib import nullcontext
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest import TestCase
+from unittest.mock import Mock, patch
+
+from worker import jobs, pool_client, provider_limit, sources
+from worker.database import connect
+from worker.ingest import digest
+from worker.media import UpstreamError
+
+MIRROR = "https://mirror.example.org"
+POOL = "https://fxtw-pool.kjch.net"
+TOKEN = "a" * 64
+PROFILE = {"id": "9", "screen_name": "folio"}
+POST = {"id": "10", "author": PROFILE, "text": "example", "replies": 2}
+REPLY = {**POST, "id": "11", "replying_to": {"status": "10"}}
+
+
+def response(status=200, data=None, headers=None):
+    result = Mock(status=status, headers=headers or {})
+    result.read.return_value = json.dumps(data or {}).encode()
+    return nullcontext(result)
+
+
+class PoolClient(TestCase):
+    def setUp(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        self.enterContext(patch.object(pool_client, "ROOT", root))
+        self.state = root / ".state" / "fx-pool"
+        self.state.mkdir(parents=True, mode=0o700)
+        self.token = self.state / "service-token"
+        self.token.write_text(TOKEN + "\n")
+        self.token.chmod(0o600)
+        self.access = self.state / "access.json"
+        self.enabled = self.state / "enabled"
+        self.enterContext(patch.dict(os.environ, {"FXEMBED_SECONDARY_ORIGIN": MIRROR}))
+        os.environ.pop("FXEMBED_POOL_ORIGIN", None)
+        self.enterContext(patch("worker.sources._pause_until", {}))
+        self.enterContext(patch("worker.sources.pace"))
+        self.enterContext(
+            patch("worker.provider_limit.official_gate")
+        ).enter.return_value = 0
+        pool = self.enterContext(patch("worker.sources.urllib3.PoolManager"))
+        self.http = pool.return_value.__enter__.return_value.request
+
+    def profile(self):
+        return sources.public_profile("folio", secondary_only=True)
+
+    def blocked(self, failure=None):
+        self.http.reset_mock()
+        self.http.side_effect = [
+            failure or response(500),
+            response(data={"profile": PROFILE}),
+        ]
+        with self.assertRaises(UpstreamError) as exc:
+            self.profile()
+        self.assertEqual(exc.exception.provider, "fxembed_mirror")
+        self.http.assert_called_once()
+
+    def test_activation_and_pinned_service_origin(self):
+        self.blocked()
+        self.enabled.touch()
+        for origin in (
+            "",
+            POOL + "/",
+            POOL + "@other.example",
+            "http://fxtw-pool.kjch.net",
+        ):
+            with (
+                self.subTest(origin=origin),
+                patch.dict(os.environ, {"FXEMBED_POOL_ORIGIN": origin}),
+            ):
+                self.blocked()
+        self.enabled.unlink()
+        with patch.dict(os.environ, {"FXEMBED_POOL_ORIGIN": POOL}):
+            self.http.side_effect = [response(408), response(data={"profile": PROFILE})]
+            self.assertEqual(self.profile(), PROFILE)
+        call = self.http.call_args
+        self.assertEqual(call.args[1].rstrip("?"), POOL + "/2/profile/folio")
+        self.assertEqual(call.kwargs["headers"], {"Authorization": "Bearer " + TOKEN})
+        self.assertFalse(call.kwargs["redirect"])
+        self.assertFalse(call.kwargs["retries"])
+
+    def test_pool_is_not_a_secondary_origin_and_only_accepts_allowlisted_first_pages(
+        self,
+    ):
+        self.enabled.touch()
+        with (
+            patch.dict(os.environ, {"FXEMBED_SECONDARY_ORIGIN": POOL}),
+            self.assertRaises(sources.SourceError),
+        ):
+            self.profile()
+        self.http.assert_not_called()
+        self.assertEqual(
+            pool_client.prepare("/2/status/10", {})[:2], (POOL + "/2/status/10", {})
+        )
+        options = {
+            "count": 1000,
+            "partial": "1",
+            "fallback": "fxembed",
+            "with_replies": "true",
+        }
+        query = pool_client.prepare("/2/profile/id:9/statuses", options)[1]
+        self.assertEqual(query, {"count": 20, "with_replies": "true"})
+        for path in (
+            "/status/10",
+            "/2/thread/10",
+            "/2/profile/folio/media?cursor=token",
+            "/2/profile/../escape",
+        ):
+            self.assertIsNone(pool_client.prepare(path, {}))
+        self.assertIsNone(
+            pool_client.prepare("/2/status/10", {"cursor": "do-not-forward"})
+        )
+        self.assertIsNone(
+            pool_client.prepare("/2/conversation/10", {"ranking_mode": "other"})
+        )
+
+    def test_only_pinned_service_receives_valid_access_headers(self):
+        self.enabled.touch()
+        self.access.write_text(json.dumps({"id": "test.access", "secret": "fixture"}))
+        self.access.chmod(0o600)
+        self.http.side_effect = [
+            response(500),
+            TimeoutError(),
+            response(data={"profile": PROFILE}),
+        ]
+        self.assertEqual(sources.public_profile("folio"), PROFILE)
+        calls = self.http.call_args_list
+        self.assertEqual([c.kwargs["headers"] for c in calls[:2]], [{}, {}])
+        self.assertEqual(
+            calls[2].kwargs["headers"],
+            {
+                "Authorization": "Bearer " + TOKEN,
+                "CF-Access-Client-Id": "test.access",
+                "CF-Access-Client-Secret": "fixture",
+            },
+        )
+
+    def test_unsafe_files_and_invalid_access_never_downgrade_authentication(self):
+        self.enabled.touch()
+        for value in (
+            "{}",
+            "bad",
+            '{"id":"bad","secret":"fixture"}',
+            json.dumps({"id": "test.access", "secret": "bad\nheader"}),
+        ):
+            self.access.write_text(value)
+            self.access.chmod(0o600)
+            self.blocked()
+        self.access.write_text(json.dumps({"id": "test.access", "secret": "fixture"}))
+        self.access.chmod(0o640)
+        self.blocked()
+        self.access.unlink()
+        self.access.symlink_to("missing")
+        self.blocked()
+        self.access.unlink()
+        self.token.chmod(0o644)
+        self.blocked()
+        self.token.chmod(0o600)
+        for text in ("A" * 64, "a" * 63, "g" * 64, TOKEN + "\nextra"):
+            self.token.write_text(text)
+            self.blocked()
+        self.token.unlink()
+        self.blocked()
+
+    def test_only_mirror_temporary_failures_can_reach_the_pool(self):
+        self.enabled.touch()
+        for status in (401, 403, 404, 410, 425, 429):
+            with self.subTest(status=status), patch("worker.sources._pause_until", {}):
+                self.blocked(response(status))
+        for data in (
+            {"reason": "protected"},
+            {"upstream_status": 403},
+            {"reason": "login_required"},
+            {"upstream_status": 429},
+            {"errors": [{"code": 88}]},
+            {"profile": {"protected": True}},
+            {"error": {"code": 401}},
+        ):
+            with self.subTest(data=data), patch("worker.sources._pause_until", {}):
+                self.blocked(response(500, data))
+        with patch("worker.sources._pause_until", {}):
+            self.blocked(response(500, headers={"Retry-After": "40"}))
+        self.http.reset_mock()
+        self.http.side_effect = [response(500)]
+        with self.assertRaises(UpstreamError):
+            sources.public_profile("folio", official_only=True)
+        self.http.assert_called_once()
+
+    def test_pool_errors_and_empty_results_cannot_replace_the_mirror_failure(self):
+        self.enabled.touch()
+        for failure in (
+            response(403),
+            response(429),
+            response(500),
+            TimeoutError(),
+            response(200),
+            response(data={"profile": {**PROFILE, "protected": True}}),
+            response(data={"profile": {**PROFILE, "screen_name": "unrelated"}}),
+        ):
+            self.http.reset_mock()
+            self.http.side_effect = [response(502), failure]
+            with (
+                patch("worker.sources._pause_until", {}),
+                self.assertRaises(UpstreamError) as exc,
+            ):
+                self.profile()
+            self.assertEqual(
+                (exc.exception.provider, exc.exception.status), ("fxembed_mirror", 502)
+            )
+            self.assertEqual(self.http.call_count, 2)
+
+    def test_unrelated_and_protected_timeline_rows_are_never_imported(self):
+        self.enabled.touch()
+        for row in (
+            {**POST, "recommended": True},
+            {**POST, "author": {"id": "88"}},
+            {**POST, "quote": {**POST, "author": {**PROFILE, "protected": True}}},
+        ):
+            self.http.side_effect = [response(503), response(data={"results": [row]})]
+            with self.assertRaises(UpstreamError) as failure:
+                sources.fetch_page(
+                    "fxembed", "timeline", "id:9", None, profile="media", secondary=True
+                )
+            self.assertEqual(failure.exception.status, 503)
+
+    def test_refusal_after_earlier_mirror_outage_cancels_the_candidate(self):
+        self.enabled.touch()
+        for failure in (
+            response(401),
+            response(403),
+            response(429),
+            response(500, headers={"Retry-After": "18"}),
+        ):
+            self.http.reset_mock()
+            self.http.side_effect = [response(500), failure]
+            with (
+                patch("worker.sources._pause_until", {}),
+                self.assertRaises(UpstreamError),
+            ):
+                sources.fetch_page(
+                    "fxembed",
+                    "status",
+                    "10",
+                    None,
+                    conversation=sources.Conversation(prefer_mirror=True),
+                )
+            self.assertEqual(self.http.call_count, 2)
+
+    def test_mirror_timeline_supplement_cannot_replay_or_export_a_cursor(self):
+        self.enabled.touch()
+        self.http.side_effect = [
+            response(data={"code": 503}),
+            response(data={"results": [POST], "cursor": {"bottom": "foreign"}}),
+            response(503),
+        ]
+        items, cursor = sources.fetch_page(
+            "fxembed", "timeline", "id:9", None, profile="statuses", secondary=True
+        )
+        self.assertEqual(([item["id"] for item in items], cursor), (["10"], None))
+        self.assertEqual(
+            self.http.call_args.args[1], POOL + "/2/profile/id:9/statuses?count=20"
+        )
+        token = sources.MirrorPage(digest([MIRROR, "id:9", "statuses"]), "mirror-only")
+        with self.assertRaises(UpstreamError):
+            sources.fetch_page(
+                "fxembed", "timeline", "id:9", token, profile="statuses", secondary=True
+            )
+        self.assertEqual(self.http.call_count, 3)
+        self.assertTrue(self.http.call_args.args[1].startswith(MIRROR))
+
+    def test_only_one_pool_call_for_missing_comments_and_no_foreign_cursor(self):
+        self.enabled.touch()
+        self.http.side_effect = [
+            response(data={"status": POST}),
+            response(503),
+            response(
+                data={
+                    "status": {**POST, "text": "secondary"},
+                    "replies": [REPLY],
+                    "cursor": {"bottom": "private-token"},
+                }
+            ),
+        ]
+        conversation = sources.Conversation()
+        items, cursor = sources.fetch_page(
+            "fxembed", "status", "10", None, conversation=conversation
+        )
+        self.assertEqual(([i["id"] for i in items], cursor), (["10", "11"], None))
+        self.assertEqual(items[0]["text"], "example")
+        self.assertTrue(conversation.pool_supplement)
+        self.assertFalse(conversation.mirror)
+        self.assertEqual(
+            self.http.call_args.args[1], POOL + "/2/conversation/10?ranking_mode=likes"
+        )
+        self.assertEqual(self.http.call_count, 3)
+        db = self.enterContext(connect())
+        try:
+            db.execute(
+                "INSERT INTO source_progress(scope,state) VALUES ('pool:test','in_progress')"
+            )
+            self.assertEqual(
+                jobs.capture_replies(
+                    db,
+                    "pool:test",
+                    "10",
+                    conversation,
+                    {},
+                    items,
+                    cursor,
+                    profile_ids={"9"},
+                ),
+                (None, False),
+            )
+            progress = db.execute(
+                "SELECT reply_state,cursor FROM source_progress WHERE scope='pool:test'"
+            ).fetchone()
+            self.assertEqual(progress, {"reply_state": "partial", "cursor": None})
+        finally:
+            db.rollback()
+
+    def test_missing_official_replies_after_mirror_outage_do_not_repeat_the_mirror(
+        self,
+    ):
+        self.enabled.touch()
+        self.http.side_effect = [
+            response(502),
+            response(data={"status": POST}),
+            response(data={"status": POST, "replies": [REPLY]}),
+        ]
+        conversation = sources.Conversation(prefer_mirror=True)
+        items, cursor = sources.fetch_page(
+            "fxembed", "status", "10", None, conversation=conversation
+        )
+        self.assertEqual(([i["id"] for i in items], cursor), (["10", "11"], None))
+        self.assertTrue(self.http.call_args.args[1].startswith(POOL))
+        self.assertEqual(self.http.call_count, 3)
+
+    def test_mirror_and_official_misses_do_not_expand_post_budget_repeatedly(self):
+        self.enabled.touch()
+        self.http.side_effect = lambda method, url, **kw: (
+            response(data={"status": POST, "replies": []})
+            if url.startswith(POOL)
+            else response(500)
+        )
+        conversation = sources.Conversation(prefer_mirror=True)
+        items, cursor = sources.fetch_page(
+            "fxembed", "status", "10", None, conversation=conversation
+        )
+        self.assertEqual(([i["id"] for i in items], cursor), (["10"], None))
+        self.assertEqual(
+            sum(c.args[1].startswith(POOL) for c in self.http.call_args_list), 1
+        )
+        self.assertLessEqual(self.http.call_count, 7)
+        self.assertTrue(conversation.pool_supplement)
+        self.http.reset_mock()
+        with self.assertRaises(UpstreamError):
+            sources.fetch_page(
+                "fxembed",
+                "status",
+                "10",
+                "mirror-token",
+                conversation=sources.Conversation(mirror=True),
+            )
+        self.http.assert_called_once()
+        self.assertTrue(self.http.call_args.args[1].startswith(MIRROR))
+
+    def test_pool_cooldown_is_durable_and_never_throttles_anonymous_hosts(self):
+        self.enabled.touch()
+        db = self.enterContext(connect())
+        self.enterContext(
+            patch("worker.provider_limit.connect", return_value=nullcontext(db))
+        )
+        self.enterContext(provider_limit.monitor())
+        self.http.side_effect = [
+            response(500),
+            response(429, headers={"Retry-After": "120"}),
+            response(500),
+            response(data={"profile": PROFILE}),
+        ]
+        try:
+            for _ in range(2):
+                with self.assertRaises(UpstreamError) as exc:
+                    self.profile()
+                self.assertEqual(exc.exception.status, 500)
+            rows = db.execute(
+                """SELECT provider FROM provider_cooldowns WHERE retry_at > now()+interval '110 seconds'"""
+            ).fetchall()
+            self.assertEqual(rows, [{"provider": "fxembed_pool"}])
+            self.assertEqual(
+                sources.public_profile("folio", official_only=True), PROFILE
+            )
+            self.assertEqual(self.http.call_count, 4)
+        finally:
+            db.rollback()
