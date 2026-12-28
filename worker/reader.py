@@ -373,6 +373,12 @@ WITH requested AS (
       AND NOT EXISTS (SELECT FROM targets t WHERE t.handle=j.payload->>'handle'
           AND (t.user_id IS NULL OR coalesce(j.payload->>'anchorUserId',j.payload->>'userId',t.user_id)=t.user_id))
 ), roots AS (
+    -- Explicit requests for already archived posts reuse the copy without a job.
+    SELECT p.author_user_id AS uid
+    FROM site_links l JOIN posts p ON p.post_id=l.target
+    WHERE l.kind='status' AND NOT p.is_stub AND p.selected_version_id IS NOT NULL
+      AND NOT EXISTS (SELECT FROM exclusions x WHERE x.post_id=p.post_id)
+    UNION
     SELECT p.author_user_id AS uid
     FROM jobs j JOIN posts p ON p.post_id=j.payload->>'id'
     WHERE j.job_type='status' AND NOT (j.payload ? 'mark') AND NOT starts_with(j.dedupe_key,'enrich:')

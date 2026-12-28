@@ -9,6 +9,35 @@ from worker.ingest import ingest_page
 
 
 class Membership(TestCase):
+    def test_reused_status_adds_an_explicit_author_without_expanding_member_access(
+        self,
+    ):
+        def authors():
+            return [r["id"] for r in self.client.get("/api/accounts").json["accounts"]]
+
+        self.use("boss")
+        # 7083 was archived only as quoted context.
+        self.assertEqual(authors(), ["88"])
+        self.db.execute(
+            "INSERT INTO protected_authors(user_id,handle) VALUES ('89','omega')"
+        )
+        for name in ("boss", "alice"):
+            self.use(name, canCapturePost=True)
+            result = self.submit("https://x.com/omega/status/7083").json
+            self.assertEqual((result["linked"], result["queued"]), (1, 0))
+        self.assertIsNone(
+            self.db.execute("SELECT 1 FROM jobs WHERE job_type='status'").fetchone()
+        )
+        self.assertEqual(authors(), [])
+        self.assertEqual(self.client.get("/api/posts/7083").status_code, 404)
+        self.use("bob")
+        self.assertEqual(authors(), [])
+        self.use("boss")
+        self.assertCountEqual(authors(), ["88", "89"])
+        self.assertEqual(self.client.get("/api/status").json["accounts"], 2)
+        self.db.execute("INSERT INTO exclusions(post_id) VALUES ('7083')")
+        self.assertEqual(authors(), ["88"])
+
     def test_exclusion_only_fails_the_post_with_the_same_number_as_a_handle(self):
         self.use("alice", canCaptureAccount=True, canCapturePost=True)
         result = self.submit("@1764\nhttps://x.com/alpha/status/1764")
