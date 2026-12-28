@@ -187,6 +187,50 @@ class PoolLane(TestCase):
         with patch("worker.pool_client.enabled", return_value=False):
             self.assertNotIn("pool", jobs.queue_lanes())
 
+    def test_unsent_request_on_cooling_official_host_can_be_claimed_by_pool(self):
+        queue(self.db, "status", "cold", {"source": "fxembed", "id": "10"})
+        old = jobs.claim(self.db, lane="source")
+        until = self.db.execute("""INSERT INTO provider_cooldowns VALUES ('fxembed',now()+interval '1 hour')
+                                   RETURNING retry_at""").fetchone()["retry_at"]
+        jobs.handle_failure(self.db, old, jobs.provider_limit.Waiting(until))
+        fresh = self.take()
+        self.assertEqual(fresh["job_id"], old["job_id"])
+        self.assertEqual(fresh["attempts"], 1)
+        self.db.execute("DELETE FROM provider_cooldowns")
+        self.assertIsNone(jobs.claim(self.db, lane="source"))
+        with self.assertRaises(jobs.LostLease):
+            jobs.release(self.db, old, "succeeded")
+
+    def test_local_status_failure_hands_off_once_between_public_sources(self):
+        with patch.dict("os.environ", {"FXEMBED_SECONDARY_ORIGIN": "https://mirror.example.org"}):
+            queue(self.db, "status", "normal", {"source": "fxembed", "id": "71"})
+            old = jobs.claim(self.db, lane="source")
+            jobs.handle_failure(self.db, old, UpstreamError(500))
+            self.assertIsNone(jobs.claim(self.db, lane="source"))
+            active = jobs.claim(self.db, lane="mirror")
+            self.assertIsNotNone(active)
+            self.assertEqual(active["job_id"], old["job_id"])
+            self.assertIsNone(jobs.claim(self.db, lane="pool"))
+            with self.assertRaises(jobs.LostLease):
+                jobs.handle_failure(self.db, old, UpstreamError(500))
+            jobs.handle_failure(self.db, active, TimeoutError())
+            self.assertIsNone(jobs.claim(self.db, lane="source"))
+            self.assertIsNone(jobs.claim(self.db, lane="mirror"))
+            last = self.take()
+            self.assertEqual(last["job_id"], old["job_id"])
+            self.db.execute("UPDATE jobs SET run_after=now()")
+            self.assertIsNone(jobs.claim(self.db, lane="source"))
+            self.assertIsNone(jobs.claim(self.db, lane="mirror"))
+
+    def test_expired_interpage_priority_and_stopped_pool_do_not_strand_tasks(self):
+        self.listing()
+        self.db.execute("UPDATE jobs SET run_after=now()")
+        with patch("worker.pool_client.enabled", return_value=False):
+            with self.db.transaction(force_rollback=True):
+                self.assertIsNotNone(jobs.claim(self.db, lane="source"))
+        self.db.execute("""UPDATE jobs SET payload=jsonb_set(payload,'{pool,holdUntil}', '1'::jsonb)""")
+        self.assertIsNotNone(jobs.claim(self.db, lane="source"))
+
     def test_server_wait_is_a_pool_cooldown_and_also_holds_same_job_on_other_sources(self):
         task = self.status()
         jobs.handle_failure(self.db, task, UpstreamError(429, 125))

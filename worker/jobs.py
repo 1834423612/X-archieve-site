@@ -14,6 +14,7 @@ from psycopg import OperationalError, Pipeline, sql
 from psycopg.types.json import Jsonb
 
 from . import (
+    handoff,
     mirror_progress,
     pool_client,
     pool_progress,
@@ -154,6 +155,7 @@ def claim(db, *, lane="all"):
                      'id:'||coalesce(jobs.payload->>'anchorUserId',jobs.payload->>'userId')]
                      THEN 1 ELSE 0 END
             END,""")
+    due = handoff.eligible(lane, due)
     return db.execute(
         sql.SQL("""WITH candidate AS (
         SELECT jobs.job_id FROM jobs {} WHERE {} AND attempts<max_attempts AND {}
@@ -1412,6 +1414,7 @@ def return_pool_lease(db, j, exc):
 def handle_failure(db, j, exc):
     guard(db)
     fence(db, j)
+    handoff.record(db, j, exc)
     if j.get("_poolTried"):
         j["payload"].setdefault("pool", {})[j["_poolTried"]] = True
         persist_pool_attempt(db, j)
@@ -1433,6 +1436,17 @@ def handle_failure(db, j, exc):
         # No page was requested. Keep the previous error and all checkpoints,
         # and refund exactly the attempt taken by the primary lease.
         until = None if j.get("_mirrorLease") or exc.provider == "fxembed_mirror" else exc.until
+        if (
+            until and j["payload"].get("source") == "fxembed"
+            and (secondary_origin() or pool_client.enabled())
+            and db.execute(
+                "SELECT 1 FROM provider_cooldowns WHERE provider=%s AND retry_at>clock_timestamp()",
+                (exc.provider,),
+            ).fetchone()
+        ):
+            # The source-specific admission gate is already durable. Copying
+            # its delay onto the whole job would block the healthy readers.
+            until = None
         db.execute(
             """UPDATE jobs SET state='ready',lease_owner=NULL,lease_until=NULL,
                attempts=greatest(attempts-%s,0),run_after=greatest(run_after,%s),
