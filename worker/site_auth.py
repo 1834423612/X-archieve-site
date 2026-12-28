@@ -446,16 +446,12 @@ def _register(username, password, code):
                 or not hmac.compare_digest(expected, _digest(code))
             ):
                 return {"error": "管理员设置码无效或已使用。"}, 403
+        # The role supplies admin access. Separate grants must remain opt-in
+        # if this account is ever returned to an ordinary user.
         row = db.execute(
-            """INSERT INTO site_users(username,password_hash,role,can_capture_account,
-                                      can_capture_post,can_delete_post,can_delete_media,can_view_protected)
-               VALUES (%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING RETURNING *""",
-            (
-                username,
-                hashed,
-                "admin" if code else "user",
-                *(bool(code) for _ in _PERMISSIONS),
-            ),
+            """INSERT INTO site_users(username,password_hash,role)
+               VALUES (%s,%s,%s) ON CONFLICT DO NOTHING RETURNING *""",
+            (username, hashed, "admin" if code else "user"),
         ).fetchone()
         if not row:
             return {"error": "用户名已被使用。"}, 409
@@ -465,6 +461,21 @@ def _register(username, password, code):
     if code:
         _discard_code()
     return response, 201
+
+
+def lock_admin(db, viewer):
+    """Serialize permission edits with setup and role changes, then recheck authority."""
+    db.execute("SELECT pg_advisory_xact_lock(735399403)")
+    active = db.execute(
+        """SELECT u.role FROM site_users u JOIN site_sessions s ON s.user_id=u.id
+           WHERE u.id=%s AND s.token_hash=%s AND s.expires_at>clock_timestamp()
+           FOR SHARE OF u,s""",
+        (viewer["id"], _cookie_digest()),
+    ).fetchone()
+    if not active:
+        return {"error": "登录已失效，请重新登录。"}, 401
+    if active["role"] != "admin":
+        return {"error": "当前账号已无管理员权限。"}, 403
 
 
 @auth.get("/users")
@@ -520,6 +531,8 @@ def users(user_id=None):
             k not in _PERMISSIONS or type(v) is not bool for k, v in fields.items()
         ):
             return {"error": "请选择要更新的权限，并使用布尔值。"}, 400
+        if denied := lock_admin(db, viewer):
+            return denied
         row = db.execute(
             """UPDATE site_users SET can_capture_account=coalesce(%s,can_capture_account),
                        can_capture_post=coalesce(%s,can_capture_post),

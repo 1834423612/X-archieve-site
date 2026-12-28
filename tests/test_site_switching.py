@@ -1,5 +1,7 @@
 import os
 from contextlib import nullcontext
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
 
@@ -14,6 +16,45 @@ OTHER = {"username": "sample_bob", "password": "sample passphrase B"}
 
 
 class SiteSwitching(TestCase):
+    def test_setup_admin_has_no_implicit_grants_after_demotion(self):
+        with TemporaryDirectory() as root, patch.object(site_auth, "ROOT", Path(root)):
+            site_auth.prepare()
+            response = api.app.test_client().post(
+                AUTH + "register",
+                json={
+                    **CREDS,
+                    "username": "setup_admin",
+                    "setupCode": (Path(root) / ".state/admin-setup.txt")
+                    .read_text()
+                    .strip(),
+                },
+            )
+        self.assertEqual(response.status_code, 201)
+        admin = response.json["user"]
+        self.assertTrue(all(admin[name] for name in site_auth._PERMISSIONS))
+        row = self.db.execute(
+            "UPDATE site_users SET role='user' WHERE id=%s RETURNING *", (admin["id"],)
+        ).fetchone()
+        self.assertFalse(
+            any(site_auth._user(row)[name] for name in site_auth._PERMISSIONS)
+        )
+
+    def test_permission_patch_rechecks_cached_administrator_and_active_session(self):
+        path = AUTH + f"users/{self.b}"
+        cached = dict(self.alice, role="admin")
+        with patch.object(site_auth, "current_user", return_value=cached):
+            self.assertEqual(
+                self.client.patch(path, json={"canDeletePost": True}).status_code, 403
+            )
+            self.db.execute("UPDATE site_users SET role='admin' WHERE id=%s", (self.a,))
+            self.db.execute("DELETE FROM site_sessions WHERE user_id=%s", (self.a,))
+            self.assertEqual(
+                self.client.patch(path, json={"canDeletePost": True}).status_code, 401
+            )
+        self.assertFalse(
+            self.device.get(AUTH + "session").json["user"]["canDeletePost"]
+        )
+
     def setUp(self):
         self.db = connect()
         self.addCleanup(self.db.close)
