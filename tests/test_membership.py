@@ -9,6 +9,27 @@ from worker.ingest import ingest_page
 
 
 class Membership(TestCase):
+    def test_unresolved_target_state_tracks_shared_failures_and_recovery(self):
+        for name in ("alice", "bob"):
+            self.use(name, canCaptureAccount=True)
+            self.assertEqual(self.submit("fresh\nalpha").status_code, 202)
+        for state, expected in (
+            ("paused", "failed"),
+            ("dead_letter", "failed"),
+            ("disabled", "failed"),
+            ("ready", "pending"),
+            ("syncing", "pending"),
+        ):
+            self.db.execute("UPDATE targets SET state=%s", (state,))
+            for name in ("alice", "bob"):
+                with self.subTest(name=name, state=state):
+                    self.use(name)
+                    items = self.client.get("/api/mine").json["items"]
+                    self.assertEqual(
+                        {r["target"]: r["state"] for r in items},
+                        {"fresh": expected, "alpha": "linked"},
+                    )
+
     def test_declined_submission_must_take_a_new_pending_slot(self):
         url = "/api/personal/bindings"
 

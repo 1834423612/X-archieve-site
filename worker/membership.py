@@ -90,7 +90,8 @@ def mine(db, user):
            CASE WHEN NOT access.restricted THEN coalesce(l.x_uid,p.author_user_id) END AS uid,
            CASE WHEN access.restricted THEN 'restricted'
            WHEN p.selected_version_id IS NOT NULL OR l.x_uid IS NOT NULL THEN 'linked'
-           WHEN t.state='disabled' OR EXISTS(SELECT FROM exclusions WHERE post_id=l.target)
+           WHEN t.state IN ('disabled','paused','dead_letter')
+             OR EXISTS(SELECT FROM exclusions WHERE post_id=l.target)
              OR (l.kind='status' AND (SELECT state FROM jobs WHERE job_type='status'
                 AND payload->>'id'=l.target ORDER BY updated_at DESC LIMIT 1) IN ('paused','dead_letter'))
            THEN 'failed' ELSE 'pending' END AS state
