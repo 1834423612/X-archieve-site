@@ -5,7 +5,7 @@ import { useEffect, useRef, useState } from "react";
 import { Cooldowns, QueueActivity, TimelineRequests } from "./QueueActivity";
 import { useQueueData } from "./useQueueData";
 import { QueuePerformance } from "./QueuePerformance";
-import { mutate } from "./client";
+import { api } from "./client";
 import { usePanelTabs, useViewState } from "./useViewMemory";
 import { JobRow, TargetRow } from "./CrawlRows";
 import {
@@ -329,8 +329,16 @@ export function Crawl({ onChange }) {
     let latest = false;
     setBusy(true);
     setNotice(null);
+    // A lost acknowledgement must not lock the form forever. Give these
+    // scheduling commands the full proxy timeout and never repeat a write.
+    const controller = new AbortController();
+    const deadline = setTimeout(() => controller.abort(), 125_000);
     try {
-      const result = await mutate(path, "POST", body);
+      const result = await api(path, {
+        method: "POST",
+        body: JSON.stringify(body),
+        signal: controller.signal,
+      });
       if (body.anchorPostId) {
         if (result.excluded)
           throw new Error("该帖子已排除，请换一条公开帖子。");
@@ -351,12 +359,16 @@ export function Crawl({ onChange }) {
       onChange?.();
       return true;
     } catch (e) {
+      const error = controller.signal.aborted || e instanceof TypeError
+        ? "操作结果未确认，请先核对队列。系统不会自动重复提交。"
+        : e.message;
       if (path === "/jobs/force-run" || body.refresh)
-        setNotice({ run: true, error: e.message });
-      else if (reportError) reportError(e.message);
-      else setNotice({ error: e.message });
+        setNotice({ run: true, error });
+      else if (reportError) reportError(error);
+      else setNotice({ error });
       return false;
     } finally {
+      clearTimeout(deadline);
       setBusy(false);
       refresh(latest);
     }

@@ -97,13 +97,23 @@ export function useQueueData(filter, page, ready, pins) {
   }, [snapshot]);
   useEffect(() => {
     if (!ready) return;
-    const controller = new AbortController();
-    const { signal } = controller;
     const queryFilter = ["targets", "tracked", "private"].includes(filter)
       ? "all"
       : filter;
-    let timer;
+    let timer, pending;
+    function stop() {
+      clearTimeout(timer);
+      pending?.abort();
+      pending = null;
+    }
     async function load() {
+      if (document.hidden || pending) return;
+      // Only this GET can be cancelled and scheduled again. Mutations use a
+      // separate request and may have committed even when the device slept.
+      const controller = new AbortController();
+      const { signal } = controller;
+      pending = controller;
+      timer = setTimeout(() => controller.abort(), 25_000);
       let delay = 8000;
       const previous = current.current?.key === key ? current.current : null;
       const watchList =
@@ -170,27 +180,52 @@ export function useQueueData(filter, page, ready, pins) {
         };
         setSnapshot(current.current);
       } catch (error) {
-        if (!signal.aborted)
-          setSnapshot({ ...previous, key, error: error.message });
+        if (pending !== controller) return;
+        const message = signal.aborted
+          ? "抓取状态读取超时，稍后自动重试。"
+          : error instanceof TypeError
+            ? "暂时无法连接抓取服务，稍后自动重试。"
+            : error.message;
+        setSnapshot({ ...previous, key, error: message });
       } finally {
-        if (!signal.aborted) {
+        if (pending === controller) {
+          clearTimeout(timer);
+          pending = null;
           setRefreshing(false);
-          timer = setTimeout(() => {
-            if (!document.hidden) load();
-          }, delay);
+          timer = setTimeout(load, delay);
         }
       }
     }
-    const visible = () => {
-      if (document.hidden) clearTimeout(timer);
-      else reload((n) => n + 1);
+    function resume(event) {
+      if (event.type === "pageshow" && !event.persisted) return;
+      stop();
+      // Focus, pageshow and visibilitychange often arrive together.
+      if (!document.hidden) timer = setTimeout(load, 100);
+    }
+    function offline() {
+      stop();
+      setRefreshing(false);
+      const previous = current.current?.key === key ? current.current : null;
+      setSnapshot({ ...previous, key, error: "网络已断开，恢复后将自动刷新抓取状态。" });
+      // A local archive can remain reachable without Internet access.
+      if (!document.hidden) timer = setTimeout(load, 30_000);
+    }
+    const events = {
+      online: resume,
+      offline,
+      pageshow: resume,
+      pagehide: stop,
+      focus: resume,
     };
-    if (!document.hidden) load();
-    document.addEventListener("visibilitychange", visible);
+    load();
+    document.addEventListener("visibilitychange", resume);
+    for (const [event, handler] of Object.entries(events))
+      window.addEventListener(event, handler);
     return () => {
-      controller.abort();
-      clearTimeout(timer);
-      document.removeEventListener("visibilitychange", visible);
+      stop();
+      document.removeEventListener("visibilitychange", resume);
+      for (const [event, handler] of Object.entries(events))
+        window.removeEventListener(event, handler);
     };
   }, [key, revision, ready, page, filter, pinKey]);
   const refresh = (latest = false) => {

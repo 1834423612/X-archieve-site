@@ -200,6 +200,127 @@ test("原帖范围变化允许再次核实，明确受限或手动暂停不走�
   await expect(page.getByRole("status").filter({ hasText: "已加入 1 条帖子" })).toBeVisible();
 });
 
+async function stallNextRead(page) {
+  await page.evaluate(() => {
+    const original = window.fetch;
+    window.stalledRead = "pending";
+    window.fetch = (url, options) => {
+      if (!String(url).startsWith("/api/crawl?")) return original(url, options);
+      window.fetch = original;
+      window.stalledRead = "waiting";
+      return new Promise((_, reject) => {
+        options.signal.addEventListener("abort", () => {
+          window.stalledRead = "cancelled";
+          reject(options.signal.reason);
+        });
+      });
+    };
+  });
+  await page.getByRole("button", { name: "刷新抓取状态" }).click();
+  await expect.poll(() => page.evaluate(() => window.stalledRead)).toBe("waiting");
+}
+
+test("队列读取超时后保留原有任务，自动重试并解除刷新锁", async ({ page }) => {
+  await page.clock.install();
+  const { live } = await setup(page);
+  await stallNextRead(page);
+  live.jobs = [sample(99)];
+  await page.clock.fastForward(26_000);
+  await expect(page.getByText(/抓取状态读取超时/)).toBeVisible();
+  await expect(page.locator('[data-job-id="1"]')).toBeVisible();
+  await expect(page.getByRole("button", { name: "刷新抓取状态" })).toBeEnabled();
+  await page.clock.fastForward(8_500);
+  await expect(page.locator('[data-job-id="99"]')).toBeVisible();
+  await expect(page.getByText(/抓取状态读取超时/)).toHaveCount(0);
+});
+
+test("系统唤醒或恢复历史页面时，即使没有可见性变化也重新读取", async ({ page }) => {
+  const { live } = await setup(page);
+  await stallNextRead(page);
+  live.jobs = [sample(91)];
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await expect(page.locator('[data-job-id="91"]')).toBeVisible();
+  await stallNextRead(page);
+  live.jobs = [sample(92)];
+  await page.evaluate(() => {
+    window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true }));
+  });
+  await expect(page.locator('[data-job-id="92"]')).toBeVisible();
+});
+
+test("隐藏和断网取消挂起读取，恢复事件合并，写请求不重发", async ({ page }) => {
+  const { live, queries } = await setup(page);
+  const writes = [];
+  let finish;
+  const pending = new Promise((resolve) => { finish = resolve; });
+  await page.route("**/api/jobs/force-run", async (route) => {
+    writes.push(route.request().postDataJSON());
+    await pending;
+    await route.fulfill({ json: { queued: 1, waiting: 0, skipped: 0 } });
+  });
+  try {
+    await page.locator('[data-job-id="1"]').getByRole("button", { name: "立即开始" }).click();
+    await expect.poll(() => writes.length).toBe(1);
+    await stallNextRead(page);
+    live.jobs = [sample(98)];
+    const before = queries.length;
+    await page.evaluate(() => {
+      Object.defineProperty(document, "hidden", { configurable: true, value: true });
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    await expect.poll(() => page.evaluate(() => window.stalledRead)).toBe("cancelled");
+    await page.evaluate(() => {
+      delete document.hidden;
+      document.dispatchEvent(new Event("visibilitychange"));
+      window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true }));
+      window.dispatchEvent(new Event("focus"));
+    });
+    await expect(page.locator('[data-job-id="98"]')).toBeVisible();
+    await stallNextRead(page);
+    live.jobs = [sample(99)];
+    await page.evaluate(() => window.dispatchEvent(new Event("offline")));
+    await expect.poll(() => page.evaluate(() => window.stalledRead)).toBe("cancelled");
+    await expect(page.locator('[data-job-id="98"]')).toBeVisible();
+    expect(queries.length).toBe(before + 1);
+    await page.evaluate(() => window.dispatchEvent(new Event("online")));
+    await expect(page.locator('[data-job-id="99"]')).toBeVisible();
+    expect(queries.length).toBe(before + 2);
+  } finally {
+    finish();
+  }
+  await expect(page.getByText(/已重新排队 1 项/)).toBeVisible();
+  expect(writes).toEqual([{ filter: "active", id: "1" }]);
+});
+
+test("提交后未收到确认会解除操作锁并保留输入，只重新查询队列", async ({ page }) => {
+  await page.clock.install();
+  const { live } = await setup(page);
+  await page.evaluate(() => {
+    const original = window.fetch;
+    window.writeAttempts = 0;
+    window.fetch = (url, options) => {
+      if (url !== "/api/crawl" || options.method !== "POST") return original(url, options);
+      window.writeAttempts++;
+      return new Promise((_, reject) => {
+        options.signal?.addEventListener("abort", () => reject(options.signal.reason));
+      });
+    };
+  });
+  const input = page.getByRole("textbox", { name: "帖子链接或账号" });
+  await input.fill("@archived");
+  await input.press("Control+Enter");
+  await expect(input).toBeDisabled();
+  await page.clock.fastForward(30_000);
+  await expect(input).toBeDisabled();
+  live.jobs = [sample(92)];
+  await page.clock.fastForward(100_000);
+  await expect(input).toBeEnabled();
+  await expect(input).toHaveValue("@archived");
+  await expect(page.getByText(/操作结果未确认/)).toBeVisible();
+  await expect(page.locator('[data-job-id="92"]')).toBeVisible();
+  expect(await page.evaluate(() => window.writeAttempts)).toBe(1);
+});
+
 test("来源核实提示优先于单一来源冷却", async ({ page }) => {
   const { live } = await setup(page);
   live.jobs[0] = {
