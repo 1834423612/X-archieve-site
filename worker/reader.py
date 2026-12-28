@@ -316,9 +316,17 @@ def feed(db, args):
     return {"posts": rows, "nextCursor": cursor, "total": total}
 
 
-def _post(db, pid):
+def _post(db, pid, event_id=None):
     if not pid:
         return None
+    if event_id is not None:
+        # Never fall back to a different account's event. This same scoped
+        # view is what authorized the selection on the timeline.
+        row = db.execute(
+            POST_SELECT + " WHERE p.post_id=%s AND e.event_id::text=%s AND e.event_kind='repost'",
+            (pid, identifier(event_id)),
+        ).fetchone()
+        return iso(row) if row else None
     row = db.execute(
         POST_SELECT
         + " WHERE p.post_id=%s ORDER BY (e.event_kind='repost'),e.event_id LIMIT 1",
@@ -378,8 +386,8 @@ def _thread(db, pid):
     return replies, len(ids) > 500
 
 
-def detail(db, pid):
-    post = _post(db, pid)
+def detail(db, pid, *, event_id=None):
+    post = _post(db, pid, event_id)
     if not post:
         return None
     replies, truncated = _thread(db, pid)

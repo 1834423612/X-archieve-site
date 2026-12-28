@@ -150,6 +150,29 @@ class SiteReposts(TestCase):
         rows = self.request("feed?kind=repost&owner=" + owner["id"]).json["posts"]
         return [post for post in rows if post["id"] == ORIGINAL]
 
+    def test_detail_only_restores_the_visible_repost_that_was_opened(self):
+        other = {"id": "871003", "handle": "other_rp"}
+        self.add_event(OUTER, "871051")
+        self.add_event(other, "871052")
+        self.link(INNER)
+        self.link(OUTER)
+        self.link(other)
+        path = f"posts/{ORIGINAL}"
+        self.assertEqual(self.request(path).json["post"]["kind"], "original")
+        for account in (OUTER, other):
+            event = self.reposts(account)[0]["eventId"]
+            post = self.request(path + "?eventId=" + event).json["post"]
+            self.assertEqual(post["owner"]["id"], account["id"])
+            self.assertEqual(post["author"]["id"], INNER["id"])
+            self.assertEqual(post["eventId"], event)
+            self.assertEqual(
+                self.request(f"posts/{WRAPPER}?eventId={event}").status_code, 404
+            )
+        self.allow(False)
+        self.assertEqual(self.request(path).status_code, 200)
+        self.assertEqual(self.request(path + "?eventId=" + event).status_code, 404)
+        self.assertEqual(self.request(path + "?eventId=-1").status_code, 400)
+
     def check_original(self, allowed):
         self.assertEqual(
             self.request(f"posts/{ORIGINAL}").status_code, 200 if allowed else 404
