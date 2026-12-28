@@ -214,17 +214,23 @@ function validQueueView(value) {
     Number.isInteger(value.page) &&
     value.page >= 1 &&
     value.page <= 9999999 &&
+    (value.pages == null ||
+      (typeof value.pages === "object" &&
+        Object.values(value.pages).every(
+          (page) => Number.isInteger(page) && page >= 1 && page <= 9999999,
+        ))) &&
     (!["targets", "private", "tracked"].includes(value.filter) ||
       value.page === 1)
   );
 }
 
 export function Crawl({ onChange }) {
-  const [{ filter, page }, setView, ready] = useViewState(
+  const [view, setView, ready] = useViewState(
     "crawl",
     defaultView,
     validQueueView,
   );
+  const { filter, page } = view;
   const privateOnly = filter === "private";
   const [pins, setPins, pinsReady] = useViewState(
     "crawl-pins",
@@ -241,7 +247,6 @@ export function Crawl({ onChange }) {
     updated,
     refresh,
     refreshing,
-    outside,
   } = useQueueData(filter, page, ready && pinsReady, pins);
   function track(job) {
     const id = String(job.id);
@@ -271,9 +276,9 @@ export function Crawl({ onChange }) {
   useEffect(() => {
     // The server clamps old page numbers when a live queue shrinks.
     if (data?.page > 0 && data.page < page)
-      setView({ filter, page: data.page });
+      setView({ ...view, page: data.page });
     if (privateOnly && data && !data.privateFx) setView(defaultView);
-  }, [data, page, filter, privateOnly, setView]);
+  }, [data, page, view, privateOnly, setView]);
   const [privateId, setPrivateId] = useState(null);
   const session = data?.privateFx;
   const selected = session?.targets.find((item) => item.id === privateId);
@@ -293,8 +298,13 @@ export function Crawl({ onChange }) {
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState(null);
   const toolbar = useRef(null);
-  function switchTo(next) {
-    setView({ filter: next, page: 1 });
+  function switchTo(next, reset = false) {
+    const first = reset || next === filter || ["private", "targets", "tracked"].includes(next);
+    setView({
+      filter: next,
+      page: first ? 1 : (view.pages?.[next] ?? 1),
+      pages: { ...view.pages, [filter]: page },
+    });
     setNotice(null);
   }
   async function act(path, message, body = {}, reportError) {
@@ -309,9 +319,9 @@ export function Crawl({ onChange }) {
           throw new Error("该帖子已排除，请换一条公开帖子。");
         if (!result.queued && !result.added)
           throw new Error("账号已有任务或状态已变更，请刷新后查看。");
-        switchTo("all");
+        switchTo("all", true);
       } else if (path === "/crawl") {
-        switchTo(result.added && !result.queued ? "targets" : "all");
+        switchTo(result.added && !result.queued ? "targets" : "all", true);
       }
       if (path === "/jobs/retry-pending") {
         setNotice({
@@ -389,7 +399,7 @@ export function Crawl({ onChange }) {
     (!dashboard.dualSource || mirrorUntil) &&
     (!dashboard.poolEnabled || poolUntil);
   function paginate(next) {
-    setView({ filter, page: next });
+    setView({ ...view, page: next });
     toolbar.current?.scrollIntoView({ block: "start" });
   }
   return (
@@ -412,7 +422,7 @@ export function Crawl({ onChange }) {
           </div>
         )}
       </section>
-      <section aria-label="抓取队列">
+      <section aria-label="抓取队列" className="[overflow-anchor:none]">
         <div
           ref={toolbar}
           className="flex min-h-12 scroll-mt-14 items-center justify-between gap-2 px-4 pt-1"
@@ -424,24 +434,13 @@ export function Crawl({ onChange }) {
             </span>
           </h2>
           <div className="flex min-w-0 items-center gap-0.5 text-[13px] text-secondary">
-            {outside > 0 && !error ? (
-              <button
-                type="button"
-                className="min-h-10 truncate px-1 font-semibold text-link hover:underline"
-                title="按最新进度重新排序"
-                onClick={() => refresh(true)}
-              >
-                {outside} 项新动态
-              </button>
-            ) : (
-              updated && (
-                <span className="truncate tabular-nums max-[360px]:hidden">
-                  <span className="max-[450px]:hidden">
-                    {error ? "上次更新 " : "更新于 "}
-                  </span>
-                  {updated.toLocaleTimeString("zh-CN", { hour12: false })}
+            {updated && (
+              <span className="truncate tabular-nums max-[360px]:hidden">
+                <span className="max-[450px]:hidden">
+                  {error ? "上次更新 " : "更新于 "}
                 </span>
-              )
+                {updated.toLocaleTimeString("zh-CN", { hour12: false })}
+              </span>
             )}
             <button
               type="button"

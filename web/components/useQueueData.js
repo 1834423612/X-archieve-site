@@ -25,25 +25,30 @@ function inFilter(job, filter) {
 }
 
 function keepPosition() {
-  const rows = [...document.querySelectorAll("[data-job-id]")];
+  const rows = [...document.querySelectorAll('[data-reading-item^="crawl-"]')];
   const visible = rows.filter((row) => {
     const box = row.getBoundingClientRect();
     return box.bottom > 110 && box.top < window.innerHeight;
   });
   const active =
     visible.find((row) => row.contains(document.activeElement)) ??
-    visible.find((row) => row.querySelector("details[open]")) ??
-    visible[0];
-  if (
-    !active ||
-    (!active.querySelector("details[open]") && window.scrollY < 140)
-  )
+    visible.find((row) => row.querySelector("details[open]"));
+  // At the head, let newly arrived tasks appear in place. Further down the
+  // list, preserve a neighbour if the current task leaves this filter.
+  if (!visible.length || (!active && rows[0].getBoundingClientRect().top >= 105))
     return null;
   return {
-    element: active,
-    y: active.getBoundingClientRect().top,
+    rows: [active, ...visible].filter(Boolean).map((element) => ({
+      element,
+      y: element.getBoundingClientRect().top,
+    })),
     scroll: window.scrollY,
   };
+}
+
+function expandedIds() {
+  return [...document.querySelectorAll("[data-job-id] details[open]")]
+    .map((el) => el.closest("[data-job-id]").dataset.jobId);
 }
 
 function nextPoll(data) {
@@ -78,17 +83,15 @@ export function useQueueData(filter, page, ready, pins) {
   const current = useRef(null);
   const opening = useRef(null);
   const restore = useRef(null);
-  const order = useRef(false);
+  const jumpToLatest = useRef(false);
   const key = filter + "/" + page;
   const pinKey = filter === "tracked" ? pins.join(",") : "";
   useLayoutEffect(() => {
-    const anchor = restore.current;
+    const position = restore.current;
     restore.current = null;
-    if (
-      !anchor?.element.isConnected ||
-      Math.abs(window.scrollY - anchor.scroll) > 2
-    )
-      return;
+    if (!position || Math.abs(window.scrollY - position.scroll) > 2) return;
+    const anchor = position.rows.find(({ element }) => element.isConnected);
+    if (!anchor) return;
     const dy = anchor.element.getBoundingClientRect().top - anchor.y;
     if (Math.abs(dy) > 1) window.scrollBy({ top: dy, behavior: "instant" });
   }, [snapshot]);
@@ -106,10 +109,10 @@ export function useQueueData(filter, page, ready, pins) {
       const watchList =
         filter === "tracked"
           ? pinKey.split(",")
-          : ["targets", "private", "running"].includes(filter)
+          : ["targets", "private"].includes(filter)
             ? []
-            : (previous?.data?.jobs ?? []).map((j) => String(j.id));
-      const watch = watchList
+            : expandedIds();
+      const watch = [...new Set(watchList)]
         .filter((id) => /^[1-9]\d{0,18}$/.test(id))
         .slice(0, 30);
       const path =
@@ -125,15 +128,7 @@ export function useQueueData(filter, page, ready, pins) {
         const map = new Map(
           [...rows, ...(data.watched ?? [])].map((j) => [String(j.id), j]),
         );
-        const oldIds = previous?.data?.jobs?.map((j) => String(j.id)) ?? [];
-        const samePage = previous?.data?.page === data.page;
-        const freeze = !!(
-          previous?.data &&
-          samePage &&
-          !order.current &&
-          !["private", "targets", "tracked", "running"].includes(filter)
-        );
-        let outside = 0;
+        const samePage = previous?.data && previous.data.page === data.page;
         if (filter === "tracked") {
           data.jobs = pinKey
             .split(",")
@@ -141,21 +136,23 @@ export function useQueueData(filter, page, ready, pins) {
             .filter(Boolean);
           data.page = 1;
           data.pages = 1;
-        } else if (freeze) {
-          const retained = oldIds
-            .map((id) => map.get(id))
-            .filter((j) => j && inFilter(j, filter));
-          const keep = new Set(retained.map((j) => String(j.id)));
-          const extra = rows.filter((j) => !keep.has(String(j.id)));
-          data.jobs = [...retained, ...extra].slice(0, rows.length);
-          outside = Math.max(
-            0,
-            retained.length + extra.length - data.jobs.length,
-          );
+        } else if (samePage && data.watched?.length) {
+          // A moved, expanded task may stay open alongside the current page.
+          // Only use fresh rows that the server still exposes to this reader.
+          const expanded = new Set(expandedIds());
+          const shown = new Set(rows.map((j) => String(j.id)));
+          previous.data.jobs.forEach(({ id }, index) => {
+            id = String(id);
+            const task = map.get(id);
+            if (expanded.has(id) && !shown.has(id) && task && inFilter(task, filter)) {
+              rows.splice(index, 0, task);
+              shown.add(id);
+            }
+          });
         }
         delay = nextPoll(data);
-        restore.current = samePage && !order.current ? keepPosition() : null;
-        order.current = false;
+        restore.current = samePage && !jumpToLatest.current ? keepPosition() : null;
+        jumpToLatest.current = false;
         if (data.activity && !opening.current) {
           const { queued, running, retrying } = data.activity;
           opening.current = {
@@ -169,7 +166,6 @@ export function useQueueData(filter, page, ready, pins) {
           data,
           key,
           updated: new Date(),
-          outside,
           opening: opening.current,
         };
         setSnapshot(current.current);
@@ -198,7 +194,7 @@ export function useQueueData(filter, page, ready, pins) {
     };
   }, [key, revision, ready, page, filter, pinKey]);
   const refresh = (latest = false) => {
-    if (latest === true) order.current = true;
+    if (latest === true) jumpToLatest.current = true;
     setRefreshing(true);
     reload((n) => n + 1);
   };

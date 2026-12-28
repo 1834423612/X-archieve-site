@@ -89,7 +89,8 @@ async function setup(page) {
     const u = new URL(r.request().url());
     if (u.pathname === "/api/crawl") {
       queries.push(u.searchParams);
-      return r.fulfill({ json: live });
+      const page = Math.min(Number(u.searchParams.get("page")) || 1, live.pages);
+      return r.fulfill({ json: { ...live, page } });
     }
     return r.fulfill({
       json: { posts: 0, accounts: [], jobs: [], targets: [] },
@@ -159,6 +160,8 @@ test("任务维持阅读位置、跟踪跨页并且不遗留过时状态", async
     .getByRole("button", { name: "刷新抓取状态" })
     .evaluate((b) => b.click());
   await expect(row).toContainText("67 页");
+  await expect(page.locator("[data-job-id]").first()).toHaveAttribute("data-job-id", "22");
+  await expect(page.locator("[data-job-id]")).toHaveCount(17);
   await expect(row.locator("details[open]")).toHaveCount(1);
   expect(queries.at(-1).get("watch").split(",")).toContain("6");
   expect(
@@ -236,7 +239,7 @@ test("补查关闭和旧版统计都不展示虚构的补位额度或来源", as
   await expect(report).toContainText("新入队 33");
 });
 
-test("打开页时的队列基数跨筛选保持，主动选择新动态才刷新排序", async ({
+test("打开页时的队列基数跨筛选保持，最新任务自动排序", async ({
   page,
 }) => {
   const { live } = await setup(page);
@@ -248,9 +251,9 @@ test("打开页时的队列基数跨筛选保持，主动选择新动态才刷�
   await page.getByRole("button", { name: "刷新抓取状态" }).click();
   await expect(title).toContainText("比打开时少 3 项");
   const first = page.locator("[data-job-id]").first();
-  await expect(first).toHaveAttribute("data-job-id", "1");
-  await page.getByRole("button", { name: "1 项新动态" }).click();
   await expect(first).toHaveAttribute("data-job-id", "40");
+  await expect(page.getByRole("button", { name: /项新动态/ })).toHaveCount(0);
+  await expect(page.locator('[data-job-id="16"]')).toHaveCount(0);
   await title.getByRole("button", { name: /查看排队/ }).click();
   await expect(title.getByRole("button", { name: /查看排队/ })).toHaveAttribute(
     "aria-pressed",
@@ -259,6 +262,44 @@ test("打开页时的队列基数跨筛选保持，主动选择新动态才刷�
   await expect(title).toContainText("比打开时少 3 项");
   await title.locator("summary").click();
   await expect(title.getByText(/小号池逐页保存进度/)).toBeVisible();
+});
+
+test("滚动并触碰列表后无需点击，自动轮询加入新任务且保持当前行位置", async ({ page }) => {
+  await page.setViewportSize({ width: 360, height: 760 });
+  const { live } = await setup(page);
+  const row = page.locator('[data-job-id="6"]');
+  await row.evaluate((el) => {
+    window.scrollBy(0, el.getBoundingClientRect().top - 115);
+    el.dispatchEvent(new Event("touchstart", { bubbles: true }));
+    el.dispatchEvent(new Event("touchend", { bubbles: true }));
+  });
+  const before = await row.evaluate((el) => el.getBoundingClientRect().top);
+  live.watched = [live.jobs.at(-1)];
+  live.jobs = [sample(97), ...live.jobs.slice(0, -1)];
+  const first = page.locator("[data-job-id]").first();
+  await expect(first).toHaveAttribute("data-job-id", "97", { timeout: 8500 });
+  await expect(page.locator("[data-job-id]")).toHaveCount(16);
+  expect(Math.abs((await row.evaluate((el) => el.getBoundingClientRect().top)) - before)).toBeLessThan(5);
+  live.jobs = [sample(98), ...live.jobs.slice(0, -1)];
+  await expect(first).toHaveAttribute("data-job-id", "98", { timeout: 8500 });
+  await expect(page.getByText(/项新动态/)).toHaveCount(0);
+});
+
+test("不同抓取分类保留各自页码，队列缩短时跟随服务端页码", async ({ page }) => {
+  const { live, queries } = await setup(page);
+  const main = page.getByRole("main");
+  await main.getByRole("button", { name: "下一页" }).click();
+  await expect(main.getByText("2 / 2")).toBeVisible();
+  await main.getByRole("button", { name: "已完成", exact: true }).click();
+  await expect(main.getByText("1 / 2")).toBeVisible();
+  await main.getByRole("button", { name: "全部", exact: true }).click();
+  await expect(main.getByText("2 / 2")).toBeVisible();
+  await page.reload();
+  await expect(main.getByText("2 / 2")).toBeVisible();
+  live.pages = 1;
+  await main.getByRole("button", { name: "刷新抓取状态" }).click();
+  await expect.poll(() => queries.at(-1).get("page")).toBe("1");
+  await expect(main.getByRole("button", { name: "下一页" })).toHaveCount(0);
 });
 test("跟踪上限、短暂刷新失败与取消操作不会遗留过时的行", async ({ page }) => {
   await setup(page);

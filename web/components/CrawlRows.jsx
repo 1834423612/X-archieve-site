@@ -863,7 +863,7 @@ export function TargetRow({
     limited && providerUntil,
   );
   return (
-    <li className={row}>
+    <li className={row} data-reading-item={"crawl-account-" + target.handle}>
       <AuthorIdentity
         author={target.author}
         handle={target.handle}

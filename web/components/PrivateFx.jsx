@@ -635,7 +635,11 @@ export function PrivateList({ session, providerUntil, open, auth, busy, retryPub
       ) : (
         <ul>
           {session.targets.map((item) => (
-            <li key={item.id} className="border-b border-line">
+            <li
+              key={item.id}
+              data-reading-item={"crawl-private-" + item.id}
+              className="border-b border-line"
+            >
               <button
                 type="button"
                 className="flex w-full items-start gap-3 px-4 pt-3 pb-1 text-left hover:bg-hover"
