@@ -37,11 +37,14 @@ export function AccountAvatar({ account, small }) {
 export function AccountName({ account }) {
   const name = account.xProfile?.name?.trim();
   return (
-    <span title={name ? account.username + "（" + name + "）" : undefined}>
-      {account.username}
+    <span
+      className="inline-flex max-w-full items-baseline align-top"
+      title={name ? account.username + "（" + name + "）" : account.username}
+    >
+      <span className="min-w-0 truncate">{account.username}</span>
       {name && (
-        <span className="font-normal">
-          （<bdi>{name}</bdi>）
+        <span className="inline-flex max-w-[60%] min-w-0 text-[14px] font-normal">
+          （<bdi className="truncate">{name}</bdi>）
         </span>
       )}
     </span>
