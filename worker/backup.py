@@ -382,10 +382,20 @@ def restore_bundle(db, path, latest_journal):
                         (r["reply_ids"],),
                     )
                 }
-                if len(retained) != len(r["reply_ids"]):
+                if len(retained) != len(r["reply_ids"]) and r.get("reply_state") != "visible_only":
                     r["reply_state"] = "partial"
                 r["reply_ids"] = sorted(retained)
                 r["direct_reply_ids"] = sorted(retained.intersection(r.get("direct_reply_ids") or []))
+            # Older bundles contain progress without the completed job.
+            # A missing count or an exclusion is not a fresh comment request.
+            if (
+                r.get("provider") == "fxembed" and r.get("mode") == "status"
+                and r["state"] == "endpoint_exhausted" and not r.get("cursor")
+                and (r.get("reply_state") == "partial" or (
+                    r.get("reply_state") == "status_only" and r.get("reported_replies") != 0
+                ))
+            ):
+                r["reply_state"] = "visible_only"
             db.execute(
                 """INSERT INTO source_progress(scope,cursor,seen,state,pages,updated_at,provider,target,mode,
                     requested_from,requested_until,observed_from,observed_until,

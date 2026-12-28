@@ -170,7 +170,7 @@ class Capture(unittest.TestCase):
         self.assertEqual(
             (row["reply_count"], row["direct_reply_count"], row["reported_replies"]), (3, 2, 3)
         )
-        self.assertEqual((row["endpoint"], row["reply_state"]), ("fxembed-v2-conversation", "partial"))
+        self.assertEqual((row["endpoint"], row["reply_state"]), ("fxembed-v2-conversation", "visible_only"))
         self.assertEqual(self.db.execute("SELECT count(*) AS n FROM captured_items").fetchone()["n"], 4)
         exclude(self.db, "12")
         self.assertEqual(self.progress()["reply_count"], 2)
@@ -231,7 +231,7 @@ class Capture(unittest.TestCase):
             except UpstreamError:
                 self.fail("Status fallback was not attempted")
         row = self.progress()
-        self.assertEqual((row["endpoint"], row["reply_state"]), ("fxembed-v2-status", "status_only"))
+        self.assertEqual((row["endpoint"], row["reply_state"]), ("fxembed-v2-status", "visible_only"))
         queue(self.db, "status", "again", {"id": "10", "source": "fxembed", "scope": "again"})
         job = claim(self.db)
         with (
@@ -262,21 +262,18 @@ class Capture(unittest.TestCase):
             "succeeded",
         )
 
-    def test_recency_supplements_missing_replies_one_time_only(self):
-        self.fetch(page(post("11", "10"), reported=3))
-        self.assertEqual(
-            self.db.execute("SELECT state FROM jobs WHERE dedupe_key='capture'").fetchone()["state"],
-            "ready",
-        )
-        params = self.fetch(page(post("12", "10"), post("11", "10"), reported=3))
-        self.assertEqual(params["ranking_mode"], "recency")
-        self.assertEqual(
-            (self.progress()["reply_count"], self.progress()["reply_state"]), (2, "partial")
-        )
+    def test_finished_visible_replies_keep_counts_without_a_recency_pass(self):
+        params = self.fetch(page(post("11", "10"), reported=3))
+        self.assertEqual(params["ranking_mode"], "likes")
+        row = self.progress()
+        self.assertEqual((row["reply_count"], row["reply_state"], row["reported_replies"]), (1, "visible_only", 3))
         self.assertEqual(
             self.db.execute("SELECT state FROM jobs WHERE dedupe_key='capture'").fetchone()["state"],
             "succeeded",
         )
+        exclude(self.db, "11")
+        self.assertEqual(self.progress()["reply_state"], "visible_only")
+        self.assertEqual(self.progress()["reply_count"], 0)
 
     def test_provider_cooldown_stops_other_jobs_not_downloads(self):
         job = claim(self.db)
@@ -323,7 +320,7 @@ class Capture(unittest.TestCase):
             restore_bundle(self.db, root / "before.zip", root)
             row = self.progress()
             self.assertEqual(
-                (row["reply_count"], row["direct_reply_count"], row["reply_state"]), (0, 0, "partial")
+                (row["reply_count"], row["direct_reply_count"], row["reply_state"]), (0, 0, "visible_only")
             )
             self.assertEqual(
                 self.db.execute(

@@ -523,7 +523,9 @@ def exclude_many(db, ids):
            reply_ids=ARRAY(SELECT id FROM unnest(reply_ids) id WHERE id<>ALL(%s)),
            direct_reply_ids=CASE WHEN direct_reply_ids IS NOT NULL THEN
                ARRAY(SELECT id FROM unnest(direct_reply_ids) id WHERE id<>ALL(%s)) END,
-           reply_state='partial' WHERE reply_ids && %s::text[]""",
+           reply_state=CASE WHEN reply_state='visible_only' OR
+               (provider='fxembed' AND mode='status' AND state='endpoint_exhausted' AND cursor IS NULL)
+               THEN 'visible_only' ELSE 'partial' END WHERE reply_ids && %s::text[]""",
         (ids, ids, ids),
     )
     db.execute("DELETE FROM parse_failures WHERE post_id=ANY(%s)", (ids,))
