@@ -475,7 +475,9 @@ def dashboard(db, args, *, private=None):
     pool_enabled = pool_client.enabled()
     breakdown = dict(fresh=0, continuing=0, queuedCooling=0, retryCooling=0, retryScheduled=0,
                      retryDue=0, queuedDue=0, history=0, replies=0, accounts=0, timelines=0)
-    visible = """WITH classified AS (
+    # Compute the latest ordinary job on narrow keys. Sorting the joined
+    # payloads for row_number() spills to disk on both dashboard queries.
+    visible = """WITH classified AS MATERIALIZED (
         SELECT t.*,
             gate.preferred,
             (coalesce(sp.pages,0)>0 OR sp.cursor IS NOT NULL
@@ -497,9 +499,7 @@ def dashboard(db, args, *, private=None):
                     OR sp.reply_state='partial'
                     OR (sp.reply_state='status_only' AND sp.reported_replies IS DISTINCT FROM 0))
                  THEN 'partial' ELSE t.job_state END AS bucket,
-            row_number() OVER (PARTITION BY t.provider,t.mode,t.target,
-                CASE WHEN j.payload->>'backlog'='true' OR t.mode='window' THEN t.job_id END
-                ORDER BY t.job_id DESC) AS recency
+            coalesce(j.payload->>'backlog'='true',false) OR t.mode='window' AS independent
         FROM collection_tasks t JOIN jobs j USING(job_id)
         LEFT JOIN source_progress sp ON sp.scope=t.scope
         CROSS JOIN LATERAL (SELECT coalesce(%s AND t.provider='fxembed' AND t.job_state='ready'
@@ -515,7 +515,10 @@ def dashboard(db, args, *, private=None):
           AND NOT (t.mode='timeline' AND lower(t.target)=ANY(%s::text[]))
           AND NOT (t.mode='status' AND EXISTS (SELECT FROM exclusions e WHERE e.post_id=t.target))
     ), visible AS MATERIALIZED (
-        SELECT * FROM classified WHERE bucket<>'partial' OR recency=1
+        SELECT * FROM classified
+        WHERE bucket<>'partial' OR independent OR job_id IN (
+            SELECT max(job_id) FROM classified WHERE NOT independent GROUP BY provider,mode,target
+        )
     )"""
     # Keep the global schedule and the rows on this page consistent with claim().
     cooldowns = """

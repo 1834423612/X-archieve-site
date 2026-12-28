@@ -152,6 +152,17 @@ class CrawlTests(TestCase):
         self.db.execute("UPDATE source_progress SET state='recent_scan' WHERE scope='public3:fxembed'")
         self.assertEqual(self.client.get("/api/crawl").json["counts"]["partial"], 1)
 
+    def test_partial_history_is_independent_of_latest_regular_timeline(self):
+        for key in ("first", "latest", "older", "oldest"):
+            queue(self.db, "timeline", key, {"handle": "example", "source": "fxembed", "scope": key,
+                                             "backlog": key.startswith("old")})
+            self.db.execute("INSERT INTO source_progress(scope,state,pages) VALUES(%s,'media_only',1)",
+                            (key + ":fxembed",))
+        self.db.execute("UPDATE jobs SET state='succeeded' WHERE job_type='timeline'")
+        self.assertEqual(self.client.get("/api/crawl").json["counts"]["partial"], 3)
+        self.db.execute("UPDATE source_progress SET state='recent_scan' WHERE scope='latest:fxembed'")
+        self.assertEqual(self.client.get("/api/crawl").json["counts"]["partial"], 2)
+
     def test_dashboard_preserves_comment_boundaries_and_displays_provider_cooldown(self):
         queue(self.db, "status", "example", {"id": "19", "scope": "article", "source": "fxembed"})
         self.db.execute("""INSERT INTO source_progress(scope,state,pages,endpoint,reply_ids,
