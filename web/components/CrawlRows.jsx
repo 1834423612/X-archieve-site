@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { anchorRequest, canVerifyAuthor } from "./crawl-anchor.mjs";
 import { dateLabel } from "./client";
 import Icon from "./Icon";
@@ -9,6 +9,8 @@ import { button, field, primary, textButton } from "./styles";
 
 const states = {
   ready: "排队中",
+  continue: "等待续抓",
+  scheduled: "等待调度",
   retry: "等待重试",
   cooling: "接口冷却中",
   limited: "全局限流",
@@ -151,7 +153,12 @@ function jobStatus(job, providerUntil, now) {
     return "limited";
   if (Date.parse(job.routeCoolingUntil) > now) return "cooling";
   if (job.error === "http_429" && Date.parse(job.runAfter) > now) return "rate";
-  return job.autoRetry ? "retry" : "ready";
+  if (job.queueStage === "cooling") return "cooling";
+  if (job.autoRetry || job.queueStage === "retry") return "retry";
+  if (job.queueStage === "continue") return "continue";
+  if (job.queueStage === "scheduled" && Date.parse(job.runAfter) > now)
+    return "scheduled";
+  return "ready";
 }
 
 function MirrorResult({ mirror }) {
@@ -171,7 +178,7 @@ function MirrorResult({ mirror }) {
   return (
     <p className="flex items-start gap-1.5">
       <Icon icon="lucide:git-merge" size={14} className="mt-0.5 shrink-0" />
-      <span>自建来源 · {label}</span>
+      <span>上次自建来源 · {label}</span>
     </p>
   );
 }
@@ -180,13 +187,8 @@ function Replies({ job }) {
   if (!job.replyState && job.replyCount == null) return null;
   return (
     <>
-      {job.replyCount != null && (
-        <p className="mt-1 text-sm text-content">
-          已保存 {job.replyCount} 条评论
-          {job.directReplyCount != null && (
-            <>，其中直接回复 {job.directReplyCount} 条</>
-          )}
-        </p>
+      {job.directReplyCount != null && (
+        <p>直接回复 {job.directReplyCount} 条</p>
       )}
       <p>
         {[
@@ -270,11 +272,52 @@ function sourceName(source) {
   return source === "mirror" ? "自建" : "官方";
 }
 
-function JobDetails({ job, status, providerUntil, children }) {
+const routes = {
+  statuses: "帖子",
+  replies: "帖子和本人回复",
+  media: "媒体帖",
+  articles: "文章",
+  profile: "账号资料",
+  status: "单帖",
+  conversation: "会话",
+};
+
+function RequestStats({ stats }) {
+  if (!stats?.requests) return null;
+  const sources = ["official", "mirror", "pool"].filter(
+    (key) => stats.sources?.[key]?.requests,
+  );
+  const last = [
+    Number.isFinite(Date.parse(stats.lastAt)) && localTime(stats.lastAt),
+    sources.includes(stats.lastSource) && sourceName(stats.lastSource),
+    routes[stats.lastRoute],
+    /^\d{3}$/.test(stats.lastStatus) && "HTTP " + stats.lastStatus,
+    stats.lastOk != null && (stats.lastOk ? "成功" : "未成功"),
+  ].filter(Boolean);
+  return (
+    <div className="tabular-nums">
+      <p>
+        请求 {stats.requests} 次 · 成功 {stats.succeeded} · 失败 {stats.failed}{" "}
+        · 限流 {stats.limited}
+      </p>
+      <p>
+        {sources
+          .map(
+            (key) =>
+              sourceName(key) + " " + stats.sources[key].requests + " 次",
+          )
+          .join(" · ")}
+      </p>
+      {last.length > 0 && <p>最近请求 · {last.join(" · ")}</p>}
+    </div>
+  );
+}
+
+function JobDetails({ job, status, providerUntil, tracking, children }) {
   return (
     <div className="mt-1 grid grid-cols-[1fr_auto] items-start gap-x-2">
       <details className="group/job col-span-full row-start-1">
-        <summary className="flex min-h-10 w-fit items-center gap-1 text-[13px] hover:text-link">
+        <summary className="flex min-h-11 w-fit items-center gap-1 text-[13px] hover:text-link">
           任务详情
           <Icon
             icon="lucide:chevron-down"
@@ -292,6 +335,20 @@ function JobDetails({ job, status, providerUntil, children }) {
               </>
             )}
           </p>
+          <RequestStats stats={job.requestStats} />
+          <MirrorResult mirror={job.mirror} />
+          {job.mode === "timeline" && job.archivedPosts != null && (
+            <p>
+              本站已存 {job.archivedPosts} 条
+              {job.reportedStatuses != null && (
+                <> · 抓取时主页显示 {job.reportedStatuses} 条</>
+              )}
+              {job.reportedMedia != null && (
+                <> · 媒体帖 {job.reportedMedia} 条</>
+              )}
+            </p>
+          )}
+          {job.mode === "status" && <Replies job={job} />}
           {status === "limited" && (
             <p>
               最早于 {localTime(providerUntil)} 检查
@@ -323,7 +380,20 @@ function JobDetails({ job, status, providerUntil, children }) {
               至 {job.observedUntil.slice(0, 19).replace("T", " ")}
             </p>
           )}
+          <p>
+            {endpoints[job.endpoint] || providerName(job.provider)}
+            {job.mode === "window" && " · 历史搜索"}
+            {job.mode === "timeline" &&
+              !endpoints[job.endpoint] &&
+              " · 账号时间线"}
+            {job.state === "succeeded" && !job.poolProgress && (
+              <> · 已读 {job.pages} 页</>
+            )}
+          </p>
           {job.endpoint && <p>接口 {job.endpoint}</p>}
+          {status === "retry" && job.error && job.error !== "route_cooling" && (
+            <p>{errorText(job.error)}</p>
+          )}
           {job.error &&
             !["manual_pause", "route_cooling"].includes(job.error) && (
               <p>上次状态码 {job.error}</p>
@@ -331,7 +401,10 @@ function JobDetails({ job, status, providerUntil, children }) {
           <p>更新于 {dateLabel(job.updatedAt, true)}</p>
         </div>
       </details>
-      {children}
+      <div className="col-start-2 row-start-1 flex items-center gap-1 self-start">
+        {tracking}
+        {children}
+      </div>
     </div>
   );
 }
@@ -341,7 +414,13 @@ function JobNotice({ job, status, earliest }) {
     if (job.nextSync)
       return (
         <p className="mt-1 text-link">
-          下次自动补查 <RunTime value={job.nextSync} />
+          {Date.parse(job.nextSync) > Date.now() ? (
+            <>
+              下次自动补查 <RunTime value={job.nextSync} />
+            </>
+          ) : (
+            "已到补查时间，等待调度"
+          )}
         </p>
       );
     if (job.recheckAfter)
@@ -379,37 +458,35 @@ function JobNotice({ job, status, earliest }) {
     return (
       <p className={schedule}>
         <span>{status === "cooling" ? "接口" : "额度"}恢复后自动继续</span>
-        <span className="text-secondary">
-          最早 <RunTime value={earliest} />
-        </span>
+        {earliest && (
+          <span className="text-secondary">
+            最早 <RunTime value={earliest} />
+          </span>
+        )}
       </p>
     );
   }
   if (status === "retry") {
     return (
-      <>
-        {job.error && job.error !== "route_cooling" && (
-          <p className="mt-0.5">{errorText(job.error)}</p>
-        )}
-        <p className={schedule}>
-          <span>
-            {earliest ? (
-              <>
-                最早 <RunTime value={earliest} /> 自动重试
-              </>
-            ) : (
-              "自动重试已进入队列"
-            )}
-          </span>
-          <span className="text-secondary">第 {job.attempts + 1} 次尝试</span>
-        </p>
-      </>
+      <p className={schedule}>
+        <span>
+          {earliest ? (
+            <>
+              最早 <RunTime value={earliest} /> 自动重试
+            </>
+          ) : (
+            "自动重试已进入队列"
+          )}
+        </span>
+        <span className="text-secondary">第 {job.attempts + 1} 次尝试</span>
+      </p>
     );
   }
   if (earliest)
     return (
       <p>
-        最早 <RunTime value={earliest} /> 自动开始
+        最早 <RunTime value={earliest} />{" "}
+        {status === "continue" ? "自动续抓" : "自动开始"}
       </p>
     );
   return null;
@@ -442,6 +519,28 @@ function stateAppearance(value, partial) {
   return ["clock", "text-secondary"];
 }
 
+function useChangeHighlight(value) {
+  const ref = useRef(null);
+  const previous = useRef(value);
+  useEffect(() => {
+    if (previous.current === value) return;
+    previous.current = value;
+    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    const animation = ref.current?.animate?.(
+      [
+        {
+          backgroundColor:
+            "color-mix(in srgb, var(--color-accent) 18%, transparent)",
+        },
+        { backgroundColor: "transparent" },
+      ],
+      { duration: 200, easing: "ease-out" },
+    );
+    return () => animation?.cancel();
+  }, [value]);
+  return ref;
+}
+
 function State({ value, partial, source }) {
   const [icon, color] = stateAppearance(value, partial);
   const text =
@@ -450,19 +549,22 @@ function State({ value, partial, source }) {
       : source && value === "leased"
         ? source + "抓取中"
         : states[value] || value;
+  const label = partial ? "待补齐" : text;
+  const highlight = useChangeHighlight(label);
   return (
     <span
+      ref={highlight}
       className={
-        "inline-flex shrink-0 items-center gap-1 text-[13px] font-medium " +
+        "inline-flex shrink-0 items-center gap-1 rounded text-[13px] font-medium " +
         color
       }
     >
       {value === "leased" ? (
-        <span className="mr-0.5 size-2 rounded-full bg-current motion-safe:animate-pulse" />
+        <span className="mr-0.5 size-2 rounded-full bg-current" />
       ) : (
         <Icon icon={"lucide:" + icon} size={14} />
       )}
-      {partial ? "待补齐" : text}
+      {label}
     </span>
   );
 }
@@ -483,7 +585,83 @@ function LoginFlag({ open }) {
   );
 }
 
-export function JobRow({ job, busy, act, providerUntil, openPrivate, dualSource }) {
+function progressLabel(job) {
+  if (job.replyQueue) return "评论补抓";
+  if (job.recoveryRoute === "articles") return "补抓文章";
+  if (job.recoveryRoute === "media") return "补抓媒体";
+  if (job.recoveryRoute) return "补抓帖子";
+  if (job.mode === "window") return "历史搜索";
+  if (job.mode === "status") return job.replyCount == null ? "单帖" : "会话";
+  return (
+    routes[job.endpoint?.replace("fxembed-v2-profile-", "")] || "账号时间线"
+  );
+}
+
+function JobProgress({ job }) {
+  const pool = job.poolProgress;
+  const highlight = useChangeHighlight(
+    [job.pages ?? 0, pool?.pages ?? 0].join("/"),
+  );
+  const poolFirst =
+    pool && (pool.preferred || job.requestSource === "pool" || !job.pages);
+  // Each source has its own cursor. Their pages and additions may overlap.
+  const regular = (
+    <p className={poolFirst ? "text-secondary" : "font-medium text-content"}>
+      {pool && "主列表 · "}
+      <span>{progressLabel(job)}</span>
+      {job.pages > 0 && (
+        <>
+          {" "}
+          · <span className="whitespace-nowrap">已读 {job.pages} 页</span>
+        </>
+      )}
+      {job.queueStage === "continue" &&
+        job.hasProgress &&
+        !poolFirst &&
+        " · 已存断点"}
+      {job.replyQueue && job.replyExpected > 0 && (
+        <> · 来源记录 {job.replyExpected} 条评论</>
+      )}
+      {job.mode === "status" && job.replyCount != null && (
+        <> · 已保存 {job.replyCount} 条评论</>
+      )}
+    </p>
+  );
+  const pooled = pool && (
+    <div>
+      <p
+        className={
+          "flex flex-wrap gap-x-2 " +
+          (poolFirst ? "font-semibold text-content" : "text-secondary")
+        }
+      >
+        <span className="whitespace-nowrap">小号池 · 已读 {pool.pages} 页</span>
+        <span className="whitespace-nowrap">本轮新增 {pool.added} 条</span>
+      </p>
+      <p>
+        {routes[pool.route] || "账号时间线"}
+        {pool.hasMore && " · 已存断点"}
+      </p>
+    </div>
+  );
+  return (
+    <div ref={highlight} className="mt-1 rounded tabular-nums">
+      {poolFirst && pooled}
+      {(!poolFirst || job.pages > 0) && regular}
+      {!poolFirst && pooled}
+    </div>
+  );
+}
+
+export function JobRow({
+  job,
+  busy,
+  act,
+  providerUntil,
+  openPrivate,
+  dualSource,
+  tracking,
+}) {
   const active = ["ready", "leased"].includes(job.state);
   const partial =
     job.needsCoverage ??
@@ -495,6 +673,7 @@ export function JobRow({ job, busy, act, providerUntil, openPrivate, dualSource 
     now,
     job.runAfter,
     job.routeCoolingUntil,
+    job.poolProgress?.preferred && job.poolProgress.retryAt,
     job.provider === "fxembed" ? providerUntil : null,
   );
   const recheck = [
@@ -513,7 +692,11 @@ export function JobRow({ job, busy, act, providerUntil, openPrivate, dualSource 
           : "手动重试";
   const name = job.mode === "status" ? "帖子 " + job.target : "@" + job.target;
   return (
-    <li className={row}>
+    <li
+      className={row}
+      data-job-id={job.id}
+      data-reading-item={"crawl-" + job.id}
+    >
       <AuthorIdentity
         author={job.author}
         handle={job.mode !== "status" ? job.target : null}
@@ -545,33 +728,7 @@ export function JobRow({ job, busy, act, providerUntil, openPrivate, dualSource 
         {job.mode === "status" && job.author?.handle && (
           <p className="truncate">{name}</p>
         )}
-        <p className="tabular-nums">
-          {job.replyQueue && (
-            <>
-              <b className="mr-2 text-link">评论补抓</b>
-              {job.replyExpected > 0 && (
-                <span>来源记录 {job.replyExpected} 条评论 · </span>
-              )}
-            </>
-          )}
-          {job.recoveryRoute && (
-            <b className="mr-2 text-link">
-              {job.recoveryRoute === "media"
-                ? "补抓媒体"
-                : job.recoveryRoute === "articles"
-                  ? "补抓文章"
-                  : "补抓帖子"}
-            </b>
-          )}
-          {endpoints[job.endpoint] || providerName(job.provider)}
-          {job.mode === "window"
-            ? " · 历史搜索"
-            : job.mode === "timeline" && !endpoints[job.endpoint]
-              ? " · 账号时间线"
-              : ""}{" "}
-          · <span className="whitespace-nowrap">已读 {job.pages} 页</span>
-        </p>
-        <MirrorResult mirror={job.mirror} />
+        <JobProgress job={job} />
         {active && (job.coverageCheck || job.replyRechecks > 0) && (
           <p className="text-link">
             {job.coverageCheck
@@ -580,16 +737,6 @@ export function JobRow({ job, busy, act, providerUntil, openPrivate, dualSource 
           </p>
         )}
         <LoginFlag open={openPrivate} />
-        {job.mode === "status" && <Replies job={job} />}
-        {job.mode === "timeline" && job.archivedPosts != null && (
-          <p>
-            本站已存 {job.archivedPosts} 条
-            {job.reportedStatuses != null && (
-              <> · 抓取时主页显示 {job.reportedStatuses} 条</>
-            )}
-            {job.reportedMedia != null && <> · 媒体帖 {job.reportedMedia} 条</>}
-          </p>
-        )}
         {job.state === "succeeded" &&
           !job.replyState &&
           states[job.progress] && <p>{states[job.progress]}</p>}
@@ -597,11 +744,16 @@ export function JobRow({ job, busy, act, providerUntil, openPrivate, dualSource 
         {canVerifyAuthor(job) && (
           <VerifyAuthor handle={job.target} busy={busy} act={act} />
         )}
-        <JobDetails job={job} status={status} providerUntil={providerUntil}>
+        <JobDetails
+          job={job}
+          status={status}
+          providerUntil={providerUntil}
+          tracking={tracking}
+        >
           {(active || ["paused", "dead_letter"].includes(job.state)) && (
             <button
               type="button"
-              className={button + " col-start-2 row-start-1 mt-0.5 shrink-0"}
+              className={button + " my-0.5 shrink-0"}
               disabled={busy}
               onClick={() =>
                 act(
