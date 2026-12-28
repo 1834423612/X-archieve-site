@@ -28,6 +28,24 @@ def confirm_cleanup(uid):
         return cleanup.confirm(db, uid, request.get_json())
 
 
+@organize.get("/api/cleanup/authors/<uid>")
+def archived_posts(uid):
+    with connect() as db:
+        return cleanup.list_posts(db, uid, request.args, archived=True)
+
+
+@organize.post("/api/cleanup/preview")
+def preview_selection():
+    with connect() as db:
+        return cleanup.preview_selection(db, request.get_json())
+
+
+@organize.post("/api/cleanup/confirm")
+def confirm_selection():
+    with connect() as db:
+        return cleanup.confirm_selection(db, request.get_json())
+
+
 @organize.get("/api/organize")
 def overview():
     with connect() as db:
