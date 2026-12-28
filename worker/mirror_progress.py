@@ -151,14 +151,17 @@ def save(db, uid, route, saved, items, token, added, *, retry, limited, budget):
     head = saved.get("head", [])
     failures = saved.get("failures", 0)
     idle = saved.get("idle_rounds", 0)
-    if retry or limited:
+    if limited:
+        # A provider wait says nothing about whether the cursor is valid.
+        page, delay = previous or None, limited
+    elif retry:
         # Keep the exact token for a transient interruption. Recheck the
         # issuing host, author and list again before every dispatch.
         # A cursor that fails repeatedly may itself be invalid. Leave the
         # primary untouched and restart only the anonymous list after backoff.
-        page = (previous or None) if limited or failures < 2 else None
+        page = (previous or None) if failures < 2 else None
         failures = min(5, failures + 1)
-        delay = limited or (60, 300, 900, 1800, 3600)[failures - 1]
+        delay = (60, 300, 900, 1800, 3600)[failures - 1]
     elif items is None:
         page, failures, delay = None, 0, 86400
     else:

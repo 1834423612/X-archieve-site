@@ -3,7 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 from unittest import TestCase
 from unittest.mock import patch
 
-from worker import jobs, sources
+from worker import jobs, mirror_progress, sources
 from worker.crawl import dashboard, enqueue, pause_job
 from worker.database import connect
 from worker.ingest import queue
@@ -114,6 +114,26 @@ class MirrorTests(TestCase):
         jobs.process(self.db, job)
         self.assertEqual(self.transport.call_args.args[1]["cursor"], "private-cursor")
         self.assertEqual(feed(self.db, {})["total"], 3)
+
+    def test_mirror_limits_never_spend_cursor_failure_budget(self):
+        self.stalled()
+        saved = {"page": {"token": "stay-here"}, "failures": 1}
+        for wait in (60, 30, 0):
+            mirror_progress.save(
+                self.db,
+                "9",
+                "statuses",
+                saved,
+                None,
+                None,
+                0,
+                retry=not wait,
+                limited=wait,
+                budget=25,
+            )
+            saved = mirror_progress.checkpoint(self.db, "9", "statuses")
+        self.assertEqual(saved["failures"], 2)
+        self.assertEqual(saved["page"]["token"], "stay-here")
 
     def test_guest_progress_shared_across_backlog_jobs_but_not_lists(self):
         self.stalled()
