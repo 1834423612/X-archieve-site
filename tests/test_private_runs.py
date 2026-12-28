@@ -11,6 +11,7 @@ from test_private_fx import CODE, ORIGIN, post
 
 from worker import private_fx as fx
 from worker import private_runs as runs
+from worker import site_auth
 from worker.api import app
 from worker.database import connect
 
@@ -161,6 +162,45 @@ class AccountRuns(TestCase):
         self.assertEqual(self.launch.call_args.args[0]["cursor"], "next")
         runs.tick()
         self.assertEqual(self.launch.call_count, 3)
+
+    def test_switching_site_admins_requires_fresh_fx_login_and_preserves_grants(self):
+        self.enterContext(patch.dict(os.environ, ARCHIVE_REQUIRE_LOGIN="1", ARCHIVE_API_SOCKET=""))
+        self.enterContext(patch.object(site_auth, "connect", fx.connect))
+        second = {"username": "second_admin", "password": "offline password B"}
+        first = self.client.post(
+            "/api/auth/register",
+            json={
+                "username": "first_admin",
+                "password": "offline password A",
+            },
+        ).json["user"]["id"]
+        other = app.test_client().post("/api/auth/register", json=second).json["user"]["id"]
+        self.db.execute("UPDATE site_users SET role='admin' WHERE id IN (%s,%s)", (first, other))
+
+        self.start()
+        self.assertTrue(self.client.get("/api/private-fx/session").json["authenticated"])
+        added = self.client.post("/api/auth/add", json=second, headers={"X-Archive-User": str(first)})
+        self.assertEqual(added.json["user"]["id"], other)
+        self.assertFalse(self.client.get("/api/private-fx/session").json["authenticated"])
+        self.assertEqual(self.send("stop", id=self.jid).status_code, 401)
+        self.assertEqual(
+            self.send("run", id=self.ids[1], action="profile", confirm=True).status_code, 401
+        )
+        self.assertEqual(self.send("logout").status_code, 200)
+        self.assertEqual(self.dashboard()["activeId"], self.jid)
+        runs.tick()
+        self.launch.assert_called_once()
+        self.assertEqual(self.summary()["authorId"], "42")
+
+        self.login()
+        for current, target in ((other, first), (first, other)):
+            switched = self.client.post(
+                "/api/auth/switch", json={"id": target}, headers={"X-Archive-User": str(current)}
+            )
+            self.assertEqual(switched.json["user"]["id"], target)
+            self.assertFalse(self.client.get("/api/private-fx/session").json["authenticated"])
+        self.login()
+        self.assertEqual(self.send("stop", id=self.jid).status_code, 200)
 
     def test_invalid_session_expiry_and_confirmation(self):
         self.assertEqual(self.send("login", accessCode="bad").status_code, 403)

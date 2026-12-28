@@ -1,6 +1,8 @@
 """A browser signs in once. A separate, explicit grant is scoped to one job."""
 
 import hashlib
+import hmac
+import os
 import secrets
 import threading
 import time
@@ -9,7 +11,7 @@ from flask import Blueprint, jsonify, request
 
 from . import private_fx as fx
 from . import private_routing as routing
-from . import supervisor
+from . import site_auth, supervisor
 from .ingest import guard
 from .source_policy import access_refused, can_switch, private_retry_stop
 
@@ -27,6 +29,21 @@ def _digest(value):
     return hashlib.sha256(value.encode()).hexdigest()
 
 
+def _admin_digest(db, token):
+    """Tie the local management cookie to one active archive login."""
+    if os.getenv("ARCHIVE_REQUIRE_LOGIN", "1") == "0":
+        return _digest(token)
+    actor = site_auth.current_user()
+    session = site_auth._cookie_digest()
+    if not actor or not session:
+        raise fx.Refused("请先登录备份站。", 401)
+    if request.method == "POST" and (denied := site_auth.lock_admin(db, actor)):
+        raise fx.Refused(denied[0]["error"], denied[1])
+    # Account switches rotate the site session. Explicit job grants remain
+    # independent and the worker does not need either browser credential.
+    return hmac.digest(session, b"private-fx-admin\0" + token.encode(), "sha256").hex()
+
+
 def _session(db):
     token = request.cookies.get(COOKIE, "")
     if len(token) != 43 or not (fx.STATE / "access-code.txt").is_file():
@@ -34,7 +51,7 @@ def _session(db):
     return db.execute(
         """SELECT token_hash,code_tag,expires_at FROM private_fx_admin
         WHERE token_hash=%s AND origin=%s AND code_tag=%s AND expires_at>clock_timestamp()""",
-        (_digest(token), request.host_url.rstrip("/"), _digest(fx._code().decode())),
+        (_admin_digest(db, token), request.host_url.rstrip("/"), _digest(fx._code().decode())),
     ).fetchone()
 
 
@@ -70,7 +87,7 @@ def login():
         s = db.execute(
             """INSERT INTO private_fx_admin(token_hash,code_tag,origin) VALUES (%s,%s,%s)
             RETURNING expires_at""",
-            (_digest(token), tag, request.host_url.rstrip("/")),
+            (_admin_digest(db, token), tag, request.host_url.rstrip("/")),
         ).fetchone()
     response = _view(s)
     response.set_cookie(
@@ -95,7 +112,7 @@ def logout():
         raise fx.Refused("请求格式错误。", 400)
     with fx.connect() as db:
         _lock(db)
-        token = _digest(request.cookies.get(COOKIE, ""))
+        token = _admin_digest(db, request.cookies.get(COOKIE, ""))
         db.execute("DELETE FROM private_fx_admin WHERE token_hash=%s", (token,))
         db.execute(
             f"""UPDATE private_fx_runs SET state='stopped',due_at=NULL,
