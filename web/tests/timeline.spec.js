@@ -188,6 +188,61 @@ test("首页原帖筛选可清除，最近归档排序保留全部内容", async
   expect(new URL((await archived).url()).searchParams.get("kind")).toBeNull();
   await expect(page).toHaveURL(/[?&]kind=all(&|$)/);
 });
+test("受限回复在详情和媒体预览中只显示不可点击的提示", async ({ page }) => {
+  const requests = [];
+  page.on("request", (request) => {
+    if (new URL(request.url()).pathname.startsWith("/api/posts/20"))
+      requests.push(request.url());
+  });
+  await page.route("**/api/posts/100", (route) =>
+    route.fulfill({
+      json: {
+        post: {
+          ...original,
+          media: [{ id: "11", kind: "image", url: "/api/media/11" }],
+        },
+        replies: ["protected", "deleted", "suspended", "unavailable"].map(
+          (unavailable, index) => ({
+            id: String(201 + index),
+            depth: 1,
+            replyTo: "100",
+            unavailable,
+          }),
+        ),
+        versions: [],
+      },
+    }),
+  );
+  await page.route("**/api/media/11", (route) =>
+    route.fulfill({
+      contentType: "image/svg+xml",
+      body: '<svg xmlns="http://www.w3.org/2000/svg" width="240" height="160"/>',
+    }),
+  );
+  await page.goto("/posts/100");
+  const replies = page.locator("#replies");
+  for (const label of [
+    "该帖子受保护",
+    "该帖子已被删除",
+    "该账号已停用",
+    "该帖子暂不可用",
+  ])
+    await expect(replies.getByText(label)).toBeVisible();
+  await expect(replies.locator("a, button, video, img")).toHaveCount(0);
+  await page.getByRole("button", { name: "查看图片 1" }).first().click();
+  const viewer = page.getByRole("dialog", { name: "媒体查看器" });
+  await expect(viewer.getByText("该帖子受保护")).toBeVisible();
+  await expect(viewer.getByText("该帖子暂不可用")).toBeVisible();
+  await page.keyboard.press("Escape");
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.reload();
+  await expect(replies.getByText("该帖子暂不可用")).toBeVisible();
+  expect(
+    await page.evaluate(() => document.body.scrollWidth),
+  ).toBeLessThanOrEqual(390);
+  expect(requests).toEqual([]);
+});
+
 test("多级回复保留父帖链接，历史版本展示文章与本地媒体", async ({ page }) => {
   const reply = {
     ...original,

@@ -4,7 +4,13 @@ import Link from "next/link";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import ArchiveVideo from "./ArchiveVideo";
 import { localMedia, mutate, dateLabel, useResource } from "./client";
-import { AuthorName, Avatar, Loading, ErrorBox } from "./Shared";
+import {
+  AuthorName,
+  Avatar,
+  Loading,
+  ErrorBox,
+  UnavailableReply,
+} from "./Shared";
 import useClipNavigation from "./useClipNavigation";
 import { mediaStatusLabel } from "./useMediaAvailability";
 import { useInlineCleanup } from "./InlineCleanup";
@@ -204,36 +210,42 @@ function PostPanel({ post, close, actions, collapsed }) {
       ) : !data ? (
         <Loading />
       ) : data.replies?.length ? (
-        data.replies.map((reply) => (
-          <Link
-            key={reply.id}
-            href={postUrl(reply.id)}
-            prefetch={false}
-            onClick={close}
-            className="flex gap-2 border-b border-line px-4 py-3 hover:bg-hover"
-          >
-            <Avatar author={reply.author} />
-            <div className="min-w-0 flex-1 leading-5">
-              <p className="truncate">
-                <b>
-                  <AuthorName author={reply.author} />
-                </b>{" "}
-                <span className="text-secondary">
-                  {reply.author.handle && "@" + reply.author.handle + " · "}
-                  {dateLabel(reply.createdAt)}
-                </span>
-              </p>
-              <p dir="auto" className="whitespace-pre-wrap wrap-anywhere">
-                {reply.text}
-              </p>
-              {!!reply.media?.length && (
-                <span className="text-link">
-                  查看 {reply.media.length} 项媒体
-                </span>
-              )}
-            </div>
-          </Link>
-        ))
+        data.replies.map((reply) => {
+          if (reply.unavailable)
+            return (
+              <UnavailableReply key={reply.id} reason={reply.unavailable} panel />
+            );
+          return (
+            <Link
+              key={reply.id}
+              href={postUrl(reply.id)}
+              prefetch={false}
+              onClick={close}
+              className="flex gap-2 border-b border-line px-4 py-3 hover:bg-hover"
+            >
+              <Avatar author={reply.author} />
+              <div className="min-w-0 flex-1 leading-5">
+                <p className="truncate">
+                  <b>
+                    <AuthorName author={reply.author} />
+                  </b>{" "}
+                  <span className="text-secondary">
+                    {reply.author.handle && "@" + reply.author.handle + " · "}
+                    {dateLabel(reply.createdAt)}
+                  </span>
+                </p>
+                <p dir="auto" className="whitespace-pre-wrap wrap-anywhere">
+                  {reply.text}
+                </p>
+                {!!reply.media?.length && (
+                  <span className="text-link">
+                    查看 {reply.media.length} 项媒体
+                  </span>
+                )}
+              </div>
+            </Link>
+          );
+        })
       ) : (
         <p className="px-4 py-6 text-center text-sm text-secondary">
           暂无已归档回复

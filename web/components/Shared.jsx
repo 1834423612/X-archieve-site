@@ -6,6 +6,36 @@ import Icon from "./Icon";
 import { button, primary, textButton } from "./styles";
 import { localMedia } from "./client";
 
+export function UnavailableReply({ reason, panel = false }) {
+  const label =
+    reason === "protected"
+      ? "该帖子受保护"
+      : reason === "deleted"
+        ? "该帖子已被删除"
+        : reason === "suspended"
+          ? "该账号已停用"
+          : "该帖子暂不可用";
+  return (
+    <div
+      className={
+        "border-line px-4 py-3 " +
+        (panel ? "border-b" : "not-first-of-type:border-t")
+      }
+    >
+      <p
+        role="note"
+        className="flex items-center gap-2 rounded-2xl border border-line bg-hover px-4 py-3 text-[15px] leading-5 text-secondary"
+      >
+        <Icon
+          icon={reason === "protected" ? "archive:lock" : "lucide:info"}
+          size={17}
+        />
+        {label}
+      </p>
+    </div>
+  );
+}
+
 export function AuthorName({ author, children, wrap = false }) {
   const name = children ?? author?.name;
   if (author?.protected !== true && author?.remoteState !== "protected")

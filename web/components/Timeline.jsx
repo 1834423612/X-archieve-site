@@ -26,7 +26,14 @@ import {
   textButton,
 } from "./styles";
 import { api, dateLabel, mutate, queryPath, useResource } from "./client";
-import { AuthorName, Avatar, Empty, ErrorBox, Loading } from "./Shared";
+import {
+  AuthorName,
+  Avatar,
+  Empty,
+  ErrorBox,
+  Loading,
+  UnavailableReply,
+} from "./Shared";
 import MediaGrid from "./MediaGrid";
 
 const related =
@@ -1274,7 +1281,9 @@ export function PostDetail({ id, revision, retry }) {
       .getElementById("focused-post")
       ?.scrollIntoView({ block: "start", behavior: "instant" });
   }, [parent]);
-  const thread = new Map(data?.replies.map((p) => [p.id, p]));
+  const thread = new Map(
+    data?.replies.filter((p) => !p.unavailable).map((p) => [p.id, p]),
+  );
   if (data) thread.set(id, data.post);
   const [confirm, setConfirm] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
@@ -1328,6 +1337,13 @@ export function PostDetail({ id, revision, retry }) {
               <h2 className="sr-only">已归档的回复</h2>
               {data.replies.length ? (
                 data.replies.map((p, index) => {
+                  if (p.unavailable)
+                    return (
+                      <UnavailableReply
+                        key={"stub:" + p.id}
+                        reason={p.unavailable}
+                      />
+                    );
                   const followingParent =
                     !!p.replyTo && data.replies[index - 1]?.id === p.replyTo;
                   const next = data.replies[index + 1];
@@ -1344,7 +1360,9 @@ export function PostDetail({ id, revision, retry }) {
                         post={{ ...p, ...marks[p.id] }}
                         onMarks={onMarks}
                         connected={
-                          next?.replyTo === p.id && next?.parentAuthor !== null
+                          next?.replyTo === p.id &&
+                          !next.unavailable &&
+                          next.parentAuthor !== null
                         }
                         linkedAbove={followingParent}
                         directReply={p.replyTo === id}
