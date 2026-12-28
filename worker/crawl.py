@@ -9,7 +9,13 @@ from urllib.parse import urlsplit
 from psycopg import sql
 from psycopg.types.json import Jsonb
 
-from . import pool_client, private_targets, public_recovery, reply_queue, source_diagnostics
+from . import (
+    pool_client,
+    private_targets,
+    public_recovery,
+    reply_queue,
+    source_diagnostics,
+)
 from .ingest import guard, handle, queue
 from .sources import public_interval, secondary_origin
 
