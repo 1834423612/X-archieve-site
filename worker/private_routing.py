@@ -194,7 +194,9 @@ def transition(db, run, *, accepted=False, complete=False, blank=False, retry_af
         empty_rounds = empty_rounds + 1 if empty else 0
         empty = True
         message = f"已保存可见内容，稍后自动补查{gap}。"
-    elif empty:
+    elif empty or verified >= set(ROUTE_FAMILY.values()):
+        # A missing route does not invalidate its working equivalent. Only
+        # end an empty scan when every family has yielded a valid blank.
         dest, state = routes[0], "done"
         empty_rounds += 1
         message = "各列表均未返回可归档的帖子，本轮结束。"
@@ -205,7 +207,8 @@ def transition(db, run, *, accepted=False, complete=False, blank=False, retry_af
         delay = RECOVERY_DELAYS[min(recovery + 1, len(RECOVERY_DELAYS) - 1)]
         recovery += 1
         empty = True
-        retries = run["retries"] + 1
+        # The next request is for a different route. Only the recovery
+        # round counts here, never a same-page failure on the new route.
         message = "当前可用接口均未能返回数据，保留各自的断点，稍后再试。"
     if state == "retry" and (stop := private_retry_stop(next_round=recovery)):
         state, message = "failed", stop
