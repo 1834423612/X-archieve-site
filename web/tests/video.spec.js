@@ -508,6 +508,34 @@ test("大屏来回切换时保留本次播放记录，未看过的相邻片段�
   await expect(first).toHaveJSProperty("paused", true);
 });
 
+test("信息流全屏和媒体查看器共用声音设置，退出全屏恢复静音预览", async ({
+  page,
+}) => {
+  test.skip(!(await page.evaluate(() => document.fullscreenEnabled)));
+  const player = (await feed(page)).first();
+  const video = player.locator("video");
+  await expect(video).toHaveJSProperty("paused", false);
+  await player.press("f");
+  await expect(player.getByRole("button", { name: "退出全屏" })).toBeVisible();
+  await player.press("m");
+  await expect(video).toHaveJSProperty("muted", false);
+  await player.press("f");
+  await expect(
+    player.getByRole("button", { name: "全屏", exact: true }),
+  ).toBeVisible();
+  await expect(video).toHaveJSProperty("muted", true);
+  await page.evaluate(() => scrollTo(0, 0));
+  await video.hover();
+  await player.getByRole("button", { name: "展开视频" }).click();
+  const viewer = page.getByRole("dialog", { name: "媒体查看器" });
+  await expect(viewer.locator("video")).toHaveJSProperty("muted", false);
+  await viewer.getByRole("button", { name: "静音", exact: true }).click();
+  await viewer.getByRole("button", { name: "关闭媒体" }).click();
+  await player.press("f");
+  await expect(player.getByRole("button", { name: "退出全屏" })).toBeVisible();
+  await expect(video).toHaveJSProperty("muted", true);
+});
+
 test("桌面视频单击收起侧栏并保留暂停，双击以播放器中心为界，切片取消待定单击", async ({
   page,
 }) => {

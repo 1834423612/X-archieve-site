@@ -26,9 +26,10 @@ export default function useVideoTap(video, expanded, toggle, seek) {
       document.removeEventListener("pointerdown", outside, true);
       document.removeEventListener("keydown", cancelTap, true);
       cancelTap();
-      clearTimeout(dismiss.current);
     };
   }, [expanded, video]);
+
+  useEffect(() => () => clearTimeout(dismiss.current), []);
 
   function tap(e) {
     const v = video.current;

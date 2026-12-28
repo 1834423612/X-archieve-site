@@ -44,13 +44,14 @@ function play(video, manual = false) {
   // Let the media element wrap without requesting playback again on ended.
   // A manual pause or losing the viewport must always win over replay.
   video.loop = autoplayEnabled();
-  if (!manual && !state.full) video.muted = true;
+  const expanded = state.full || document.fullscreenElement?.contains(video);
+  if (!manual && !expanded) video.muted = true;
   video.play().catch((error) => {
     if (players.get(video) !== state || active !== video || state.paused)
       return;
     // Some browsers require another user gesture for each audible video.
     // Fall back for this element only, without changing the saved choice.
-    if (state.full && !video.muted && error.name === "NotAllowedError") {
+    if (expanded && !video.muted && error.name === "NotAllowedError") {
       video.muted = true;
       video.play().catch(() => players.get(video)?.ready());
     } else state.ready();
@@ -414,6 +415,8 @@ function Player({ src, item, viewer, compact, onExpand, suspended, playback }) {
 
   function reveal() {
     if (expanded) {
+      clearTimeout(timer.current);
+      timer.current = setTimeout(() => setNotice(""), 2500);
       if (full) viewer.setHidden(false);
       else setVisible(true);
       return;
@@ -506,13 +509,23 @@ function Player({ src, item, viewer, compact, onExpand, suspended, playback }) {
 
   useEffect(() => {
     const v = video.current;
+    let inlineMuted;
     const updateFull = () => {
       const entered = document.fullscreenElement === box.current;
       setFullscreen(entered);
-      if (!entered) return;
+      if (!entered) {
+        if (inlineMuted !== undefined) {
+          if (inlineMuted) v.muted = true;
+          inlineMuted = undefined;
+          setLocalSettings(false);
+          setVisible(false);
+        }
+        return;
+      }
       clearTimeout(timer.current);
       setVisible(true);
       if (!full) {
+        inlineMuted = v.muted;
         v.muted = viewerMuted(v.muted);
         if (!v.muted && !v.volume) v.volume = 1;
       }
@@ -859,7 +872,7 @@ function Player({ src, item, viewer, compact, onExpand, suspended, playback }) {
               <span className="size-10 rounded-full border-[3px] border-white/35 border-t-white motion-safe:animate-spin" />
             </span>
           )}
-          {notice && (
+          {notice && (!expanded || controls) && (
             <span
               role="status"
               className="pointer-events-none absolute inset-x-2 top-1/3 mx-auto w-fit rounded-lg bg-black/80 px-3 py-2 text-center text-xs"
