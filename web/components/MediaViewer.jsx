@@ -449,11 +449,17 @@ function MediaTrack({
       return reset(e.currentTarget.firstElementChild);
     }
     suppressClick.current = false;
+    // A drag can start on the author or caption. Keep controls, nested
+    // menus and seek inputs independent of the clip gesture.
+    const inDock = vertical && e.target.closest("[data-post-dock]");
     if (
       zoom ||
       document.fullscreenElement ||
+      (inDock &&
+        e.target.closest("dialog") !== e.currentTarget.closest("dialog")) ||
+      (!inDock && e.target.closest("a")) ||
       e.target.closest(
-        "button,input,a,[data-controls],[data-rates],[data-preview-mute],[role=slider]",
+        "button,input,[data-controls],[data-rates],[data-preview-mute],[role=slider]",
       )
     )
       return;
@@ -691,6 +697,57 @@ function ImageRule({ item }) {
   );
 }
 
+function PostDock({ post, hidden, onRemoved, children }) {
+  return (
+    <div
+      data-post-dock
+      className={styles.dock}
+      inert={hidden}
+      aria-hidden={hidden}
+    >
+      <div className="mx-auto w-full max-w-[560px]">
+        <div className="flex items-center gap-3 pb-3" key={post.id}>
+          <Link
+            href={
+              post.author?.id
+                ? "/authors/" + encodeURIComponent(post.author.id)
+                : postUrl(post.id)
+            }
+            prefetch={false}
+            className="flex min-w-0 flex-1 items-center gap-3 text-white"
+          >
+            <Avatar author={post.author} />
+            <span className="min-w-0 leading-5 drop-shadow">
+              <b className="block truncate">
+                <AuthorName author={post.author} />
+              </b>
+              {post.author?.handle && (
+                <span className="block truncate text-sm text-white/90">
+                  @{post.author.handle}
+                </span>
+              )}
+            </span>
+          </Link>
+          <MediaPostActions post={post} onRemoved={onRemoved} />
+        </div>
+        {(post.text || post.article) && (
+          <Link
+            href={postUrl(post.id)}
+            prefetch={false}
+            dir="auto"
+            className="mb-3 line-clamp-2 text-base leading-[21px] whitespace-pre-line text-white drop-shadow wrap-anywhere"
+          >
+            {post.text || post.article}
+          </Link>
+        )}
+        <div role="group" aria-label="帖子操作" className={styles.actions}>
+          {children}
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export default function MediaViewer(view) {
   const router = useRouter();
   const { initial, close, post: origin } = view;
@@ -837,6 +894,12 @@ export default function MediaViewer(view) {
     }
     dismiss();
   }
+  const dock =
+    !desktop && post && actions ? (
+      <PostDock post={post} hidden={controlsHidden} onRemoved={afterRemoval}>
+        {sideActions ?? actions}
+      </PostDock>
+    ) : null;
   return (
     <dialog
       ref={dialog}
@@ -1039,6 +1102,7 @@ export default function MediaViewer(view) {
                       <Icon icon="lucide:play" size={36} />
                     </div>
                   )}
+                  {active && video && dock}
                 </div>
               );
             })}
@@ -1101,56 +1165,8 @@ export default function MediaViewer(view) {
               ),
           )}
         </div>
-        {!desktop && post && actions ? (
-          <div
-            className={styles.dock}
-            inert={controlsHidden}
-            aria-hidden={controlsHidden}
-          >
-            <div className="mx-auto w-full max-w-[560px]">
-              <div className="flex items-center gap-3 pb-3" key={post.id}>
-                <Link
-                  href={
-                    post.author?.id
-                      ? "/authors/" + encodeURIComponent(post.author.id)
-                      : postUrl(post.id)
-                  }
-                  prefetch={false}
-                  className="flex min-w-0 flex-1 items-center gap-3 text-white"
-                >
-                  <Avatar author={post.author} />
-                  <span className="min-w-0 leading-5 drop-shadow">
-                    <b className="block truncate">
-                      <AuthorName author={post.author} />
-                    </b>
-                    {post.author?.handle && (
-                      <span className="block truncate text-sm text-white/90">
-                        @{post.author.handle}
-                      </span>
-                    )}
-                  </span>
-                </Link>
-                <MediaPostActions post={post} onRemoved={afterRemoval} />
-              </div>
-              {(post.text || post.article) && (
-                <Link
-                  href={postUrl(post.id)}
-                  prefetch={false}
-                  dir="auto"
-                  className="mb-3 line-clamp-2 text-base leading-[21px] whitespace-pre-line text-white drop-shadow wrap-anywhere"
-                >
-                  {post.text || post.article}
-                </Link>
-              )}
-              <div
-                role="group"
-                aria-label="帖子操作"
-                className={styles.actions}
-              >
-                {sideActions ?? actions}
-              </div>
-            </div>
-          </div>
+        {dock ? (
+          !video && dock
         ) : controlsHidden ? null : actions ? (
           <div
             className="mx-auto flex w-full shrink-0 items-center justify-between px-4 pb-[env(safe-area-inset-bottom)] h-[calc(48px+env(safe-area-inset-bottom))] max-w-[390px] min-[900px]:max-w-[576px]"

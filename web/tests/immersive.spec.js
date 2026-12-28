@@ -150,6 +150,57 @@ test.describe("竖屏媒体", () => {
     await expect(page).toHaveURL(/\/$/);
     await expect.poll(() => page.evaluate(() => scrollY)).toBe(y);
   });
+
+  test("滑动中作者、正文、互动和进度与画面同位移，取消后一起复位", async ({
+    page,
+  }) => {
+    const { viewer } = await library(page);
+    await page.locator("article video").first().tap();
+    const cdp = await page.context().newCDPSession(page);
+    const parts = [
+      viewer.locator("video"),
+      viewer.getByText("@reader1", { exact: true }),
+      viewer.getByText("片段 1", { exact: true }),
+      viewer.getByRole("group", { name: "帖子操作" }),
+      viewer.getByRole("slider", { name: "播放进度" }),
+    ];
+    await expect(parts[3]).toBeVisible();
+    const positions = async () =>
+      Promise.all(
+        parts.map(async (part) => Math.round((await part.boundingBox()).y)),
+      );
+    const original = await positions();
+    try {
+      for (const [start, dy] of [
+        [350, -116],
+        [340, 82],
+        [original[1] + 3, -104],
+      ]) {
+        for (let step = 0; step <= 4; step++) {
+          await cdp.send("Input.dispatchTouchEvent", {
+            type: step ? "touchMove" : "touchStart",
+            touchPoints: [{ x: 110, y: start + (dy * step) / 4, id: 1 }],
+          });
+        }
+        await expect.poll(positions).toEqual(original.map((y) => y + dy));
+        await cdp.send("Input.dispatchTouchEvent", {
+          type: "touchCancel",
+          touchPoints: [],
+        });
+        await expect.poll(positions).toEqual(original);
+        await expect(page).toHaveURL(/#media-1-1$/);
+      }
+    } finally {
+      await cdp.detach();
+    }
+    await flick(page, 485, 200);
+    await expect(viewer.getByText("@reader4", { exact: true })).toBeVisible();
+    await expect(viewer.getByText("片段 4", { exact: true })).toBeVisible();
+    await expect(parts[4]).toBeVisible();
+    await expect(viewer.getByRole("group", { name: "帖子操作" })).toHaveCount(
+      1,
+    );
+  });
   test("单图以全屏中点居中，轻触收起和唤回工具，双击局部放大", async ({
     page,
   }) => {
