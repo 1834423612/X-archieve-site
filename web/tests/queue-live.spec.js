@@ -111,11 +111,11 @@ for (const width of [360, 1376]) {
       { ...sample(3), state: "paused", error: "sources_forbidden" },
     ];
     let requests = 0;
-    await page.route("**/api/jobs/retry-pending", async (route) => {
+    await page.route("**/api/jobs/force-run", async (route) => {
       expect(route.request().method()).toBe("POST");
-      expect(route.request().postDataJSON()).toEqual({});
+      expect(route.request().postDataJSON()).toEqual({ filter: "paused" });
       requests++;
-      await route.fulfill({ json: { queued: 18 }, status: 202 });
+      await route.fulfill({ json: { queued: 18, waiting: 6, skipped: 7 }, status: 202 });
     });
     await page.getByRole("button", { name: "待处理", exact: true }).click();
     await expect(page.locator('[data-job-id="2"]')).toContainText("访问受限");
@@ -123,10 +123,82 @@ for (const width of [360, 1376]) {
     const button = page.getByRole("button", { name: "一键重试", exact: true });
     await button.click();
     await expect(page.getByText("已重新排队 18 项", { exact: false })).toBeVisible();
+    await expect(page.getByRole("status").filter({ hasText: "其中 6 项" })).toContainText("跳过 7 项");
     expect(requests).toBe(1);
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
   });
 }
+
+test("全页启动仅提交当前分类，单项保留暂停和限流反馈", async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 810 });
+  const { live } = await setup(page);
+  const main = page.getByRole("main");
+  const requests = [];
+  await page.route("**/api/jobs/force-run", (route) => {
+    const request = route.request().postDataJSON();
+    requests.push(request);
+    const queued = request.id ? 1 : 26;
+    return route.fulfill({ json: { queued, waiting: 1, skipped: 0 }, status: 202 });
+  });
+  for (const [filter, name, item, label] of [
+    ["active", /^未完成$/, sample(1), "立即开始"],
+    ["queued", /查看排队中/, sample(2), "立即开始"],
+    ["retry", /自动重试 18 项/, { ...sample(3), autoRetry: true, queueStage: "retry" }, "立即重试"],
+    ["partial", /^待补齐$/, { ...sample(4), state: "succeeded", needsCoverage: true }, "立即补抓"],
+  ]) {
+    live.jobs = [item];
+    live.counts.partial = 26;
+    await main.getByRole("button", { name }).click();
+    const row = page.locator('[data-job-id="' + item.id + '"]');
+    const run = row.getByRole("button", { name: label });
+    await expect(run).toBeVisible();
+    if (item.state === "ready") {
+      await expect(row.getByRole("button", { name: /暂停任务/ })).toBeVisible();
+    }
+    await run.click();
+    await expect.poll(() => requests.at(-1)).toEqual({ filter, id: item.id });
+    await expect(main.getByText(/其中 1 项/)).toBeVisible();
+    const all = main.getByRole("group", { name: "跨页运行" });
+    await expect(all).toContainText("全部 2 页");
+    await all.getByRole("button").click();
+    await expect.poll(() => requests.at(-1)).toEqual({ filter });
+    await expect(main.getByText(/已重新排队 26 项/)).toBeVisible();
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(320);
+  }
+  expect(requests).toHaveLength(8);
+});
+
+test("原帖范围变化允许再次核实，明确受限或手动暂停不走批量运行接口", async ({ page }) => {
+  const { live } = await setup(page);
+  live.jobs = [
+    { ...sample(30524), mode: "status", target: "123456789", state: "paused", error: "reply_scope_changed", replyScope: "unavailable" },
+    { ...sample(2), state: "paused", error: "post_protected" },
+    { ...sample(3), state: "paused", error: "manual_pause" },
+    { ...sample(4), mode: "status", state: "paused", error: "reply_scope_changed", replyScope: "eligible" },
+  ];
+  live.counts.paused = 4;
+  let request;
+  let refresh;
+  await page.route("**/api/crawl", (route) => {
+    refresh = route.request().postDataJSON();
+    return route.fulfill({ json: { queued: 1 }, status: 202 });
+  });
+  await page.route("**/api/jobs/force-run", (route) => {
+    request = route.request().postDataJSON();
+    return route.fulfill({ json: { error: "原帖暂时无法核对，已保留原记录。" }, status: 409 });
+  });
+  await page.getByRole("button", { name: "待处理", exact: true }).click();
+  await page.locator('[data-job-id="4"]').getByRole("button", { name: "重新核实" }).click();
+  await expect(page.getByRole("main").getByRole("alert")).toContainText("原帖暂时无法核对");
+  expect(request).toEqual({ filter: "paused", id: "4" });
+  for (const id of ["2", "3"])
+    await expect(page.locator('[data-job-id="' + id + '"]').getByRole("button", { name: "立即重试" })).toHaveCount(0);
+  await expect(page.locator('[data-job-id="3"]').getByRole("button", { name: "恢复任务" })).toBeVisible();
+  expect(refresh).toBeUndefined();
+  await page.locator('[data-job-id="30524"]').getByRole("button", { name: "更新公开快照" }).click();
+  await expect.poll(() => refresh).toEqual({ text: "https://x.com/i/web/status/123456789", refresh: true });
+  await expect(page.getByRole("status").filter({ hasText: "已加入 1 条帖子" })).toBeVisible();
+});
 
 test("来源核实提示优先于单一来源冷却", async ({ page }) => {
   const { live } = await setup(page);

@@ -195,6 +195,23 @@ function summary({ queued, added, duplicates, excluded }) {
 }
 
 const defaultView = { filter: "all", page: 1 };
+const runLabels = {
+  paused: "一键重试",
+  queued: "全部启动",
+  retry: "全部重试",
+  active: "全部启动",
+  partial: "全部补抓",
+};
+
+function runSummary({ queued, waiting, skipped }) {
+  const message = queued ? "已重新排队 " + queued + " 项" : "没有可重新排队的任务";
+  return [
+    message,
+    waiting && "其中 " + waiting + " 项需等待限流或冷却解除",
+    skipped && "跳过 " + skipped + " 项",
+  ].filter(Boolean).join("，") + "。";
+}
+
 const emptyPins = [];
 function validPins(value) {
   return (
@@ -320,25 +337,22 @@ export function Crawl({ onChange }) {
         if (!result.queued && !result.added)
           throw new Error("账号已有任务或状态已变更，请刷新后查看。");
         switchTo("all", true);
-      } else if (path === "/crawl") {
+      } else if (path === "/crawl" && !body.refresh) {
         switchTo(result.added && !result.queued ? "targets" : "all", true);
       }
-      if (path === "/jobs/retry-pending") {
-        setNotice({
-          bulk: true,
-          text: result.queued
-            ? "已重新排队 " + result.queued + " 项，可在「未完成」查看进度。"
-            : "没有可以安全重试的公开任务。",
-        });
+      if (path === "/jobs/force-run") {
+        setNotice({ run: true, text: runSummary(result) });
+      } else if (body.refresh) {
+        setNotice({ run: true, text: summary(result) });
       } else {
         setNotice({ text: message || summary(result) });
       }
-      latest = path === "/crawl" && !!(result.queued || result.added);
+      latest = path === "/crawl" && !body.refresh && !!(result.queued || result.added);
       onChange?.();
       return true;
     } catch (e) {
-      if (path === "/jobs/retry-pending")
-        setNotice({ bulk: true, error: e.message });
+      if (path === "/jobs/force-run" || body.refresh)
+        setNotice({ run: true, error: e.message });
       else if (reportError) reportError(e.message);
       else setNotice({ error: e.message });
       return false;
@@ -410,7 +424,7 @@ export function Crawl({ onChange }) {
           busy={busy}
           submit={(text) => act("/crawl", null, { text })}
         />
-        {notice && !notice.bulk && (
+        {notice && !notice.run && (
           <div className="px-4 pb-3">
             {notice.error ? (
               <ErrorBox text={notice.error} />
@@ -496,33 +510,44 @@ export function Crawl({ onChange }) {
             </button>
           ))}
         </div>
-        {filter === "paused" && (
-          <div className="border-b border-line px-4 py-3 text-[13px] leading-5">
+        {notice?.run && (
+          <div className="sticky top-[102px] z-10 flex items-center gap-2 border-b border-line bg-canvas py-1 pr-2 pl-4 text-[13px]">
+            <p
+              className={"flex-1 " + (notice.error ? "text-danger" : "text-link")}
+              role={notice.error ? "alert" : "status"}
+            >
+              {notice.error || notice.text}
+            </p>
+            <button type="button" className={iconButton} aria-label="关闭运行提示" onClick={() => setNotice(null)}>
+              <Icon icon="lucide:x" size={16} />
+            </button>
+          </div>
+        )}
+        {runLabels[filter] && (
+          <div
+            role="group"
+            aria-label="跨页运行"
+            className="border-b border-line px-4 py-3 text-[13px] leading-5"
+          >
             <div className="flex items-center justify-between gap-3">
               <div>
-                <h3 className="text-[15px] font-bold">重试所有页的失败任务</h3>
+                <h3 className="text-[15px] font-bold">
+                  {viewName}{data?.pages > 1 ? " · 全部 " + data.pages + " 页" : " · 全部任务"}
+                </h3>
                 <p className="mt-0.5 text-secondary">
-                  包含旧 401 和临时错误。跳过手动暂停、权限受限和已被替代的任务。
+                  优先安排可运行的任务。跳过手动暂停、受限和执行中的任务，限流仍生效。
                 </p>
               </div>
               <button
                 type="button"
                 className={primary + " shrink-0 disabled:opacity-50"}
-                disabled={busy || !data || !rows?.length}
-                onClick={() => act("/jobs/retry-pending")}
+                disabled={busy || !data || !!error || !rows?.length}
+                onClick={() => act("/jobs/force-run", null, { filter })}
               >
                 <Icon icon="lucide:rotate-cw" size={16} />
-                一键重试
+                {runLabels[filter]}
               </button>
             </div>
-            {notice?.bulk && (
-              <p
-                className={"mt-2 " + (notice.error ? "text-danger" : "text-link")}
-                role={notice.error ? "alert" : "status"}
-              >
-                {notice.error || notice.text}
-              </p>
-            )}
           </div>
         )}
         {filter === "partial" && (
@@ -620,6 +645,7 @@ export function Crawl({ onChange }) {
                   <JobRow
                     key={job.id}
                     job={job}
+                    filter={filter}
                     tracking={track(job)}
                     dualSource={data.dualSource || data.poolEnabled}
                     openPrivate={openPrivate(job)}

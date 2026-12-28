@@ -5,7 +5,7 @@ import { anchorRequest, canVerifyAuthor } from "./crawl-anchor.mjs";
 import { dateLabel } from "./client";
 import Icon from "./Icon";
 import { AuthorIdentity } from "./Shared";
-import { button, field, primary, textButton } from "./styles";
+import { button, field, iconButton, primary, textButton } from "./styles";
 
 const states = {
   ready: "排队中",
@@ -478,7 +478,7 @@ function JobNotice({ job, status, earliest }) {
     if (job.replyScope === "eligible")
       return <p className="mt-1 text-link">作者和原帖已核对，等待评论队列自动补位。</p>;
     if (job.replyScope === "unavailable")
-      return <p className="mt-1">来源暂未提供原帖，已保留快照。确认原帖恢复后会继续补查评论。</p>;
+      return <p className="mt-1">来源暂未提供原帖，已保留快照。手动更新时会重新查询公开来源。</p>;
   }
   if (status === "checkpoint") return <p>{states.page_budget}</p>;
   if (["paused", "dead_letter"].includes(status)) {
@@ -705,8 +705,23 @@ function JobProgress({ job }) {
   );
 }
 
+// Manual pauses and known access restrictions retain their own controls.
+// The server rechecks eligibility under the queue lock before promotion.
+function runCategory(job, filter, openPrivate) {
+  if (job.provider !== "fxembed" || openPrivate || job.author?.protected)
+    return null;
+  if (job.state === "ready")
+    return ["queued", "retry"].includes(filter) ? filter : "active";
+  if (job.state === "succeeded" && job.needsCoverage) return "partial";
+  if (!["paused", "dead_letter"].includes(job.state)) return null;
+  if (/^(manual_pause|sources_forbidden|pool_restricted|http_40[24]|http_410|post_|profile_)/.test(job.error))
+    return null;
+  return "paused";
+}
+
 export function JobRow({
   job,
+  filter,
   busy,
   act,
   providerUntil,
@@ -733,6 +748,17 @@ export function JobRow({
     "profile_unconfirmed",
     "post_suspended",
   ].includes(job.error);
+  const forceFilter = runCategory(job, filter, openPrivate);
+  const refreshPost = forceFilter === "paused" && job.mode === "status" &&
+    job.error === "reply_scope_changed" && job.replyScope === "unavailable";
+  const forceLabel =
+    job.error === "reply_scope_changed"
+      ? "重新核实"
+      : forceFilter === "partial"
+        ? "立即补抓"
+        : forceFilter === "paused" || job.autoRetry
+          ? "立即重试"
+          : "立即开始";
   const label = active
     ? "暂停任务"
     : status === "manual"
@@ -811,11 +837,33 @@ export function JobRow({
           providerUntil={providerUntil}
           tracking={tracking}
         >
-          {(active || ["paused", "dead_letter"].includes(job.state)) &&
+          {forceFilter && (
+            <button
+              type="button"
+              className={textButton + " min-h-10 shrink-0 px-1 font-semibold disabled:opacity-50"}
+              disabled={busy}
+              onClick={() =>
+                refreshPost
+                  ? act("/crawl", null, {
+                      text: "https://x.com/i/web/status/" + job.target,
+                      refresh: true,
+                    })
+                  : act("/jobs/force-run", null, {
+                      filter: forceFilter,
+                      id: String(job.id),
+                    })
+              }
+            >
+              {refreshPost ? "更新公开快照" : forceLabel}
+            </button>
+          )}
+          {(active || (!forceFilter && ["paused", "dead_letter"].includes(job.state))) &&
             !["unavailable", "inactive"].includes(job.replyScope) && (
             <button
               type="button"
-              className={button + " my-0.5 shrink-0"}
+              aria-label={label}
+              title={label}
+              className={forceFilter ? iconButton : button + " my-0.5 shrink-0"}
               disabled={busy}
               onClick={() =>
                 act(
@@ -829,7 +877,7 @@ export function JobRow({
                 )
               }
             >
-              {label}
+              {forceFilter ? <Icon icon="lucide:pause" size={17} /> : label}
             </button>
           )}
         </JobDetails>

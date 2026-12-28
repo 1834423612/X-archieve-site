@@ -117,6 +117,9 @@ async function dashboard(page, jobs, options = {}) {
     const path = new URL(req.url()).pathname;
     if (req.method() === "POST") {
       changes.push(path);
+      if (path === "/api/jobs/force-run") {
+        return route.fulfill({ status: 202, json: { queued: 1, waiting: 1, skipped: 0 } });
+      }
       return route.fulfill({ json: {} });
     }
     if (path === "/api/crawl") return route.fulfill({ json: data });
@@ -168,7 +171,7 @@ test("只把正在执行的任务标为抓取中，区分排队和自动重试",
   await expect(retry.locator("time")).toHaveText("19:33:14");
   await expect(retry).toContainText("第 5 次尝试");
   await expect(retry).not.toContainText("限流");
-  await expect(retry.getByRole("button", { name: "重试" })).toHaveCount(0);
+  await expect(retry.getByRole("button", { name: "立即重试" })).toBeVisible();
   await expect(row("working")).toContainText("抓取中");
   await expect(row("restarted")).toContainText("排队中");
   for (const name of ["working", "restarted", "bad"]) {
@@ -285,14 +288,14 @@ test("全局限流不覆盖手动暂停、用尽次数或等待续抓的任务",
   );
   for (const [handle, action, expected] of [
     ["manual", "恢复", "/api/jobs/2/retry"],
-    ["stopped", "重试", "/api/jobs/3/retry"],
-    ["more", "继续", "/api/jobs/4/retry"],
+    ["stopped", "立即重试", "/api/jobs/force-run"],
+    ["more", "立即重试", "/api/jobs/force-run"],
   ]) {
     await expect(row(handle).locator("time:visible")).toHaveCount(0);
     await row(handle).getByRole("button", { name: action }).click();
     await expect.poll(() => changes.at(-1)).toEqual(expected);
     await expect(
-      main.getByText("任务已重新排队，限流解除后自动继续。"),
+      main.getByText(handle === "manual" ? "任务已重新排队，限流解除后自动继续。" : /其中 1 项/),
     ).toBeVisible();
   }
   await main.getByRole("button", { name: "账号", exact: true }).click();
