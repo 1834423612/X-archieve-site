@@ -7,12 +7,117 @@ import { localMedia, mutate, dateLabel, useResource } from "./client";
 import { AuthorName, Avatar, Loading, ErrorBox } from "./Shared";
 import useClipNavigation from "./useClipNavigation";
 import { mediaStatusLabel } from "./useMediaAvailability";
+import { useInlineCleanup } from "./InlineCleanup";
+import { menuItem, PostPopover } from "./PostMenus";
 import Icon from "./Icon";
 
 const control =
   "grid size-9 shrink-0 place-items-center rounded-full bg-black/75 text-white backdrop-blur-sm hover:bg-zinc-800/95 focus-visible:outline-white";
 const wide = "(min-width: 900px)";
 const postUrl = (id) => "/posts/" + encodeURIComponent(id);
+
+export function MediaPostActions({ post, tile = false, onRemoved }) {
+  const cleanup = useInlineCleanup();
+  if (!cleanup || !post?.id || cleanup.isRemoved(post.id)) return null;
+  const checked = cleanup.has(post.id);
+  return (
+    <PostPopover
+      name="管理整条帖子"
+      label={"管理整条帖子" + (checked ? "，已选择" : "")}
+      triggerClass={
+        tile
+          ? "absolute top-0 right-0 grid size-11 place-items-center text-white transition-opacity group-focus-within/tile:opacity-100 group-hover/tile:opacity-100 pointer-fine:opacity-0"
+          : control + (checked ? " ring-2 ring-accent" : "")
+      }
+      trigger={
+        <span
+          className={
+            tile
+              ? "grid size-7 place-items-center rounded-full bg-black/70 hover:bg-black/90"
+              : ""
+          }
+        >
+          <Icon
+            icon={
+              tile
+                ? "lucide:ellipsis"
+                : checked
+                  ? "lucide:circle-check"
+                  : "lucide:list-checks"
+            }
+            size={19}
+          />
+        </span>
+      }
+    >
+      {(close) => (
+        <>
+          <p className="px-4 py-2 text-[13px] text-secondary">
+            整条帖子 · {post.media?.length || 0} 个附件
+          </p>
+          <button
+            type="button"
+            className={menuItem}
+            onClick={() => {
+              close();
+              cleanup.toggle(post);
+            }}
+          >
+            <Icon icon={checked ? "lucide:circle-check" : "lucide:circle"} />
+            {checked ? "取消选择这条帖子" : "选择整条帖子"}
+          </button>
+          {cleanup.active && (
+            <button
+              type="button"
+              className={menuItem}
+              onClick={() => {
+                close();
+                cleanup.cancel();
+              }}
+            >
+              <Icon icon="lucide:x" />
+              退出多选
+            </button>
+          )}
+          <button
+            type="button"
+            className={menuItem + " text-danger"}
+            onClick={() => {
+              close();
+              cleanup.review(cleanup.active ? undefined : post, onRemoved);
+            }}
+          >
+            <Icon icon="lucide:trash-2" />
+            {cleanup.active
+              ? "删除所选 " + cleanup.count + " 条帖子"
+              : "删除整条帖子"}
+          </button>
+        </>
+      )}
+    </PostPopover>
+  );
+}
+
+// Prefer the next video when browsing clips. Never pick another slide of
+// a deleted post, a nested quote, or a card outside the current list.
+function successor(posts, post, index, removed) {
+  const at = posts.findIndex((p) => p.id === post.id);
+  if (at < 0) return;
+  if (!removed.includes(post.id)) return { post, index };
+  const remaining = [
+    ...posts.slice(at + 1),
+    ...posts.slice(0, at).reverse(),
+  ].filter((p) => p.media?.length && !removed.includes(p.id));
+  if (post.media[index]?.kind === "video") {
+    for (const p of remaining) {
+      const clip = p.media.findIndex(
+        (m) => m.kind === "video" && localMedia(m.url),
+      );
+      if (clip !== -1) return { post: p, index: clip };
+    }
+  }
+  if (remaining.length) return { post: remaining[0], index: 0 };
+}
 
 function PostPanel({ post, close, actions, collapsed }) {
   const { data, error } = useResource(postUrl(post.id));
@@ -566,6 +671,7 @@ function ImageRule({ item }) {
 
 export default function MediaViewer(view) {
   const { initial, close, post: origin } = view;
+  const cleanup = useInlineCleanup();
   const [hidden, setHidden] = useState(false);
   const [more, setMore] = useState(false);
   const {
@@ -619,14 +725,14 @@ export default function MediaViewer(view) {
     const media = matchMedia(wide);
     const resize = () => setDesktop(media.matches);
     media.addEventListener("change", resize);
-    startUrl.current = location.href;
+    startUrl.current = view.returnUrl || location.href;
     const back = () => {
       el.close();
       startUrl.current = null;
       closeRef.current();
     };
     if (origin?.id) {
-      history.pushState(
+      history[view.returnUrl ? "replaceState" : "pushState"](
         null,
         "",
         "#media-" + encodeURIComponent(origin.id) + "-" + (initial + 1),
@@ -641,7 +747,7 @@ export default function MediaViewer(view) {
         history.replaceState(null, "", startUrl.current);
       el.close();
     };
-  }, [origin?.id, initial]);
+  }, [origin?.id, initial, view.returnUrl]);
   useEffect(() => {
     if (post?.id && startUrl.current)
       history.replaceState(
@@ -663,6 +769,44 @@ export default function MediaViewer(view) {
     }
     close();
   }
+  function afterRemoval(ids) {
+    if (
+      !dialog.current?.open ||
+      !startUrl.current ||
+      (!ids.includes(post.id) && !ids.includes(origin.id))
+    )
+      return;
+    const posts = view.videoFeed?.posts;
+    if (!posts) {
+      // The detail page handles removal of its own main post and route.
+      if (dialog.current.closest("#focused-post")?.dataset.postId !== post.id)
+        dismiss();
+      return;
+    }
+    const next = successor(posts, post, index, ids);
+    if (next) {
+      const list = dialog.current.closest(
+        "article[data-reading-item]",
+      )?.parentElement;
+      const node = list?.querySelector(
+        '[data-media-post="' + CSS.escape(next.post.id) + '"]',
+      );
+      if (
+        node &&
+        !node.dispatchEvent(
+          new CustomEvent("archive:resume-media", {
+            cancelable: true,
+            detail: { index: next.index, returnUrl: startUrl.current },
+          }),
+        )
+      ) {
+        startUrl.current = null;
+        if (node.contains(dialog.current)) return;
+        return dismiss(true);
+      }
+    }
+    dismiss();
+  }
   return (
     <dialog
       ref={dialog}
@@ -670,13 +814,16 @@ export default function MediaViewer(view) {
       aria-label="媒体查看器"
       className="archive-viewer fixed inset-0 m-0 h-dvh max-h-dvh w-screen max-w-full cursor-default overflow-hidden overscroll-none border-0 bg-black min-[900px]:bg-black/90 p-0 text-[15px] text-white motion-safe:transition-opacity motion-safe:duration-200 open:flex [&::backdrop]:bg-black/40"
       onCancel={(e) => {
+        if (e.target !== dialog.current) return;
         e.preventDefault();
+        if (cleanup?.reviewing) return;
         if (more) setMore(false);
         else dismiss();
       }}
       onKeyDown={(e) => {
         if (
           e.defaultPrevented ||
+          cleanup?.reviewing ||
           e.target.closest("input,video") ||
           e.target.closest("dialog") !== dialog.current
         )
@@ -700,7 +847,7 @@ export default function MediaViewer(view) {
           inert={controlsHidden}
           aria-hidden={controlsHidden}
           className={
-            "pointer-events-none absolute inset-x-0 top-0 z-20 flex items-center gap-1 p-3 pt-[max(12px,env(safe-area-inset-top))] sm:gap-2 [&>a]:pointer-events-auto [&>button]:pointer-events-auto motion-safe:transition-opacity motion-safe:duration-150 " +
+            "pointer-events-none absolute inset-x-0 top-0 z-20 flex items-center gap-1 p-3 pt-[max(12px,env(safe-area-inset-top))] sm:gap-2 [&>a]:pointer-events-auto [&>button]:pointer-events-auto [&>dialog]:pointer-events-auto motion-safe:transition-opacity motion-safe:duration-150 " +
             (controlsHidden ? "opacity-0" : "")
           }
         >
@@ -733,6 +880,7 @@ export default function MediaViewer(view) {
             </Link>
           )}
           <div className="flex-1" />
+          <MediaPostActions post={post} onRemoved={afterRemoval} />
           {!!url && (desktop || more || !single || zoom) && (
             <>
               {!video && canBlock && <ImageRule key={item.id} item={item} />}

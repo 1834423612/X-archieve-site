@@ -10,7 +10,8 @@ import {
 } from "react";
 import Icon from "./Icon";
 import ArchiveVideo from "./ArchiveVideo";
-import MediaViewer from "./MediaViewer";
+import MediaViewer, { MediaPostActions } from "./MediaViewer";
+import { useInlineCleanup } from "./InlineCleanup";
 import { localMedia } from "./client";
 import useMediaAvailability, { mediaStatusLabel } from "./useMediaAvailability";
 
@@ -49,7 +50,17 @@ function ClipPreview({ url, onError }) {
   );
 }
 
-function Thumbnail({ item, index, open, tile, stacked, single, style }) {
+function Thumbnail({
+  item,
+  index,
+  open,
+  tile,
+  stacked,
+  single,
+  style,
+  selecting,
+  managed,
+}) {
   const url = localMedia(item.url);
   const [failed, setFailed] = useState(null);
   const video = item.kind === "video";
@@ -57,6 +68,7 @@ function Thumbnail({ item, index, open, tile, stacked, single, style }) {
   return (
     <button
       type="button"
+      inert={selecting}
       data-rail-photo={!tile && !single && !video ? "" : undefined}
       aria-label={"查看" + (video ? "视频" : "图片") + " " + (index + 1)}
       onClick={() => open(index)}
@@ -101,8 +113,13 @@ function Thumbnail({ item, index, open, tile, stacked, single, style }) {
           }
         />
       )}
-      {tile && stacked && (
-        <span className="absolute top-2 right-2 text-white drop-shadow">
+      {tile && stacked && !selecting && (
+        <span
+          className={
+            "absolute top-2 text-white drop-shadow " +
+            (managed ? "right-11" : "right-2")
+          }
+        >
           <Icon icon="lucide:layers" size={19} />
         </span>
       )}
@@ -336,17 +353,38 @@ export default function MediaGrid({
   inset,
   videoFeed,
 }) {
-  const [index, setIndex] = useState(null);
+  const cleanup = useInlineCleanup();
+  const [viewer, setViewer] = useState(null);
+  const index = viewer?.index ?? null;
   const items = useMediaAvailability(originals);
   const rail = useRef(null);
   const viewed = useRef(null);
   const onIndexChange = useCallback((position) => {
     viewed.current = position;
   }, []);
-  function open(position) {
+  const open = useCallback((position, returnUrl) => {
     viewed.current = position;
-    setIndex(position);
-  }
+    setViewer((previous) => ({
+      index: position,
+      returnUrl,
+      // Returning to the originating card must reset its vertical clip selection.
+      session: (previous?.session ?? 0) + 1,
+    }));
+  }, []);
+  // A removed card unmounts its dialog. Its surviving neighbor can inherit
+  // the same history entry without a simulated click or another back step.
+  const resume = useCallback(
+    (node) => {
+      if (!node) return;
+      function receive(e) {
+        e.preventDefault();
+        open(e.detail.index, e.detail.returnUrl);
+      }
+      node.addEventListener("archive:resume-media", receive);
+      return () => node.removeEventListener("archive:resume-media", receive);
+    },
+    [open],
+  );
   function close() {
     const el = rail.current;
     const last = viewed.current;
@@ -355,18 +393,23 @@ export default function MediaGrid({
       if (el.contains(document.activeElement))
         el.children[last].focus({ preventScroll: true });
     }
-    setIndex(null);
+    setViewer(null);
   }
   const playback = useMemo(
     () =>
       originals?.map((item) => (item.kind === "video" ? createRef() : null)),
     [originals],
   );
-  if (!items?.length) return null;
+  if (!items?.length || cleanup?.isRemoved(post?.id)) return null;
   const first = items[0];
+  const managed = !!(cleanup && post?.id);
+  const selecting = tile && managed && cleanup.active;
+  const checked = selecting && cleanup.has(post.id);
   return (
     <div
-      className={tile ? "size-full" : "mt-3 min-w-0 cursor-default"}
+      ref={videoFeed && managed ? resume : undefined}
+      data-media-post={videoFeed && managed ? post.id : undefined}
+      className={tile ? "relative size-full" : "mt-3 min-w-0 cursor-default"}
       data-count={items.length}
       onClick={(e) => e.stopPropagation()}
     >
@@ -377,6 +420,8 @@ export default function MediaGrid({
           open={open}
           tile
           stacked={items.length > 1}
+          selecting={selecting}
+          managed={managed}
         />
       ) : items.length > 1 ? (
         <Carousel
@@ -405,8 +450,40 @@ export default function MediaGrid({
           }}
         />
       )}
+      {tile &&
+        managed &&
+        (selecting ? (
+          <button
+            type="button"
+            role="checkbox"
+            aria-checked={checked}
+            aria-label={
+              "选择整条帖子，" +
+              (post.text || post.id) +
+              "，" +
+              items.length +
+              " 个附件"
+            }
+            className="absolute inset-0 z-10 size-full text-white transition-colors focus-visible:-outline-offset-4 aria-checked:bg-accent/25 aria-checked:ring-[3px] aria-checked:ring-accent aria-checked:ring-inset"
+            onClick={() => cleanup.toggle(post)}
+          >
+            <span
+              className={
+                "absolute top-2 right-2 grid size-6 place-items-center rounded-full border-2 border-white shadow-sm " +
+                (checked ? "bg-accent" : "bg-black/40")
+              }
+            >
+              {checked && (
+                <Icon icon="lucide:check" size={16} strokeWidth={3} />
+              )}
+            </span>
+          </button>
+        ) : (
+          <MediaPostActions post={post} tile />
+        ))}
       {index !== null && items[index] && (
         <MediaViewer
+          key={viewer.session}
           {...{
             items,
             canBlock,
@@ -418,6 +495,7 @@ export default function MediaGrid({
             onIndexChange,
           }}
           initial={index}
+          returnUrl={viewer.returnUrl}
           close={close}
         />
       )}
