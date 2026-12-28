@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import { authenticate, download, Fault, readJson, source } from './common.mjs'
-import { Movie, checkEnd, picture } from './metadata.mjs'
+import { JpegEnd, Movie, checkEnd, picture } from './metadata.mjs'
 
 const MiB = 1024 * 1024
 const types = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif', 'image/avif', 'video/mp4'])
@@ -38,6 +38,7 @@ async function stage(body, env) {
       throw new Fault('INVALID_SIZE', 422)
     if (declared > max) throw new Fault('TOO_LARGE', 422)
     const movie = mime === 'video/mp4' ? new Movie() : null
+    const jpeg = mime === 'image/jpeg' ? new JpegEnd() : null
     const tail = new Uint8Array(12)
     let riffLength
     const hash = createHash('sha256')
@@ -68,7 +69,8 @@ async function stage(body, env) {
       if (bytes > max) throw new Fault('TOO_LARGE', 422)
       if (declared !== null && bytes > declared) throw new Fault('INCOMPLETE', 422, true)
       movie?.push(part)
-      if (!movie) {
+      if (jpeg) jpeg.push(part)
+      else if (!movie) {
         const n = Math.min(tail.length, part.length)
         tail.copyWithin(0, n)
         tail.set(part.subarray(part.length - n), tail.length - n)
@@ -84,7 +86,8 @@ async function stage(body, env) {
     }
     if (!bytes || (declared !== null && bytes !== declared)) throw new Fault('INCOMPLETE', 422, true)
     metadata ??= movie ? movie.finish() : inspectPicture()
-    if (!movie) checkEnd(mime, tail, bytes, riffLength)
+    if (jpeg) jpeg.finish()
+    else if (!movie) checkEnd(mime, tail, bytes, riffLength)
     const sha256 = hash.digest('hex')
     if (upload) {
       if (used) await flush()

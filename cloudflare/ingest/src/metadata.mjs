@@ -24,11 +24,28 @@ const view = (bytes) => new DataView(bytes.buffer, bytes.byteOffset, bytes.byteL
 const u32 = (bytes, at) => view(bytes).getUint32(at)
 const u64 = (bytes, at) => Number(view(bytes).getBigUint64(at))
 
+// X sometimes pads JPEG avatars with ASCII spaces beyond the EOI marker.
+// Track the last non-padding byte and its *immediate* predecessor, even
+// across chunks. Keep all bytes for length checks, hashing and R2 storage.
+export class JpegEnd {
+  previous = -1
+  complete = false
+  push(chunk) {
+    if (!chunk.length) return
+    let i = chunk.length - 1
+    while (i >= 0 && chunk[i] === 0x20) i--
+    if (i >= 0) this.complete = chunk[i] === 0xd9 && (i ? chunk[i - 1] : this.previous) === 0xff
+    this.previous = chunk[chunk.length - 1]
+  }
+  finish() {
+    if (!this.complete) invalid()
+  }
+}
+
 // A valid header alone does not prove that the last CDN chunk arrived.
 export function checkEnd(mime, tail, length, riffLength) {
   if (mime === 'image/png' && (length < 45 || tag(tail, 4) !== 'IEND' || u32(tail, 8) !== 0xae426082))
     invalid()
-  if (mime === 'image/jpeg' && (tail[10] !== 255 || tail[11] !== 217)) invalid()
   if (mime === 'image/gif' && tail[11] !== 59) invalid()
   if (mime === 'image/webp' && length !== riffLength) invalid()
 }
