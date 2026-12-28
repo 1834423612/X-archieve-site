@@ -490,7 +490,7 @@ def dashboard(db, args, *, private=None):
                 THEN 'fxembed_mirror' ELSE t.provider END AS active_provider,
             (t.job_state='ready' AND NOT gate.preferred AND t.last_error_code IS NOT NULL AND j.attempts>0
                 AND t.last_error_code NOT IN ('page_budget','route_cooling')) AS retry,
-            CASE WHEN t.job_state='succeeded' AND (
+            CASE WHEN t.job_state='succeeded' AND NOT j.payload ? 'coverageFollowup' AND (
                     sp.state IN ('media_only','posts_only','partial_scan')
                     OR sp.reply_state='partial'
                     OR (sp.reply_state='status_only' AND sp.reported_replies IS DISTINCT FROM 0))

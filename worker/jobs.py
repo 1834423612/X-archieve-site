@@ -167,6 +167,8 @@ def claim(db, *, lane="all"):
                           AND retry_at>now())
         ORDER BY CASE WHEN job_type IN ('download','gc') THEN 0 ELSE 1 END,
           CASE
+            WHEN jobs.payload->>'forceNext'='single' THEN least(priority,70)
+            WHEN jobs.payload->>'forceNext'='batch' THEN least(priority,80)
             WHEN jobs.last_error_code='source_check' THEN least(priority,90)
             -- A steady stream of account syncs must not starve the bounded
             -- comment queue. Only age due work, never relax admission gates.
@@ -175,6 +177,7 @@ def claim(db, *, lane="all"):
             ELSE priority END,{} run_after,job_id
         FOR UPDATE OF jobs SKIP LOCKED LIMIT 1)
         UPDATE jobs j SET state='leased',lease_token=lease_token+1,lease_until=now()+interval '15 minutes',
+          payload=CASE WHEN j.payload ? 'forceNext' THEN j.payload-'forceNext' ELSE j.payload END,
           lease_owner=%s,attempts=attempts+CASE WHEN %s AND j.job_type='timeline' THEN 0 ELSE 1 END,updated_at=now()
         FROM candidate c WHERE j.job_id=c.job_id RETURNING j.*""").format(health_join, jobs, due, provider, health_rank),
         ((lane + "-" if lane in ("mirror", "pool") else "") + uuid.uuid4().hex, lane in ("mirror", "pool")),
@@ -1465,6 +1468,18 @@ def handle_failure(db, j, exc):
         persist_pool_attempt(db, j)
     if source_review.review_failure(db, j, exc, release):
         return
+    if (
+        isinstance(exc, UpstreamError) and exc.status == 403
+        and j["payload"].get("source") == "fxembed"
+        and not getattr(exc, "generic_forbidden", False)
+        and getattr(exc, "pool_blocked", False)
+    ):
+        # Preserve a structured refusal separately from legacy generic 403s.
+        # A dashboard promotion must never turn it into an alternate-source probe.
+        db.execute(
+            "UPDATE jobs SET payload=payload||jsonb_build_object('sourceRefused',true) WHERE job_id=%s",
+            (j["job_id"],),
+        )
     handoff.record(db, j, exc)
     if j.get("_poolLease") and isinstance(
         exc, (provider_limit.Waiting, UpstreamError, SourceError, OSError, urllib3.exceptions.HTTPError)

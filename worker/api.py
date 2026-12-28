@@ -15,7 +15,7 @@ from waitress import serve
 from werkzeug.exceptions import HTTPException
 from werkzeug.http import parse_range_header
 
-from . import bulk_retry, crawl, private_fx, private_runs, reader
+from . import bulk_retry, crawl, force_run, private_fx, private_runs, reader
 from .backup import recover_exclusions
 from .database import connect, migrate
 from .deletions import remove_posts
@@ -427,6 +427,13 @@ def retry_pending():
         raise ValueError("批量重试不接受指定任务或权限参数。")
     with connect() as db:
         return {"queued": bulk_retry.retry_pending(db)}, 202
+
+
+@app.post("/api/jobs/force-run")
+def promote_jobs():
+    with connect() as db:
+        result = force_run.force_run(db, body())
+        return result, 409 if "error" in result else 202
 
 
 @app.post("/api/jobs/<int:jid>/retry")
