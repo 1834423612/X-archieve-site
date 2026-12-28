@@ -385,6 +385,48 @@ def targets(db):
     return timestamps(rows)
 
 
+def _watch_ids(args):
+    raw = args.get("watch", "")
+    if not raw:
+        return []
+    # Keep the current page and up to five tracked rows live, never lift
+    # the ordinary visibility rules or allow an unbounded lookup.
+    fields = raw.split(",")
+    if len(fields) > PAGE_SIZE + 5 or any(
+        not re.fullmatch(r"[1-9][0-9]{0,18}", part) or int(part) >= 2**63 for part in fields
+    ):
+        raise ValueError("跟踪的任务编号无效。")
+    return list(dict.fromkeys(map(int, fields)))
+
+
+def _describe_job(job):
+    more = job.pop("pool_more")
+    preferred = job.pop("preferred")
+    pages = job.pop("pool_pages")
+    route = job.pop("pool_route")
+    added = job.pop("pool_added")
+    retry = job.pop("pool_retry")
+    job["poolProgress"] = {
+        "pages": pages, "added": added, "hasMore": more,
+        "route": route if route in ("replies", "media", "statuses") else None,
+        "preferred": preferred, "retryAt": retry.isoformat() if retry else None,
+    } if more or pages is not None else None
+    waiting = job.pop("waiting")
+    blocked = job.pop("blocked")
+    if job["state"] != "ready":
+        stage = {"leased": "running", "succeeded": "done"}.get(job["state"], "paused")
+    elif blocked:
+        stage = "cooling"
+    elif job["autoRetry"]:
+        stage = "retry"
+    elif waiting:
+        stage = "scheduled"
+    else:
+        stage = "continue" if job["hasProgress"] else "new"
+    job["queueStage"] = stage
+    attach_author(job, job["target"] if job["mode"] != "status" else None)
+
+
 def dashboard(db, args, *, private=None):
     if private is None:
         private = private_targets.list_targets(db)
@@ -401,7 +443,8 @@ def dashboard(db, args, *, private=None):
         )
     }
     selected = args.get("filter", "all")
-    if selected not in ("all", "retry") and selected not in STATES:
+    watch = _watch_ids(args)
+    if selected not in ("all", "retry", "running", "queued") and selected not in STATES:
         raise ValueError("未知的任务筛选条件。")
     page = args.get("page", "1")
     if not re.fullmatch(r"[1-9][0-9]{0,6}", page):
@@ -409,18 +452,26 @@ def dashboard(db, args, *, private=None):
     counts = {key: 0 for key in STATES}
     running_sources = {"official": 0, "mirror": 0, "pool": 0}
     activity = {"running": 0, "queued": 0, "retrying": 0, "nextRetryAt": None, "nextQueuedAt": None}
+    pool_enabled = pool_client.enabled()
+    breakdown = dict(fresh=0, continuing=0, queuedCooling=0, retryCooling=0, retryScheduled=0,
+                     retryDue=0, queuedDue=0, history=0, replies=0, accounts=0, timelines=0)
     visible = """WITH classified AS (
         SELECT t.*,
+            gate.preferred,
+            (coalesce(sp.pages,0)>0 OR sp.cursor IS NOT NULL
+                OR coalesce(j.payload->'pool' ?| ARRAY['pages','profile'],false)
+                OR coalesce(j.payload->'mirror'->>'state' IN ('profile','supplement'),false)) AS advanced,
             -- The public pool can page its own post and media lists.
             -- Conversation work uses the pool only for the first page.
-            CASE WHEN t.provider='fxembed' AND t.job_state='leased' AND starts_with(j.lease_owner,'pool-')
+            CASE WHEN gate.preferred OR (t.provider='fxembed' AND t.job_state='leased' AND starts_with(j.lease_owner,'pool-'))
                 THEN 'fxembed_pool'
             WHEN t.provider='fxembed' AND (
                 (t.job_state='leased' AND starts_with(j.lease_owner,'mirror-'))
                 OR (t.mode='status' AND j.payload->>'mirrorCursor'='true'
                     AND sp.cursor IS NOT NULL AND t.job_state<>'succeeded'))
                 THEN 'fxembed_mirror' ELSE t.provider END AS active_provider,
-            (t.job_state='ready' AND t.last_error_code IS NOT NULL AND j.attempts>0) AS retry,
+            (t.job_state='ready' AND NOT gate.preferred AND t.last_error_code IS NOT NULL AND j.attempts>0
+                AND t.last_error_code NOT IN ('page_budget','route_cooling')) AS retry,
             CASE WHEN t.job_state='succeeded' AND (
                     sp.state IN ('media_only','posts_only','partial_scan')
                     OR sp.reply_state='partial'
@@ -430,8 +481,15 @@ def dashboard(db, args, *, private=None):
                 CASE WHEN j.payload->>'backlog'='true' OR t.mode='window' THEN t.job_id END
                 ORDER BY t.job_id DESC) AS recency
         FROM collection_tasks t JOIN jobs j USING(job_id)
-        LEFT JOIN source_progress sp ON sp.scope=t.scope AND (t.job_state='succeeded'
-            OR (t.mode='status' AND j.payload->>'mirrorCursor'='true'))
+        LEFT JOIN source_progress sp ON sp.scope=t.scope
+        CROSS JOIN LATERAL (SELECT coalesce(%s AND t.provider='fxembed' AND t.job_state='ready'
+            AND t.mode='timeline' AND j.payload->'pool' ? 'next'
+            AND j.payload->'pool'->>'route'=coalesce(j.payload->>'profileRoute','replies')
+            AND CASE WHEN j.payload->'pool'->>'holdUntil' ~ '^[0-9]{1,12}$'
+                     THEN (j.payload->'pool'->>'holdUntil')::bigint>extract(epoch FROM now())
+                     ELSE false END
+            AND NOT EXISTS (SELECT FROM provider_cooldowns WHERE provider='fxembed_pool' AND retry_at>now())
+            AND t.last_error_code IS DISTINCT FROM 'http_403',false) AS preferred) gate
         WHERE t.last_error_code IS DISTINCT FROM 'merged_sweep'
           AND NOT t.job_id=ANY(%s::bigint[])
           AND NOT (t.mode='timeline' AND lower(t.target)=ANY(%s::text[]))
@@ -445,7 +503,9 @@ def dashboard(db, args, *, private=None):
       LEFT JOIN timeline_health h ON h.source='official' AND h.retry_at>now()
           AND h.route=j.payload->>'profileRoute' AND h.pagination=(p.cursor IS NOT NULL)
           AND r.active_provider='fxembed' AND r.mode='timeline' AND r.job_state='ready'"""
-    run_after = "greatest(j.run_after,c.retry_at,h.retry_at,public_hold_until(j.payload))"
+    hidden = (pool_enabled, *hidden)
+    waits = "greatest(c.retry_at,h.retry_at,public_hold_until(j.payload))"
+    run_after = f"greatest(CASE WHEN r.preferred THEN now() ELSE j.run_after END,{waits})"
     # Only ready jobs need progress and cooldown lookups. Keep both groups in
     # one snapshot so a lease change cannot count a task twice.
     for row in db.execute(
@@ -454,27 +514,46 @@ def dashboard(db, args, *, private=None):
         SELECT bucket AS job_state,false AS retry,count(*) n,NULL AS next_at,
                count(*) FILTER (WHERE active_provider='fxembed') AS official,
                count(*) FILTER (WHERE active_provider='fxembed_mirror') AS mirror,
-               count(*) FILTER (WHERE active_provider='fxembed_pool') AS pool
+               count(*) FILTER (WHERE active_provider='fxembed_pool') AS pool,
+               0 AS advanced,0 AS cooling,0 AS due,0 AS history,0 AS replies,0 AS accounts,0 AS timelines
         FROM visible WHERE job_state<>'ready' GROUP BY bucket
         UNION ALL
-        SELECT r.job_state,r.retry,count(*) n,min({run_after}) AS next_at,0,0,0
+        SELECT r.job_state,r.retry,count(*) n,min({run_after}) AS next_at,0,0,0,
+               count(*) FILTER (WHERE r.advanced),
+               count(*) FILTER (WHERE {waits}>now()),
+               count(*) FILTER (WHERE {run_after}<=now()),
+               count(*) FILTER (WHERE j.payload->>'backlog'='true'),
+               count(*) FILTER (WHERE j.payload ?| ARRAY['replyQueue','replyRechecks']),
+               count(DISTINCT r.target) FILTER (WHERE r.mode='timeline'),count(*) FILTER (WHERE r.mode='timeline')
         FROM visible r JOIN jobs j ON j.job_id=r.job_id AND j.state='ready'
         LEFT JOIN source_progress p ON p.scope=r.scope AND r.mode='timeline' AND p.cursor IS NOT NULL
         {cooldowns}
-        WHERE r.job_state='ready' GROUP BY r.job_state,r.retry""",
+        WHERE r.job_state='ready' GROUP BY GROUPING SETS ((r.job_state,r.retry),())""",
         hidden,
     ):
+        if row["job_state"] is None:
+            breakdown.update(accounts=row["accounts"], timelines=row["timelines"])
+            continue
         if row["job_state"] == "leased":
             activity["running"] = row["n"]
             running_sources = {key: row[key] for key in running_sources}
         elif row["job_state"] == "ready":
+            breakdown["history"] += row["history"]
+            breakdown["replies"] += row["replies"]
+            if row["retry"]:
+                breakdown.update(retryCooling=row["cooling"], retryDue=row["due"],
+                                 retryScheduled=row["n"]-row["cooling"]-row["due"])
+            else:
+                breakdown.update(continuing=row["advanced"], fresh=row["n"]-row["advanced"],
+                                 queuedCooling=row["cooling"], queuedDue=row["due"])
             activity["retrying" if row["retry"] else "queued"] = row["n"]
             activity["nextRetryAt" if row["retry"] else "nextQueuedAt"] = row["next_at"].isoformat()
         for key, states in STATES.items():
             if row["job_state"] in states:
                 counts[key] += row["n"]
     counts["all"] = sum(counts.values())
-    total = activity["retrying"] if selected == "retry" else counts[selected]
+    partial_tabs = {"retry": "retrying", "running": "running", "queued": "queued"}
+    total = activity[partial_tabs[selected]] if selected in partial_tabs else counts[selected]
     pages = max(1, (total + PAGE_SIZE - 1) // PAGE_SIZE)
     page = min(int(page), pages)
     # Keep the eligibility lookups out of the full queue count and the other
@@ -487,11 +566,21 @@ def dashboard(db, args, *, private=None):
         """).format(eligible=public_recovery.RECHECK_ELIGIBLE, due=public_recovery.RECHECK_AT,
                     wait=public_recovery.conversation_wait())
     jobs = db.execute(
-        sql.SQL(visible
+        sql.SQL("{visible}"
         + f""", recent AS (SELECT * FROM visible
-        WHERE (%s OR bucket=ANY(%s) OR (%s AND retry))
-        ORDER BY updated_at DESC,job_id DESC LIMIT %s OFFSET %s)
+        WHERE (%s OR bucket=ANY(%s) OR (%s AND retry) OR (%s AND job_state='leased')
+               OR (%s AND job_state='ready' AND NOT retry))
+        ORDER BY updated_at DESC,job_id DESC LIMIT %s OFFSET %s), listed AS (
+           SELECT *,true AS on_page FROM recent UNION ALL
+           SELECT *,false FROM visible v WHERE job_id=ANY(%s::bigint[])
+              AND NOT EXISTS (SELECT FROM recent z WHERE z.job_id=v.job_id))
       SELECT r.job_id::text id,r.mode,r.target,r.provider,r.job_state state,r.last_error_code error,
+             r.on_page,r.preferred,r.advanced AS "hasProgress",
+             {run_after}>now() AS waiting,coalesce({waits}>now(),false) AS blocked,
+             j.payload->'pool'->>'route' AS pool_route,coalesce(j.payload->'pool' ? 'next',false) AS pool_more,
+             (j.payload->'pool'->>'pages')::int AS pool_pages,coalesce((j.payload->'pool'->>'added')::int,0) AS pool_added,
+             CASE WHEN j.payload->'pool'->>'retryAt' ~ '^[0-9]{{{{1,12}}}}$'
+                  THEN to_timestamp((j.payload->'pool'->>'retryAt')::bigint) END AS pool_retry,
              CASE r.active_provider WHEN 'fxembed_pool' THEN 'pool'
                  WHEN 'fxembed_mirror' THEN 'mirror'
                  WHEN 'fxembed' THEN 'official' END AS "requestSource",
@@ -519,26 +608,33 @@ def dashboard(db, args, *, private=None):
                (SELECT count(DISTINCT displayed_post_id) FROM timeline_events
                  WHERE owner_user_id=(j.payload->>'anchorUserId')) END AS "archivedPosts",
              root.post_id IS NOT NULL AS saved
-      FROM recent r JOIN jobs j USING(job_id) LEFT JOIN source_progress p ON p.scope=r.scope
+      FROM listed r JOIN jobs j USING(job_id) LEFT JOIN source_progress p ON p.scope=r.scope
       {cooldowns}
       LEFT JOIN posts root ON r.mode='status' AND root.post_id=r.target AND NOT root.is_stub
       LEFT JOIN targets t ON r.mode<>'status' AND t.handle=r.target
       LEFT JOIN current_authors a ON a.id=CASE WHEN r.mode='status' THEN root.author_user_id
           ELSE coalesce(j.payload->>'anchorUserId',j.payload->>'userId',t.user_id) END
-      ORDER BY r.updated_at DESC,r.job_id DESC""").format(recheck=recheck),
+      ORDER BY r.updated_at DESC,r.job_id DESC""").format(visible=sql.SQL(visible), recheck=recheck),
         (
             *hidden,
             selected == "all",
             STATES.get(selected, []),
             selected == "retry",
+            selected == "running",
+            selected == "queued",
             PAGE_SIZE,
             (page - 1) * PAGE_SIZE,
+            watch,
         ),
     ).fetchall()
+    primary, watched = [], []
     for job in jobs:
-        attach_author(job, job["target"] if job["mode"] != "status" else None)
+        _describe_job(job)
+        (primary if job.pop("on_page") else watched).append(job)
     return {
-        "jobs": timestamps(jobs),
+        "jobs": timestamps(primary),
+        "watched": timestamps(watched),
+        "breakdown": breakdown,
         "targets": [row for row in targets(db) if row["handle"].lower() not in private_handles],
         "counts": counts,
         "retryCount": activity["retrying"],
@@ -550,7 +646,7 @@ def dashboard(db, args, *, private=None):
         "officialInterval": public_interval(True),
         "mirrorInterval": public_interval(False) if secondary_origin() else None,
         "dualSource": bool(secondary_origin()),
-        "poolEnabled": pool_client.enabled(),
+        "poolEnabled": pool_enabled,
         "runningSources": running_sources,
         "providerCoolingUntil": limits.get("fxembed"),
         "mirrorCoolingUntil": limits.get("fxembed_mirror"),

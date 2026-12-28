@@ -37,6 +37,46 @@ class CrawlActivityTests(TestCase):
     def status(self, key):
         queue(self.db, "status", key, {"source": "fxembed", "id": key})
 
+    def test_live_subsets_and_off_page_tracking_only_include_visible_jobs(self):
+        for i in range(1, PAGE_SIZE+4):
+            self.status(str(i))
+        leased = claim(self.db, lane="source")
+        self.db.execute("INSERT INTO exclusions(post_id) VALUES ('2')")
+        hidden = self.db.execute("SELECT job_id FROM jobs WHERE dedupe_key='2'").fetchone()["job_id"]
+        data = self.dashboard(filter="queued", watch=f"{leased['job_id']},{hidden}")
+        self.assertEqual(data["pages"], 2)
+        self.assertEqual(len(data["jobs"]), PAGE_SIZE)
+        self.assertEqual([j["id"] for j in data["watched"]], [str(leased["job_id"])])
+        self.assertEqual(self.dashboard(filter="running")["jobs"][0]["queueStage"], "running")
+        self.assertEqual(data["breakdown"]["fresh"], PAGE_SIZE+1)
+        for bad in ("1,x", "1,0","9"*30,",".join(["1"]*50)):
+            self.assertEqual(self.client.get("/api/crawl", query_string={"watch": bad}).status_code, 400)
+
+    @patch("worker.crawl.pool_client.enabled", return_value=True)
+    def test_pool_continuation_beats_stale_error_and_official_cooldown(self, enabled):
+        queue(self.db, "timeline", "old", {"source": "fxembed", "handle": "folio", "profileRoute": "statuses",
+              "scope": "old", "anchorUserId": "9", "pool": {"uid":"9","route":"statuses",
+              "next": "p1."+("VERYSECRET"*10), "holdUntil":int(self.now.timestamp())+60, "added":4,"pages":8}})
+        self.db.execute("UPDATE jobs SET attempts=4,last_error_code='http_500',run_after=now()+interval '5 minutes'")
+        self.db.execute("INSERT INTO source_progress(scope,state,cursor,pages) VALUES ('old:fxembed','test','old-secret',1)")
+        self.db.execute("""INSERT INTO timeline_health(source,route,pagination,retry_at)
+                       VALUES ('official','statuses',true,now()+interval '1 hour')""")
+        data = self.dashboard()
+        row = data["jobs"][0]
+        self.assertEqual((row["requestSource"],row["queueStage"]),("pool","continue"))
+        self.assertTrue(row["poolProgress"]["hasMore"])
+        self.assertTrue(row["poolProgress"]["preferred"])
+        self.assertEqual(row["poolProgress"]["pages"],8)
+        self.assertEqual(data["breakdown"]["continuing"],1)
+        self.assertEqual(data["retryCount"],0)
+        self.assertIsNone(row["routeCoolingUntil"])
+        self.assertNotIn("SECRET", str(data))
+        self.assertNotIn("old-secret", str(data))
+        enabled.return_value=False
+        cold = self.dashboard(filter="retry")
+        self.assertEqual(cold["breakdown"]["retryCooling"],1)
+        self.assertEqual(cold["jobs"][0]["queueStage"],"cooling")
+
     def test_mirror_lease_and_pinned_pages_use_their_own_cooldown(self):
         self.enterContext(patch.dict("os.environ", {"FXEMBED_SECONDARY_ORIGIN": "https://mirror.test"}))
         for key in ("10", "11", "12", "13"):
