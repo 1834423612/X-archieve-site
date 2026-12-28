@@ -93,6 +93,34 @@ test("stuck dashboard reads release the socket before the next polling cycle", a
   }
 });
 
+test("switching forwards the expected viewer and rotates only the site session", async (t) => {
+  const site = "xarchive_session=" + "A".repeat(43);
+  const admin = "xarchive_fx_admin=" + "B".repeat(43);
+  const fresh = "xarchive_session=" + "C".repeat(43) + "; Max-Age=2592000; HttpOnly; Path=/; SameSite=Lax";
+  const expired = "xarchive_session=; Max-Age=0; HttpOnly; Path=/; SameSite=Lax";
+  let update = fresh;
+  const socket = await fixture(t, (req, res) => {
+    res.setHeader("Set-Cookie", update);
+    res.end(JSON.stringify([req.headers.cookie, req.headers["x-archive-user"]]));
+  });
+  async function call(path, method="POST") {
+    const response = await forward(request("/api/" + path, {
+      method, headers: { origin, cookie: site + "; " + admin, "X-Archive-User": "123" },
+    }), socket);
+    assert.deepEqual(await response.json(), [site, "123"]);
+    return response.headers.get("set-cookie");
+  }
+  for (const path of ["auth/add", "auth/switch", "auth/logout"])
+    assert.equal(await call(path), fresh);
+  for (const path of ["auth/password", "auth/remove", "auth/switch?x=1"])
+    assert.equal(await call(path), null);
+  for (const path of ["auth/accounts", "feed", "media/15?viewer=123"])
+    assert.equal(await call(path, "GET"), null);
+  update = expired;
+  for (const path of ["auth/add", "auth/switch"]) assert.equal(await call(path), null);
+  assert.equal(await call("auth/logout"), expired);
+});
+
 test("a partial queue response cannot hang body consumption indefinitely", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   let finish;

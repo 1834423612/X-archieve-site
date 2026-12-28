@@ -9,7 +9,7 @@ import { tailnetHosts } from "./tailnet.mjs";
 const requestFields = [
   "accept", "authorization", "content-length", "content-type", "host",
   "idempotency-key", "if-modified-since", "if-none-match", "if-range",
-  "origin", "range",
+  "origin", "range", "x-archive-user",
 ];
 const responseFields = [
   "accept-ranges", "allow", "content-disposition", "content-encoding",
@@ -112,7 +112,7 @@ export async function forward(request, socketPath, signMedia = false) {
   const cookie = selected.filter(Boolean).join("; ");
   if (cookie) headers.cookie = cookie;
   const siteAction = !url.search && method === "POST" &&
-    /^\/api\/auth\/(login|register|logout|password)$/.exec(url.pathname)?.[1];
+    /^\/api\/auth\/(login|register|logout|password|add|switch)$/.exec(url.pathname)?.[1];
   // Node does not select chunked framing automatically for DELETE uploads.
   if (request.body && !headers["content-length"])
     headers["transfer-encoding"] = "chunked";
@@ -143,11 +143,17 @@ export async function forward(request, socketPath, signMedia = false) {
       const value = incoming.headers[field];
       if (value !== undefined) outgoing.set(field, value);
     }
-    const update = siteAction
-      ? sessionUpdate(incoming.headers["set-cookie"],
-          siteAction === "register" || siteAction === "login" ? "login" : "logout",
-          true, (request.headers.get("x-forwarded-proto") || url.protocol.slice(0, -1)) === "https")
-      : sessionUpdate(incoming.headers["set-cookie"], action);
+    const updates = incoming.headers["set-cookie"];
+    let update;
+    if (siteAction) {
+      const secure = (request.headers.get("x-forwarded-proto") || url.protocol.slice(0, -1)) === "https";
+      // Signing out may select another account on this device, or clear the last one.
+      if (siteAction !== "password") update = sessionUpdate(updates, "login", true, secure);
+      if (!update && (siteAction === "logout" || siteAction === "password"))
+        update = sessionUpdate(updates, "logout", true, secure);
+    } else {
+      update = sessionUpdate(updates, action);
+    }
     if (update) outgoing.set("set-cookie", update);
     if (method === "HEAD" || [204, 205, 304].includes(status)) {
       incoming.resume();
