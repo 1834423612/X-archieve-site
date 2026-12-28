@@ -46,25 +46,30 @@ def empty_profile(user):
 PARTIAL_END = "本轮已结束。已保留可见内容，其他列表未返回更多可归档的帖子，可手动复查。"
 
 
-def finish_legacy_partial(db, run):
-    """Stop pending recovery from an older worker without making a probe."""
+def finish_idle_partial(db, run):
+    """End a pending scan with no usable text heads, without another probe."""
+    legacy = run["empty_families"] is None
     if not (
-        run["empty_families"] is None and run["state"] == "retry"
+        run["state"] == "retry"
         and run["rechecking"] and run["fallback_listing"] and run["listing"] == REPLIES[0]
     ):
         return False
     # A previous empty round already verified all missing routes. Otherwise
     # the very first pass checks two reply and two text routes before media.
     # Three empty heads among those four necessarily cover both families.
-    if not run["empty_rounds"]:
+    if not (legacy and run["empty_rounds"]):
         if run["fallback_listing"] != "media" or run["recovery_round"] != 1:
             return False
+        # saved is the cumulative size of the archive, not a page delta.
+        # A filtered/unreadable head can also record 'empty'. Leave the
+        # result partial and retain all progress for manual inspection.
         evidence = db.execute(
             """WITH recent AS (
-                 SELECT seq,result,saved,has_more,session_tag FROM private_fx_requests
+                 SELECT seq,result,has_more,session_tag FROM private_fx_requests
                  WHERE job_id=%s ORDER BY seq DESC LIMIT %s
                ), heads AS (SELECT * FROM recent ORDER BY seq LIMIT 4)
-               SELECT count(*)=4 AND bool_and(session_tag=%s AND NOT has_more AND saved=0)
+               SELECT count(*)=4 AND bool_and(session_tag=%s AND NOT has_more
+                                              AND result IN ('missing','empty'))
                    AND count(*) FILTER (WHERE result='empty')>=3 AS verified FROM heads""",
             (run["job_id"], run["requests"], run["session_tag"]),
         ).fetchone()

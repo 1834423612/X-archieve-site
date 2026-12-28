@@ -421,7 +421,7 @@ def tick():
                         return 5
                 # Older workers could leave a six-hour retry pending indefinitely.
                 # End it before waiting for the deadline or reserving another call.
-                if routing.finish_legacy_partial(db, run) or _stop_if_exhausted(db, run):
+                if routing.finish_idle_partial(db, run) or _stop_if_exhausted(db, run):
                     return 0.1
                 if run["wait"] and run["wait"] > 0:
                     if run["wait"] > 5:

@@ -458,6 +458,26 @@ class AccountRuns(TestCase):
         runs.tick()
         self.assertEqual(self.launch.call_count, 10)
 
+    def test_rescan_does_not_retry_unreadable_heads_with_existing_media(self):
+        self.recover_posts()
+        self.db.execute("""UPDATE private_fx_runs SET requests=8,pages=4,
+            empty_families='{}',fallback_listing='media',due_at=now()+interval '5 minutes'""")
+        self.db.execute(
+            """INSERT INTO private_fx_requests(job_id,session_tag,result,has_more,saved)
+               SELECT %s,'offline',CASE WHEN i=1 THEN 'missing' ELSE 'empty' END,
+                   i>=5,CASE WHEN i=1 THEN 0 ELSE 3 END
+               FROM generate_series(1,8) i""", (self.jid,)
+        )
+        runs.tick()
+        run = self.summary()["run"]
+        self.assertEqual(run["state"], "done")
+        self.assertTrue(run["partial"])
+        self.assertIsNone(run["nextAt"])
+        self.assertIn("保留", run["message"])
+        self.advance()
+        runs.tick()
+        self.assertEqual(self.launch.call_count, 4)
+
     def test_old_media_only_retry_stops_before_another_request(self):
         self.recover_posts()
         self.db.execute(
@@ -487,12 +507,12 @@ class AccountRuns(TestCase):
     def test_local_validation_error_does_not_consume_the_page_retry_budget(self):
         self.start()
         # Simulate the result row produced before migration 071.
-        check = runs.routing.finish_legacy_partial
+        check = runs.routing.finish_idle_partial
 
         def old_row(db, run):
             return check(db, {k: v for k, v in run.items() if k != "empty_families"})
 
-        with patch.object(runs.routing, "finish_legacy_partial", old_row):
+        with patch.object(runs.routing, "finish_idle_partial", old_row):
             runs.tick()
         run = self.summary()["run"]
         self.assertEqual((run["state"], run["requests"], run["retries"]), ("failed", 0, 0))
