@@ -17,6 +17,7 @@ from . import (
     mirror_progress,
     pool_client,
     pool_progress,
+    pool_transfer,
     provider_limit,
     public_recovery,
     reply_queue,
@@ -119,6 +120,8 @@ def claim(db, *, lane="all"):
     due = sql.SQL("((jobs.state='ready' AND run_after<=now()) OR (jobs.state='leased' AND lease_until<now()))")
     if lane in ("pool", "mirror", "source", "archive", "all"):
         jobs += mirror_progress.AVAILABLE
+    if lane in ("mirror", "source", "archive", "all") and pool_client.enabled():
+        jobs += pool_transfer.AVAILABLE
     if lane == "pool":
         health_join, health_rank = pool_progress.JOINS, pool_progress.RANK
         due = sql.SQL("TRUE") + pool_progress.ELIGIBLE
@@ -1140,7 +1143,8 @@ def process_mirror(db, j, *, pool=False):
     variant = route if route in ("media", "articles") else "statuses"
     if pool:
         j["_poolStage"] = "listing" if uid else "profile"
-        if variant == "articles" or p.get("pool", {}).get(j["_poolStage"]):
+        previous = p.get("pool", {})
+        if variant == "articles" or previous.get("listing") and previous.get("paged"):
             raise SourceError("Ineligible pool stage", "pool_unavailable")
         if not route or route == "replies":
             variant = "replies"
@@ -1153,10 +1157,14 @@ def process_mirror(db, j, *, pool=False):
             profile = public_profile(name, secondary_only=True)
         else:
             # Never reuse a primary cursor, even for the same numeric user ID.
-            saved = {} if pool else mirror_progress.checkpoint(db, uid, variant)
-            page = saved.get("page") or {}
-            added = page.get("added", 0)
-            token = MirrorPage(page.get("issuer"), page.get("token")) if page else None
+            if pool:
+                token = pool_transfer.page(previous)
+                added = previous.get("added", 0)
+            else:
+                saved = mirror_progress.checkpoint(db, uid, variant)
+                page = saved.get("page") or {}
+                added = page.get("added", 0)
+                token = MirrorPage(page.get("issuer"), page.get("token")) if page else None
             rows, next_token = fetch_page(
                 "fxembed", "timeline", "id:" + uid, token, profile=variant, secondary=True
             )
@@ -1260,7 +1268,12 @@ def process_mirror(db, j, *, pool=False):
     if page and state == "unavailable" and added:
         state = "supplement"
     if pool:
-        p["pool"] = {**p.get("pool", {}), j["_poolStage"]: True, "added": added}
+        if uid and state == "supplement":
+            p["pool"] = pool_transfer.advance(
+                previous, uid, variant, items, next_token, added, max(1, int(os.getenv("ARCHIVE_PAGES_PER_RUN", "25"))),
+            )
+        else:
+            p["pool"] = pool_transfer.interrupted(previous, j["_poolStage"], False, False)
     else:
         p["mirror"] = {"state": state, "added": added}
     # The primary still owns the retry budget, timestamps, error and cursor.
@@ -1378,8 +1391,16 @@ def return_pool_lease(db, j, exc):
         # Never interpret a refused query as evidence that the author was suspended.
         release(db, j, "paused", delay=delay or 60, error="http_403")
         return
-    if not isinstance(exc, provider_limit.Waiting):
-        p["pool"] = {**p.get("pool", {}), phase: True}
+    if isinstance(exc, provider_limit.Waiting):
+        if "pool" in p:
+            p["pool"].pop("holdUntil", None)
+    else:
+        transient = status == 408 or (status is not None and status >= 500) or isinstance(
+            exc, (OSError, urllib3.exceptions.HTTPError)
+        )
+        p["pool"] = pool_transfer.interrupted(
+            p.get("pool", {}), phase, transient, status == 429 or delay > 0,
+        )
     db.execute(
         """UPDATE jobs SET payload=%s, attempts=greatest(0,attempts-%s),
                   lease_owner=NULL,lease_until=NULL,state='ready',updated_at=clock_timestamp()

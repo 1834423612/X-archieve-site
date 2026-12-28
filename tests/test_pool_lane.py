@@ -129,6 +129,59 @@ class PoolLane(TestCase):
         self.assertEqual(self.transport.call_count, 1)
         self.assertIsNone(jobs.claim(self.db, lane="pool"))
 
+    def listing(self):
+        self.db.execute("INSERT INTO targets(handle,user_id,source,state) VALUES ('folio','9','fxembed','syncing')")
+        queue(self.db, "timeline", "history", {
+            "source": "fxembed", "handle": "folio", "anchorUserId": "9",
+            "profileRoute": "statuses", "scope": "history",
+        })
+        self.db.execute("""INSERT INTO source_progress(scope,state,cursor,pages)
+            VALUES ('history:fxembed','in_progress','old-official',6)""")
+        self.db.execute("UPDATE jobs SET attempts=2,last_error_code='http_500',run_after=now()+interval '10 minutes'")
+        self.transport.return_value = {"results": [POST], "poolPage": "p1." + "q" * 66}
+        first = self.take()
+        self.run_lease(first)
+        return first
+
+    def test_takeover_prevents_recovered_provider_preemption_and_releases_on_repeated_page(self):
+        first = self.listing()
+        self.db.execute("UPDATE jobs SET run_after=now()")
+        self.assertIsNone(jobs.claim(self.db, lane="source"))
+        with patch.dict("os.environ", {"FXEMBED_SECONDARY_ORIGIN": "https://mirror.example.org"}):
+            self.assertIsNone(jobs.claim(self.db, lane="mirror"))
+        next_job = self.take()
+        self.assertEqual(next_job["job_id"], first["job_id"])
+        self.assertEqual(next_job["attempts"], 2)
+        with self.assertRaises(jobs.LostLease):
+            jobs.fence(self.db, first)
+        self.transport.return_value = {"results": [POST], "poolPage": "p1." + "n" * 66}
+        self.run_lease(next_job)
+        self.assertEqual(self.transport.call_args.args[1]["pool_page"], "p1." + "q" * 66)
+        self.assertIsNone(jobs.claim(self.db, lane="pool"))
+        primary = jobs.claim(self.db, lane="source")
+        self.assertEqual(primary["payload"]["pool"]["pages"], 2)
+        self.assertNotIn("next", primary["payload"]["pool"])
+        self.assertEqual(self.db.execute(
+            "SELECT cursor FROM source_progress WHERE scope='history:fxembed'"
+        ).fetchone()["cursor"], "old-official")
+
+    def test_pool_failure_retains_only_its_own_ticket_and_hands_back_to_healthy_source(self):
+        self.listing()
+        continuation = self.take()
+        continuation["_poolStage"] = "listing"
+        jobs.handle_failure(self.db, continuation, UpstreamError(502))
+        self.db.execute("UPDATE jobs SET run_after=now()")
+        self.assertIsNone(jobs.claim(self.db, lane="pool"))
+        primary = jobs.claim(self.db, lane="source")
+        self.assertEqual(primary["payload"]["pool"]["next"], "p1." + "q" * 66)
+        self.assertNotIn("holdUntil", primary["payload"]["pool"])
+
+    def test_cooldown_or_expiry_lets_another_worker_resume_without_waiting_on_the_pool(self):
+        self.listing()
+        self.db.execute("UPDATE jobs SET run_after=now()")
+        self.db.execute("INSERT INTO provider_cooldowns VALUES ('fxembed_pool',now()+interval '15 minutes')")
+        self.assertIsNotNone(jobs.claim(self.db, lane="source"))
+
     def test_enabled_pool_schedules_two_independent_readers(self):
         self.assertEqual(jobs.queue_lanes().count("pool"), 2)
         with patch("worker.pool_client.enabled", return_value=False):
