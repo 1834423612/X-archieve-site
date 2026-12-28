@@ -281,7 +281,9 @@ def schedule(db):
                 OR (j.last_error_code='http_429' AND j.attempts<j.max_attempts))
               AND NOT EXISTS (SELECT FROM exclusions e
                               WHERE e.post_id IN (j.payload->>'id',j.payload->>'anchorPostId'))
-              AND CASE WHEN j.job_type='status' THEN NOT EXISTS (
+              AND CASE WHEN j.job_type='status' THEN
+                   NOT public_post_locked(j.payload->>'id',public_job_owner(j.payload))
+                   AND NOT EXISTS (
                    SELECT FROM jobs n WHERE n.job_type='status' AND n.job_id>j.job_id
                        AND n.payload->>'id'=j.payload->>'id')
               ELSE EXISTS (
@@ -1473,6 +1475,16 @@ def handle_failure(db, j, exc):
     if j.get("_poolTried"):
         j["payload"].setdefault("pool", {})[j["_poolTried"]] = True
         persist_pool_attempt(db, j)
+    # A lock recorded while a request was in flight must also win on the
+    # failure path, before a new lease is offered to another provider.
+    if (
+        j["job_type"] == "status"
+        and not getattr(exc, "retry_after", 0)
+        and getattr(exc, "status", None) != 429
+        and mirror_progress.private_post(db, j["payload"])
+    ):
+        release(db, j, "paused", error=mirror_progress.post_stop_reason(j["payload"]))
+        return
     if source_review.review_failure(db, j, exc, release):
         return
     if (

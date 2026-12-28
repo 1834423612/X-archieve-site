@@ -11,6 +11,7 @@ import urllib3
 
 from .database import ROOT
 from .media import UpstreamError
+from .source_policy import access_refused
 
 ORIGIN = "https://fxtw-pool.kjch.net"
 # Two slots, 100 starts per rolling minute each. The Worker counts actual
@@ -19,19 +20,8 @@ REQUEST_INTERVAL = 60 / (2 * 100)
 _PROFILE = r"/2/profile/(?:[A-Za-z0-9_]{1,15}|id:[1-9][0-9]{0,31})"
 _POST = r"/2/(conversation|status)/[1-9][0-9]{0,31}"
 _REFUSED = {
-    "private",
-    "protected",
-    "restricted",
-    "blocked",
     "deleted",
-    "suspended",
     "unavailable",
-    "denied",
-    "forbidden",
-    "unauthorized",
-    "authentication_required",
-    "login_required",
-    "requires_login",
     "rate_limited",
     "rate_limit",
     "rate_limit_exceeded",
@@ -76,7 +66,8 @@ def refused(data):
             for k in ("code", "status", "statusCode", "upstream_status")
         )
         or any(
-            isinstance(data.get(k), str) and data[k].lower() in _REFUSED
+            isinstance(data.get(k), str)
+            and (access_refused(data[k]) or data[k].lower() in _REFUSED)
             for k in ("reason", "source_reason", "error")
         )
         or any(

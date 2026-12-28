@@ -118,6 +118,22 @@ class PublicAccessEvidence(TestCase):
                 sources.public_status("77", None, sources.Conversation())
             self.assertEqual(generic.exception.status, 401)
 
+    def test_protected_conversation_wrapped_in_a_gateway_failure_stops_before_failover(self):
+        with (
+            patch("worker.sources.pace"),
+            patch("worker.sources.urllib3.PoolManager") as factory,
+            patch("worker.sources._pause_until", {}),
+        ):
+            req = factory.return_value.__enter__.return_value.request
+            response = req.return_value.__enter__.return_value
+            response.status = 503
+            response.headers = {}
+            response.read.return_value = b'{"reason":"protected"}'
+            with self.assertRaises((sources.SourceError, UpstreamError)) as caught:
+                sources.public_status("77", None, sources.Conversation())
+            self.assertEqual(req.call_count, 1)
+            self.assertEqual(caught.exception.code, "post_restricted")
+
     def test_pagination_error_never_identifies_the_account_as_private(self):
         with patch("worker.sources.request_json", return_value={"code": 403, "reason": "private"}):
             with self.assertRaises(UpstreamError):

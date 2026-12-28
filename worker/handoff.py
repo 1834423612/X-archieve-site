@@ -151,7 +151,7 @@ PUBLIC_SUBJECT = sql.SQL("""EXISTS (
                   AND (jobs.payload->>'checkpointOwner' IS NULL OR t.user_id=jobs.payload->>'checkpointOwner')))
             OR (jobs.job_type='status' AND jobs.payload->>'id' ~ '^[1-9][0-9]*$'
                 AND NOT EXISTS (SELECT FROM exclusions e WHERE e.post_id=jobs.payload->>'id')
-                AND NOT EXISTS (SELECT FROM private_fx_items i WHERE i.post_id=jobs.payload->>'id')
+                AND NOT public_post_locked(jobs.payload->>'id',subject.uid)
                 AND NOT EXISTS (SELECT FROM remote_posts r WHERE r.post_id=jobs.payload->>'id'
                                 AND r.resolved_at IS NULL)
                 AND NOT EXISTS (SELECT FROM posts p WHERE p.post_id=jobs.payload->>'id'

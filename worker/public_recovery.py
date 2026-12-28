@@ -27,8 +27,7 @@ _PUBLIC_POST = sql.SQL("""
           AND (NOT j.payload ? 'checkpointOwner' OR root.author_user_id=j.payload->>'checkpointOwner')
           AND NOT EXISTS (SELECT FROM targets WHERE user_id=root.author_user_id AND state='disabled')
           AND NOT EXISTS (SELECT FROM exclusions WHERE post_id=root.post_id)
-          AND NOT EXISTS (SELECT FROM private_fx_items WHERE post_id=root.post_id)
-          AND NOT EXISTS (SELECT FROM protected_authors WHERE user_id=root.author_user_id)
+          AND NOT public_post_locked(root.post_id,root.author_user_id)
           AND NOT EXISTS (SELECT FROM remote_posts WHERE post_id=root.post_id AND resolved_at IS NULL)
           AND NOT EXISTS (SELECT FROM remote_accounts WHERE user_id=root.author_user_id AND resolved_at IS NULL)
           AND (NOT j.payload ? 'replyQueue' OR EXISTS (
@@ -227,7 +226,7 @@ def finish_unavailable_replies(db, job_id=None):
                AND NOT j.payload ?| ARRAY['mark','privateUid','requiresLogin','loginRequired','replyRechecks',
                                            'cursor','mirrorIssuer','replyTraversal']
                AND NOT EXISTS (SELECT FROM exclusions WHERE post_id=root.post_id)
-               AND NOT EXISTS (SELECT FROM private_fx_items WHERE post_id=root.post_id)
+               AND NOT public_post_locked(root.post_id,root.author_user_id)
                AND NOT EXISTS (SELECT FROM private_fx_progress WHERE job_id=j.job_id)
                AND NOT EXISTS (SELECT FROM private_fx_runs WHERE job_id=j.job_id)
                AND NOT EXISTS (SELECT FROM protected_authors WHERE user_id=t.user_id OR handle=t.handle)

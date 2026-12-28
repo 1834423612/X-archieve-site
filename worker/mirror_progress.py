@@ -40,9 +40,9 @@ JOINS = sql.SQL(""" LEFT JOIN targets mt ON jobs.job_type='timeline' AND mt.hand
 ELIGIBLE = sql.SQL(""" AND (
     (jobs.job_type='status' AND jobs.run_after<=now() AND (cp.cursor IS NULL OR jobs.payload->>'mirrorCursor'='true')
      AND NOT EXISTS (SELECT FROM exclusions e WHERE e.post_id=jobs.payload->>'id')
-     AND NOT EXISTS (SELECT FROM private_fx_items i WHERE i.post_id=jobs.payload->>'id')
-     AND NOT EXISTS (SELECT FROM protected_authors a WHERE a.user_id=jobs.payload->>'userId'
-          OR a.user_id=(SELECT author_user_id FROM posts WHERE post_id=jobs.payload->>'id')))
+     AND NOT public_post_locked(jobs.payload->>'id',public_job_owner(jobs.payload))
+     AND NOT EXISTS (SELECT FROM protected_authors a
+          WHERE a.user_id=(SELECT author_user_id FROM posts WHERE post_id=jobs.payload->>'id')))
     OR (jobs.job_type='timeline'
         AND (jobs.run_after<=now() OR jobs.last_error_code ~ '^http_5[0-9]{2}$'
              OR jobs.last_error_code IN ('route_cooling','http_408','ReadTimeoutError','TimeoutError',
@@ -98,14 +98,10 @@ def private_post(db, payload):
     # may hold a conversation cursor that belongs to the anonymous host.
     if payload.get("source") != "fxembed":
         return False
-    return (
-        db.execute(
-            """SELECT FROM protected_authors WHERE user_id=public_job_owner(%s)
-           UNION ALL SELECT FROM private_fx_items WHERE post_id=%s LIMIT 1""",
-            (Jsonb(payload), payload["id"]),
-        ).fetchone()
-        is not None
-    )
+    return db.execute(
+        "SELECT public_post_locked(%s,public_job_owner(%s)) AS locked",
+        (payload["id"], Jsonb(payload)),
+    ).fetchone()["locked"]
 
 
 def checkpoint(db, uid, route):

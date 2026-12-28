@@ -261,6 +261,70 @@ class ReplyQueueTest(TestCase):
         jobs.schedule(self.db)
         self.assertEqual(len(self.children()), 1)
 
+    def test_gateway_error_with_an_explicit_denial_does_not_fan_out(self):
+        self.publish(row())
+        self.http.return_value = {"code": 503, "reason": "protected"}
+        job = self.lease()
+        with self.assertRaises((UpstreamError, SourceError)) as error:
+            jobs.process(self.db, job)
+        jobs.handle_failure(self.db, job, error.exception)
+        self.assertEqual(self.http.call_count, 1)
+        self.assertEqual(self.children()[0]["state"], "paused")
+        self.assertFalse(list_targets(self.db))
+
+    def test_protected_owner_stops_historical_and_manual_retries(self):
+        self.publish(row())
+        child = self.children()[0]
+        mark_protected(self.db, "9", "reader")
+        self.db.execute("""UPDATE jobs SET state='dead_letter',attempts=5,max_attempts=5,
+                           last_error_code='missing_replies' WHERE job_type='status'""")
+        jobs.schedule(self.db)
+        self.assertEqual(self.children()[0]["state"], "dead_letter")
+        self.assertFalse(crawl.retry_job(self.db, child["job_id"]))
+        self.http.assert_not_called()
+
+    def test_owner_lock_during_failure_prevents_a_public_handoff(self):
+        self.publish(row())
+        job = self.lease()
+        mark_protected(self.db, "9", "reader")
+        jobs.handle_failure(self.db, job, UpstreamError(503))
+        jobs.schedule(self.db)
+        child = self.children()[0]
+        self.assertEqual((child["state"], child["last_error_code"]), ("paused", "reply_scope_changed"))
+        self.assertNotIn("publicHandoff", child["payload"])
+
+    def test_prior_protected_evidence_prevents_dispatch_and_public_repair(self):
+        self.publish(row(), row("20"))
+        self.db.execute("""UPDATE source_records SET body=jsonb_set(body,'{author,protected}','true')
+                           WHERE post_id IN ('10','20')""")
+        self.http.return_value = {"status": row(), "replies": []}
+        jobs.process(self.db, self.lease())
+        self.http.assert_not_called()
+        jobs.schedule(self.db)
+        self.assertEqual([c["state"] for c in self.children()], ["paused"])
+
+    def test_protected_focal_author_on_later_page_stops_without_losing_cursor(self):
+        self.publish(row(count=2))
+        self.http.return_value = {
+            "status": row(count=2),
+            "replies": [row("12", author="8", replying_to={"status": "10"})],
+            "cursor": {"bottom": "next"},
+        }
+        jobs.process(self.db, self.lease())
+        self.db.execute("UPDATE jobs SET run_after=now() WHERE job_type='status'")
+        self.http.return_value = {"status": {**row(), "author": {**row()["author"], "protected": True}}}
+        job = self.lease()
+        with self.assertRaises(SourceError) as error:
+            jobs.process(self.db, job)
+        jobs.handle_failure(self.db, job, error.exception)
+        jobs.schedule(self.db)
+        self.assertEqual(self.children()[0]["state"], "paused")
+        self.assertEqual(self.http.call_count, 2)
+        self.assertEqual(self.db.execute(
+            "SELECT cursor FROM source_progress WHERE mode='status'"
+        ).fetchone()["cursor"], "next")
+        self.assertFalse(list_targets(self.db))
+
     def test_status_does_not_trigger_personal_or_paid_fallback(self):
         self.publish(row())
         job = self.lease()

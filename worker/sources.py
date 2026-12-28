@@ -26,7 +26,7 @@ from .evidence import is_recommendation, sanitize
 from .ingest import digest, handle, identifier, normalize
 from .media import UpstreamError
 from .quality import best_video, original_photo, original_profile
-from .source_policy import can_switch, status_routes, timeline_routes
+from .source_policy import access_refused, can_switch, status_routes, timeline_routes
 
 
 class SourceError(ValueError):
@@ -324,6 +324,30 @@ def check_visibility(endpoint, data):
         raise SourceError("Post unavailable at source", "post_unavailable")
 
 
+def _check_conversation_access(endpoint, data):
+    """Deny the current read without inferring a new private-session grant.
+
+    A gateway can wrap an explicit denial in a transient error. A continuation
+    may repeat the protected root instead of a reply list. Neither permits a
+    retry, but unrelated quotes and replies say nothing about the root.
+    """
+    if not isinstance(data, dict) or is_recommendation(data):
+        return
+    path = urlsplit(endpoint).path
+    match = re.fullmatch(r"/(?:2/)?(?:conversation|status|thread)/(\d+)", path)
+    if not match or str(data.get("id", match[1])) != match[1]:
+        return
+    row = data.get("status") or data.get("tweet") or {}
+    if not isinstance(row, dict) or is_recommendation(row) or str(row.get("id", match[1])) != match[1]:
+        return
+    author = row.get("author")
+    if (
+        any(access_refused(item.get("reason")) or _access_reason(item) for item in (data, row))
+        or (row.get("id") == match[1] and isinstance(author, dict) and _access_reason(author))
+    ):
+        raise SourceError("Non-public conversation", "post_restricted")
+
+
 def request_json(endpoint, params, headers):
     # Reserve through receipt of headers, so a second lane cannot race a
     # newly reported 429 / exhausted window. Different hosts stay independent.
@@ -447,6 +471,8 @@ def _request_json(endpoint, params, headers, attempt=None):
                         if response.status in (401, 403) and isinstance(reason, dict):
                             reason = {**reason, "code": response.status}
                         check_visibility(endpoint, reason)
+                    if not attempt.delay and can_switch(status=response.status):
+                        _check_conversation_access(endpoint, reason)
                 raise UpstreamError(
                     response.status, provider_limit.retry_after(response.headers.get("Retry-After", ""))
                 )
@@ -487,6 +513,8 @@ def _read_pool(path, params, *, page=None):
         raise SourceError("Invalid pool response", "invalid_response", retryable=True)
     code = response_code(data)
     if code >= 400:
+        if can_switch(status=code):
+            _check_conversation_access(path, data)
         raise UpstreamError(code)
     if code != 200 or is_recommendation(data):
         raise SourceError("Invalid pool response", "invalid_response", retryable=True)
@@ -914,6 +942,7 @@ def _status_request(origin, path, key, target, params):
 def _parse_status(data, origin, path, key, target, params):
     if not params.get("cursor"):
         check_visibility("/" + path + target, data)
+    _check_conversation_access("/" + path + target, data)
     code = response_code(data)
     if code == 204:
         raise SourceError("Empty provider page", "status_unavailable", retryable=True)

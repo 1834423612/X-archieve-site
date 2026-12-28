@@ -103,7 +103,7 @@ ELIGIBLE = sql.SQL(""" AND (jobs.state='ready' OR jobs.lease_until<now())
          AND NOT jobs.payload ?| ARRAY['cursor','mirrorIssuer','replyTraversal']
          AND coalesce(pp.availability,'unknown') IN ('unknown','available')
          AND NOT EXISTS (SELECT FROM exclusions e WHERE e.post_id=jobs.payload->>'id')
-         AND NOT EXISTS (SELECT FROM private_fx_items i WHERE i.post_id=jobs.payload->>'id')
+         AND NOT public_post_locked(jobs.payload->>'id',subject.uid)
          AND NOT EXISTS (SELECT FROM remote_posts r WHERE r.post_id=jobs.payload->>'id' AND r.resolved_at IS NULL)
          AND NOT EXISTS (SELECT FROM targets t WHERE t.state='disabled' AND t.user_id=subject.uid)
          AND NOT EXISTS (SELECT FROM targets t WHERE t.state='disabled' AND t.handle=subject.handle)

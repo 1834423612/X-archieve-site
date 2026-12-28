@@ -290,6 +290,8 @@ def retry_job(db, jid):
                                   THEN NULL ELSE last_error_code END
           WHERE job_id=%s AND state IN ('paused','dead_letter')
           AND last_error_code IS DISTINCT FROM 'merged_sweep'
+          AND NOT (job_type='status' AND payload->>'source'='fxembed'
+                   AND public_post_locked(payload->>'id',public_job_owner(payload)))
           AND (last_error_code IS DISTINCT FROM 'reply_scope_changed' OR NOT jobs.payload ? 'replyQueue'
                OR EXISTS (SELECT FROM public_reply_targets rp JOIN posts p USING(post_id)
                    WHERE rp.post_id=jobs.payload->>'id' AND rp.user_id=jobs.payload->>'userId'
