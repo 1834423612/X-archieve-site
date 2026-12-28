@@ -15,7 +15,7 @@ from waitress import serve
 from werkzeug.exceptions import HTTPException
 from werkzeug.http import parse_range_header
 
-from . import crawl, private_fx, private_runs, reader
+from . import bulk_retry, crawl, private_fx, private_runs, reader
 from .backup import recover_exclusions
 from .database import connect, migrate
 from .deletions import remove_posts
@@ -419,6 +419,14 @@ def request_backfill():
             (key,),
         ).fetchone()
     return job, 202
+
+
+@app.post("/api/jobs/retry-pending")
+def retry_pending():
+    if body():
+        raise ValueError("批量重试不接受指定任务或权限参数。")
+    with connect() as db:
+        return {"queued": bulk_retry.retry_pending(db)}, 202
 
 
 @app.post("/api/jobs/<int:jid>/retry")
