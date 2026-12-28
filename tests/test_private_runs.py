@@ -7,6 +7,8 @@ from pathlib import Path
 from unittest import TestCase
 from unittest.mock import patch
 
+import psycopg
+
 from test_private_fx import ORIGIN, post, site_admin
 
 from worker import private_fx as fx
@@ -583,6 +585,100 @@ class AccountRuns(TestCase):
         self.assertEqual(self.db.execute(
             "SELECT parked #>> '{media,cursor}' AS m FROM private_fx_progress"
         ).fetchone()["m"], "m")
+
+    @contextmanager
+    def busy_writer(self):
+        # This test's outer transaction already owns the usual ingest lock.
+        # Use a distinct key and a second backend to reproduce a real 55P03.
+        with connect() as writer, patch("worker.ingest.LOCK", 735399491):
+            self.db.execute("SET LOCAL lock_timeout='60ms'")
+            runs.guard(writer)
+            yield writer
+
+    def test_local_lock_wait_preserves_the_authorized_page_without_charging_it(self):
+        self.start_reposts()
+        self.page("next", "content", [self.repost()])
+        before = self.summary()["run"]
+        self.advance()
+        with self.busy_writer():
+            runs.tick()
+            run = self.summary()["run"]
+            self.assertEqual(run["state"], "retry")
+            self.assertIn("数据库", run["message"])
+            self.assertEqual(run["requests"], before["requests"])
+            self.assertEqual(run["retries"], 0)
+            self.assertEqual(self.launch.call_count, 2)
+            self.assertGreater(self.due_seconds(), 0)
+        wire = self.respond({"code": 200, "results": [self.repost("78")]})
+        self.assertEqual(wire["cursor"], "next")
+        self.assertTrue(wire["includeReposts"])
+        self.assertEqual(self.summary()["run"]["state"], "done")
+        self.assertEqual(self.summary()["saved"], 2)
+
+    def test_local_lock_release_while_saving_does_not_resend_the_request(self):
+        self.start()
+        runs.tick()
+        self.advance()
+        original = fx.guard
+        with self.busy_writer() as writer:
+
+            def save(db):
+                try:
+                    original(db)
+                finally:
+                    writer.rollback()
+
+            self.launch.return_value = {"code": 200, "results": [post()]}
+            with patch.object(runs, "guard"), patch.object(fx, "guard", save):
+                runs.tick()
+        self.assertEqual(self.launch.call_count, 2)
+        self.assertEqual(self.summary()["run"]["requests"], 2)
+        self.assertEqual(self.summary()["run"]["state"], "done")
+        self.assertEqual(self.summary()["saved"], 1)
+
+    def test_local_connection_failure_backoff_is_bounded_and_does_not_charge_source(self):
+        self.start()
+        with patch.object(runs, "guard", side_effect=psycopg.OperationalError()):
+            for seconds in runs.LOCAL_DELAYS:
+                runs.tick()
+                self.assertEqual(self.summary()["run"]["state"], "retry")
+                self.assertAlmostEqual(self.due_seconds(), seconds, delta=1)
+                self.advance()
+            runs.tick()
+        run = self.summary()["run"]
+        self.assertEqual((run["state"], run["requests"], run["retries"]), ("failed", 0, 0))
+        self.assertIsNone(run["nextAt"])
+        self.assertIn("数据库持续繁忙", run["message"])
+        self.launch.assert_not_called()
+
+    def test_local_wait_is_cancelable_without_sending(self):
+        self.start()
+        with self.busy_writer():
+            runs.tick()
+            self.assertEqual(self.send("stop", id=self.jid).status_code, 200)
+        self.advance()
+        runs.tick()
+        self.launch.assert_not_called()
+        self.assertEqual(self.summary()["run"]["state"], "stopped")
+
+    def test_local_save_rechecks_authority_after_lock_wait(self):
+        self.start()
+        runs.tick()
+        self.advance()
+        self.launch.return_value = {"code": 200, "results": [post()]}
+
+        def revoke(_delay):
+            self.db.execute("UPDATE site_users SET role='user' WHERE id=%s", (self.admin_id,))
+
+        with (
+            patch.object(fx, "guard", side_effect=[psycopg.errors.LockNotAvailable(), None]),
+            patch.object(fx.time, "sleep", side_effect=revoke),
+        ):
+            runs.tick()
+        self.admin_id = site_admin(self.db, self.client)
+        self.assertEqual(self.launch.call_count, 2)
+        self.assertEqual(self.summary()["run"]["state"], "failed")
+        self.assertEqual(self.summary()["saved"], 0)
 
     def test_local_validation_error_does_not_consume_the_page_retry_budget(self):
         self.start()

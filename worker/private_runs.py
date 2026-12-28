@@ -1,9 +1,11 @@
 """Each explicit administrator grant is scoped to one job, independently of browser sessions."""
 
 import hashlib
+import logging
 import threading
 import time
 
+import psycopg
 from flask import Blueprint
 
 from . import private_fx as fx
@@ -18,6 +20,8 @@ WAKE = threading.Event()
 OCCUPIED = "state IN ('queued','running','waiting')"
 ACTIVE = "state IN ('queued','running','waiting','retry')"
 RETRY_DELAYS = (60, 300, 900, 3600, 21600)
+LOCAL_DELAYS = (5, 15, 30, 60, 120)
+log = logging.getLogger(__name__)
 
 
 def _digest(value):
@@ -96,6 +100,34 @@ def _failed(run, message):
             f"""UPDATE private_fx_runs SET state='failed',message=%s,due_at=NULL,
                   changed_at=clock_timestamp() WHERE run_id=%s AND changed_at=%s AND {ACTIVE}""",
             (message, run["run_id"], run["changed_at"]),
+        )
+
+
+def _transient_db_error(exc):
+    # A transaction conflict, connection loss or pool timeout can clear
+    # without operator action. Schema and authorization errors cannot.
+    code = getattr(exc, "sqlstate", None)
+    return isinstance(exc, psycopg.OperationalError) and (
+        not code
+        or code.startswith("08")
+        or code in ("55P03", "40001", "40P01", "57P01", "57P02", "57P03")
+    )
+
+
+def _defer_check(run):
+    """The preparation transaction rolled back. Never replay a committed reservation."""
+    count = run["local_waits"]
+    if count >= len(LOCAL_DELAYS):
+        _failed(run, "数据库持续繁忙或连接中断，本轮已停止。已保留断点，可稍后重新启动。")
+        return
+    with fx.connect() as db:
+        db.execute(
+            """UPDATE private_fx_runs SET state='retry',local_waits=local_waits+1,
+                   message='数据库暂时繁忙，已保留断点。后台会自动继续，本次等待不消耗抓取额度。',
+                   due_at=greatest(due_at,clock_timestamp()+make_interval(secs=>%s)),
+                   changed_at=clock_timestamp()
+               WHERE run_id=%s AND state=%s AND changed_at=%s""",
+            (LOCAL_DELAYS[count], run["run_id"], run["state"], run["changed_at"]),
         )
 
 
@@ -342,7 +374,7 @@ def _next(db, run):
         )
         return None
     run["changed_at"] = db.execute(
-        """UPDATE private_fx_runs SET state='running',due_at=NULL,
+        """UPDATE private_fx_runs SET state='running',due_at=NULL,local_waits=0,
         requests=requests+1,message=NULL,changed_at=clock_timestamp() WHERE run_id=%s RETURNING changed_at""",
         (run["run_id"],),
     ).fetchone()["changed_at"]
@@ -379,13 +411,15 @@ def _request(run, prepared):
             reason=response.get("reason"),
             retry_after=response.get("retryAfter") or exc.seconds,
         ):
-            with fx.connect() as db:
+            def switch(db):
                 if payload["kind"] == "profile":
                     _retry(
                         db, run, "账号资料暂不可用，将换用另一种资料查询方式。", switch_profile=True
                     )
                 else:
                     routing.transition(db, run)
+
+            fx.write_response(switch)
             return
         code = response.get("code")
         if (
@@ -411,6 +445,7 @@ def _request(run, prepared):
 def tick():
     """Advance at most one page. No long-running transactions during HTTP."""
     run = prepared = None
+    dispatched = False
     try:
         with fx._exclusive():
             with fx.connect() as db:
@@ -437,20 +472,35 @@ def tick():
                 if run["wait"] and run["wait"] > 0:
                     if run["wait"] > 5:
                         _revalidate(db, run)
-                        if run["state"] == "retry" and run["retries"] >= 2:
+                        if not run["local_waits"] and run["state"] == "retry" and run["retries"] >= 2:
                             guard(db)
                             routing.recover_missing_cursor(db, run)
                     return min(60, float(run["wait"]))
-                prepared = _next(db, run)
+                # Keep the pre-reservation version until commit is acknowledged.
+                # A commit with an unknown outcome must not be charged twice.
+                current = run.copy()
+                prepared = _next(db, current)
             if prepared:
+                run = current
+                dispatched = True
                 _request(run, prepared)
             return 0.1
     except fx.Refused as exc:
         if run:
             _failed(run, str(exc))
         return 2
-    except Exception:
-        if run and not prepared:
+    except Exception as exc:
+        log.warning(
+            "Private archive %s failed (%s, SQLSTATE %s)",
+            "response" if dispatched else "preparation",
+            type(exc).__name__,
+            getattr(exc, "sqlstate", None) or "-",
+        )
+        if run and not dispatched and _transient_db_error(exc):
+            if run["state"] != "running":
+                _defer_check(run)
+            return 2
+        if run and not dispatched:
             # Validation failed before any provider request. Charging the
             # same page here would burn its entire budget on local errors.
             _failed(run, "本地任务检查异常，未发送新请求。请检查服务及数据库升级后手动继续。")

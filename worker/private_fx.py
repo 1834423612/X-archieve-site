@@ -9,12 +9,14 @@ import re
 import shutil
 import stat
 import subprocess
+import time
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 
 from flask import Blueprint, jsonify, request
+from psycopg.errors import DeadlockDetected, LockNotAvailable, SerializationFailure
 
-from . import private_reposts, remote_state, site_auth
+from . import private_reposts, remote_state, site_auth, supervisor
 from .database import ROOT, connect
 from .evidence import is_recommendation
 from .ingest import (
@@ -783,6 +785,20 @@ MESSAGES = {
 }
 
 
+def write_response(save):
+    """Retry only known rolled-back transactions, never the upstream read."""
+    started = time.monotonic()
+    for attempt in range(3):
+        try:
+            with connect() as db:
+                return save(db)
+        except (LockNotAvailable, DeadlockDetected, SerializationFailure):
+            if attempt == 2 or time.monotonic() - started >= 25:
+                raise
+            supervisor.pulse()
+            time.sleep(0.2 * (attempt + 1))
+
+
 def _finish(seq, target, tag, payload, data, *, actor_id, include_reposts=False, on_success=None):
     code = data.get("code")
     result = {401: "session", 403: "denied", 404: "missing", 410: "missing", 429: "rate"}.get(
@@ -808,32 +824,36 @@ def _finish(seq, target, tag, payload, data, *, actor_id, include_reposts=False,
             )
     if code != 200:
         raise Refused(MESSAGES[result], 429 if result == "rate" else 409, delay)
-    try:
-        with connect() as db:
-            check_authority(db, actor_id)
-            guard(db)
-            if lookup(db, target["id"]) != target:
-                raise Refused("查询期间目标账号或任务已变化。本页未保存，请刷新进度再确认。")
-            if tag != session_tag():
-                raise Refused("查询期间个人会话已变化。本页未保存，请重新确认。")
-            snap = _progress(db, target, include_reposts=include_reposts)
-            if snap["includeReposts"] != include_reposts:
-                raise Refused("归档范围已变化。本页未保存，请刷新进度再确认。")
-            if _payload(target, snap, _action(target, snap["uid"], snap["cursor"])) != payload:
-                raise Refused("查询期间分页断点已更新。已保留新进度，请刷新后核对。")
-            result, uid, count, more = _archive(db, target, snap, payload, data)
-            if snap["new"] and include_reposts and uid:
-                db.execute(
-                    "UPDATE private_fx_progress SET include_reposts=true WHERE job_id=%s",
-                    (target["id"],),
-                )
-            if on_success:
-                on_success(db, uid, count, more)
+
+    def save(db):
+        guard(db)
+        check_authority(db, actor_id)
+        if lookup(db, target["id"]) != target:
+            raise Refused("查询期间目标账号或任务已变化。本页未保存，请刷新进度再确认。")
+        if tag != session_tag():
+            raise Refused("查询期间个人会话已变化。本页未保存，请重新确认。")
+        snap = _progress(db, target, include_reposts=include_reposts)
+        if snap["includeReposts"] != include_reposts:
+            raise Refused("归档范围已变化。本页未保存，请刷新进度再确认。")
+        if _payload(target, snap, _action(target, snap["uid"], snap["cursor"])) != payload:
+            raise Refused("查询期间分页断点已更新。已保留新进度，请刷新后核对。")
+        result, uid, count, more = _archive(db, target, snap, payload, data)
+        if snap["new"] and include_reposts and uid:
             db.execute(
-                """UPDATE private_fx_requests SET result=%s,finished_at=clock_timestamp(),
-                saved=%s,identified=%s,has_more=%s WHERE seq=%s""",
-                (result, count, bool(uid), more, seq),
+                "UPDATE private_fx_progress SET include_reposts=true WHERE job_id=%s",
+                (target["id"],),
             )
+        if on_success:
+            on_success(db, uid, count, more)
+        db.execute(
+            """UPDATE private_fx_requests SET result=%s,finished_at=clock_timestamp(),
+                saved=%s,identified=%s,has_more=%s WHERE seq=%s""",
+            (result, count, bool(uid), more, seq),
+        )
+        return result, uid, count, more
+
+    try:
+        result, uid, count, more = write_response(save)
     except Exception as exc:
         with connect() as db:
             db.execute(
