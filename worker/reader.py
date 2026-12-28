@@ -1,5 +1,6 @@
 import base64
 import json
+import re
 from datetime import date
 
 from .ingest import identifier, timestamp
@@ -36,6 +37,40 @@ LOCAL_ATTACHMENTS = f"""  coalesce((SELECT jsonb_agg({MEDIA_STATUS} ||
     WHERE s.post_version_id=v.version_id AND mv.state<>'not_selected'),'[]') media
 """
 
+# Older personal timeline snapshots stored the repost as its own post. A
+# wrapper, its original and unrelated posts may all start with the same text.
+# Check the event and this version's capture before decoding any attribution.
+_ATTRIBUTION = re.compile(r"转自 @([A-Za-z0-9_]{1,15})(?:\r?\n|\Z)")
+
+
+def _wrapper_column(*, event=False):
+    # The cleanup reader uses a synthetic event without source_event_id.
+    # Check only candidate rows, using the owner/source and capture indexes.
+    candidate = (
+        "e.event_kind='repost' AND o.id=p.author_user_id"
+        if event
+        else "v.version_id IS NOT NULL"
+    )
+    same_event = "AND w.event_id::text=e.event_id::text" if event else ""
+    return f"""CASE WHEN {candidate} THEN EXISTS (
+        SELECT FROM timeline_events w
+        WHERE w.owner_user_id=p.author_user_id AND w.source_event_id=p.post_id
+          AND w.event_kind='repost' AND w.displayed_post_id=p.post_id {same_event}
+          AND EXISTS (
+              SELECT FROM captured_items c JOIN raw_responses r USING(response_id)
+              WHERE c.response_id=v.response_id AND c.post_id=p.post_id
+                AND c.body->>'kind'='repost' AND c.body->>'eventId'=p.post_id
+                AND c.body->'owner'->>'id'=p.author_user_id
+                AND c.body->'author'->>'id'=p.author_user_id
+                AND (EXISTS (SELECT FROM private_fx_items i WHERE i.post_id=p.post_id)
+                     OR r.endpoint_name='fxembed-session'
+                     OR (r.endpoint_name IN ('restore','import')
+                         AND (starts_with(v.full_text,'转自 @')
+                              OR v.full_text='原帖不可用，仅保留转推记录。')))
+          )
+    ) END AS "_legacyRepost","""
+
+
 POST_SELECT = (
     """SELECT p.post_id id,p.source_created_at AS "createdAt",v.full_text AS text,v.rich_text->>'article' article,
   (SELECT reason FROM displayed_post_issues rp WHERE rp.post_id=p.post_id) AS "remoteState",
@@ -55,6 +90,7 @@ POST_SELECT = (
   (SELECT target_post_id FROM post_relations WHERE source_post_id=p.post_id AND relation_type='quote_of' LIMIT 1) AS "quoteId",
   (SELECT target_post_id FROM post_relations WHERE source_post_id=p.post_id AND relation_type='reply_to' LIMIT 1) AS "replyTo",
 """
+    + _wrapper_column(event=True)
     + LOCAL_ATTACHMENTS
     + POST_FROM
 )
@@ -96,6 +132,17 @@ def media_status(db, ids):
 
 
 def iso(row):
+    if row.pop("_legacyRepost", False):
+        match = _ATTRIBUTION.match(row.get("text") or "")
+        if match:
+            row["text"] = row["text"][match.end() :]
+        # A handle may have changed owners. Never resolve it to a local user.
+        row["repostAuthor"] = {
+            "id": None,
+            "handle": match[1] if match else None,
+            "name": None,
+            "avatar": None,
+        }
     if "metrics" in row:
         row["metrics"] = {
             k: v
@@ -131,6 +178,7 @@ def _attach_context(db, rows):
                 jsonb_build_object('id',a.id,'handle',a.handle,'name',coalesce(a.name,a.handle,a.id,'作者未知'),
                                    'avatar',profile_media(a.id,'avatar'),
                                    'protected',EXISTS(SELECT FROM protected_authors pa WHERE pa.user_id=a.id)) author,"""
+            + _wrapper_column()
             + LOCAL_ATTACHMENTS
             + """ FROM posts p LEFT JOIN current_authors a ON a.id=p.author_user_id
                 LEFT JOIN post_versions v ON v.version_id=p.selected_version_id AND p.post_id=ANY(%s)
@@ -345,6 +393,7 @@ def detail(db, pid):
     versions = db.execute(
         """SELECT v.version_id::text id, v.full_text AS text,v.rich_text->>'article' article,
            v.observed_at AS "observedAt", v.version_id=p.selected_version_id AS selected,"""
+        + _wrapper_column()
         + LOCAL_ATTACHMENTS
         + """ FROM post_versions v JOIN posts p USING(post_id)
              WHERE v.post_id=%s ORDER BY v.version_id DESC""",
