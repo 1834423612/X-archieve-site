@@ -2,9 +2,10 @@ import os
 import ssl
 from contextlib import contextmanager
 from pathlib import Path
+from time import time
 
 import psycopg
-from psycopg.conninfo import make_conninfo
+from psycopg.conninfo import conninfo_to_dict, make_conninfo
 from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
 
@@ -18,7 +19,8 @@ if "SSL_CERT_FILE" not in os.environ and (bundle := ssl.get_default_verify_paths
 
 
 _pool = None
-_options = dict(row_factory=dict_row, options="-c search_path=xarchive,public -c timezone=UTC")
+_options = {"row_factory": dict_row, "options": "-c search_path=xarchive,public -c timezone=UTC"}
+_IDLE_LIMIT = 120
 
 
 def dsn():
@@ -27,16 +29,53 @@ def dsn():
     )
 
 
+def _tcp_options(url):
+    # Pool checkout deadlines do not bound TLS setup or an unacknowledged
+    # packet on a stale socket. Leave local sockets and explicit libpq policy
+    # alone. No query timeout: valid archive operations can take minutes.
+    params = conninfo_to_dict(url)
+    if params.get("service") or os.getenv("PGSERVICE"):
+        # A libpq service file may already supply any of these settings.
+        return None
+    host = params.get("host", os.getenv("PGHOST", ""))
+    if not params.get("hostaddr", os.getenv("PGHOSTADDR")) and not any(
+        h and not h.startswith(("/", "@")) for h in host.split(",")
+    ):
+        return None
+    defaults = {"tcp_user_timeout": 10_000}  # milliseconds, unlike connect_timeout
+    if not os.getenv("PGCONNECT_TIMEOUT"):
+        defaults["connect_timeout"] = 5
+    if params.get("keepalives") != "0":
+        defaults.update(keepalives_idle=20, keepalives_interval=5, keepalives_count=3)
+    return {k: v for k, v in defaults.items() if k not in params}
+
+
 def connect():
     if _pool is not None:
         return _pool.connection()
-    return psycopg.connect(dsn(), **_options)
+    url = dsn()
+    return psycopg.connect(url, **_options, **(_tcp_options(url) or {}))
+
+
+def _idle(conn):
+    conn._archive_idle_since = time()
+
+
+def _check_session(conn):
+    # min_size connections can outlive max_idle. Wall time includes laptop
+    # sleep. Only replace idle sessions, never replay a transaction.
+    if time() - conn._archive_idle_since >= _IDLE_LIMIT:
+        conn.close()
+        raise psycopg.OperationalError("Expired idle archive connection")
+    ConnectionPool.check_connection(conn)
 
 
 def _reset_session(conn):
     # An interrupted export or object upload may still own a session-level lock.
     with conn.transaction():
         conn.execute("SELECT pg_advisory_unlock_all()")
+    if hasattr(conn, "_archive_idle_since"):
+        _idle(conn)
 
 
 @contextmanager
@@ -45,14 +84,18 @@ def service_connections():
     global _pool
     if _pool is not None:
         raise RuntimeError("The archive connection pool is already running")
+    url = dsn()
+    tcp = _tcp_options(url)
     with ConnectionPool(
-        dsn(),
-        kwargs=_options,
+        url,
+        kwargs={**_options, **(tcp or {})},
         min_size=3,
         max_size=12,
-        max_idle=120,
+        max_idle=_IDLE_LIMIT,
         timeout=12,
-        check=ConnectionPool.check_connection,
+        reconnect_timeout=15,
+        configure=_idle if tcp is not None else None,
+        check=_check_session if tcp is not None else ConnectionPool.check_connection,
         reset=_reset_session,
         open=False,
     ) as pool:
