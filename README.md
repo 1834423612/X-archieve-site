@@ -9,7 +9,7 @@
 需要 Node.js 22.13+ 或 24、npm、Python 3.11+、venv，以及 PostgreSQL 客户端命令。在 Linux x64 上，启动脚本可以在项目内安装独立 PostgreSQL。已有 PostgreSQL 16+ 时，将 `DATABASE_URL` 指向本项目专用的空数据库即可。
 
 ```bash
-cd ~/projects/X-archieve-site
+cd ~/projects/X-archive-site
 cp -n .env.example .env
 ./scripts/run
 ```

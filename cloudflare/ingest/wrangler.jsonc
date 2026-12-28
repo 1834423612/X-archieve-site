@@ -1,6 +1,6 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
-  "name": "xarchieve-ingest",
+  "name": "xarchive-ingest",
   "main": "src/index.mjs",
   "compatibility_date": "2026-12-28",
   "compatibility_flags": [

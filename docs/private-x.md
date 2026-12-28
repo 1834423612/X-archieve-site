@@ -17,7 +17,7 @@
 在 WSL 的项目目录运行以下命令。第一条仅检查本地授权和限额。
 
 ```bash
-cd ~/projects/X-archieve-site
+cd ~/projects/X-archive-site
 .venv/bin/python -m worker.private_x status
 .venv/bin/python -m worker.private_x login --client-id '替换成你的公开ClientID'
 ```

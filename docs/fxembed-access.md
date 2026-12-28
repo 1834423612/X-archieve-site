@@ -111,7 +111,7 @@ npm run credentials:private -- encrypt
 cd ~/projects/FxEmbed
 npm run build:private
 node tools/private-read.mjs --check
-cd ~/projects/X-archieve-site
+cd ~/projects/X-archive-site
 .venv/bin/python -m worker.private_fx enable
 ```
 

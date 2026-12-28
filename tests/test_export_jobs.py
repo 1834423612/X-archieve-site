@@ -26,12 +26,12 @@ class ExportJobTest(unittest.TestCase):
         with (
             tempfile.TemporaryDirectory() as tmp,
             patch("worker.export_jobs.ROOT", Path(tmp)),
-            patch.dict("os.environ", {"ARCHIVE_EXPORT_DIR": ".state/xarchieve/exports"}),
+            patch.dict("os.environ", {"ARCHIVE_EXPORT_DIR": ".state/xarchive/exports"}),
         ):
             eid = self.client.post("/api/accounts/999/exports", json={}).json["id"]
             process(self.db, claim(self.db, lane="export"))
             url = f"/api/exports/{eid}/file"
-            saved = Path(tmp) / ".state/xarchieve/exports" / eid / "reading.zip"
+            saved = Path(tmp) / ".state/xarchive/exports" / eid / "reading.zip"
             with self.client.get(url) as result:
                 self.assertEqual(result.status_code, 200)
                 self.assertEqual(result.mimetype, "application/zip")

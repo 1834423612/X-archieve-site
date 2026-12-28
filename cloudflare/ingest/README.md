@@ -9,7 +9,7 @@
 ## 在 Cloudflare 面板部署
 
 1. 打开 **R2 对象存储**，找到本站的私有桶。保持公开访问关闭。进入设置，在[对象生命周期规则](https://developers.cloudflare.com/r2/buckets/object-lifecycles/)中仅为前缀 `__xmedia_tmp/` 添加 1 天后删除对象的规则，保留中止未完成分片上传的规则。保存前检查前缀，**留空会影响整个桶，切勿对 `objects/` 设置过期清理**。
-2. 打开 **Workers 和 Pages**，新建一个独立 Worker，例如 `xarchieve-ingest`，先部署默认模板。在设置中添加[兼容性标记](https://developers.cloudflare.com/workers/runtime-apis/nodejs/) `nodejs_compat`，兼容日期按 `wrangler.jsonc` 设置为 `2026-12-28`。
+2. 打开 **Workers 和 Pages**，新建一个独立 Worker，例如 `xarchive-ingest`，先部署默认模板。在设置中添加[兼容性标记](https://developers.cloudflare.com/workers/runtime-apis/nodejs/) `nodejs_compat`，兼容日期按 `wrangler.jsonc` 设置为 `2026-12-28`。
 3. 按下表添加一个 R2 绑定、两个变量和一个[加密密钥](https://developers.cloudflare.com/workers/configuration/secrets/)。在密码管理器中生成独立的 64 位随机十六进制字符串作为密钥。也可以在可信的本机终端用 `openssl rand -hex 32` 生成，勿把结果贴进聊天或代码。
 4. 编辑代码，全选替换为 ZIP 中 `worker.js` 的完整内容，保存并部署。复制 Worker 的 HTTPS 根地址。不要用原先签名读取服务的地址。浏览器直接打开没有授权的地址时，收到 401 是正常现象。
 
