@@ -55,7 +55,10 @@ class DevTests(unittest.TestCase):
         old = dev.snapshot(self.root)
         (self.root / "worker" / "ignored.log").touch()
         self.assertEqual(dev.snapshot(self.root), old)
-        for filename in ("db/002.sql", "worker/changed.py"):
+        (self.root / ".state" / "fx-pool").mkdir(parents=True, exist_ok=True)
+        (self.root / ".state" / "fx-pool" / "service-token").touch()
+        self.assertEqual(dev.snapshot(self.root), old)
+        for filename in ("db/002.sql", "worker/changed.py", ".state/fx-pool/enabled"):
             (self.root / filename).touch()
             current = dev.snapshot(self.root)
             self.assertNotEqual(current, old)

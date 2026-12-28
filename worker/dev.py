@@ -21,7 +21,7 @@ from .database import ROOT, migrate, service_connections
 
 def snapshot(root):
     stamps = {}
-    for pattern in ("worker/*.py", "db/*.sql"):
+    for pattern in ("worker/*.py", "db/*.sql", ".state/fx-pool/enabled"):
         for file in root.glob(pattern):
             with suppress(FileNotFoundError):
                 info = file.stat()

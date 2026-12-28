@@ -15,10 +15,13 @@ from psycopg.types.json import Jsonb
 
 from . import (
     mirror_progress,
+    pool_client,
+    pool_progress,
     provider_limit,
     public_recovery,
     reply_queue,
     route_health,
+    sources,
 )
 from .database import ROOT, connect, migrate
 from .export_jobs import build_export, reap_exports, wait_for_export
@@ -76,6 +79,7 @@ _LANES = {
     "download": sql.SQL("job_type='download'"),
     "export": sql.SQL("job_type='reading_export'"),
     "mirror": mirror_progress.CANDIDATES,
+    "pool": pool_progress.CANDIDATES,
 }
 
 
@@ -87,7 +91,11 @@ def claim(db, *, lane="all"):
     jobs = _LANES[lane]
     if lane == "mirror" and not secondary_origin():
         return None
-    if lane in ("mirror", "source", "archive", "all") and (secondary_origin() or source_workers() > 1):
+    if lane == "pool" and not pool_client.enabled():
+        return None
+    if lane in ("pool", "mirror", "source", "archive", "all") and (
+        secondary_origin() or source_workers() > 1 or pool_client.enabled()
+    ):
         guard(db)
         jobs += sql.SQL(""" AND NOT EXISTS (
             SELECT FROM jobs busy WHERE busy.job_id<>jobs.job_id
@@ -109,9 +117,13 @@ def claim(db, *, lane="all"):
     health_join = health_rank = sql.SQL("")
     provider = sql.SQL("jobs.payload->>'source'")
     due = sql.SQL("((jobs.state='ready' AND run_after<=now()) OR (jobs.state='leased' AND lease_until<now()))")
-    if lane in ("mirror", "source", "archive", "all"):
+    if lane in ("pool", "mirror", "source", "archive", "all"):
         jobs += mirror_progress.AVAILABLE
-    if lane == "mirror":
+    if lane == "pool":
+        health_join, health_rank = pool_progress.JOINS, pool_progress.RANK
+        due = sql.SQL("TRUE") + pool_progress.ELIGIBLE
+        provider = sql.SQL("'fxembed_pool'")
+    elif lane == "mirror":
         health_join, health_rank = mirror_progress.JOINS, mirror_progress.RANK
         due = sql.SQL("TRUE") + mirror_progress.ELIGIBLE
         provider = sql.SQL("'fxembed_mirror'")
@@ -149,7 +161,7 @@ def claim(db, *, lane="all"):
         UPDATE jobs j SET state='leased',lease_token=lease_token+1,lease_until=now()+interval '15 minutes',
           lease_owner=%s,attempts=attempts+CASE WHEN %s AND j.job_type='timeline' THEN 0 ELSE 1 END,updated_at=now()
         FROM candidate c WHERE j.job_id=c.job_id RETURNING j.*""").format(health_join, jobs, due, provider, health_rank),
-        (("mirror-" if lane == "mirror" else "") + uuid.uuid4().hex, lane == "mirror"),
+        ((lane + "-" if lane in ("mirror", "pool") else "") + uuid.uuid4().hex, lane in ("mirror", "pool")),
     ).fetchone()
 
 
@@ -972,7 +984,14 @@ def collect_page(db, j, *, early_profile=False):
             p = {**p, "ranking": "recency"}
         elif traversed is not None and cursor:
             p["replyTraversal"] = sorted(traversed)
-        if supplement or traversed is not None:
+        if conversation.pool_supplement or j.get("_poolLease"):
+            # A pool head can cover a small conversation. If it omitted a
+            # continuation, let a public source begin its own traversal once.
+            p["pool"] = {**p.get("pool", {}), "status": True}
+            if conversation.pool_supplement:
+                supplement = True
+                cursor = None
+        if supplement or traversed is not None or j.get("_poolLease"):
             db.execute("UPDATE jobs SET payload=%s WHERE job_id=%s", (Jsonb(p), j["job_id"]))
     elif anchored:
         endpoint = "fxembed-v2-profile-" + route
@@ -1097,7 +1116,7 @@ def collect_page(db, j, *, early_profile=False):
         )
 
 
-def process_mirror(db, j):
+def process_mirror(db, j, *, pool=False):
     """Prepare an independent account or fill gaps without changing its official cursor."""
     if checkpoint_stopped(db, j):
         return
@@ -1119,6 +1138,12 @@ def process_mirror(db, j):
     state, added = "unavailable", 0
     route = p.get("profileRoute")
     variant = route if route in ("media", "articles") else "statuses"
+    if pool:
+        j["_poolStage"] = "listing" if uid else "profile"
+        if variant == "articles" or p.get("pool", {}).get(j["_poolStage"]):
+            raise SourceError("Ineligible pool stage", "pool_unavailable")
+        if not route or route == "replies":
+            variant = "replies"
     try:
         if target["protected"]:
             raise SourceError("Protected profile", "profile_protected")
@@ -1128,15 +1153,17 @@ def process_mirror(db, j):
             profile = public_profile(name, secondary_only=True)
         else:
             # Never reuse a primary cursor, even for the same numeric user ID.
-            saved = mirror_progress.checkpoint(db, uid, variant)
+            saved = {} if pool else mirror_progress.checkpoint(db, uid, variant)
             page = saved.get("page") or {}
             added = page.get("added", 0)
             token = MirrorPage(page.get("issuer"), page.get("token")) if page else None
             rows, next_token = fetch_page(
                 "fxembed", "timeline", "id:" + uid, token, profile=variant, secondary=True
             )
-            items = owned_timeline(rows, uid, with_replies=False)
+            items = owned_timeline(rows, uid, with_replies=variant == "replies")
     except UpstreamError as exc:
+        if pool:
+            raise
         if exc.status in (401, 402, 403):
             exc.provider = "fxembed_mirror"
             scope = p.get("scope", str(j["job_id"])) + ":fxembed"
@@ -1154,6 +1181,8 @@ def process_mirror(db, j):
         else:
             retry = exc.status == 408 or 500 <= exc.status < 600
     except SourceError as exc:
+        if pool:
+            raise
         retry = getattr(exc, "retryable", False)
         if not uid and exc.code == "profile_unconfirmed":
             # Let the official worker check the exact numeric profile. Never
@@ -1164,6 +1193,8 @@ def process_mirror(db, j):
         if exc.code in ("profile_protected", "profile_login_required", "profile_restricted", "profile_mismatch"):
             raise
     except (ValueError, OSError, urllib3.exceptions.HTTPError):
+        if pool:
+            raise
         retry = True
     guard(db)
     fence(db, j)
@@ -1213,10 +1244,11 @@ def process_mirror(db, j):
                     reply_queue.observe(db, j, uid, fresh)
             if items is not None:
                 state = "supplement"
-            mirror_progress.save(
-                db, uid, variant, saved, items, next_token, added, retry=retry, limited=limited,
-                budget=max(1, int(os.getenv("ARCHIVE_PAGES_PER_RUN", "25"))),
-            )
+            if not pool:
+                mirror_progress.save(
+                    db, uid, variant, saved, items, next_token, added, retry=retry, limited=limited,
+                    budget=max(1, int(os.getenv("ARCHIVE_PAGES_PER_RUN", "25"))),
+                )
     if cooldown:
         db.execute(
             """INSERT INTO provider_cooldowns VALUES ('fxembed_mirror',clock_timestamp()+make_interval(secs=>%s))
@@ -1227,7 +1259,10 @@ def process_mirror(db, j):
         mirror_progress.hold(db, p, "fxembed_mirror")
     if page and state == "unavailable" and added:
         state = "supplement"
-    p["mirror"] = {"state": state, "added": added}
+    if pool:
+        p["pool"] = {**p.get("pool", {}), j["_poolStage"]: True, "added": added}
+    else:
+        p["mirror"] = {"state": state, "added": added}
     # The primary still owns the retry budget, timestamps, error and cursor.
     db.execute(
         """UPDATE jobs SET state='ready', lease_owner=NULL,lease_until=NULL,
@@ -1324,9 +1359,48 @@ def process(db, j, *, early_profile=False):
     release(db, j, "succeeded")
 
 
+def return_pool_lease(db, j, exc):
+    """Release only the pool stage. Never move a public cursor or spend a public attempt."""
+    p = j["payload"]
+    phase = j.get("_poolStage", "status" if j["job_type"] == "status" else "profile")
+    status = getattr(exc, "status", None)
+    delay = getattr(exc, "retry_after", 0)
+    if status in (401, 402, 403, 429) or delay:
+        if not getattr(exc, "limit_recorded", False):
+            db.execute(
+                """INSERT INTO provider_cooldowns VALUES ('fxembed_pool',clock_timestamp()+make_interval(secs=>%s))
+                   ON CONFLICT(provider) DO UPDATE SET
+                   retry_at=greatest(provider_cooldowns.retry_at,excluded.retry_at)""",
+                (delay or (300 if status == 401 else provider_limit.DELAYS[0]),),
+            )
+        mirror_progress.hold(db, p, provider_limit.POOL)
+    if status in (402, 403) or getattr(exc, "code", None) == "pool_restricted":
+        # Never interpret a refused query as evidence that the author was suspended.
+        release(db, j, "paused", delay=delay or 60, error="http_403")
+        return
+    if not isinstance(exc, provider_limit.Waiting):
+        p["pool"] = {**p.get("pool", {}), phase: True}
+    db.execute(
+        """UPDATE jobs SET payload=%s, attempts=greatest(0,attempts-%s),
+                  lease_owner=NULL,lease_until=NULL,state='ready',updated_at=clock_timestamp()
+           WHERE job_id=%s""",
+        (Jsonb(p), int(j["job_type"] == "status"), j["job_id"]),
+    )
+
+
 def handle_failure(db, j, exc):
     guard(db)
     fence(db, j)
+    if j.get("_poolTried"):
+        j["payload"].setdefault("pool", {})[j["_poolTried"]] = True
+        persist_pool_attempt(db, j)
+    if j.get("_poolLease") and isinstance(
+        exc, (provider_limit.Waiting, UpstreamError, SourceError, OSError, urllib3.exceptions.HTTPError)
+    ) and getattr(exc, "code", None) not in {
+        "profile_protected", "profile_login_required", "profile_restricted",
+        "post_protected", "post_login_required", "post_restricted",
+    }:
+        return return_pool_lease(db, j, exc)
     if isinstance(exc, provider_limit.Waiting) and exc.previous is not None:
         # The alternative was blocked after a real failure. Keep that single
         # attempt but do not start sweeps or switch providers during the pause.
@@ -1513,7 +1587,8 @@ def recover_lease(job, failure):
                  attempts=greatest(attempts-%s,0),updated_at=now()
                WHERE job_id=%s AND state='leased' AND lease_token=%s AND lease_owner=%s
                  AND lease_until>clock_timestamp()""",
-            (int(not job.get("_mirrorLease")), job["job_id"], job["lease_token"], job["lease_owner"]),
+            (int(not (job.get("_mirrorLease") or (job.get("_poolLease") and job["job_type"] == "timeline"))),
+             job["job_id"], job["lease_token"], job["lease_owner"]),
         )
 
 
@@ -1548,6 +1623,8 @@ def tick(*, lane="all", stopped=None):
                 if stopped is not None and stopped.is_set():
                     return False
                 job = claim(db, lane=lane)
+            if job and lane == "pool":
+                job["_poolLease"] = True
             if job and lane == "mirror" and job["job_type"] == "timeline":
                 job["_mirrorLease"] = True
             if stopped is not None and stopped.is_set():
@@ -1557,8 +1634,10 @@ def tick(*, lane="all", stopped=None):
         if not job:
             return False
         try:
-            with connect() as db, route_health.monitor(), provider_limit.monitor():
-                if job.get("_mirrorLease"):
+            with connect() as db, route_health.monitor(), provider_limit.monitor(), pool_scope(job, db):
+                if job.get("_poolLease") and job["job_type"] == "timeline":
+                    process_mirror(db, job, pool=True)
+                elif job.get("_mirrorLease"):
                     process_mirror(db, job)
                 elif job.get("job_type") in ("timeline", "status") and secondary_origin():
                     with heartbeat(job):
@@ -1582,6 +1661,42 @@ def tick(*, lane="all", stopped=None):
     return True
 
 
+def persist_pool_attempt(db, job):
+    # The job may have saved a different cursor, ranking or profile in this
+    # transaction. Merge only the stage bit, guarded by the original lease.
+    stage = job.get("_poolTried")
+    if stage:
+        db.execute(
+            """UPDATE jobs SET payload=payload || jsonb_build_object(
+                   'pool', coalesce(payload->'pool','{}'::jsonb) || %s::jsonb)
+               WHERE job_id=%s AND lease_token=%s""",
+            (Jsonb({stage: True}), job["job_id"], job["lease_token"]),
+        )
+
+
+@contextmanager
+def pool_scope(job, db=None):
+    def attempted(path):
+        job["_poolTried"] = (
+            "status" if job["job_type"] == "status" else
+            "listing" if path.endswith(("/media", "/statuses")) else "profile"
+        )
+
+    if job.get("_poolLease"):
+        with sources.pool_primary():
+            yield
+    elif job.get("payload", {}).get("pool"):
+        with sources.pool_already_tried():
+            yield
+    elif job.get("job_type") in ("timeline", "status") and pool_client.enabled():
+        with sources.track_pool_attempts(attempted):
+            yield
+        if db is not None:
+            persist_pool_attempt(db, job)
+    else:
+        yield
+
+
 def run_queue(lane, stopped):
     if lane == "download":
         with media_connections():
@@ -1589,7 +1704,7 @@ def run_queue(lane, stopped):
     if lane in ("archive", "all"):
         with public_client(), media_connections():
             return _run_queue(lane, stopped)
-    if lane in ("mirror", "source"):
+    if lane in ("pool", "mirror", "source"):
         with public_client():
             return _run_queue(lane, stopped)
     return _run_queue(lane, stopped)
@@ -1630,6 +1745,7 @@ def queue_lanes():
         + ["export"]
         + ["download"] * count
         + (["mirror"] if secondary_origin() else [])
+        + (["pool", "pool"] if pool_client.enabled() else [])
     )
 
 
