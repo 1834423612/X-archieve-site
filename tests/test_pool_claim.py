@@ -178,6 +178,39 @@ class PoolClaimTests(TestCase):
         )
         self.assertEqual(self.take()["payload"]["id"], "20")
 
+    def test_other_sources_do_not_extend_pool_lookback(self):
+        self.timeline(profileRoute="statuses", pool={"listing": True})
+        self.db.execute("UPDATE jobs SET state='succeeded', updated_at=now()")
+        self.db.execute("""INSERT INTO queue_job_sources
+            (job_id,source,requests,failed,limited,saved_pages,added,last_at,last_route,last_ok)
+            SELECT job_id,source,1,0,0,1,0,now()-age,'statuses',true
+            FROM jobs CROSS JOIN (VALUES ('pool',interval '11 minutes'),
+                ('mirror',interval '1 minute'),('official',interval '0 minutes')) AS reads(source,age)""")
+        queue(
+            self.db,
+            "timeline",
+            "again",
+            {"source": "fxembed", "handle": "reader", "profileRoute": "statuses"},
+        )
+        job = self.take()
+        self.assertIsNotNone(job)
+        self.assertEqual(job["dedupe_key"], "again")
+
+    def test_recent_pool_request_still_counts_when_job_timestamp_is_older(self):
+        self.status(pool={"status": True})
+        self.db.execute(
+            "UPDATE jobs SET state='succeeded', updated_at=now()-interval '11 minutes'"
+        )
+        self.db.execute("""INSERT INTO queue_job_sources
+            (job_id,source,requests,failed,limited,saved_pages,added,last_at,last_route,last_ok)
+            SELECT job_id,'pool',1,0,0,1,0,now()-interval '9 minutes','status',true FROM jobs""")
+        queue(self.db, "status", "again", {"source": "fxembed", "id": "20"})
+        self.assertIsNone(self.take())
+        self.db.execute(
+            "UPDATE queue_job_sources SET last_at=now()-interval '10 minutes'"
+        )
+        self.assertEqual(self.take()["dedupe_key"], "again")
+
     def test_public_reply_must_still_belong_to_this_active_target(self):
         self.timeline()
         self.db.execute("UPDATE jobs SET state='succeeded'")

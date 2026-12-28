@@ -42,7 +42,12 @@ JOINS = sql.SQL(""" LEFT JOIN targets pt ON jobs.job_type='timeline' AND pt.hand
                 FILTER (WHERE j.payload->'pool' ?| ARRAY['paged','next']) AS paged_tabs
         FROM jobs j LEFT JOIN targets rt ON j.job_type='timeline' AND rt.handle=j.payload->>'handle'
         WHERE j.job_type IN ('timeline','status') AND j.payload->>'source'='fxembed'
-            AND j.updated_at>now()-interval '10 minutes' AND j.payload ? 'pool'
+            -- Bound candidates by the ten-minute window plus one 15-minute lease.
+            -- Only legacy jobs without a pool metric use the shared update time.
+            AND j.updated_at>now()-interval '25 minutes' AND j.payload ? 'pool'
+            AND coalesce((SELECT s.last_at FROM queue_job_sources s
+                          WHERE s.job_id=j.job_id AND s.source='pool'),j.updated_at)
+                >now()-interval '10 minutes'
         GROUP BY 1,2
     ) recent ON recent.kind=jobs.job_type
         AND recent.subject_key=CASE WHEN jobs.job_type='status' THEN jobs.payload->>'id'
