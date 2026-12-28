@@ -72,10 +72,13 @@ class RecoveryTests(unittest.TestCase):
         ):
             task = executor.submit(dev.serve, self.path, self.stop)
             try:
+                # bind() creates the path before listen() accepts a probe.
                 for _ in range(100):
-                    if self.path.is_socket():
+                    if self.path.is_socket() and supervisor.responsive(self.path):
                         break
                     self.stop.wait(.01)
+                else:
+                    self.fail("Waitress did not become ready")
                 self.assertTrue(supervisor.responsive(self.path))
             finally:
                 self.stop.set()
