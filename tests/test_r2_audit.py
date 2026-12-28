@@ -99,6 +99,17 @@ class R2AuditTests(unittest.TestCase):
             with self.subTest(category=category):
                 self.assertEqual(result[category], {"count": count, "bytes": size})
 
+    def test_only_exact_worker_stage_keys_are_temporary(self):
+        listed = {
+            "__xmedia_tmp/" + "b" * 32: (32, False),
+            "__xmedia_tmp/unrecognized": (10, False),
+            "__xmedia_tmp/" + "c" * 32: (4, True),
+        }
+        report = r2_audit._compare({}, listed, {})
+        self.assertEqual(report["workerTemporary"], {"count": 1, "bytes": 32})
+        self.assertEqual(report["unknown"], {"count": 1, "bytes": 10})
+        self.assertEqual(report["changedDuringScan"], {"count": 1, "bytes": 4})
+
     def test_uploads_deletes_and_references_changed_during_listing_are_not_findings(self):
         old = r2_audit.Replica(1, "a" * 64, 10, "verified", False, True)
         updated = old._replace(referenced=False)

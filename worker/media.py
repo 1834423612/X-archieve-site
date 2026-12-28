@@ -381,7 +381,22 @@ def publish_file(
             guard(db)
             complete_job(db)
         return None
-    sha, size, mime, metadata = _inspect(path, data["media_kind"])
+    inspection = _inspect(path, data["media_kind"])
+
+    def upload(replica):
+        put(replica, path, inspection[2])
+
+    return publish_inspected(
+        db, vid, inspection, upload, durable=durable, validate_lease=validate_lease,
+        complete_job=complete_job, restore_verified=restore_verified,
+    )
+
+
+def publish_inspected(
+    db, vid, inspection, upload, *, durable, validate_lease, complete_job, restore_verified=False
+):
+    """One reservation, deduplication and recovery protocol for both transports."""
+    sha, size, mime, metadata = inspection
     # Group adjacent writes on a remote database. Keep the two transaction
     # boundaries around the external PUT, with a fresh lease check on each side.
     with db.pipeline() if Pipeline.is_supported() else contextlib.nullcontext():
@@ -405,11 +420,14 @@ def publish_file(
     if durable:
         db.commit()
     try:
-        put(r, path, mime)
+        etag = upload(r)
         with db.pipeline() if Pipeline.is_supported() else contextlib.nullcontext():
             guard(db)
             if validate_lease:
                 validate_lease(db)
+            if etag:
+                db.execute("UPDATE object_replicas SET provider_etag=%s WHERE replica_id=%s",
+                           (etag, r["replica_id"]))
             result = finish_upload(db, vid, r, restore_verified)
             if complete_job:
                 complete_job(db)

@@ -14,6 +14,7 @@ from psycopg import OperationalError, Pipeline, sql
 from psycopg.types.json import Jsonb
 
 from . import (
+    edge_media,
     handoff,
     mirror_progress,
     pool_client,
@@ -37,6 +38,7 @@ from .media import (
     download,
     media_connections,
     publish_file,
+    publish_inspected,
     reap_uploads,
     variant_info,
 )
@@ -1401,6 +1403,35 @@ def _save_download(db, job, variant, path):
         publish(exc.code)
 
 
+def _edge_download(db, job, variant):
+    vid = job["media_variant_id"]
+
+    def check(conn):
+        fence(conn, job)
+        current = variant_info(conn, vid)
+        if (not current or current["state"] not in ("queued", "failed", "downloading", "stored")
+                or any(current[k] != variant[k] for k in (
+                    "source_url", "source_url_observed_at", "response_id", "media_kind", "slot_id",
+                ))):
+            raise LostLease()
+
+    with heartbeat(job), edge_media.Client() as client:
+        staged = client.stage(variant)
+        try:
+            publish_inspected(
+                db, vid, staged.inspection, staged.publish, durable=True,
+                validate_lease=check, complete_job=lambda conn: release(conn, job, "succeeded"),
+            )
+            # The deduplication path can still own the archive lock. Release
+            # it before any best-effort request to discard the temporary copy.
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
+        finally:
+            staged.discard()
+
+
 def process(db, j, *, early_profile=False):
     if j["state"] != "leased":
         raise LostLease()
@@ -1420,8 +1451,11 @@ def process(db, j, *, early_profile=False):
     elif kind == "download":
         vid = j["media_variant_id"]
         v = variant_info(db, vid)
-        if v and v["source_url"] and v["state"] != "verified":
+        if v and v["source_url"] and v["state"] not in ("verified", "not_selected", "unavailable"):
             db.commit()
+            if edge_media.configured():
+                _edge_download(db, j, v)
+                return
             spool = ROOT / ".state" / "spool"
             spool.mkdir(mode=0o700, parents=True, exist_ok=True)
             with (
@@ -1571,7 +1605,7 @@ def handle_failure(db, j, exc):
         record_failure(db, j, exc)
     status = exc.status if isinstance(exc, UpstreamError) else None
     error = (
-        f"http_{status}" if status else exc.code if isinstance(exc, (SourceError, VideoValidationError))
+        f"http_{status}" if status else exc.code if isinstance(exc, (SourceError, VideoValidationError, edge_media.EdgeError))
         else type(exc).__name__
     )
     saved_status = False

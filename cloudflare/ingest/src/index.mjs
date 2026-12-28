@@ -1,0 +1,197 @@
+import { createHash } from 'node:crypto'
+import { authenticate, download, Fault, readJson, source } from './common.mjs'
+import { Movie, checkEnd, picture } from './metadata.mjs'
+
+const MiB = 1024 * 1024
+const types = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif', 'image/avif', 'video/mp4'])
+const tempKey = (stage) => '__xmedia_tmp/' + stage
+const json = (body, status = 200) =>
+  Response.json(body, {
+    status,
+    headers: { 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' },
+  })
+function maxSize(env) {
+  const n = Number(env.MAX_MIB)
+  if (!Number.isSafeInteger(n) || n < 1 || n > 4096) throw new Fault('BAD_LIMIT', 503)
+  return n * MiB
+}
+
+async function stage(body, env) {
+  const url = source(body.url, body.kind)
+  if (!Number.isSafeInteger(body.limit) || body.limit < 1) throw new Fault('INVALID_LIMIT')
+  const max = Math.min(maxSize(env), body.limit)
+  const result = await download(url)
+  const reader = result.body.getReader()
+  const stage = crypto.randomUUID().replaceAll('-', '')
+  const key = tempKey(stage)
+  let upload,
+    done = false
+  try {
+    const mime = (result.headers.get('content-type') || '').split(';')[0].trim().toLowerCase()
+    if (!types.has(mime) || (body.kind === 'image') !== (mime !== 'video/mp4'))
+      throw new Fault('BAD_MIME', 422)
+    const encoding = result.headers.get('content-encoding')
+    if (encoding && encoding.toLowerCase() !== 'identity') throw new Fault('BAD_ENCODING', 422)
+    const raw = result.headers.get('content-length')
+    const declared = raw === null ? null : Number(raw)
+    if (raw !== null && (!/^\d+$/.test(raw) || !Number.isSafeInteger(declared) || !declared))
+      throw new Fault('INVALID_SIZE', 422)
+    if (declared > max) throw new Fault('TOO_LARGE', 422)
+    const movie = mime === 'video/mp4' ? new Movie() : null
+    const tail = new Uint8Array(12)
+    let riffLength
+    const hash = createHash('sha256')
+    const block = new Uint8Array(Math.min(8 * MiB, declared ?? max, max))
+    const parts = []
+    let bytes = 0,
+      used = 0,
+      metadata
+    function inspectPicture() {
+      const dimensions = picture(block.subarray(0, used), mime)
+      if (mime === 'image/webp') riffLength = new DataView(block.buffer).getUint32(4, true) + 8
+      return dimensions
+    }
+    async function flush() {
+      if (!movie) metadata ??= inspectPicture()
+      upload ??= await env.MEDIA.createMultipartUpload(key, { httpMetadata: { contentType: mime } })
+      parts.push(await upload.uploadPart(parts.length + 1, block.subarray(0, used)))
+      used = 0
+    }
+    for (;;) {
+      const chunk = await reader.read()
+      if (chunk.done) {
+        done = true
+        break
+      }
+      const part = chunk.value
+      bytes += part.length
+      if (bytes > max) throw new Fault('TOO_LARGE', 422)
+      if (declared !== null && bytes > declared) throw new Fault('INCOMPLETE', 422, true)
+      movie?.push(part)
+      if (!movie) {
+        const n = Math.min(tail.length, part.length)
+        tail.copyWithin(0, n)
+        tail.set(part.subarray(part.length - n), tail.length - n)
+      }
+      hash.update(part)
+      for (let i = 0; i < part.length; ) {
+        if (used === block.length) await flush()
+        const n = Math.min(part.length - i, block.length - used)
+        block.set(part.subarray(i, i + n), used)
+        used += n
+        i += n
+      }
+    }
+    if (!bytes || (declared !== null && bytes !== declared)) throw new Fault('INCOMPLETE', 422, true)
+    metadata ??= movie ? movie.finish() : inspectPicture()
+    if (!movie) checkEnd(mime, tail, bytes, riffLength)
+    const sha256 = hash.digest('hex')
+    if (upload) {
+      if (used) await flush()
+      await upload.complete(parts)
+      upload = null
+    } else {
+      await env.MEDIA.put(key, block.subarray(0, used), { sha256, httpMetadata: { contentType: mime } })
+    }
+    return { stage, sha256, bytes, mime, ...metadata }
+  } finally {
+    if (!done) await reader.cancel().catch(() => {})
+    reader.releaseLock()
+    if (upload) await upload.abort().catch(() => console.warn({ event: 'multipart_cleanup_pending' }))
+  }
+}
+
+async function publish({ key, stage, bytes, mime, sha256 }, env) {
+  if (
+    typeof sha256 !== 'string' ||
+    !/^[0-9a-f]{64}$/.test(sha256) ||
+    typeof key !== 'string' ||
+    !/^objects\/[0-9a-f]{2}\/[0-9a-f]{64}\/[0-9a-f]{32}$/.test(key) ||
+    !key.startsWith('objects/' + sha256.slice(0, 2) + '/' + sha256 + '/') ||
+    !Number.isSafeInteger(bytes) ||
+    bytes < 1 ||
+    bytes > maxSize(env) ||
+    !types.has(mime)
+  )
+    throw new Fault('INVALID_OBJECT')
+  const bucket = env.MEDIA
+  const temp = tempKey(stage)
+  if (!(await bucket.head(key))) {
+    const staged = await bucket.get(temp)
+    if (!staged) throw new Fault('STAGE_MISSING', 409, true)
+    try {
+      if (
+        staged.size !== bytes ||
+        staged.httpMetadata.contentType !== mime ||
+        (staged.checksums?.sha256 && hex(staged.checksums.sha256) !== sha256)
+      )
+        throw new Fault('STAGE_MISMATCH', 409)
+      // The R2 checksum constraint is also enforced for multipart sources.
+      await bucket.put(key, staged.body, {
+        onlyIf: new Headers({ 'If-None-Match': '*' }),
+        sha256,
+        customMetadata: { sha256, xmedia: '2' },
+        httpMetadata: { contentType: mime, cacheControl: 'private, no-store' },
+      })
+    } finally {
+      if (!staged.body.locked) await staged.body.cancel().catch(() => {})
+    }
+  }
+  // Preserve the archive's sha256_readback contract even for a replay or a lost PUT race.
+  const stored = await bucket.get(key)
+  if (!stored) throw new Fault('STORAGE_UNAVAILABLE', 503, true)
+  if (
+    stored.size !== bytes ||
+    stored.httpMetadata?.contentType !== mime ||
+    stored.customMetadata?.sha256 !== sha256 ||
+    stored.customMetadata?.xmedia !== '2'
+  ) {
+    await stored.body.cancel()
+    throw new Fault('PATH_CONFLICT', 409)
+  }
+  const hash = createHash('sha256')
+  for await (const chunk of stored.body) hash.update(chunk)
+  if (hash.digest('hex') !== sha256) throw new Fault('HASH_MISMATCH', 409)
+  await bucket.delete(temp).catch(() => console.warn({ event: 'stage_cleanup_pending' }))
+  return { key, bytes, sha256, mime, etag: stored.etag }
+}
+const hex = (buffer) => Array.from(new Uint8Array(buffer), (n) => n.toString(16).padStart(2, '0')).join('')
+const routes = {
+  '/v2/probe': ['bucket'],
+  '/v2/stage': ['bucket', 'url', 'kind', 'limit'],
+  '/v2/publish': ['bucket', 'stage', 'key', 'bytes', 'mime', 'sha256'],
+  '/v2/discard': ['bucket', 'stage'],
+}
+async function route(request, env) {
+  authenticate(request, env)
+  const { pathname, search } = new URL(request.url)
+  if (search) throw new Fault('NO_QUERY')
+  if (pathname === '/v2/health' && request.method === 'GET')
+    return json({ version: 2, bucket: env.BUCKET_NAME, maxBytes: maxSize(env) })
+  if (!Object.hasOwn(routes, pathname) || request.method !== 'POST') throw new Fault('NOT_FOUND', 404)
+  const body = await readJson(request)
+  if (Object.keys(body).some((k) => !routes[pathname].includes(k))) throw new Fault('INVALID_BODY')
+  if (body.bucket !== env.BUCKET_NAME) throw new Fault('WRONG_BUCKET', 409)
+  if (pathname === '/v2/probe') {
+    const maxBytes = maxSize(env)
+    const stage = crypto.randomUUID().replaceAll('-', '')
+    const saved = await env.MEDIA.put(tempKey(stage), crypto.getRandomValues(new Uint8Array(32)))
+    return json({ stage, etag: saved.etag, maxBytes })
+  }
+  if (pathname === '/v2/stage') return json(await stage(body, env))
+  if (typeof body.stage !== 'string' || !/^[a-f0-9]{32}$/.test(body.stage)) throw new Fault('INVALID_STAGE')
+  if (pathname === '/v2/publish') return json(await publish(body, env))
+  await env.MEDIA.delete(tempKey(body.stage))
+  return json({ ok: true })
+}
+export default {
+  async fetch(request, env) {
+    try {
+      return await route(request, env)
+    } catch (e) {
+      if (e instanceof Fault) return json({ error: e.error }, e.status)
+      console.error({ event: 'transfer_unavailable' })
+      return json({ error: { code: 'UNAVAILABLE', retryable: true } }, 503)
+    }
+  },
+}

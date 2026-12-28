@@ -1,0 +1,172 @@
+import { after, before, test } from 'node:test'
+import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
+import { runtime } from './runtime.mjs'
+
+const token = 'local-test-'.repeat(4)
+const bucket = 'test-private'
+const image = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+  'base64',
+)
+const hash = (bytes) => createHash('sha256').update(bytes).digest('hex')
+const png = { url: 'https://pbs.twimg.com/profile_images/1/avatar.png', kind: 'image', limit: 1024 }
+function number(n) {
+  const b = Buffer.alloc(4)
+  b.writeUInt32BE(n)
+  return b
+}
+function box(name, ...parts) {
+  const data = Buffer.concat(parts)
+  return Buffer.concat([number(8 + data.length), Buffer.from(name), data])
+}
+const tkhd = box('tkhd', Buffer.alloc(76), number(640 << 16), number(360 << 16))
+const mdia = box(
+  'mdia',
+  box('hdlr', Buffer.alloc(8), Buffer.from('vide')),
+  box('minf', box('stbl', box('stsd', number(0), number(1), box('avc1', Buffer.alloc(78))))),
+)
+const moov = box('moov', box('mvhd', Buffer.alloc(12), number(1000), number(2300)), box('trak', tkhd, mdia))
+const movie = Buffer.concat([
+  box('ftyp', Buffer.from('isom0000')),
+  box('mdat', Buffer.alloc(9 * 1024 * 1024)),
+  moov,
+])
+const mp4 = {
+  url: 'https://video.twimg.com/ext_tw_video/123/vid/test.mp4?tag=12',
+  kind: 'video',
+  limit: movie.length,
+}
+let mf, r2
+const requests = []
+async function upstream(req) {
+  requests.push(req)
+  const name = new URL(req.url).pathname.split('/').at(-1)
+  if (name === 'redirect') return Response.redirect('https://example.org/private')
+  if (name === 'busy') return new Response(null, { status: 429, headers: { 'Retry-After': '31' } })
+  if (name === 'html') return new Response('<html>blocked</html>')
+  if (name === 'fake') return new Response(Buffer.alloc(512), { headers: { 'Content-Type': 'image/png' } })
+  if (name === 'truncated')
+    return new Response(image.subarray(0, -12), { headers: { 'Content-Type': 'image/png' } })
+  if (name === 'empty.mp4')
+    return new Response(
+      Buffer.concat([box('ftyp', Buffer.from('isom0000')), moov, number(0), Buffer.from('mdat')]),
+      {
+        headers: { 'Content-Type': 'video/mp4' },
+      },
+    )
+  if (name === 'partial') return new Response(image, { status: 206 })
+  if (name.endsWith('.mp4')) {
+    const bytes = name === 'broken.mp4' ? movie.subarray(0, -3) : movie
+    return new Response(
+      new ReadableStream({
+        start(controller) {
+          for (let i = 0; i < bytes.length; i += 65123) controller.enqueue(bytes.subarray(i, i + 65123))
+          controller.close()
+        },
+      }),
+      { headers: { 'Content-Type': 'video/mp4' } },
+    )
+  }
+  return new Response(image, { headers: { 'Content-Type': 'image/png' } })
+}
+before(async () => {
+  mf = await runtime(bucket, token, upstream)
+  r2 = await mf.getR2Bucket('MEDIA')
+})
+after(async () => mf?.dispose())
+async function call(path, body, expected = 200, secret = token) {
+  const res = await mf.dispatchFetch('https://archive.invalid/v2/' + path, {
+    method: body ? 'POST' : 'GET',
+    headers: {
+      authorization: 'Bearer ' + secret,
+      'content-type': 'application/json',
+      cookie: 'no=forward',
+    },
+    body: body && JSON.stringify({ bucket, ...body }),
+  })
+  const result = await res.text()
+  assert.equal(res.status, expected, result.slice(0, 220))
+  assert.equal(res.headers.get('cache-control'), 'no-store')
+  return JSON.parse(result)
+}
+function publication({ stage, sha256, bytes, mime }, n = 'a') {
+  return {
+    stage,
+    sha256,
+    bytes,
+    mime,
+    key: 'objects/' + sha256.slice(0, 2) + '/' + sha256 + '/' + n.repeat(32),
+  }
+}
+test('authenticate, enforce bucket, host, format and body allowlists before fetching', async () => {
+  await call('health', null, 401, 'bad')
+  assert.equal((await call('health')).bucket, bucket)
+  await call('stage', { ...png, bucket: 'other' }, 409)
+  await call('stage', { ...png, headers: {} }, 400)
+  for (const url of [
+    'http://pbs.twimg.com/x',
+    'https://pbs.twimg.com@localhost/x',
+    'https://video.twimg.com/a.m3u8',
+    'https://pbs.twimg.com/a#b',
+    'https://pbs.twimg.com.evil/x',
+  ])
+    await call('stage', { ...png, url }, 400)
+  assert.equal(requests.length, 0)
+})
+test('deployment probe creates and removes only a temporary object', async () => {
+  await call('probe', { bucket: 'other' }, 409)
+  const probe = await call('probe', {})
+  assert.match(probe.stage, /^[0-9a-f]{32}$/)
+  const object = await r2.head('__xmedia_tmp/' + probe.stage)
+  assert.equal(object.etag, probe.etag)
+  assert.equal(object.size, 32)
+  await call('discard', { stage: probe.stage })
+  assert.equal((await r2.list()).objects.length, 0)
+})
+test('stage, publish, verify a retry after a lost response and never delete a final key', async () => {
+  const meta = await call('stage', png)
+  assert.deepEqual([meta.sha256, meta.bytes, meta.width, meta.height], [hash(image), image.length, 1, 1])
+  assert.equal(requests.at(-1).headers.get('authorization'), null)
+  assert.equal(requests.at(-1).headers.get('cookie'), null)
+  const args = publication(meta)
+  await call('publish', { ...args, key: 'objects/other' }, 400)
+  const saved = await call('publish', args)
+  assert.equal(saved.key, args.key)
+  assert.equal((await call('publish', args)).etag, saved.etag)
+  await call('discard', { stage: args.key }, 400)
+  assert.equal(hash(Buffer.from(await (await r2.get(args.key)).arrayBuffer())), meta.sha256)
+  assert.equal((await r2.list({ prefix: '__xmedia_tmp/' })).objects.length, 0)
+})
+test('preserve pre-existing objects and reject mismatched digests', async () => {
+  const meta = await call('stage', png)
+  const args = publication(meta, 'b')
+  await r2.put(args.key, 'preserve')
+  await call('publish', args, 409)
+  assert.equal(await (await r2.get(args.key)).text(), 'preserve')
+  const bad = publication({ ...meta, sha256: 'a'.repeat(64) })
+  await call('publish', bad, 409)
+  assert.equal(await r2.head(bad.key), null)
+  await call('discard', { stage: args.stage })
+})
+test('stream MP4 across multipart boundaries, including moov at EOF', async () => {
+  const meta = await call('stage', mp4)
+  assert.deepEqual(
+    [meta.sha256, meta.width, meta.height, meta.codec, meta.duration],
+    [hash(movie), 640, 360, 'h264', 2.3],
+  )
+  await call('publish', publication(meta))
+  await call('stage', { ...mp4, limit: mp4.limit - 1 }, 422)
+  await call('stage', { ...mp4, url: 'https://video.twimg.com/broken.mp4' }, 422)
+  await call('stage', { ...mp4, url: 'https://video.twimg.com/empty.mp4' }, 422)
+  assert.equal((await r2.list({ prefix: '__xmedia_tmp/' })).objects.length, 0)
+})
+test('reject CDN errors, redirects, wrong types, fake signatures, partial and oversized data', async () => {
+  for (const name of ['redirect', 'partial', 'fake', 'truncated', 'html', 'busy']) {
+    const fault = await call('stage', { ...png, url: 'https://pbs.twimg.com/' + name }, 422)
+    if (name === 'busy') assert.equal(fault.error.retryAfter, 31)
+    assert.ok(!JSON.stringify(fault).includes('twimg'))
+  }
+  await call('stage', { ...png, limit: 1 }, 422)
+  assert.equal((await r2.list({ prefix: '__xmedia_tmp/' })).objects.length, 0)
+})

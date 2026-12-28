@@ -197,6 +197,10 @@ set -a; source .env; set +a
 
 业务表位于 PostgreSQL 的 `xarchive` schema，按用户过滤的视图位于 `site_reader` schema。两者都与数据库名独立。迁移记录保存在 `public.xarchive_migrations`。新库应使用独立的 `ARCHIVE_JOURNAL_DIR` 和 `ARCHIVE_EXPORT_DIR`，防止与旧库混用。跨公网连接 PostgreSQL 时请使用校验证书的 TLS 或经核实的 SSH 隧道。
 
+**大归档的翻页加速**　默认时间线使用时间和事件 ID 定位下一页，先取 41 条候选，再加载正文、作者和附件。对大型站点，建议低峰期在目标 PostgreSQL 库的 SQL 窗口单独执行 [scripts/feed-index.sql](scripts/feed-index.sql)。开启自动提交，不要包在事务中。脚本用 `CREATE INDEX CONCURRENTLY` 建立与“最新在前”排序匹配的 B 树索引。建索引会增加磁盘与 I/O 使用，完成后可在 `xarchive.timeline_events` 的索引列表确认 `timeline_events_latest_idx` 有效。无需重启。首屏精确总数、关键词子串搜索和其他排序仍可能扫描大量记录。
+
+**数据库连接**　Python 后端继续使用 `DATABASE_URL` 和进程内连接池。Cloudflare [Hyperdrive](https://developers.cloudflare.com/hyperdrive/concepts/how-hyperdrive-works/) 可以让 Worker 利用靠近数据库的连接池，但本项目的 Worker 不查询数据库。任务租约、会话锁、权限过滤和写后读取保留在后端。[查询缓存](https://developers.cloudflare.com/hyperdrive/concepts/query-caching/)对写操作没有加速作用，写入也不会立即使已缓存的读取失效。不要把 Worker 绑定名当成 PostgreSQL 地址填入配置。
+
 ### 私有媒体域名
 
 使用自定义域名时，将 [媒体 Worker](cloudflare/media.mjs) 的 `ARCHIVE` 绑定到私有 R2 桶，`ORIGIN` 配置为 HTTPS 域名，`SIGNING_SECRET` 作为 Worker 密钥保存。将相同的域名和密钥分别写入后端环境的 `R2_SIGNED_ORIGIN` 和 `R2_SIGNING_SECRET`。使用独立的高强度随机密钥，不要复用 R2 写入凭据。仅给 Worker 绑定域名，不公开桶或 r2.dev 端点。原生 S3 预签名链接仅适用于 [R2 S3 API 域名](https://developers.cloudflare.com/r2/api/s3/presigned-urls/)。
@@ -206,6 +210,12 @@ set -a; source .env; set +a
 媒体 Worker 每次先验证签名，再通过 [Workers Cache API](https://developers.cloudflare.com/workers/runtime-apis/cache/) 复用同一上传对象的完整内容、元数据或分段。边缘缓存有效期设为 30 天，节点可能提前驱逐内容。响应头 `X-Archive-Cache` 显示本次读取是否命中。浏览器仍收到 `private, no-store`。本站删除后不再签发新链接，旧链接在签名到期前仍可能命中缓存。缓存键含本次上传的唯一标识，重新上传的副本使用新路径。
 
 ### 写入与校验
+
+希望媒体采集绕开服务器带宽时，请按 [Cloudflare 采集 Worker 部署指南](cloudflare/ingest/README.md) 绑定同一个私有 R2 桶。它与上面的签名读取 Worker 可独立启用。后端配置 `ARCHIVE_MEDIA_WORKER_URL` 和 `ARCHIVE_MEDIA_WORKER_TOKEN` 后，队列自动优先使用采集 Worker，不会在失败后自行切换到服务器下载。两项均留空时沿用下方默认流程。
+
+帖子附件、头像和头图通过 `media_slots` 标记用途，底层采用共享的 SHA-256 对象库。相同字节可以被多个角色引用。对象键末尾的上传代号用于区分不同上传，避免重试或回收时误删仍在使用的文件。
+
+管理员可以在 PostgreSQL 中运行 [媒体分类统计](scripts/media-usage.sql)，按用途查看已验证的文件数和容量。多种用途共用的文件单列，按哈希只统计一次。此查询按需运行，汇总全站内容，无需列举桶或下载文件。`./scripts/run --audit-r2` 中的 `workerTemporary` 单列采集 Worker 的临时对象。
 
 本机试用默认把媒体写入 `.state/media`。正式使用 R2 时，将 `ARCHIVE_STORAGE` 设为 `r2`，填写 `.env.example` 列出的账户、私有桶和访问密钥。后端通过 S3 API 写入独立对象键、读回核对 SHA-256，再发布站内媒体地址。视频支持单区间 Range。已有本地副本仍需保留原目录。R2 接口与本地磁盘的设置见同一份环境文件。[Cloudflare R2 S3 API](https://developers.cloudflare.com/r2/api/s3/api/)
 

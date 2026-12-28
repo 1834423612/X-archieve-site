@@ -95,7 +95,7 @@ def _path_hash(key):
 
 
 def _compare(before, listed, after):
-    # Listed objects partition into the first seven categories. Discrepancies
+    # Listed objects partition into the first eight categories. Discrepancies
     # and duplicate path digests overlap them. Missing bytes use expected sizes.
     categories = (
         "referenced",
@@ -105,6 +105,7 @@ def _compare(before, listed, after):
         "otherState",
         "unknown",
         "changedDuringScan",
+        "workerTemporary",
         "listed",
         "registered",
         "unknownCanonical",
@@ -131,6 +132,9 @@ def _compare(before, listed, after):
         row = after.get(key)
         if row != before.get(key) or (not row and recent):
             add("changedDuringScan", size)
+            continue
+        if not row and re.fullmatch(r"__xmedia_tmp/[0-9a-f]{32}", key):
+            add("workerTemporary", size)
             continue
         digest = _path_hash(key)
         if row:
