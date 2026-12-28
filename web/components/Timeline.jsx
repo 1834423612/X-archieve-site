@@ -1078,7 +1078,8 @@ function FeedResults({
         endpoint +
           (endpoint.includes("?") ? "&" : "?") +
           "cursor=" +
-          encodeURIComponent(cursor),
+          encodeURIComponent(cursor) +
+          "&includeTotal=0",
       );
       setExtra((previous) => ({
         posts: [...(previous?.posts || []), ...response.posts],
@@ -1186,7 +1187,9 @@ export function Feed({ section, id, filters, revision, retry }) {
   );
   async function updateCount() {
     try {
-      const data = await api(endpoint);
+      const data = await api(
+        endpoint + (endpoint.includes("?") ? "&" : "?") + "countOnly=1",
+      );
       setCount({
         endpoint,
         revision: currentRevision,

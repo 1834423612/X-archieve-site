@@ -5,8 +5,13 @@ from datetime import date
 
 from .ingest import identifier, timestamp
 
-POST_FROM = """  FROM timeline_events e JOIN posts p ON p.post_id=e.displayed_post_id JOIN post_versions v ON v.version_id=p.selected_version_id
-  LEFT JOIN current_authors a ON a.id=p.author_user_id LEFT JOIN current_authors o ON o.id=e.owner_user_id LEFT JOIN marks m ON m.post_id=p.post_id"""
+POST_JOIN = " JOIN posts p ON p.post_id=e.displayed_post_id"
+VERSION_JOIN = " JOIN post_versions v ON v.version_id=p.selected_version_id"
+AUTHOR_JOIN = " LEFT JOIN current_authors a ON a.id=p.author_user_id"
+OWNER_JOIN = " LEFT JOIN current_authors o ON o.id=e.owner_user_id"
+MARK_JOIN = " LEFT JOIN marks m ON m.post_id=p.post_id"
+POST_JOINS = POST_JOIN + VERSION_JOIN + AUTHOR_JOIN + OWNER_JOIN + MARK_JOIN
+POST_FROM = " FROM timeline_events e" + POST_JOINS
 
 # Keep the common verified path free of job lookups. A failed download can
 # already have a retry scheduled, so consult the unique job key on misses.
@@ -71,7 +76,7 @@ def _wrapper_column(*, event=False):
     ) END AS "_legacyRepost","""
 
 
-POST_SELECT = (
+POST_FIELDS = (
     """SELECT p.post_id id,p.source_created_at AS "createdAt",v.full_text AS text,v.rich_text->>'article' article,
   (SELECT reason FROM displayed_post_issues rp WHERE rp.post_id=p.post_id) AS "remoteState",
   (SELECT observed_at FROM displayed_post_issues rp WHERE rp.post_id=p.post_id) AS "remoteObservedAt",
@@ -92,9 +97,12 @@ POST_SELECT = (
 """
     + _wrapper_column(event=True)
     + LOCAL_ATTACHMENTS
-    + POST_FROM
 )
+POST_SELECT = POST_FIELDS + POST_FROM
 ORDER = " ORDER BY e.event_at DESC NULLS LAST,e.event_id DESC"
+# Match scripts/feed-index.sql. A single tuple bound lets PostgreSQL descend
+# directly to the page even when the tail includes events of unknown date.
+FEED_TIME = "coalesce(e.event_at, '-infinity'::timestamptz)"
 
 # A relation may outlive its target. Do not reconstruct previews from source
 # records, stubs, or a post whose access has since been restricted.
@@ -194,7 +202,10 @@ def _attach_context(db, rows):
 
 
 def feed(db, args):
-    clauses = ["true"]
+    # Keep both scoped relations in the page and count queries. The selected
+    # version FK guarantees a matching version for each non-null selection.
+    selection = " FROM timeline_events e" + POST_JOIN
+    clauses = ["p.selected_version_id IS NOT NULL"]
     params = []
 
     def clause(sql, *values):
@@ -202,12 +213,17 @@ def feed(db, args):
         params.extend(values)
 
     if query := args.get("q"):
+        selection += VERSION_JOIN
         clause(
             "strpos(lower(concat_ws(' ',v.full_text,v.rich_text->>'article',a.name,a.handle)),lower(%s))>0",
             query[:1000],
         )
+    if query or args.get("author"):
+        selection += AUTHOR_JOIN
     if author := args.get("author"):
         clause("(a.id=%s OR lower(a.handle)=lower(%s))", author, author.lstrip("@"))
+    if args.get("owner") or args.get("following") == "1":
+        selection += OWNER_JOIN
     if owner := args.get("owner"):
         clause("(o.id=%s OR lower(o.handle)=lower(%s))", owner, owner.lstrip("@"))
     if args.get("remote") == "unavailable":
@@ -235,11 +251,14 @@ def feed(db, args):
         clause("e.event_kind=%s", kind)
     elif kind == "media":
         clause(
-            "EXISTS(SELECT 1 FROM media_slots s JOIN media_variants mv USING(slot_id) WHERE post_version_id=v.version_id AND mv.state<>'not_selected')"
+            "EXISTS(SELECT 1 FROM media_slots s JOIN media_variants mv USING(slot_id) WHERE post_version_id=p.selected_version_id AND mv.state<>'not_selected')"
         )
     elif kind == "article":
+        if not query:
+            selection += VERSION_JOIN
         clause("v.rich_text->>'article' IS NOT NULL")
     if args.get("collection") in ("liked", "bookmarked"):
+        selection += MARK_JOIN
         clause("m." + args["collection"])
     for key, op in (("since", ">="), ("until", "<")):
         if value := args.get(key):
@@ -256,13 +275,19 @@ def feed(db, args):
         raise ValueError("Unknown feed order")
     ascending = sort == "oldest"
     op = ">" if ascending else "<"
-    order = " ORDER BY e.event_at ASC NULLS LAST,e.event_id ASC" if ascending else ORDER
+    order = (" ORDER BY e.event_at ASC NULLS LAST,e.event_id ASC" if ascending
+             else f" ORDER BY {FEED_TIME} DESC,e.event_id DESC")
     if sort == "archived":
         order = " ORDER BY e.first_observed_at DESC,e.event_id DESC"
-    total = db.execute(
-        "SELECT count(*) AS n " + POST_FROM + " WHERE " + " AND ".join(clauses), params
-    ).fetchone()["n"]
-    if cursor := args.get("cursor"):
+    cursor = args.get("cursor")
+    total = None
+    if not cursor or args.get("includeTotal") != "0":
+        total = db.execute(
+            "SELECT count(*) AS n " + selection + " WHERE " + " AND ".join(clauses), params
+        ).fetchone()["n"]
+        if not cursor and args.get("countOnly") == "1":
+            return {"total": total}
+    if cursor:
         if pin:
             clause("p.post_id<>%s", pin)
         try:
@@ -274,6 +299,12 @@ def feed(db, args):
                 clause(
                     "(e.first_observed_at,e.event_id)<(%s::timestamptz,%s)",
                     timestamp(point),
+                    int(uid),
+                )
+            elif sort == "latest":
+                clause(
+                    f"({FEED_TIME},e.event_id)<(coalesce(%s::timestamptz,'-infinity'::timestamptz),%s)",
+                    timestamp(point) if point is not None else None,
                     int(uid),
                 )
             elif point is None:
@@ -289,12 +320,18 @@ def feed(db, args):
         except Exception as exc:
             raise ValueError("Invalid feed cursor") from exc
     elif pin:
-        order = " ORDER BY (p.post_id=%s) DESC," + ORDER.removeprefix(" ORDER BY ")
-        params.append(pin)
+        order = " ORDER BY (p.post_id=%s) DESC," + order.removeprefix(" ORDER BY ")
+        params.extend((pin, pin))
+    # Sort narrow event keys before hydrating the page. Repeat the order
+    # outside the limit since joins do not preserve subquery order.
+    page = (
+        "SELECT e.event_id,e.displayed_post_id,e.owner_user_id,e.event_kind,e.event_at,e.first_observed_at"
+        + selection + " WHERE " + " AND ".join(clauses) + order + " LIMIT 41"
+    )
     rows = [
         iso(row)
         for row in db.execute(
-            POST_SELECT + " WHERE " + " AND ".join(clauses) + order + " LIMIT 41",
+            POST_FIELDS + " FROM (" + page + ") e" + POST_JOINS + order,
             params,
         ).fetchall()
     ]
