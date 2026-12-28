@@ -27,6 +27,23 @@ def response(status=200, data=None, headers=None):
     return nullcontext(result)
 
 
+class PoolPacing(TestCase):
+    def test_pool_has_its_own_spacing_and_preserves_longer_deadlines(self):
+        with (
+            patch.dict(os.environ, {"ARCHIVE_MIRROR_INTERVAL": "6"}),
+            patch("worker.sources._next_request", {}) as deadlines,
+            patch("worker.sources.time.monotonic", return_value=10),
+            patch("worker.sources.time.sleep") as sleep,
+        ):
+            sources.pace(POOL + "/2/profile/folio")
+            sources.pace(MIRROR + "/2/profile/folio")
+            self.assertAlmostEqual(deadlines["fxtw-pool.kjch.net"], 10.3)
+            self.assertEqual(deadlines["mirror.example.org"], 16)
+            deadlines["fxtw-pool.kjch.net"] = 18
+            sources.pace(POOL + "/2/profile/folio")
+            sleep.assert_called_once_with(8)
+
+
 class PoolClient(TestCase):
     def setUp(self):
         root = Path(self.enterContext(TemporaryDirectory()))

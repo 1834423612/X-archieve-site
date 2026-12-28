@@ -8,6 +8,8 @@ createdb "$test_name"
 trap 'dropdb --if-exists "$test_name"' EXIT
 export DATABASE_URL="host='$PGHOST' port=$PGPORT user=archive dbname=$test_name"
 export ARCHIVE_STORAGE=local
+# A local production activation marker must not cause a test to use live accounts.
+export FXEMBED_POOL_ORIGIN=''
 export ARCHIVE_INTENT_DIR="$PWD/.runtime/$test_name/transfers"
 export ARCHIVE_MEDIA_ROOT="$PWD/.runtime/$test_name/media"
 export ARCHIVE_JOURNAL_DIR="$PWD/.runtime/$test_name/journal"

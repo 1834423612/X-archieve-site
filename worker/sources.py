@@ -154,7 +154,12 @@ def pace(endpoint):
             )
         if delay > 0:
             time.sleep(delay)
-        _next_request[host] = time.monotonic() + public_interval(endpoint.startswith(OFFICIAL + "/"))
+        interval = (
+            pool_client.REQUEST_INTERVAL
+            if endpoint.startswith(pool_client.ORIGIN + "/")
+            else public_interval(endpoint.startswith(OFFICIAL + "/"))
+        )
+        _next_request[host] = time.monotonic() + interval
 
 
 def _observe_budget(endpoint, headers):
