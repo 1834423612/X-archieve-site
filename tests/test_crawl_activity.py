@@ -56,7 +56,7 @@ class CrawlActivityTests(TestCase):
         mirror = (self.now + timedelta(hours=1)).isoformat()
         self.assertEqual(data["providerCoolingUntil"], official)
         self.assertEqual(data["mirrorCoolingUntil"], mirror)
-        self.assertEqual(data["runningSources"], {"official": 1, "mirror": 1})
+        self.assertEqual(data["runningSources"], {"official": 1, "mirror": 1, "pool": 0})
         self.assertEqual(data["activity"]["nextQueuedAt"], mirror)
         for key, source, until in (
             ("10", "mirror", mirror), ("11", "official", official),
@@ -72,6 +72,38 @@ class CrawlActivityTests(TestCase):
         self.assertIsNone(data["providerCoolingUntil"])
         self.assertEqual(data["mirrorCoolingUntil"], mirror)
         self.assertEqual(data["activity"]["nextQueuedAt"], self.now.isoformat())
+
+    @patch("worker.crawl.pool_client.enabled", return_value=True)
+    def test_pool_is_a_public_lease_not_a_permanent_source(self, enabled):
+        self.status("26")
+        self.status("27")
+        self.db.execute("""UPDATE jobs SET state='leased',lease_until=now()+interval '1 minute',
+            lease_owner='pool-SECRET' WHERE dedupe_key='26'""")
+        self.db.execute("""INSERT INTO provider_cooldowns(provider,retry_at) VALUES
+            ('fxembed_pool',now()+interval '30 minutes')""")
+        until = (self.now + timedelta(minutes=30)).isoformat()
+        data = self.dashboard()
+        self.assertTrue(data["poolEnabled"])
+        self.assertEqual(data["poolCoolingUntil"], until)
+        self.assertIsNone(data["providerCoolingUntil"])
+        self.assertIsNone(data["mirrorCoolingUntil"])
+        self.assertEqual(data["runningSources"], {"official": 0, "mirror": 0, "pool": 1})
+        self.assertEqual(data["activity"]["nextQueuedAt"], self.now.isoformat())
+        jobs = {row["target"]: row for row in data["jobs"]}
+        self.assertEqual(jobs["26"]["requestSource"], "pool")
+        self.assertEqual(jobs["26"]["provider"], "fxembed")
+        self.assertEqual(jobs["26"]["runAfter"], until)
+        self.assertEqual(jobs["27"]["requestSource"], "official")
+        self.assertNotIn("SECRET", str(data))
+
+        self.db.execute("UPDATE jobs SET state='ready', lease_until=NULL, lease_owner=NULL")
+        self.db.execute("UPDATE provider_cooldowns SET retry_at=now()-interval '1 second'")
+        data = self.dashboard()
+        self.assertEqual(data["runningSources"]["pool"], 0)
+        self.assertTrue(all(job["requestSource"] == "official" for job in data["jobs"]))
+        self.assertIsNone(data["poolCoolingUntil"])
+        enabled.return_value = False
+        self.assertFalse(self.dashboard()["poolEnabled"])
 
     def test_unconfirmed_profile_can_resume_with_an_anchor_before_first_page(self):
         self.db.execute(

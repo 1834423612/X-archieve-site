@@ -9,7 +9,7 @@ from urllib.parse import urlsplit
 from psycopg import sql
 from psycopg.types.json import Jsonb
 
-from . import private_targets, public_recovery, reply_queue, source_diagnostics
+from . import pool_client, private_targets, public_recovery, reply_queue, source_diagnostics
 from .ingest import guard, handle, queue
 from .sources import public_interval, secondary_origin
 
@@ -390,7 +390,8 @@ def dashboard(db, args, *, private=None):
         row["provider"]: row["retry_at"].isoformat()
         for row in db.execute(
             """SELECT provider,retry_at FROM provider_cooldowns
-               WHERE provider IN ('fxembed','fxembed_mirror') AND retry_at>clock_timestamp()"""
+               WHERE provider IN ('fxembed','fxembed_mirror','fxembed_pool')
+                 AND retry_at>clock_timestamp()"""
         )
     }
     selected = args.get("filter", "all")
@@ -400,11 +401,14 @@ def dashboard(db, args, *, private=None):
     if not re.fullmatch(r"[1-9][0-9]{0,6}", page):
         raise ValueError("页码无效。")
     counts = {key: 0 for key in STATES}
-    running_sources = {"official": 0, "mirror": 0}
+    running_sources = {"official": 0, "mirror": 0, "pool": 0}
     activity = {"running": 0, "queued": 0, "retrying": 0, "nextRetryAt": None, "nextQueuedAt": None}
     visible = """WITH classified AS (
         SELECT t.*,
-            CASE WHEN t.provider='fxembed' AND (
+            -- The public pool shares first pages only. Later pages keep their original source.
+            CASE WHEN t.provider='fxembed' AND t.job_state='leased' AND starts_with(j.lease_owner,'pool-')
+                THEN 'fxembed_pool'
+            WHEN t.provider='fxembed' AND (
                 (t.job_state='leased' AND starts_with(j.lease_owner,'mirror-'))
                 OR (t.mode='status' AND j.payload->>'mirrorCursor'='true'
                     AND sp.cursor IS NOT NULL AND t.job_state<>'succeeded'))
@@ -442,10 +446,11 @@ def dashboard(db, args, *, private=None):
         + f"""
         SELECT bucket AS job_state,false AS retry,count(*) n,NULL AS next_at,
                count(*) FILTER (WHERE active_provider='fxembed') AS official,
-               count(*) FILTER (WHERE active_provider='fxembed_mirror') AS mirror
+               count(*) FILTER (WHERE active_provider='fxembed_mirror') AS mirror,
+               count(*) FILTER (WHERE active_provider='fxembed_pool') AS pool
         FROM visible WHERE job_state<>'ready' GROUP BY bucket
         UNION ALL
-        SELECT r.job_state,r.retry,count(*) n,min({run_after}) AS next_at,0,0
+        SELECT r.job_state,r.retry,count(*) n,min({run_after}) AS next_at,0,0,0
         FROM visible r JOIN jobs j ON j.job_id=r.job_id AND j.state='ready'
         LEFT JOIN source_progress p ON p.scope=r.scope AND r.mode='timeline' AND p.cursor IS NOT NULL
         {cooldowns}
@@ -480,7 +485,8 @@ def dashboard(db, args, *, private=None):
         WHERE (%s OR bucket=ANY(%s) OR (%s AND retry))
         ORDER BY updated_at DESC,job_id DESC LIMIT %s OFFSET %s)
       SELECT r.job_id::text id,r.mode,r.target,r.provider,r.job_state state,r.last_error_code error,
-             CASE r.active_provider WHEN 'fxembed_mirror' THEN 'mirror'
+             CASE r.active_provider WHEN 'fxembed_pool' THEN 'pool'
+                 WHEN 'fxembed_mirror' THEN 'mirror'
                  WHEN 'fxembed' THEN 'official' END AS "requestSource",
              r.retry AS "autoRetry", j.payload->'mirror' AS mirror,
              r.bucket='partial' AS "needsCoverage",
@@ -537,9 +543,11 @@ def dashboard(db, args, *, private=None):
         "officialInterval": public_interval(True),
         "mirrorInterval": public_interval(False) if secondary_origin() else None,
         "dualSource": bool(secondary_origin()),
+        "poolEnabled": pool_client.enabled(),
         "runningSources": running_sources,
         "providerCoolingUntil": limits.get("fxembed"),
         "mirrorCoolingUntil": limits.get("fxembed_mirror"),
+        "poolCoolingUntil": limits.get("fxembed_pool"),
         "routeCooldowns": timestamps(db.execute(
             """SELECT source,route,pagination,retry_at AS "until",level,
                       last_error_code AS "lastError",probing FROM timeline_health
