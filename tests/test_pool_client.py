@@ -167,6 +167,103 @@ class PoolClient(TestCase):
             )
             self.http.assert_called_once()
 
+    def test_primary_listing_only_returns_and_resumes_its_own_ticket(self):
+        self.enabled.touch()
+        for route, suffix in (
+            ("statuses", "statuses?count=20"),
+            ("replies", "statuses?count=20&with_replies=true"),
+            ("media", "media?count=20"),
+        ):
+            self.http.reset_mock()
+            ticket = "p1." + "B0_-" * 12
+            self.http.side_effect = [
+                response(
+                    data={
+                        "results": [POST],
+                        "poolPage": ticket,
+                        "cursor": {"bottom": "untrusted-guest-token"},
+                    }
+                ),
+                response(
+                    data={
+                        "results": [{**POST, "id": "12"}],
+                        "poolPage": None,
+                        "cursor": {"bottom": ticket},
+                    }
+                ),
+            ]
+            with self.subTest(route=route), sources.pool_primary():
+                _, next_ticket = sources.fetch_page(
+                    "fxembed", "timeline", "id:9", None, profile=route, secondary=True
+                )
+                self.assertEqual(next_ticket, ticket)
+                page = pool_client.PoolPage("9", route, next_ticket)
+                self.assertNotIn(ticket, repr(page))
+                items, end = sources.fetch_page(
+                    "fxembed", "timeline", "id:9", page, profile=route, secondary=True
+                )
+                self.assertEqual(([item["id"] for item in items], end), (["12"], None))
+                first = POOL + "/2/profile/id:9/" + suffix
+                self.assertEqual(
+                    [c.args[1] for c in self.http.call_args_list],
+                    [first, first + "&pool_page=" + ticket],
+                )
+
+    def test_pool_ticket_cannot_be_used_outside_its_job_identity_and_route(self):
+        self.enabled.touch()
+        ticket = "p1." + "a" * 48
+        page = pool_client.PoolPage("9", "replies", ticket)
+        for route, target, token in (
+            ("statuses", "id:9", page),
+            ("media", "id:9", page),
+            ("replies", "id:7", page),
+            ("replies", "id:9", ticket),
+            ("replies", "id:9", sources.MirrorPage("other", "guest")),
+            ("replies", "id:9", pool_client.PoolPage("9", "replies", "guest")),
+        ):
+            with self.assertRaises(sources.SourceError), sources.pool_primary():
+                sources.fetch_page(
+                    "fxembed", "timeline", target, token, profile=route, secondary=True
+                )
+        for token in (page, ticket):
+            for secondary in (False, True):
+                with self.assertRaises(sources.SourceError):
+                    sources.fetch_page(
+                        "fxembed",
+                        "timeline",
+                        "id:9",
+                        token,
+                        profile="replies",
+                        secondary=secondary,
+                    )
+            with self.assertRaises(sources.SourceError):
+                sources.fetch_page("fxembed", "status", "10", token)
+            with self.assertRaises(sources.SourceError), sources.pool_primary():
+                sources.fetch_page("fxembed", "status", "10", token)
+        self.assertIsNone(
+            pool_client.prepare("/2/profile/id:9/statuses", {"pool_page": ticket})
+        )
+        self.http.assert_not_called()
+
+    def test_only_a_valid_top_level_ticket_can_resume_a_listing(self):
+        self.enabled.touch()
+        self.assertTrue(pool_client.valid_ticket("p1." + "9" * 6000))
+        for value in (
+            "p2." + "x" * 50,
+            "p1." + "x" * 47,
+            "p1." + "x" * 6001,
+            "p1." + "x" * 60 + "&scope=wrong",
+            {},
+            True,
+        ):
+            self.assertFalse(pool_client.valid_ticket(value))
+            self.http.side_effect = [
+                response(data={"results": [POST], "poolPage": value})
+            ]
+            with self.assertRaises(sources.SourceError) as exc, sources.pool_primary():
+                sources.fetch_page("fxembed", "timeline", "id:9", None, secondary=True)
+            self.assertEqual(exc.exception.code, "invalid_cursor")
+
     def test_primary_rejects_disabled_scope_and_foreign_cursors_before_dispatch(self):
         with self.assertRaises(sources.SourceError) as exc, sources.pool_primary():
             self.profile()
@@ -492,7 +589,13 @@ class PoolClient(TestCase):
         self.enabled.touch()
         self.http.side_effect = [
             response(data={"code": 503}),
-            response(data={"results": [POST], "cursor": {"bottom": "foreign"}}),
+            response(
+                data={
+                    "results": [POST],
+                    "cursor": {"bottom": "foreign"},
+                    "poolPage": "p1." + "a" * 48,
+                }
+            ),
             response(503),
         ]
         items, cursor = sources.fetch_page(

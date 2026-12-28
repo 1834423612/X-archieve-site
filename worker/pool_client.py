@@ -1,10 +1,11 @@
-"""One opt-in, public first page. No X session, redirect, or continuation."""
+"""Public pool reads with opaque, account- and route-bound timeline tickets."""
 
 import json
 import os
 import re
 import stat
 from contextlib import ExitStack
+from dataclasses import dataclass, field
 
 import urllib3
 
@@ -35,6 +36,34 @@ _REFUSED = {
     "rate_limit",
     "rate_limit_exceeded",
 }
+
+
+def valid_ticket(value):
+    return (
+        isinstance(value, str)
+        and re.fullmatch(r"p1\.[A-Za-z0-9_-]{48,6000}", value) is not None
+    )
+
+
+@dataclass(frozen=True)
+class PoolPage:
+    uid: str
+    route: str
+    ticket: str = field(repr=False)
+
+    def matches(self, path, params):
+        # Replies and originals share a path, but have distinct continuations.
+        if self.route not in ("replies", "statuses", "media") or not isinstance(
+            self.uid, str
+        ):
+            return False
+        listing = "statuses" if self.route == "replies" else self.route
+        return (
+            path == f"/2/profile/id:{self.uid}/{listing}"
+            and params.get("with_replies")
+            == ("true" if self.route == "replies" else None)
+            and valid_ticket(self.ticket)
+        )
 
 
 def refused(data):
@@ -149,7 +178,11 @@ def _headers():
 
 def prepare(path, params):
     """Rebuild a small allowlisted query instead of forwarding anonymous options."""
-    if params.get("cursor") is not None:
+    if (
+        params.get("cursor") is not None
+        or "pool_page" in params
+        or "poolPage" in params
+    ):
         return None
     query = {}
     if re.fullmatch(_PROFILE + r"/(statuses|media)", path):

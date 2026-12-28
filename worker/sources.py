@@ -436,15 +436,24 @@ def _request_json(endpoint, params, headers, attempt=None):
             return obj
 
 
-def _read_pool(path, params):
+def _read_pool(path, params, *, page=None):
+    if page is not None and (
+        _pool_mode.get() != "primary"
+        or not isinstance(page, pool_client.PoolPage)
+        or not page.matches(path, params)
+    ):
+        raise SourceError("Incompatible pool continuation", "invalid_cursor")
     request = pool_client.prepare(path, params)
     if not request:
         raise SourceError("Pool configuration unavailable", "pool_unavailable")
+    endpoint, query, headers = request
+    if page is not None:
+        query["pool_page"] = page.ticket
     recorder = _pool_recorder.get()
     if _pool_mode.get() == "optional" and callable(recorder):
         _pool_recorder.set(_POOL_SPENT)
         recorder(path)
-    data = request_json(*request)
+    data = request_json(endpoint, query, headers)
     if not isinstance(data, dict):
         raise SourceError("Invalid pool response", "invalid_response", retryable=True)
     code = response_code(data)
@@ -454,6 +463,8 @@ def _read_pool(path, params):
         raise SourceError("Invalid pool response", "invalid_response", retryable=True)
     if not pool_client.public_result(data):
         raise SourceError("Nonpublic pool response", "pool_restricted")
+    if _pool_mode.get() != "primary" or not path.endswith(("/statuses", "/media")):
+        data = {k: v for k, v in data.items() if k != "poolPage"}
     return data
 
 
@@ -908,6 +919,8 @@ def _primary_conversation(target, cursor, conversation):
 
 def public_status(target, cursor, conversation):
     """Try equivalent public endpoints only on page one, under one request budget."""
+    if isinstance(cursor, pool_client.PoolPage) or pool_client.valid_ticket(cursor):
+        raise SourceError("Unexpected pool ticket", "invalid_cursor")
     if _pool_mode.get() == "primary":
         with _public_origin(pool_client.ORIGIN):
             return _primary_conversation(target, cursor, conversation)
@@ -1126,6 +1139,7 @@ class MirrorPage:
         if (
             self.issuer != digest([origin, target, profile])
             or not isinstance(self.token, str)
+            or pool_client.valid_ticket(self.token)
             or not 0 < len(self.token) <= 8192
             or "\x00" in self.token
         ):
@@ -1158,9 +1172,12 @@ def fetch_page(
     else:
         handle(target)
     items = []
-    if _pool_mode.get() == "primary" and (
-        source != "fxembed" or mode not in ("timeline", "status") or cursor is not None
+    primary_pool = _pool_mode.get() == "primary"
+    if not primary_pool and (
+        isinstance(cursor, pool_client.PoolPage) or pool_client.valid_ticket(cursor)
     ):
+        raise SourceError("Unexpected pool ticket", "invalid_cursor")
+    if primary_pool and (source != "fxembed" or mode not in ("timeline", "status")):
         raise SourceError("Unsupported pool request", "pool_scope")
     if source == "fxembed" and mode == "status":
         conversation = conversation or Conversation()
@@ -1191,14 +1208,17 @@ def fetch_page(
             if cursor:
                 raise SourceError("Missing replies on continuation", "missing_replies", retryable=True)
             return items, None
-    elif _pool_mode.get() == "primary":
+    elif primary_pool:
         if not secondary or not target.startswith("id:") or profile not in ("replies", "statuses", "media"):
             raise SourceError("Unsupported pool listing", "pool_scope")
         route = "statuses" if profile == "replies" else profile
         params = {"with_replies": "true"} if profile == "replies" else {}
         with _public_origin(pool_client.ORIGIN):
-            rows = _pool_rows(_read_pool(f"/2/profile/{target}/{route}", params), target)
-        next_cursor = None
+            data = _read_pool(f"/2/profile/{target}/{route}", params, page=cursor)
+            rows = _pool_rows(data, target)
+            next_cursor = data.get("poolPage")
+            if next_cursor is not None and not pool_client.valid_ticket(next_cursor):
+                raise SourceError("Invalid pool response ticket", "invalid_cursor", retryable=True)
     elif source == "fxembed":
         if mode == "window":
             raise SourceError("Date search needs the configured search provider")
