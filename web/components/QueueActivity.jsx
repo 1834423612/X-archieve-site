@@ -180,28 +180,32 @@ export function TimelineRequests({ rows }) {
   );
 }
 
-function SourceState({ label, until, count, waiting }) {
-  const summary = until
-    ? "限流"
-    : count
-      ? "抓取中 " + count
-      : waiting
-        ? "部分接口等待"
-        : "待命";
+function sourceAppearance({ disabled, until, pool, count, waiting }) {
+  if (disabled) return ["未启用", "border border-secondary"];
+  if (until) return [pool ? "冷却" : "限流", "bg-amber-500"];
+  if (count) return ["抓取中 " + count, "bg-accent"];
+  if (waiting) return ["部分接口等待", "bg-secondary/60"];
+  return pool ? ["就绪", "bg-emerald-600"] : ["待命", "bg-secondary/60"];
+}
+
+function SourceState(props) {
+  const { label, pool, disabled, until } = props;
+  const [summary, dot] = sourceAppearance(props);
   return (
-    <div className="flex min-w-0 flex-wrap items-baseline gap-x-2">
-      <span className="inline-flex items-center gap-1.5 font-medium text-content">
-        <span
-          className={
-            "size-2 shrink-0 rounded-full " +
-            (until ? "bg-amber-500" : count ? "bg-accent" : "bg-secondary/60")
-          }
-        />
+    <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 tabular-nums">
+      <span
+        className={
+          "inline-flex items-center gap-1.5 font-medium " +
+          (disabled ? "text-secondary" : "text-content")
+        }
+      >
+        <span className={"size-2 shrink-0 rounded-full " + dot} />
         {label} · {summary}
       </span>
-      {until && (
-        <span className="text-secondary">
-          最早 <Deadline until={until} /> 自动探测
+      {until && !disabled && (
+        <span className="flex flex-wrap gap-x-1 text-secondary">
+          <span>{pool ? "最早恢复" : "最早自动探测"}</span>
+          <Deadline until={until} />
         </span>
       )}
     </div>
@@ -213,9 +217,11 @@ export function Cooldowns({
   routes,
   dualSource,
   mirrorUntil,
+  poolEnabled,
+  poolUntil,
   runningSources,
 }) {
-  if (until && !dualSource)
+  if (until && !dualSource && poolEnabled == null)
     return (
       <div
         role="status"
@@ -246,11 +252,20 @@ export function Cooldowns({
       return Date.parse(limit) > Date.parse(r.until) ? { ...r, until: limit } : r;
     })
     .sort((a, b) => Date.parse(a.until) - Date.parse(b.until));
-  const sources = dualSource && (
+  const hasPool = poolEnabled != null;
+  const deadlines = [until];
+  if (dualSource) deadlines.push(mirrorUntil);
+  if (poolEnabled) deadlines.push(poolUntil);
+  const cooling = deadlines.filter(Boolean).length;
+  const available = deadlines.length - cooling;
+  const sources = (dualSource || hasPool) && (
     <div
       role="group"
       aria-label="公开来源状态"
-      className="grid grid-cols-2 gap-x-3 gap-y-1 border-b border-line px-4 py-2.5 text-[13px] leading-5"
+      className={
+        "grid grid-cols-2 gap-x-3 gap-y-1.5 border-b border-line px-4 py-2.5 text-[13px] leading-5 " +
+        (dualSource && hasPool ? "sm:grid-cols-3" : "")
+      }
     >
       <SourceState
         label="官方"
@@ -258,17 +273,32 @@ export function Cooldowns({
         until={until}
         waiting={active.some((r) => r.source === "official")}
       />
-      <SourceState
-        label="自建"
-        count={runningSources?.mirror}
-        until={mirrorUntil}
-        waiting={active.some((r) => r.source === "mirror")}
-      />
-      {(until || mirrorUntil) && (
-        <p className="col-span-2 text-secondary" role="status">
-          {until && mirrorUntil
-            ? "两边都收到限流提示，分别等待恢复。"
-            : "另一来源仍可抓取其他账号。"}
+      {dualSource && (
+        <SourceState
+          label="自建"
+          count={runningSources?.mirror}
+          until={mirrorUntil}
+          waiting={active.some((r) => r.source === "mirror")}
+        />
+      )}
+      {hasPool && (
+        <div className={dualSource ? "col-span-full sm:col-span-1" : ""}>
+          <SourceState
+            label="小号池"
+            pool
+            disabled={!poolEnabled}
+            count={runningSources?.pool}
+            until={poolUntil}
+          />
+        </div>
+      )}
+      {cooling > 0 && (
+        <p className="col-span-full text-secondary" role="status">
+          {available === 0
+            ? "已启用的来源都在等待恢复。"
+            : available === 1
+              ? "另一来源仍可抓取符合条件的公开内容。"
+              : "其他来源仍可抓取符合条件的公开内容。"}
           无需手动重试，已存内容仍可阅读。
         </p>
       )}

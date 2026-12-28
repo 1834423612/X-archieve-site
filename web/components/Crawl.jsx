@@ -110,8 +110,10 @@ function Intake({ data, busy, submit }) {
       <details className="mt-2 text-[13px] leading-5 text-secondary">
         <summary className="flex min-h-9 w-fit list-none items-center gap-1.5 hover:text-link">
           <Icon icon="lucide:globe-2" size={15} />
-          {data?.dualSource && (
-            <span className="shrink-0 font-medium text-link">双源并行 ·</span>
+          {(data?.dualSource || data?.poolEnabled) && (
+            <span className="shrink-0 font-medium text-link">
+              {data.dualSource && data.poolEnabled ? "三源" : "双源"}并行 ·
+            </span>
           )}
           {data?.paidFallback
             ? "FxEmbed · 已启用付费备用来源"
@@ -141,6 +143,11 @@ function Intake({ data, busy, submit }) {
           {data?.dualSource && (
             <p>
               官方与自建来源可同时抓取不同账号，分别限流。每个来源沿自己的断点翻页，同一账号按顺序处理。
+            </p>
+          )}
+          {data?.poolEnabled && (
+            <p>
+              小号池会主动分担日常公开查询，读取账号资料、单帖及时间线、媒体和会话的第一页。后续翻页由原来源继续。池内任一账号收到限流提示，整个池暂停。
             </p>
           )}
           {data && (
@@ -207,6 +214,7 @@ function useDashboard(filter, page, ready) {
         for (const until of [
           data.providerCoolingUntil,
           data.mirrorCoolingUntil,
+          data.poolEnabled && data.poolCoolingUntil,
           ...(data.routeCooldowns ?? []).map((route) => route.until),
           data.activity?.nextRetryAt,
           data.activity?.nextQueuedAt,
@@ -340,6 +348,14 @@ export function Crawl({ onChange }) {
     data?.dualSource && Date.parse(data.mirrorCoolingUntil) > Date.now()
       ? data.mirrorCoolingUntil
       : null;
+  const poolUntil =
+    data?.poolEnabled && Date.parse(data.poolCoolingUntil) > Date.now()
+      ? data.poolCoolingUntil
+      : null;
+  const allWaiting =
+    providerUntil &&
+    (!data.dualSource || mirrorUntil) &&
+    (!data.poolEnabled || poolUntil);
   function paginate(next) {
     setView({ filter, page: next });
     toolbar.current?.scrollIntoView({ block: "start" });
@@ -438,7 +454,7 @@ export function Crawl({ onChange }) {
         {data && ["all", "active", "retry"].includes(filter) && (
           <QueueActivity
             data={data}
-            until={!data.dualSource || mirrorUntil ? providerUntil : null}
+            until={allWaiting}
             retrying={retrying}
             toggle={() => switchTo(retrying ? "all" : "retry")}
           />
@@ -448,6 +464,8 @@ export function Crawl({ onChange }) {
             until={providerUntil}
             dualSource={data.dualSource && !privateOnly}
             mirrorUntil={mirrorUntil}
+            poolEnabled={privateOnly ? undefined : data.poolEnabled}
+            poolUntil={privateOnly ? null : poolUntil}
             runningSources={data.runningSources}
             routes={privateOnly ? [] : data.routeCooldowns}
           />
@@ -498,12 +516,16 @@ export function Crawl({ onChange }) {
                   <JobRow
                     key={job.id}
                     job={job}
-                    dualSource={data.dualSource}
+                    dualSource={data.dualSource || data.poolEnabled}
                     openPrivate={openPrivate(job)}
                     busy={busy}
                     act={act}
                     providerUntil={
-                      job.requestSource === "mirror" ? mirrorUntil : providerUntil
+                      job.requestSource === "pool"
+                        ? poolUntil
+                        : job.requestSource === "mirror"
+                          ? mirrorUntil
+                          : providerUntil
                     }
                   />
                 ))}

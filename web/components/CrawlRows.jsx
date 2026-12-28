@@ -265,6 +265,11 @@ function VerifyAuthor({ handle, busy, act }) {
   );
 }
 
+function sourceName(source) {
+  if (source === "pool") return "小号池";
+  return source === "mirror" ? "自建" : "官方";
+}
+
 function JobDetails({ job, status, providerUntil, children }) {
   return (
     <div className="mt-1 grid grid-cols-[1fr_auto] items-start gap-x-2">
@@ -290,7 +295,7 @@ function JobDetails({ job, status, providerUntil, children }) {
           {status === "limited" && (
             <p>
               最早于 {localTime(providerUntil)} 检查
-              {job.requestSource === "mirror" ? "自建" : "官方"}来源是否解除限流。
+              {sourceName(job.requestSource)}是否解除限流。
             </p>
           )}
           {job.state === "ready" &&
@@ -530,7 +535,7 @@ export function JobRow({ job, busy, act, providerUntil, openPrivate, dualSource 
             value={status}
             source={
               dualSource && job.provider === "fxembed"
-                ? job.requestSource === "mirror" ? "自建" : "官方"
+                ? sourceName(job.requestSource)
                 : null
             }
             partial={job.state === "succeeded" && partial}

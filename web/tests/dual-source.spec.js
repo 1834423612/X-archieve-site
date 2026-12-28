@@ -211,6 +211,77 @@ test("待补齐单列，接口记录区分空 500 和限流，窄屏保持可用
   ).toBeLessThanOrEqual(320);
 });
 
+test("小号池只分担公开查询，独立显示运行、冷却和未启用", async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 740 });
+  const pool = "2099-06-12T15:10:00Z";
+  const settings = {
+    poolEnabled: false,
+    activity: { running: 0, queued: 1, retrying: 0 },
+    runningSources: { official: 0, mirror: 0, pool: 0 },
+    jobs: [{
+      id: "91", target: "91", provider: "fxembed", mode: "status",
+      state: "ready", requestSource: "official", pages: 0,
+    }],
+  };
+  const main = await openCrawl(page, true, [], settings);
+  const refresh = main.getByRole("button", { name: "刷新抓取状态" });
+  const sources = main.getByRole("group", { name: "公开来源状态" });
+  const activity = main.getByRole("group", { name: "公开抓取进度" });
+  const row = main.getByRole("listitem");
+  await expect(sources).toContainText("小号池 · 未启用");
+  settings.poolEnabled = true;
+  await refresh.click();
+  await expect(sources).toContainText("小号池 · 就绪");
+  await main.locator("summary").filter({ hasText: "三源" }).click();
+  await expect(main.getByText(/小号池会主动分担日常公开查询/)).toBeVisible();
+  settings.activity = { running: 1, queued: 0, retrying: 0 };
+  settings.runningSources.pool = 1;
+  Object.assign(settings.jobs[0], { state: "leased", requestSource: "pool" });
+  await refresh.click();
+  await expect(sources).toContainText("官方 · 待命");
+  await expect(sources).toContainText("自建 · 待命");
+  await expect(sources).toContainText("小号池 · 抓取中 1");
+  await expect(row).toContainText("小号池抓取中");
+  settings.providerCoolingUntil = "2099-06-12T15:12:00Z";
+  settings.mirrorCoolingUntil = "2099-06-12T15:14:00Z";
+  await refresh.click();
+  await expect(sources).toContainText("小号池 · 抓取中 1");
+  await expect(row).toContainText("小号池抓取中");
+  await expect(row).not.toContainText(/官方|自建|限流/);
+  await expect(activity).not.toContainText("等待来源恢复");
+  await expect(sources).not.toContainText(/两边都|全局限流/);
+  settings.activity = { running: 0, queued: 1, retrying: 0 };
+  settings.runningSources.pool = 0;
+  Object.assign(settings.jobs[0], { state: "ready", requestSource: "official" });
+  settings.poolCoolingUntil = pool;
+  await refresh.click();
+  await expect(sources).toContainText("小号池 · 冷却");
+  await expect(sources.locator("time").last()).toHaveAttribute("datetime", pool);
+  await expect(activity).toContainText("等待来源恢复");
+  await expect(row).toContainText("官方限流");
+  await expect(row).not.toContainText("小号池");
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(320);
+  settings.providerCoolingUntil = null;
+  settings.mirrorCoolingUntil = null;
+  await refresh.click();
+  await expect(sources).toContainText("官方 · 待命");
+  await expect(sources).toContainText("自建 · 待命");
+  await expect(row).toContainText("排队中");
+  await expect(activity).not.toContainText("等待来源恢复");
+});
+
+test("未开启自建来源也能独立使用小号池", async ({ page }) => {
+  const main = await openCrawl(page, false, [null], {
+    poolEnabled: true,
+    providerCoolingUntil: "2099-01-01T00:00:00Z",
+    poolCoolingUntil: "2001-01-01T00:00:00Z",
+  });
+  const sources = main.getByRole("group", { name: "公开来源状态" });
+  await expect(sources).toContainText("官方 · 限流");
+  await expect(sources).toContainText("小号池 · 就绪");
+  await expect(main).not.toContainText(/全局限流|自建/);
+});
+
 test("未启用双源时仍按原有间隔说明抓取节奏", async ({ page }) => {
   const main = await openCrawl(page, false, [null]);
   await main.getByText("公开来源与隐私").click();
