@@ -2,6 +2,7 @@
 
 from psycopg import sql
 
+from .ingest import guard
 from .sources import secondary_origin
 
 
@@ -37,15 +38,105 @@ _PUBLIC_POST = sql.SQL("""
         SELECT FROM jobs n WHERE n.job_type='status' AND n.payload->>'id'=j.payload->>'id'
           AND (n.job_id>j.job_id OR (n.job_id<>j.job_id AND n.state IN ('ready','leased'))))
 """)
-_PUBLIC_TIMELINE = sql.SQL("""
+_TIMELINE_SCOPE = sql.SQL("""
     EXISTS (
         SELECT FROM targets t WHERE t.source='fxembed' AND t.handle=j.payload->>'handle'
-          AND t.user_id=j.payload->>'anchorUserId' AND t.state IN ('waiting','syncing','ready')
+          AND t.user_id=j.payload->>'anchorUserId' AND {}
           AND NOT EXISTS (SELECT FROM protected_authors WHERE user_id=t.user_id)
           AND NOT EXISTS (SELECT FROM remote_accounts WHERE resolved_at IS NULL
               AND (user_id=t.user_id OR handle=t.handle))
           AND NOT EXISTS (SELECT FROM exclusions WHERE post_id=j.payload->>'anchorPostId'))
 """)
+_PUBLIC_TIMELINE = _TIMELINE_SCOPE.format(sql.SQL("t.state IN ('waiting','syncing','ready')"))
+
+
+# A successful pool response containing restricted material used to pause the
+# whole job as http_403. Actual refusals and unrelated missing telemetry are
+# not evidence of that bug. Before telemetry only public tab sweeps qualify.
+_LEGACY_REVIEW = sql.SQL("""
+    WITH due AS (
+        SELECT j.job_id, public_job_owner(j.payload) AS owner,
+               coalesce(j.payload->'pool',jsonb_build_object()) - 'holdUntil' AS saved
+        FROM jobs j
+        LEFT JOIN LATERAL (
+            SELECT source,last_status,last_ok,last_route,last_at FROM queue_job_sources
+            WHERE job_id=j.job_id ORDER BY last_at DESC, source='pool' LIMIT 1
+        ) q ON true
+        LEFT JOIN source_progress p ON p.scope=coalesce(j.payload->>'scope',j.job_id::text)||':fxembed'
+        WHERE j.state='paused' AND j.last_error_code='http_403' AND j.payload->>'source'='fxembed'
+          AND j.updated_at<timestamptz '2026-12-28 03:15:00+00'
+          AND (NOT j.payload ? 'pool' OR jsonb_typeof(j.payload->'pool')='object')
+          AND NOT starts_with(j.dedupe_key,'enrich:')
+          AND NOT j.payload ?| ARRAY['legacyForbiddenReview','publicReview','privateUid','mark',
+                                      'requiresLogin','loginRequired','anchorPostId','mergedInto']
+          AND ((q.source='pool' AND q.last_status=200 AND NOT q.last_ok
+                AND q.last_at BETWEEN j.updated_at-interval '1 minute' AND j.updated_at+interval '1 minute'
+                AND q.last_route=CASE WHEN j.job_type='status' THEN 'conversation'
+                                      ELSE coalesce(j.payload->>'profileRoute','replies') END)
+            OR (q.source IS NULL AND j.updated_at<(SELECT min(last_at) FROM queue_job_sources)
+                AND j.job_type='timeline' AND j.payload->>'backlog'='true'
+                AND j.payload->>'recoveryRoute'=j.payload->>'profileRoute'
+                AND j.payload->>'recoveryRoute' IN ('statuses','media')))
+          AND NOT EXISTS (SELECT FROM protected_authors a
+              WHERE a.handle=coalesce(j.payload->>'handle',j.payload->>'replyHandle'))
+          AND ((j.job_type='timeline' AND {}
+                AND coalesce(j.payload->>'userId',j.payload->>'anchorUserId')=j.payload->>'anchorUserId'
+                AND coalesce(j.payload->>'checkpointOwner',j.payload->>'anchorUserId')=j.payload->>'anchorUserId'
+                AND coalesce(j.payload->'pool'->>'uid',j.payload->>'anchorUserId')=j.payload->>'anchorUserId'
+                AND NOT EXISTS (
+                    SELECT FROM jobs n LEFT JOIN source_progress s
+                      ON s.scope=coalesce(n.payload->>'scope',n.job_id::text)||':fxembed'
+                    WHERE n.job_type='timeline' AND n.payload->>'source'='fxembed' AND n.job_id<>j.job_id
+                      AND (n.state IN ('ready','leased') OR n.job_id>j.job_id OR n.last_error_code='manual_pause')
+                      AND n.payload->>'anchorUserId'=j.payload->>'anchorUserId'
+                      AND coalesce(n.payload->>'profileRoute','replies')=coalesce(j.payload->>'profileRoute','replies')
+                      AND coalesce(n.payload->>'byHandle','false')=coalesce(j.payload->>'byHandle','false')
+                      AND s.cursor IS NOT DISTINCT FROM p.cursor))
+            OR (j.job_type='status' AND j.payload->>'replyQueue'='true' AND {}))
+        FOR UPDATE OF j
+    ), restored AS (
+        UPDATE jobs j SET state='ready',attempts=0,last_error_code=NULL,updated_at=clock_timestamp(),
+            payload=(j.payload-'publicHandoff') || jsonb_build_object(
+                'legacyForbiddenReview',true,'checkpointOwner',due.owner,
+                'pool',(due.saved-'listing') || CASE
+                    WHEN j.job_type='status' THEN jsonb_build_object('status',true)
+                    WHEN due.saved ? 'next' THEN jsonb_build_object('retryAt',
+                        greatest(ceil(extract(epoch FROM now()))+300,
+                            CASE WHEN due.saved->>'retryAt' ~ '^[0-9]{{1,12}}([.][0-9]{{1,9}})?$'
+                                 THEN (due.saved->>'retryAt')::numeric END))
+                    ELSE jsonb_build_object('listing',true,'paged',true) END)
+        FROM due WHERE j.job_id=due.job_id
+        RETURNING j.job_type,j.payload
+    ), resumed AS (
+        UPDATE targets t SET state='syncing' FROM restored r
+        WHERE r.job_type='timeline' AND r.payload->>'backlog' IS DISTINCT FROM 'true'
+          AND t.source='fxembed' AND t.state='paused' AND t.handle=r.payload->>'handle'
+          AND t.user_id=r.payload->>'anchorUserId'
+    )
+    SELECT count(*) AS total FROM restored
+""")
+
+
+def resume_legacy_forbidden(db):
+    """Run once during upgrade, under the archive lock. No source requests here.
+
+    Only the latest foreground job may reopen its own paused target. Recheck
+    background pages and comments against the resulting active public scopes.
+    Keep provider deadlines and both cursors. Give anonymous readers a turn
+    before the pool may retry its own continuation, never its rejected head.
+    """
+    foreground = sql.SQL("""
+        j.payload->>'backlog' IS DISTINCT FROM 'true' AND {}
+        AND NOT EXISTS (
+            SELECT FROM jobs n WHERE n.job_type='timeline' AND n.payload->>'source'='fxembed'
+              AND n.payload->>'handle'=j.payload->>'handle' AND n.payload->>'backlog' IS DISTINCT FROM 'true'
+              AND n.job_id<>j.job_id AND (n.job_id>j.job_id OR n.state IN ('ready','leased')))
+    """).format(_TIMELINE_SCOPE.format(sql.SQL("t.state='paused'")))
+    backlog = sql.SQL("j.payload->>'backlog'='true' AND {}").format(_PUBLIC_TIMELINE)
+    with db.transaction():
+        guard(db)
+        total = db.execute(_LEGACY_REVIEW.format(foreground, sql.SQL("false"))).fetchone()["total"]
+        return total + db.execute(_LEGACY_REVIEW.format(backlog, _PUBLIC_POST)).fetchone()["total"]
 
 
 def resume_checkpoints(db):
