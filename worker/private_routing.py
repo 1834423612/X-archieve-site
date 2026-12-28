@@ -118,17 +118,18 @@ def _select(db, jid, listing):
     )
 
 
-def begin(db, target, tag, payload):
+def begin(db, target, tag, payload, *, include_reposts=False):
     jid = int(target["id"])
     single = target["kind"] == "status"
     first = SINGLE[0] if single else LISTINGS[0]
     previous = db.execute(
-        """SELECT listing,state,rechecking,fallback_listing,alternate_profile,
+        """SELECT listing,state,include_reposts,rechecking,fallback_listing,alternate_profile,
                   recovery_round,empty_rounds,round_empty,empty_families FROM private_fx_runs
            WHERE job_id=%s AND kind=%s AND subject=%s AND session_tag=%s AND observed_at=%s""",
         (jid, target["kind"], target["target"], tag, target["observedAt"]),
     ).fetchone()
-    if previous and previous["state"] == "quota":
+    switched = previous and previous["include_reposts"] != include_reposts
+    if previous and not switched and previous["state"] == "quota":
         return (
             previous["listing"],
             previous["rechecking"],
@@ -144,7 +145,7 @@ def begin(db, target, tag, payload):
             row = db.execute(
                 "SELECT listing FROM private_fx_progress WHERE job_id=%s", (jid,)
             ).fetchone()
-            if row["listing"] in REPLIES:
+            if switched or row["listing"] in REPLIES:
                 first = row["listing"]
         _select(db, jid, first)
     return first, False, None, False, 0, 0, True, []

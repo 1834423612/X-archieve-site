@@ -13,6 +13,7 @@ from unittest import TestCase
 from unittest.mock import patch
 
 from worker import private_fx as fx
+from worker import private_runs as runs
 from worker import site_auth
 from worker.api import app
 from worker.database import connect
@@ -137,6 +138,119 @@ class PrivateFxTest(TestCase):
             finished_at=finished_at-make_interval(mins=>%s) where job_id=%s""",
             (minutes, minutes, self.jid),
         )
+
+    def run_reposts(self, enabled):
+        item = self.summary()["targets"][0]
+        response = self.request(
+            "run", action=item["action"], confirm=True, includeReposts=enabled
+        )
+        self.assertEqual(response.status_code, 202, response.json)
+        self.assertIs(self.summary()["targets"][0]["includeReposts"], enabled)
+
+    def due(self):
+        self.advance()
+        self.db.execute("UPDATE private_fx_runs SET due_at=now()-interval '1 minute'")
+
+    def test_reposts_are_an_explicit_boolean_account_grant_only(self):
+        for invalid in (1, "true", None, []):
+            response = self.request("run", action="timeline", confirm=True, includeReposts=invalid)
+            self.assertEqual(response.status_code, 400)
+        self.assertEqual(self.request(includeReposts=True).status_code, 400)
+        self.target.update(kind="status", target="11")
+        for action in ("status", "timeline"):
+            for value in (True, False):
+                response = self.request("run", action=action, confirm=True, includeReposts=value)
+                self.assertEqual(response.status_code, 400)
+        self.assertFalse(self.db.execute("SELECT 1 FROM private_fx_runs").fetchone())
+        self.launch.assert_not_called()
+
+    def test_repost_grant_probes_zero_profile_and_only_marks_timeline_payloads(self):
+        self.target["uid"] = None
+        self.run_reposts(True)
+        self.launch.return_value = {
+            "code": 200, "user": {"id": "42", "screen_name": "example", "statuses": 0}
+        }
+        runs.tick()
+        self.launch.assert_called_once_with({"kind": "profile", "target": "example"})
+        self.assertEqual(self.summary()["targets"][0]["run"]["state"], "queued")
+        self.due()
+        self.launch.return_value = {"code": 404, "reason": "route_not_found"}
+        runs.tick()
+        self.launch.assert_called_with({"kind": "timeline", "target": "id:42", "includeReposts": True})
+        self.due()
+        self.launch.return_value = {"code": 200, "results": [post()]}
+        with patch.object(fx, "_archive", wraps=fx._archive) as archive:
+            runs.tick()
+        self.launch.assert_called_with({
+            "kind": "timeline", "target": "id:42", "listing": "profile_replies", "includeReposts": True,
+        })
+        self.assertIs(archive.call_args.args[2]["includeReposts"], True)
+        self.assertIs(archive.call_args.args[3]["includeReposts"], True)
+        self.assertEqual(self.summary()["targets"][0]["run"]["state"], "done")
+
+    def test_repost_modes_preserve_independent_cursors_and_do_not_spill_into_query(self):
+        self.assertEqual(self.request().status_code, 200)
+        self.db.execute(
+            """UPDATE private_fx_progress SET parked='{"media":{"cursor":"original-media"}}',
+                      has_posts=true WHERE job_id=%s""", (self.jid,)
+        )
+        self.due()
+        self.run_reposts(True)
+        other = {**self.target, "target": "second", "id": str(int(self.jid) + 1)}
+        with patch.object(fx, "list_targets", return_value=[self.target, other]):
+            self.assertFalse(self.summary()["targets"][1]["includeReposts"])
+        self.launch.return_value = {
+            "code": 200, "results": [post("12")], "cursor": {"bottom": "repost-page"},
+        }
+        runs.tick()
+        self.launch.assert_called_with({"kind": "timeline", "target": "id:42", "includeReposts": True})
+        self.assertEqual(self.request("stop").status_code, 200)
+        self.due()
+        count = self.launch.call_count
+        self.assertEqual(self.request(action="next").status_code, 409)
+        self.assertEqual(self.launch.call_count, count)
+        self.run_reposts(False)
+        prior = self.db.execute("SELECT * FROM private_fx_progress WHERE job_id=%s", (self.jid,)).fetchone()
+        self.assertEqual(prior["seen"], ["opaque"])
+        self.assertEqual(prior["parked"]["media"]["cursor"], "original-media")
+        self.assertTrue(prior["has_posts"])
+        self.launch.return_value = {
+            "code": 200, "results": [post("13")], "cursor": {"bottom": "original-next"},
+        }
+        runs.tick()
+        self.launch.assert_called_with({"kind": "timeline", "target": "id:42", "cursor": "opaque"})
+        self.assertEqual(self.request("stop").status_code, 200)
+        self.due()
+        self.run_reposts(True)
+        self.launch.return_value = {"code": 200, "results": [post("14")]}
+        runs.tick()
+        self.launch.assert_called_with({
+            "kind": "timeline", "target": "id:42", "cursor": "repost-page", "includeReposts": True,
+        })
+        self.assertEqual(self.summary()["targets"][0]["saved"], 4)
+
+    def test_quota_resume_preserves_repost_mode_and_cannot_transfer_routes(self):
+        self.run_reposts(True)
+        with patch.object(fx, "DAILY", 1):
+            runs.tick()
+            self.assertEqual(self.summary()["targets"][0]["run"]["state"], "quota")
+            refused = self.request("run", action="next", confirm=True, includeReposts=False)
+            self.assertEqual(refused.status_code, 429)
+            self.assertTrue(self.summary()["targets"][0]["includeReposts"])
+        self.due()
+        self.run_reposts(True)
+        self.launch.return_value = {"code": 404, "reason": "route_not_found"}
+        with patch.object(fx, "DAILY", 2):
+            runs.tick()
+        self.launch.assert_called_with({
+            "kind": "timeline", "target": "id:42", "cursor": "opaque", "includeReposts": True,
+        })
+        self.assertEqual(self.summary()["targets"][0]["run"]["state"], "quota")
+        self.due()
+        self.run_reposts(False)
+        self.launch.return_value = {"code": 200, "results": [post("12")]}
+        runs.tick()
+        self.launch.assert_called_with({"kind": "timeline", "target": "id:42"})
 
     def test_dashboard_is_local_only_and_rejects_arbitrary_requests(self):
         self.assertEqual(self.summary()["targets"][0]["id"], self.jid)

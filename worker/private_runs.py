@@ -31,7 +31,8 @@ def _lock(db):
 @admin.post("/run")
 def start():
     data = fx._body()
-    fx._validate_request(data)
+    fx._validate_request(data, grant=True)
+    include_reposts = data.get("includeReposts", False)
     with fx.connect() as db:
         _lock(db)
         actor_id = fx.require_admin(db)
@@ -44,14 +45,14 @@ def start():
             "SELECT 1 FROM private_fx_runs WHERE job_id=%s AND state='retry'", (jid,)
         ).fetchone():
             raise fx.Refused("该任务已获授权，将自动重试。")
-        route = routing.begin(db, target, tag, payload)
+        route = routing.begin(db, target, tag, payload, include_reposts=include_reposts)
         db.execute("DELETE FROM private_fx_runs WHERE job_id=%s", (jid,))
         row = db.execute(
             """INSERT INTO private_fx_runs
-            (job_id,authorized_by,session_tag,kind,subject,target_uid,observed_at,
+            (job_id,authorized_by,session_tag,kind,subject,target_uid,observed_at,include_reposts,
              state,due_at,listing,rechecking,fallback_listing,alternate_profile,recovery_round,
              empty_rounds,round_empty,empty_families)
-            VALUES (%s,%s,%s,%s,%s,%s,%s,'queued',%s,%s,%s,%s,%s,%s,%s,%s,%s)
+            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,'queued',%s,%s,%s,%s,%s,%s,%s,%s,%s)
             RETURNING run_id""",
             (
                 jid,
@@ -61,6 +62,7 @@ def start():
                 target["target"],
                 target["uid"],
                 target["observedAt"],
+                include_reposts,
                 due,
                 *route,
             ),
@@ -199,7 +201,9 @@ def _advance(db, run, payload, response, uid, more):
         has_posts = bool(updated and updated["has_posts"])
     state = "queued" if profile or (timeline and more) else "done"
     message = None
-    if profile and routing.empty_profile(response.get("user") or response["profile"]):
+    if profile and not run["include_reposts"] and routing.empty_profile(
+        response.get("user") or response["profile"]
+    ):
         state, message = "done", "账号资料显示当前帖子数为 0，本轮结束。"
     elif empty and repeat >= 1 and more:
         # End just this scan. An operator can continue beyond the two empty
@@ -307,9 +311,10 @@ def _next(db, run):
         _retry(db, run, "上次请求中断，稍后从断点继续。")
         return None
     try:
-        seq, target, tag, payload, due = fx.authorize_page(
-            db, {"id": str(run["job_id"])}, auto=True
-        )
+        resume = {"id": str(run["job_id"])}
+        if run["include_reposts"]:
+            resume["includeReposts"] = True
+        seq, target, tag, payload, due = fx.authorize_page(db, resume, auto=True)
     except fx.Refused as exc:
         if exc.reason == "quota":
             _quota(db, run, exc.until)
@@ -361,7 +366,8 @@ def _request(run, prepared):
 
     try:
         fx._finish(
-            seq, target, tag, payload, response, actor_id=run["authorized_by"], on_success=progress
+            seq, target, tag, payload, response,
+            actor_id=run["authorized_by"], include_reposts=run["include_reposts"], on_success=progress,
         )
     except fx.Refused as exc:
         if access_refused(response.get("reason")):

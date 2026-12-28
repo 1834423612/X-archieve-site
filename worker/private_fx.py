@@ -125,9 +125,10 @@ def _check_author(db, uid, name):
         raise Refused("作者已暂停或停用，未归档。")
 
 
-def _progress(db, target):
+def _progress(db, target, *, include_reposts=False):
     p = db.execute(
-        """SELECT p.*,a.handle FROM private_fx_progress p
+        """SELECT p.kind,p.subject,p.author_uid,p.cursor,p.seen,p.listing,p.include_reposts,a.handle
+                  FROM private_fx_progress p
                   LEFT JOIN current_authors a ON a.id=p.author_uid
                   WHERE p.job_id=%s""",
         (target["id"],),
@@ -144,10 +145,28 @@ def _progress(db, target):
         _check_author(db, uid, name)
     return {
         "uid": uid,
+        "includeReposts": p["include_reposts"] if p else include_reposts,
+        "new": p is None,
         "cursor": p["cursor"] if p else None,
         "seen": p["seen"] if p else [],
         "listing": p["listing"] if p else "replies",
     }
+
+
+def _switch_mode(db, target, include_reposts):
+    """Swap complete listing checkpoints while retaining the shared verified author."""
+    db.execute(
+        """UPDATE private_fx_progress SET include_reposts=%s,
+           other_mode=jsonb_build_object('listing',listing,'cursor',cursor,'seen',seen,
+                                         'parked',parked,'has_posts',has_posts),
+           listing=coalesce(other_mode->>'listing','replies'),
+           cursor=other_mode->>'cursor',
+           seen=ARRAY(SELECT jsonb_array_elements_text(other_mode->'seen')),
+           parked=coalesce(other_mode->'parked','{}'::jsonb),
+           has_posts=coalesce((other_mode->>'has_posts')::boolean,false)
+           WHERE job_id=%s AND kind='timeline' AND include_reposts<>%s""",
+        (include_reposts, target["id"], include_reposts),
+    )
 
 
 def _action(target, identified, more):
@@ -166,6 +185,8 @@ def _payload(target, snapshot, action):
     if action == "status":
         return {"kind": "status", "target": identifier(target["target"])}
     data = {"kind": "timeline", "target": "id:" + identifier(snapshot["uid"])}
+    if snapshot.get("includeReposts"):
+        data["includeReposts"] = True
     if action == "next":
         data["cursor"] = snapshot["cursor"]
         if snapshot.get("listing", "replies") != "replies":
@@ -448,6 +469,7 @@ def dashboard(db):
         for r in db.execute(
             """
         SELECT job_id,run_id::text AS "runId",state,requests,pages,retries,due_at AS "nextAt",message,
+           include_reposts AS "includeReposts",
            CASE WHEN alternate_profile THEN 'profile_result' ELSE listing END AS listing,rechecking,
            recovery_round AS "recoveryRound",
            (kind='timeline' AND CASE WHEN state='done'
@@ -535,6 +557,8 @@ def dashboard(db):
             {k: v for k, v in t.items() if k != "uid"}
             | {
                 "run": runs.get(t["id"]),
+                "includeReposts": t["kind"] == "timeline"
+                and runs.get(t["id"], {}).get("includeReposts", False),
                 "canRetryPublic": (
                     t["reason"] == "sources_forbidden"
                     and not uid
@@ -568,8 +592,12 @@ def _body():
     return data
 
 
-def _validate_request(data):
+def _validate_request(data, *, grant=False):
     fields = {"id", "action", "confirm"}
+    if grant and isinstance(data, dict) and "includeReposts" in data:
+        if type(data["includeReposts"]) is not bool or data.get("action") == "status":
+            raise Refused("仅账号查询可选择是否包含转帖。", 400)
+        fields.add("includeReposts")
     if isinstance(data, dict) and isinstance(data.get("reviewedAt"), str):
         fields.add("reviewedAt")
     if (
@@ -631,6 +659,9 @@ def _exclusive():
 def authorize_page(db, data, *, auto=False, preview=False):
     """With the session and ingest locks held, validate one page before reserving it."""
     target = _eligible(db, data["id"])
+    if "includeReposts" in data and target["kind"] != "timeline":
+        raise Refused("仅账号查询可选择是否包含转帖。", 400)
+    include_reposts = data.get("includeReposts", False)
     # A refreshed public review of the same job must not inherit an older
     # confirmation. Background pages already revalidate the stored observed_at.
     if not auto:
@@ -640,8 +671,17 @@ def authorize_page(db, data, *, auto=False, preview=False):
     tag = session_tag()
     if not tag:
         raise Refused("本机私有 FxEmbed 未就绪。", 503)
-    snap = _progress(db, target)
+    snap = _progress(db, target, include_reposts=include_reposts)
     action = _action(target, snap["uid"], snap["cursor"]) if auto else data["action"]
+    if snap["includeReposts"] != include_reposts:
+        if not preview:
+            raise Refused("查询范围已变化，请从需登录列表重新确认。")
+        # Validate the step shown to the administrator, then resolve the
+        # destination mode's own cursor. A refused grant rolls back the swap.
+        _payload(target, snap, action)
+        _switch_mode(db, target, include_reposts)
+        snap = _progress(db, target, include_reposts=include_reposts)
+        action = _action(target, snap["uid"], snap["cursor"])
     payload = _payload(target, snap, action)
     binding = None
     if payload["kind"] == "profile":
@@ -722,7 +762,7 @@ MESSAGES = {
 }
 
 
-def _finish(seq, target, tag, payload, data, *, actor_id, on_success=None):
+def _finish(seq, target, tag, payload, data, *, actor_id, include_reposts=False, on_success=None):
     code = data.get("code")
     result = {401: "session", 403: "denied", 404: "missing", 410: "missing", 429: "rate"}.get(
         code, "failed"
@@ -751,10 +791,17 @@ def _finish(seq, target, tag, payload, data, *, actor_id, on_success=None):
             guard(db)
             if lookup(db, target["id"]) != target or tag != session_tag():
                 raise Refused(MESSAGES["mismatch"])
-            snap = _progress(db, target)
+            snap = _progress(db, target, include_reposts=include_reposts)
+            if snap["includeReposts"] != include_reposts:
+                raise Refused(MESSAGES["mismatch"])
             if _payload(target, snap, _action(target, snap["uid"], snap["cursor"])) != payload:
                 raise Refused(MESSAGES["mismatch"])
             result, uid, count, more = _archive(db, target, snap, payload, data)
+            if snap["new"] and include_reposts and uid:
+                db.execute(
+                    "UPDATE private_fx_progress SET include_reposts=true WHERE job_id=%s",
+                    (target["id"],),
+                )
             if on_success:
                 on_success(db, uid, count, more)
             db.execute(
