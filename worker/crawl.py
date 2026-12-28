@@ -411,7 +411,8 @@ def dashboard(db, args, *, private=None):
     activity = {"running": 0, "queued": 0, "retrying": 0, "nextRetryAt": None, "nextQueuedAt": None}
     visible = """WITH classified AS (
         SELECT t.*,
-            -- The public pool shares first pages only. Later pages keep their original source.
+            -- The public pool can page its own post and media lists.
+            -- Conversation work uses the pool only for the first page.
             CASE WHEN t.provider='fxembed' AND t.job_state='leased' AND starts_with(j.lease_owner,'pool-')
                 THEN 'fxembed_pool'
             WHEN t.provider='fxembed' AND (
