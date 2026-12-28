@@ -3,6 +3,7 @@
 from psycopg.types.json import Jsonb
 
 from . import private_fx as fx
+from . import private_reposts
 from .ingest import guard
 from .source_policy import (
     ROUTE_FAMILY,
@@ -176,6 +177,13 @@ def begin(db, target, tag, payload, *, include_reposts=False):
         (jid, target["kind"], target["target"], tag, target["observedAt"]),
     ).fetchone()
     switched = previous and previous["include_reposts"] != include_reposts
+    if include_reposts and not single and private_reposts.begin_repair(db, jid):
+        # Only an explicit new grant may revisit the old pages. Retain the
+        # owner's previous operation and never send its cursor to another.
+        listing = db.execute(
+            "SELECT listing FROM private_fx_progress WHERE job_id=%s", (jid,)
+        ).fetchone()["listing"]
+        return listing, False, None, False, 0, 0, True, []
     if previous and not switched and previous["state"] == "quota":
         return (
             previous["listing"],

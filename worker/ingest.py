@@ -331,6 +331,12 @@ def save_post(db, p, rid, authors, selected, profile_ids):
                 """INSERT INTO post_relations VALUES (%s,%s,%s,%s,now()) ON CONFLICT DO NOTHING""",
                 (pid, p[key], relation, rid),
             )
+    save_event(db, p, rid, authors, profile_ids)
+
+
+def save_event(db, p, rid, authors, profile_ids):
+    """Record a timeline occurrence independently of the shared post body."""
+    pid, author, date = p["id"], p["author"], p["createdAt"]
     owner = p.get("owner", author)
     observe_author(db, owner, rid, authors, profile_ids)
     repost = p["kind"] == "repost"
@@ -432,7 +438,36 @@ def _save_unavailable_replies(db, markers, rid, offset):
     )
 
 
-def ingest_page(db, page, source="import", *, endpoint=None, profile_ids=None):
+def _fill_reference(db, post, rid, authors, profile_ids, profiles):
+    """An existing ID can predate the first verified author or publication date."""
+    author = post["author"]
+    known = profiles.get(author["id"])
+    if not known:
+        return
+    if post["createdAt"]:
+        db.execute(
+            """UPDATE posts SET source_created_at=%s, source_created_at_provenance='reported'
+               WHERE post_id=%s AND source_created_at IS NULL AND author_user_id=%s""",
+            (post["createdAt"], post["id"], author["id"]),
+        )
+    # Keep a known profile. Only fill fields that were missing in the archive.
+    missing = {
+        key: author[key] if not known[key] else None for key in ("handle", "name", "avatar")
+    }
+    if any(missing.values()):
+        observe_author(db, clean_author({"id": author["id"], **missing}), rid, authors, profile_ids)
+        known.update({k: v for k, v in missing.items() if v})
+
+
+def ingest_page(
+    db,
+    page,
+    source="import",
+    *,
+    endpoint=None,
+    profile_ids=None,
+    preserve_snapshots=False,
+):
     if (
         not isinstance(page, dict)
         or not isinstance(page.get("posts"), list)
@@ -463,15 +498,27 @@ def ingest_page(db, page, source="import", *, endpoint=None, profile_ids=None):
     batch_size = 64
     for start in range(0, len(ids), batch_size):
         batch = ids[start : start + batch_size]
-        selected = {
-            row["post_id"]: row["raw_post"]
-            for row in db.execute(
-                """SELECT p.post_id,v.raw_post FROM posts p
+        current = db.execute(
+            """SELECT p.post_id,p.author_user_id,v.raw_post FROM posts p
                    JOIN post_versions v ON v.version_id=p.selected_version_id
                    WHERE p.post_id=ANY(%s)""",
-                (batch,),
-            )
+            (batch,),
+        ).fetchall()
+        selected = {row["post_id"]: row["raw_post"] for row in current}
+        by_author = {row["post_id"]: row["author_user_id"] for row in current}
+        existing = {
+            by_author[pid] for index, pid in enumerate(batch, start)
+            if pid in by_author and items[index].get("kind") == "repost"
+            and profile_ids and by_author[pid] in profile_ids
         }
+        profiles = {
+            row["id"]: row for row in db.execute(
+                """SELECT a.id,a.name,a.handle,EXISTS(
+                       SELECT FROM profile_assets WHERE user_id=a.id AND role='avatar') AS avatar
+                   FROM current_authors a WHERE id=ANY(%s)""",
+                (list(existing),),
+            )
+        } if existing else {}
         with db.pipeline() if Pipeline.is_supported() else nullcontext():
             for ordinal, pid in enumerate(batch, start):
                 if pid in excluded:
@@ -489,12 +536,41 @@ def ingest_page(db, page, source="import", *, endpoint=None, profile_ids=None):
                         author.update(bio=None, avatar=None, banner=None)
                 if item.get("_context"):
                     p["_context"] = True
-                save_post(db, p, rid, authors, selected, profile_ids)
+                # A repost is evidence of the event, not a second observation
+                # of a complete original. Keep a replayable reference only.
+                reference = (
+                    p["kind"] == "repost"
+                    and p.get("eventId") != pid
+                    and not (
+                        preserve_snapshots
+                        and (p["text"] or p["media"] or p["article"] or p["complete"])
+                    )
+                    and selected.get(pid, {}).get("complete")
+                    and p["author"] is not None
+                    and p["author"]["id"] == by_author.get(pid)
+                )
+                if reference:
+                    _fill_reference(db, p, rid, authors, profile_ids, profiles)
+                    save_event(db, p, rid, authors, profile_ids)
+                    p = {
+                        key: p[key]
+                        for key in ("id", "kind", "owner", "eventId", "eventAt")
+                        if key in p
+                    }
+                    p.update(author={"id": by_author[pid]}, complete=False)
+                else:
+                    save_post(db, p, rid, authors, selected, profile_ids)
+                    if p["author"]:
+                        by_author.setdefault(pid, p["author"]["id"])
                 db.execute(
                     "INSERT INTO captured_items VALUES (%s,%s,%s,%s)",
                     (rid, ordinal, pid, Jsonb(p)),
                 )
-                if source in EVIDENCE_SOURCES and isinstance(item.get("_evidence"), dict):
+                if (
+                    not reference
+                    and source in EVIDENCE_SOURCES
+                    and isinstance(item.get("_evidence"), dict)
+                ):
                     raw = item["_evidence"]
                     db.execute(
                         "INSERT INTO source_records VALUES (%s,%s,%s,%s,%s,%s)",

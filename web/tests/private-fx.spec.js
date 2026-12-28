@@ -393,7 +393,11 @@ test("转推只对当前账号生效，重新打开可取消，单帖没有这�
   await expect(toggle).toBeChecked();
   await expect(dialog).toContainText("转帖");
   expect(calls).toEqual([]);
-  session.targets[0] = { ...session.targets[0], includeReposts: true };
+  session.targets[0] = {
+    ...session.targets[0],
+    includeReposts: true,
+    repostsToRepair: 54,
+  };
   await confirm(dialog).click();
   await dialog.getByRole("button", { name: "停止任务" }).click();
   await expect(dialog).toContainText("已停止");
@@ -403,7 +407,9 @@ test("转推只对当前账号生效，重新打开可取消，单帖没有这�
   await page.keyboard.press("Escape");
   await account(main).click();
   await expect(toggle).toBeChecked();
+  await expect(dialog).toContainText("54 条旧转帖待核对");
   await toggle.click();
+  await expect(dialog).not.toContainText("旧转帖待核对");
   await confirm(dialog).click();
   await expect.poll(() => calls.length).toBe(3);
   expect(calls[0][2]).toEqual({ ...runCall[2], includeReposts: true });

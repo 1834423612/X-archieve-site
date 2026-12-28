@@ -307,7 +307,14 @@ class AccountRuns(TestCase):
             "original": {
                 "id": "601",
                 "text": "public excerpt",
-                "author": {"id": "602", "screen_name": "writer", "protected": False},
+                "created_timestamp": 1716500000,
+                "author": {
+                    "id": "602",
+                    "screen_name": "writer",
+                    "name": "Original author",
+                    "protected": False,
+                    "avatar_url": "https://pbs.twimg.com/profile_images/123/public_normal.jpg",
+                },
                 "media": {
                     "all": [{"type": "photo", "url": "https://pbs.twimg.com/media/sample.jpg"}]
                 },
@@ -328,7 +335,7 @@ class AccountRuns(TestCase):
         runs.tick()
         self.assertEqual(self.summary()["run"]["state"], "queued")
 
-    def test_repost_mode_archives_only_the_authorized_wrapper_and_public_preview(self):
+    def test_repost_mode_keeps_the_owner_above_a_single_canonical_original(self):
         self.start_reposts()
         data = {"code": 200, "results": [self.repost(), self.repost()]}
         self.assertTrue(self.respond(data)["includeReposts"])
@@ -337,15 +344,218 @@ class AccountRuns(TestCase):
         self.assertTrue(self.summary()["includeReposts"])
         rows = self.client.get("/api/feed?owner=42&kind=repost").json["posts"]
         self.assertEqual(len(rows), 1)
-        self.assertEqual(rows[0]["id"], "77")
+        self.assertEqual(rows[0]["id"], "601")
         self.assertEqual(rows[0]["owner"]["id"], "42")
-        self.assertIn("@writer", rows[0]["text"])
-        self.assertIn("public excerpt", rows[0]["text"])
+        self.assertEqual(rows[0]["author"]["id"], "602")
+        self.assertEqual(rows[0]["author"]["name"], "Original author")
+        self.assertEqual(rows[0]["author"]["handle"], "writer")
+        self.assertNotEqual(rows[0]["createdAt"], rows[0]["eventAt"])
+        self.assertEqual(rows[0]["text"], "public excerpt")
         self.assertEqual(len(rows[0]["media"]), 1)
-        self.assertIsNone(self.db.execute("SELECT FROM posts WHERE post_id='601'").fetchone())
-        self.assertIsNone(self.db.execute("SELECT FROM users WHERE user_id='602'").fetchone())
+        self.assertIsNone(self.db.execute("SELECT FROM posts WHERE post_id='77'").fetchone())
+        self.assertIsNone(self.db.execute("SELECT FROM targets WHERE user_id='602'").fetchone())
+        self.assertIsNotNone(
+            self.db.execute("SELECT FROM profile_assets WHERE user_id='602'").fetchone()
+        )
+        self.assertFalse(
+            self.db.execute("SELECT public_post_locked('601','602') AS locked").fetchone()["locked"]
+        )
         self.assertEqual(self.client.get("/api/feed?owner=42&kind=original").json["posts"], [])
         self.assertEqual(self.client.get("/api/feed?owner=602").json["posts"], [])
+        self.assertEqual(self.summary()["lastResult"], "ok")
+
+    def seed_old_repost(self, rid="77"):
+        from worker.ingest import ingest_page
+
+        owner = {"id": "42", "handle": "example"}
+        old = {
+            "id": rid,
+            "eventId": rid,
+            "kind": "repost",
+            "owner": owner,
+            "author": owner,
+            "text": "转自 @writer\nold text https://t.co/photo",
+            "media": [{"kind": "image", "url": "https://pbs.twimg.com/media/sample.jpg?name=orig"}],
+        }
+        ingest_page(self.db, {"posts": [old]}, "fxembed", endpoint="fxembed-session")
+        self.db.execute("INSERT INTO private_fx_items VALUES (%s,%s)", (self.jid, rid))
+
+    def test_one_grant_revisits_old_reposts_once_then_resumes_without_looping(self):
+        self.start_reposts()
+        self.page("old-tail", "content", [post()])
+        self.seed_old_repost()
+        self.seed_old_repost("78")
+        self.send("stop", id=self.jid)
+        self.assertEqual(self.summary()["repostsToRepair"], 2)
+        self.assertEqual(
+            self.send(
+                "run", id=self.jid, action="next", confirm=True, includeReposts=True
+            ).status_code,
+            202,
+        )
+        wire = self.respond(
+            {"code": 200, "results": [self.repost()], "cursor": {"bottom": "repair-tail"}}
+        )
+        self.assertNotIn("cursor", wire)
+        self.assertTrue(wire["includeReposts"])
+        self.assertEqual(self.summary()["saved"], 3)
+        self.assertEqual(self.summary()["repostsToRepair"], 0)
+        self.send("stop", id=self.jid)
+        self.assertEqual(
+            self.send(
+                "run", id=self.jid, action="next", confirm=True, includeReposts=True
+            ).status_code,
+            202,
+        )
+        wire = self.respond({"code": 200, "results": [self.repost("78")]})
+        self.assertEqual(wire["cursor"], "repair-tail")
+        self.assertEqual(self.summary()["saved"], 3)
+        rows = self.client.get("/api/feed?owner=42&kind=repost").json["posts"]
+        self.assertEqual([row["id"] for row in rows], ["601", "601"])
+        self.assertTrue(all(row["author"]["name"] == "Original author" for row in rows))
+        self.assertTrue(all(row["text"] == "public excerpt" for row in rows))
+
+    def test_local_repair_requires_source_media_link_and_exact_author(self):
+        from worker.ingest import ingest_page
+        from worker.private_reposts import reconcile
+
+        self.start_reposts()
+        self.seed_old_repost()
+        self.seed_old_repost("78")
+        self.seed_old_repost("79")
+        original = self.repost()["original"]
+        original["raw_text"] = {
+            "facets": [
+                {
+                    "type": "media",
+                    "original": "https://t.co/photo",
+                    "replacement": "https://x.com/writer/status/601/photo/1",
+                }
+            ]
+        }
+        item = fx.convert(original, False)[0]
+        ingest_page(self.db, {"posts": [item]}, "fxembed", endpoint="fxembed-v2-profile-media")
+        self.db.execute(
+            "UPDATE post_versions SET full_text='转自 @another' || chr(10) || 'old text https://t.co/photo' WHERE post_id='78'"
+        )
+        self.db.execute(
+            """UPDATE post_versions SET full_text=replace(full_text, 't.co/photo', 't.co/other')
+               WHERE post_id='79'"""
+        )
+        self.assertEqual(reconcile(self.db, int(self.jid)), 1)
+        self.assertEqual(reconcile(self.db, int(self.jid)), 0)
+        rows = self.client.get("/api/feed?owner=42&kind=repost").json["posts"]
+        self.assertEqual(sorted(r["id"] for r in rows), ["601", "78", "79"])
+        self.assertEqual(
+            self.db.execute("SELECT count(*) n FROM post_versions WHERE post_id='601'").fetchone()[
+                "n"
+            ],
+            1,
+        )
+        self.assertEqual(self.summary()["saved"], 3)
+
+    def test_existing_post_does_not_get_a_second_body_version_or_download_from_reposts(self):
+        from worker.ingest import ingest_page
+
+        self.start_reposts()
+        ingest_page(
+            self.db,
+            {
+                "posts": [
+                    {
+                        "id": "601",
+                        "author": {"id": "602", "handle": "writer", "name": "Existing"},
+                        "text": "complete public post",
+                        "media": [
+                            {"kind": "image", "url": "https://pbs.twimg.com/media/original.jpg"}
+                        ],
+                    }
+                ]
+            },
+        )
+        self.page("more", "content", [self.repost()])
+        self.respond({"code": 200, "results": [self.repost(), self.repost("78")]})
+        rows = self.client.get("/api/feed?owner=42&kind=repost").json["posts"]
+        self.assertEqual(len(rows), 2)
+        for row in rows:
+            self.assertEqual(row["text"], "complete public post")
+            self.assertEqual(row["author"]["name"], "Existing")
+            self.assertEqual(row["id"], "601")
+        self.assertEqual(rows[0]["media"], rows[1]["media"])
+        self.assertEqual(self.summary()["saved"], 2)
+        self.assertEqual(
+            self.db.execute("SELECT count(*) n FROM post_versions WHERE post_id='601'").fetchone()[
+                "n"
+            ],
+            1,
+        )
+        self.assertEqual(
+            self.db.execute(
+                "SELECT count(*) n FROM captured_items WHERE post_id='601' AND body->>'text' IS NOT NULL"
+            ).fetchone()["n"],
+            1,
+        )
+        self.assertIsNone(
+            self.db.execute("SELECT FROM posts WHERE post_id IN ('77','78')").fetchone()
+        )
+        self.assertIsNone(
+            self.db.execute(
+                "SELECT FROM source_records WHERE body::text LIKE '%public excerpt%'"
+            ).fetchone()
+        )
+        self.assertEqual(
+            self.db.execute(
+                "SELECT count(*) n FROM jobs WHERE job_type='download' AND payload->>'post'='601'"
+            ).fetchone()["n"],
+            1,
+        )
+
+    def test_a_shared_post_with_missing_author_details_is_enriched_without_another_copy(self):
+        from worker.ingest import ingest_page
+
+        self.start_reposts()
+        ingest_page(
+            self.db, {"posts": [{"id": "601", "text": "full original", "author": {"id": "602"}}]}
+        )
+        self.respond({"code": 200, "results": [self.repost()]})
+        row = self.client.get("/api/feed?owner=42&kind=repost").json["posts"][0]
+        self.assertEqual(row["author"]["handle"], "writer")
+        self.assertEqual(row["author"]["name"], "Original author")
+        self.assertEqual(row["text"], "full original")
+        self.assertTrue(row["createdAt"])
+        self.assertNotEqual(row["createdAt"], row["eventAt"])
+        self.assertTrue(
+            self.db.execute("SELECT 1 FROM profile_assets WHERE user_id='602'").fetchone()
+        )
+        self.assertEqual(
+            self.db.execute("SELECT count(*) n FROM post_versions WHERE post_id='601'").fetchone()[
+                "n"
+            ],
+            1,
+        )
+
+    def test_repost_placeholder_links_to_confirmed_original_without_losing_marks(self):
+        self.start_reposts()
+        self.page("more", "content", [{**self.repost(), "original": None}])
+        self.db.execute("UPDATE marks SET liked=true WHERE post_id='77'")
+        self.db.execute(
+            "INSERT INTO site_marks(owner_id, post_id, bookmarked) VALUES (%s,'77',true)",
+            (self.admin_id,),
+        )
+        self.respond({"code": 200, "results": [self.repost()]})
+        self.assertEqual(self.summary()["saved"], 1)
+        rows = self.client.get("/api/feed?owner=42&kind=repost").json["posts"]
+        self.assertEqual([row["id"] for row in rows], ["601"])
+        self.assertEqual(rows[0]["author"]["id"], "602")
+        self.assertTrue(
+            self.db.execute("SELECT liked FROM marks WHERE post_id='601'").fetchone()["liked"]
+        )
+        self.assertTrue(
+            self.db.execute(
+                "SELECT bookmarked FROM site_marks WHERE post_id='601' AND owner_id=%s",
+                (self.admin_id,),
+            ).fetchone()["bookmarked"]
+        )
 
     def test_repost_mode_omits_private_excluded_and_unavailable_originals(self):
         self.start_reposts()

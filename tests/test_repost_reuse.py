@@ -90,9 +90,9 @@ class RepostReuseTests(unittest.TestCase):
             [{"author_user_id": "910", "body": ORIGINAL["text"], "object_sha256": sha}],
         )
         self.assertEqual(
-            self.db.execute("SELECT count(*) n FROM post_versions WHERE post_id='91000'").fetchone()[
-                "n"
-            ],
+            self.db.execute(
+                "SELECT count(*) n FROM post_versions WHERE post_id='91000'"
+            ).fetchone()["n"],
             1,
         )
         events = self.db.execute("""SELECT owner_user_id, source_event_id FROM timeline_events
@@ -117,9 +117,9 @@ class RepostReuseTests(unittest.TestCase):
                 self.assertTrue({"media", "text", "_evidence"}.isdisjoint(item))
         self.check_shared(["911", "912", "913"], sha)
         self.assertEqual(
-            self.db.execute("SELECT count(*) n FROM source_records WHERE post_id='91000'").fetchone()[
-                "n"
-            ],
+            self.db.execute(
+                "SELECT count(*) n FROM source_records WHERE post_id='91000'"
+            ).fetchone()["n"],
             1,
         )
 
@@ -132,7 +132,11 @@ class RepostReuseTests(unittest.TestCase):
             media=[{"kind": "image", "url": "https://pbs.twimg.com/media/old.png"}],
         )
         ingest_page(
-            self.db, {"posts": [old]}, "fxembed", endpoint="fxembed-session", preserve_snapshots=True
+            self.db,
+            {"posts": [old]},
+            "fxembed",
+            endpoint="fxembed-session",
+            preserve_snapshots=True,
         )
         old_sha = self.publish(ORIGINAL["id"], "red")
         new, legacy = self.root / "new.zip", self.root / "legacy.zip"
@@ -174,12 +178,61 @@ class RepostReuseTests(unittest.TestCase):
         with zipfile.ZipFile(bundle) as archive:
             self.assertEqual(
                 json.loads(archive.read("privateLinks.jsonl")),
-                {"owner_id": "911", "source_event_id": "91100", "post_id": "91000", "retired": False},
+                {
+                    "owner_id": "911",
+                    "source_event_id": "91100",
+                    "post_id": "91000",
+                    "retired": False,
+                },
             )
         events = self.db.execute("""SELECT event_kind,owner_user_id,r.event_id IS NOT NULL AS restricted
             FROM timeline_events LEFT JOIN private_fx_reposts r USING(event_id)
             WHERE displayed_post_id='91000'""").fetchall()
-        self.assertEqual(events, [{"event_kind": "repost", "owner_user_id": "911", "restricted": True}])
+        self.assertEqual(
+            events, [{"event_kind": "repost", "owner_user_id": "911", "restricted": True}]
+        )
+
+    def test_linking_an_old_repost_reuses_verified_bytes_and_keeps_the_hidden_media_choice(self):
+        event = repost("911")
+        old = {
+            **event,
+            "id": event["eventId"],
+            "author": event["owner"],
+            "text": "转自 @writer\nold",
+        }
+        self.save(old)
+        self.db.execute(
+            "INSERT INTO private_fx_progress(job_id,kind,subject,author_uid) VALUES (42,'timeline','reader911','911')"
+        )
+        self.db.execute("INSERT INTO private_fx_items VALUES (42,'91100')")
+        sha = self.publish("91100", "red")
+        self.db.execute(
+            """WITH account AS (
+                   INSERT INTO site_users(username,password_hash) VALUES ('viewer','unused') RETURNING id
+               ) INSERT INTO site_hidden_media(owner_id,variant_id)
+               SELECT id,variant_id FROM account CROSS JOIN media_variants
+               WHERE object_sha256=%s""",
+            (sha,),
+        )
+        self.save(event)
+        private_reposts.link(self.db, 42, "911", [dict(event, _upgrade=True)])
+        verified = self.db.execute(
+            """SELECT v.object_sha256, v.state, j.state AS download FROM post_versions pv
+               JOIN media_slots m ON m.post_version_id=pv.version_id JOIN media_variants v USING(slot_id)
+               JOIN jobs j ON j.media_variant_id=v.variant_id
+               WHERE pv.post_id='91000' AND j.job_type='download'"""
+        ).fetchone()
+        self.assertEqual(
+            verified, {"state": "verified", "object_sha256": sha, "download": "succeeded"}
+        )
+        self.assertEqual(
+            self.db.execute(
+                """SELECT count(*) n FROM site_hidden_media h JOIN media_variants v USING(variant_id)
+                   WHERE v.object_sha256=%s""",
+                (sha,),
+            ).fetchone()["n"],
+            2,
+        )
 
     def test_upgraded_private_wrapper_retains_its_owner_and_only_displays_the_original(
         self,
@@ -217,7 +270,9 @@ class RepostReuseTests(unittest.TestCase):
             FROM private_fx_reposts JOIN private_fx_progress p USING(job_id)
             JOIN timeline_events e USING(event_id) WHERE displayed_post_id='91000'
             ORDER BY e.owner_user_id""").fetchall()
-        self.assertEqual(links, [{"author_uid": uid, "owner_user_id": uid} for uid in ("911", "912")])
+        self.assertEqual(
+            links, [{"author_uid": uid, "owner_user_id": uid} for uid in ("911", "912")]
+        )
         self.assertFalse(
             self.db.execute("SELECT 1 FROM private_fx_items WHERE post_id='91000'").fetchone()
         )

@@ -311,6 +311,7 @@ def _archive(db, target, snap, payload, data):
     profile = payload["kind"] == "profile"
     timeline = target["kind"] == "timeline"
     items = []
+    originals = []
     pinned_owner = None
     if profile:
         user = data.get("user") or data.get("profile")
@@ -357,8 +358,16 @@ def _archive(db, target, snap, payload, data):
         if timeline:
             _advance(snap, data, payload)
         if items:
+            # Validate and bind the outer identity above. Only now select the
+            # independently verified original as the body of each repost.
+            originals = [item["_original"] for item in items if "_original" in item]
+            items = [item for item in items if "_original" not in item]
             saved = ingest_page(
-                db, {"posts": items}, "fxembed", endpoint="fxembed-session", profile_ids={uid}
+                db,
+                {"posts": items + originals},
+                "fxembed",
+                endpoint="fxembed-session",
+                profile_ids={uid, *(item["author"]["id"] for item in originals)},
             )
             if (
                 not saved["saved"]
@@ -389,12 +398,13 @@ def _archive(db, target, snap, payload, data):
             ON CONFLICT DO NOTHING""",
             (target["id"], [i["id"] for i in items], uid),
         )
+    private_reposts.link(db, target["id"], uid, originals)
     count = db.execute(
-        """SELECT count(*) n FROM private_fx_items JOIN posts USING(post_id)
-                WHERE job_id=%s AND NOT is_stub""",
-        (target["id"],),
+        """SELECT count(*)+(SELECT count(*) FROM private_fx_reposts WHERE job_id=%s) AS n
+           FROM private_fx_items JOIN posts USING(post_id) WHERE job_id=%s AND NOT is_stub""",
+        (target["id"], target["id"]),
     ).fetchone()["n"]
-    result = "ok" if profile or (items and saved["saved"]) else "empty"
+    result = "ok" if profile or ((items or originals) and saved["saved"]) else "empty"
     return result, uid, count, bool(snap["cursor"])
 
 
@@ -516,11 +526,13 @@ def dashboard(db):
     last = {
         str(r["job_id"]): r
         for r in db.execute(
-            """SELECT j.job_id,req.started_at,req.result,p.author_uid,p.kind,p.subject,
+            f"""SELECT j.job_id,req.started_at,req.result,p.author_uid,p.kind,p.subject,
+           {private_reposts.PENDING} AS "repostsToRepair",
            nullif(p.cursor,'') IS NOT NULL AS more,
            req.started_at<clock_timestamp()-interval '2 minutes' AS expired,
            (SELECT count(*) FROM private_fx_items i JOIN posts USING(post_id)
-             WHERE i.job_id=j.job_id AND NOT is_stub) AS saved,
+             WHERE i.job_id=j.job_id AND NOT is_stub)
+             + (SELECT count(*) FROM private_fx_reposts r WHERE r.job_id=j.job_id) AS saved,
            (SELECT count(DISTINCT i.post_id) FROM private_fx_items i
              JOIN post_relations rel ON rel.source_post_id=i.post_id AND rel.relation_type='reply_to'
              WHERE i.job_id=j.job_id) AS "savedReplies"
@@ -594,6 +606,7 @@ def dashboard(db):
                 "author": author,
                 "postId": t["target"] if t["kind"] == "status" and row.get("saved") else None,
                 "saved": row.get("saved", 0),
+                "repostsToRepair": row.get("repostsToRepair", 0),
                 "savedReplies": row.get("savedReplies", 0),
                 "action": action,
                 "freeBinding": action == "profile" and t["target"].lower() not in bound,
