@@ -71,7 +71,7 @@ class PublicTimeline(TestCase):
 
 
 class PublicCooldown(TestCase):
-    def test_success_can_still_request_a_global_pause_for_the_next_call(self):
+    def test_success_can_still_request_a_pause_without_blocking_other_anonymous_work(self):
         with (
             patch.dict("os.environ", {"FXEMBED_SECONDARY_ORIGIN": MIRROR}),
             patch("worker.sources._pause_until", 0),
@@ -83,9 +83,12 @@ class PublicCooldown(TestCase):
         ):
             self.assertEqual(sources.anchored_page("9", None, None)[0][0]["id"], "10")
             with self.assertRaises(UpstreamError) as wait:
-                sources.public_profile("folio", secondary_only=True)
+                sources.public_profile("folio", official_only=True)
             self.assertEqual(wait.exception.status, 429)
             self.assertEqual(wire.call_count, 1)
+            wire.return_value = {"profile": {"id": "15", "screen_name": "other"}}
+            self.assertEqual(sources.public_profile("other", secondary_only=True)["id"], "15")
+            self.assertEqual(wire.call_count, 2)
 
     def test_body_deadline_blocks_alternate_routes_even_without_http_retry_header(self):
         for code in (200, 503):
@@ -105,7 +108,7 @@ class PublicCooldown(TestCase):
                     sources.anchored_page("9", None, None)
                 self.assertEqual((err.exception.status, err.exception.retry_after), (503, 45))
                 with self.assertRaises(UpstreamError) as wait:
-                    sources.public_profile("folio", secondary_only=True)
+                    sources.public_profile("folio", official_only=True)
                 self.assertEqual(wait.exception.status, 429)
                 self.assertEqual(transport.call_count, 1)
 
@@ -114,6 +117,39 @@ class PublicPost(TestCase):
     def setUp(self):
         self.enterContext(patch.dict("os.environ", {"FXEMBED_SECONDARY_ORIGIN": MIRROR}))
         self.http = self.enterContext(patch("worker.sources.request_json"))
+
+    def test_explicit_mirror_preference_never_overrides_a_cursor(self):
+        conversation = sources.Conversation(prefer_mirror=True)
+        self.http.return_value = {"status": post(), "replies": []}
+        sources.fetch_page("fxembed", "status", "10", None, conversation=conversation)
+        self.assertTrue(conversation.mirror)
+        self.assertTrue(self.http.call_args.args[0].startswith(MIRROR))
+        for issuer in (True, False):
+            conversation.mirror = issuer
+            sources.fetch_page("fxembed", "status", "10", "cursor", conversation=conversation)
+            expected = MIRROR if issuer else sources.OFFICIAL
+            self.assertTrue(self.http.call_args.args[0].startswith(expected))
+            self.assertEqual(self.http.call_args.args[1]["cursor"], "cursor")
+
+    def test_mirror_first_obeys_denials_and_never_repeats_a_missing_conversation(self):
+        for denial in (UpstreamError(401), UpstreamError(403), UpstreamError(429),
+                       UpstreamError(500, 90), {"code": 403}, {"code": 429}):
+            self.http.reset_mock()
+            self.http.side_effect = [denial, {"status": post()}]
+            with self.assertRaises(UpstreamError) as failure:
+                sources.fetch_page("fxembed", "status", "10", None,
+                                   conversation=sources.Conversation(prefer_mirror=True))
+            self.assertEqual(failure.exception.provider, "fxembed_mirror")
+            self.http.assert_called_once()
+        for error in (UpstreamError(500), UpstreamError(404), TimeoutError()):
+            self.http.reset_mock()
+            self.http.side_effect = [error, {"status": post(replies=3)}]
+            conversation = sources.Conversation(prefer_mirror=True)
+            sources.fetch_page("fxembed", "status", "10", None, conversation=conversation)
+            self.assertFalse(conversation.mirror)
+            self.assertEqual(self.http.call_count, 2)
+            self.assertTrue(self.http.call_args_list[0].args[0].startswith(MIRROR))
+            self.assertTrue(self.http.call_args.args[0].startswith(sources.OFFICIAL))
 
     def test_empty_missing_or_malformed_conversation_tries_anonymous_equivalent_first(self):
         for empty in (
@@ -142,6 +178,17 @@ class PublicPost(TestCase):
                 self.assertEqual(self.http.call_args.args[0], MIRROR + "/2/conversation/10")
                 self.assertEqual(self.http.call_count, 2)
 
+    def test_mirror_tombstone_never_marks_a_post_deleted(self):
+        self.http.return_value = {"code": 404, "reason": "deleted", "id": "10"}
+        with self.assertRaises(sources.SourceError) as failure:
+            sources.fetch_page(
+                "fxembed", "status", "10", None,
+                conversation=sources.Conversation(prefer_mirror=True),
+            )
+        self.assertEqual(failure.exception.provider, "fxembed_mirror")
+        self.assertEqual(failure.exception.code, "invalid_response")
+        self.http.assert_called_once()
+
     def test_access_or_wait_on_second_origin_cannot_trigger_further_fallback(self):
         for denial in [
             {"status": {"id": "10", "type": "tombstone", "reason": "protected"}},
@@ -160,6 +207,7 @@ class PublicPost(TestCase):
         original = {"status": post(replies=1, text="full origin text")}
         for mirror in (
             UpstreamError(404),
+            {"status": {"type": "tombstone", "id": "10", "reason": "deleted"}},
             {"status": post(uid="99"), "replies": [post("11", replying_to={"status": "10"})]},
             {"status": post(), "replies": [post("11", replying_to={"status": "10"})]},
         ):
@@ -168,7 +216,9 @@ class PublicPost(TestCase):
             c = sources.Conversation()
             items, _ = sources.fetch_page("fxembed", "status", "10", None, conversation=c)
             self.assertEqual(items[0]["text"], "full origin text")
-            expected = isinstance(mirror, dict) and mirror["status"]["author"]["id"] == "9"
+            expected = (
+                isinstance(mirror, dict) and mirror["status"].get("author", {}).get("id") == "9"
+            )
             self.assertEqual([i["id"] for i in items], ["10", "11"] if expected else ["10"])
             self.assertEqual(c.mirror, expected)
             self.assertEqual(self.http.call_count, 2)

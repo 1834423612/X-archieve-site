@@ -94,10 +94,10 @@ class ProviderLimit(TestCase):
     def send(self, host=sources.OFFICIAL):
         return sources.request_json(host + "/2/profile/folio", {}, {})
 
-    def remaining(self):
+    def remaining(self, provider="fxembed"):
         row = self.db.execute(
             """SELECT extract(epoch FROM retry_at-clock_timestamp()) AS seconds
-               FROM provider_cooldowns WHERE provider='fxembed'"""
+               FROM provider_cooldowns WHERE provider=%s""", (provider,)
         ).fetchone()
         return float(row["seconds"]) if row else 0
 
@@ -189,16 +189,15 @@ class ProviderLimit(TestCase):
         self.assertAlmostEqual(err.exception.retry_after, 7200, delta=2)
         self.assertAlmostEqual(self.remaining(), 7200, delta=2)
 
-    def test_mirror_cannot_take_expired_probe_or_clear_official_cooldown(self):
+    def test_mirror_work_cannot_take_expired_probe_or_clear_official_cooldown(self):
         self.enterContext(
             patch.dict("os.environ", {"FXEMBED_SECONDARY_ORIGIN": "https://mirror.example.org"})
         )
         self.db.execute(
             "INSERT INTO provider_cooldowns VALUES('fxembed',now()-interval '20 seconds')"
         )
-        with self.assertRaises(provider_limit.Waiting):
-            self.send("https://mirror.example.org")
-        self.http.assert_not_called()
+        self.send("https://mirror.example.org")
+        self.http.assert_called_once()
         self.gate.enter.assert_not_called()
         self.assertLess(self.remaining(), 0)
         for code in (500, 408):
@@ -253,7 +252,7 @@ class ProviderLimit(TestCase):
         self.db.execute("UPDATE jobs SET run_after=now()")
         self.assertIsNone(jobs.claim(self.db, lane="source"))
 
-    def test_success_with_zero_quota_saves_posts_and_cursor_but_blocks_next_page_and_mirror(self):
+    def test_success_with_zero_quota_saves_cursor_and_only_blocks_official(self):
         self.enterContext(
             patch.dict("os.environ", {"FXEMBED_SECONDARY_ORIGIN": "https://mirror.example.org"})
         )
@@ -283,9 +282,136 @@ class ProviderLimit(TestCase):
             "next",
         )
         self.gate.finish.assert_called_once_with(1000)
-        with self.assertRaises(provider_limit.Waiting):
-            self.send("https://mirror.example.org")
+        with self.assertRaises(provider_limit.Waiting) as waiting:
+            self.send()
+        self.assertEqual(waiting.exception.provider, "fxembed")
+        self.respond()
+        self.send("https://mirror.example.org")
+        self.assertEqual(self.http.call_count, 2)
+        self.assertAlmostEqual(self.remaining(), 1000, delta=2)
+
+    def test_anonymous_sources_have_independent_probes_and_backoff(self):
+        mirror = "https://mirror.example.org"
+        self.enterContext(patch.dict("os.environ", {"FXEMBED_SECONDARY_ORIGIN": mirror}))
+        self.respond(429)
+        with self.assertRaises(UpstreamError) as limited:
+            self.send(mirror)
+        self.assertEqual(limited.exception.provider, "fxembed_mirror")
+        self.assertTrue(limited.exception.limit_recorded)
+        self.assertAlmostEqual(self.remaining("fxembed_mirror"), 60, delta=2)
+        self.assertEqual(self.remaining(), 0)
+        with self.assertRaises(provider_limit.Waiting) as wait:
+            self.send(mirror)
+        self.assertEqual(wait.exception.provider, "fxembed_mirror")
+        self.gate.enter.assert_not_called()
+        self.gate.finish.assert_not_called()
+        with self.assertRaises(UpstreamError) as limited:
+            sources.request_json(sources.OFFICIAL + "/2/profile/other", {}, {})
+        self.assertEqual(limited.exception.provider, "fxembed")
+        self.assertAlmostEqual(self.remaining(), 60, delta=2)
+        self.expire()
+        with self.assertRaises(UpstreamError):
+            self.send(mirror)
+        self.assertAlmostEqual(self.remaining("fxembed_mirror"), 120, delta=2)
+        self.respond()
+        self.send()
+        self.assertEqual(self.remaining(), 0)
+        self.expire()
+        self.send(mirror)
+        self.assertEqual(self.remaining("fxembed_mirror"), 0)
+        self.assertFalse(self.db.execute("SELECT FROM provider_limit_state").fetchall())
+        self.assertEqual(self.gate.finish.call_args_list, [call(60), call(0)])
+
+    def test_cooling_mirror_does_not_hide_primary_content_or_errors(self):
+        mirror = "https://mirror.example.org"
+        self.enterContext(patch.dict("os.environ", {"FXEMBED_SECONDARY_ORIGIN": mirror}))
+        self.db.execute(
+            "INSERT INTO provider_cooldowns VALUES('fxembed_mirror',now()+interval '1 hour')"
+        )
+        post = {"id": "10", "author": {"id": "9"}, "text": "saved", "replies": 2}
+        self.respond(body={"status": post, "cursor": {"bottom": "official-next"}})
+        conversation = sources.Conversation()
+        items, cursor = sources.fetch_page("fxembed", "status", "10", None, conversation=conversation)
+        self.assertEqual(([item["id"] for item in items], cursor), (["10"], "official-next"))
+        self.assertFalse(conversation.mirror)
         self.assertEqual(self.http.call_count, 1)
+        self.respond(body={"status": post})
+        items, cursor = sources.fetch_page("fxembed", "status", "10", None)
+        self.assertEqual(([item["id"] for item in items], cursor), (["10"], None))
+        self.assertEqual(self.http.call_count, 2)
+        self.respond(500)
+        with self.assertRaises(UpstreamError) as failure:
+            sources.fetch_page("fxembed", "status", "10", None)
+        self.assertEqual((failure.exception.provider, failure.exception.status), ("fxembed", 500))
+        with self.assertRaises(UpstreamError) as failure:
+            sources.public_profile("folio")
+        self.assertEqual((failure.exception.provider, failure.exception.status), ("fxembed", 500))
+        self.assertTrue(all(c.args[1].startswith(sources.OFFICIAL) for c in self.http.call_args_list))
+        calls = self.http.call_count
+        with self.assertRaises(provider_limit.Waiting) as wait:
+            sources.fetch_page(
+                "fxembed", "status", "10", "guest-next", conversation=sources.Conversation(mirror=True)
+            )
+        self.assertEqual(wait.exception.provider, "fxembed_mirror")
+        self.assertEqual(self.http.call_count, calls)
+
+    def test_mirror_first_miss_cannot_invent_a_deletion_while_official_waits(self):
+        mirror = "https://mirror.example.org"
+        self.enterContext(patch.dict("os.environ", {"FXEMBED_SECONDARY_ORIGIN": mirror}))
+        self.db.execute("INSERT INTO provider_cooldowns VALUES('fxembed',now()+interval '1 hour')")
+        self.respond(404)
+        with self.assertRaises(provider_limit.Waiting) as wait:
+            sources.fetch_page("fxembed", "status", "10", None,
+                               conversation=sources.Conversation(prefer_mirror=True))
+        self.assertEqual(wait.exception.provider, "fxembed")
+        self.assertIsNone(wait.exception.previous)
+        self.http.assert_called_once()
+        self.assertTrue(self.http.call_args.args[1].startswith(mirror))
+        self.gate.enter.assert_not_called()
+
+    def test_exhausted_header_survives_validation_without_retrying_the_other_host(self):
+        mirror = "https://mirror.example.org"
+        self.enterContext(patch.dict("os.environ", {"FXEMBED_SECONDARY_ORIGIN": mirror}))
+        for raw in (b"not valid JSON", b'{"status": null}'):
+            with self.subTest(raw=raw):
+                self.db.execute("DELETE FROM provider_cooldowns")
+                self.http.reset_mock()
+                self.respond(headers={"RateLimit-Remaining": "0", "RateLimit-Reset": "80"})
+                self.response.read.return_value = raw
+                with self.assertRaises(sources.SourceError) as error:
+                    sources.fetch_page(
+                        "fxembed", "status", "10", None,
+                        conversation=sources.Conversation(prefer_mirror=True),
+                    )
+                self.assertEqual(error.exception.provider, "fxembed_mirror")
+                self.assertTrue(error.exception.limit_recorded)
+                self.assertAlmostEqual(error.exception.retry_after, 80, delta=2)
+                self.assertEqual(self.remaining(), 0)
+                self.http.assert_called_once()
+        self.gate.enter.assert_not_called()
+
+    def test_exhausted_primary_saves_post_without_querying_mirror_for_replies(self):
+        mirror = "https://mirror.example.org"
+        self.enterContext(patch.dict("os.environ", {"FXEMBED_SECONDARY_ORIGIN": mirror}))
+        post = {"id": "10", "author": {"id": "9"}, "text": "saved", "replies": 2}
+        self.respond(headers={"Retry-After": "75"}, body={"status": post})
+        items, cursor = sources.fetch_page("fxembed", "status", "10", None)
+        self.assertEqual(([item["id"] for item in items], cursor), (["10"], None))
+        self.http.assert_called_once()
+        self.assertAlmostEqual(self.remaining(), 75, delta=2)
+        self.assertEqual(self.remaining("fxembed_mirror"), 0)
+
+    def test_http_denial_cannot_be_overridden_by_ambiguous_suspension(self):
+        mirror = "https://mirror.example.org"
+        self.enterContext(patch.dict("os.environ", {"FXEMBED_SECONDARY_ORIGIN": mirror}))
+        for status in (401, 403):
+            self.http.reset_mock()
+            self.respond(status, body={"reason": "suspended", "id": "9"})
+            with self.assertRaises(UpstreamError) as error:
+                sources.public_profile("folio")
+            self.assertEqual(error.exception.status, status)
+            self.assertEqual(error.exception.provider, "fxembed")
+            self.http.assert_called_once()
 
     def test_queued_request_rechecks_shared_state_after_pacing(self):
         self.pace.side_effect = lambda *args: self.db.execute(
@@ -431,7 +557,8 @@ class ProviderLimit(TestCase):
             self.send("https://mirror.example.org")
         self.assertEqual(self.gate.enter.call_count, 2)
         self.assertEqual(self.gate.finish.call_count, 2)
-        self.assertAlmostEqual(self.remaining(), 65, delta=2)
+        self.assertEqual(self.remaining(), 0)
+        self.assertAlmostEqual(self.remaining("fxembed_mirror"), 65, delta=2)
         self.respond()
         self.send("https://api.twitterapi.io")
         self.assertEqual(self.gate.enter.call_count, 2)

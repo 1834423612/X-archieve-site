@@ -1,4 +1,4 @@
-"""One durable rate limit for public FxEmbed traffic across accounts and workers."""
+"""A durable cooldown per public provider, shared across accounts and workers."""
 
 import math
 import re
@@ -13,6 +13,8 @@ from .media import UpstreamError
 
 _monitored = ContextVar("monitor_provider_limit", default=False)
 _previous_error = ContextVar("previous_public_request_error", default=None)
+OFFICIAL = "fxembed"
+MIRROR = "fxembed_mirror"
 # FxEmbed v2 publishes a per-IP minute window. These delays apply only
 # when the server does not give a usable deadline, one level per probe.
 # https://docs.fxembed.com/api/introduction/
@@ -23,8 +25,9 @@ _WINDOWS = ("x-rate-limit-", "x-ratelimit-", "ratelimit-", "rate-limit-")
 class Waiting(Exception):
     """No HTTP attempt was made. Never trigger a fallback or consume a retry."""
 
-    def __init__(self, until):
+    def __init__(self, until, provider=OFFICIAL):
         super().__init__("Public provider cooling down")
+        self.provider = provider
         self.until = until
         self.previous = _previous_error.get()
 
@@ -40,68 +43,69 @@ def monitor():
         _monitored.reset(token)
 
 
-def _reserve(official):
+def _reserve(provider):
     # The deadline doubles as a single-probe lease. Its exact value is the
     # fence: a late response can never clear a newer cooldown.
     with connect() as db:
         row = db.execute(
-            """SELECT retry_at,retry_at>clock_timestamp() AS blocked,
-                      clock_timestamp()+interval '30 seconds' AS recheck
-               FROM provider_cooldowns WHERE provider='fxembed' FOR UPDATE"""
+            """SELECT retry_at,retry_at>clock_timestamp() AS blocked
+               FROM provider_cooldowns WHERE provider=%s FOR UPDATE""",
+            (provider,),
         ).fetchone()
         if not row:
             return None
         if row["blocked"]:
-            raise Waiting(row["retry_at"])
-        if not official:
-            # A previously leased mirror or a pinned mirror continuation
-            # cannot prove that the official server has recovered.
-            raise Waiting(row["recheck"])
+            raise Waiting(row["retry_at"], provider)
         return db.execute(
             """UPDATE provider_cooldowns SET retry_at=clock_timestamp()+interval '90 seconds'
-               WHERE provider='fxembed' RETURNING retry_at"""
+               WHERE provider=%s RETURNING retry_at""",
+            (provider,),
         ).fetchone()["retry_at"]
 
 
-def _hold_for_payload():
+def _hold_for_payload(provider):
     # Stop new admissions immediately when an exhausted response is still
     # streaming. Only this exact lease can be replaced by a shorter body hint.
     with connect() as db:
         hold = db.execute(
-            """INSERT INTO provider_cooldowns VALUES ('fxembed',clock_timestamp()+interval '90 seconds')
+            """INSERT INTO provider_cooldowns VALUES (%s,clock_timestamp()+interval '90 seconds')
                ON CONFLICT(provider) DO UPDATE SET retry_at=excluded.retry_at
-               WHERE provider_cooldowns.retry_at<=clock_timestamp() RETURNING retry_at"""
+               WHERE provider_cooldowns.retry_at<=clock_timestamp() RETURNING retry_at""",
+            (provider,),
         ).fetchone()
         return hold["retry_at"] if hold else None
 
 
-def _pause(delay, probe):
+def _pause(delay, probe, provider):
     # Independent of the job transaction. A manual pause, stale lease, or page
     # parse failure must not roll back a limit that the server already sent.
     with connect() as db:
         db.execute(
-            """INSERT INTO provider_cooldowns VALUES ('fxembed',clock_timestamp())
-               ON CONFLICT DO NOTHING"""
+            """INSERT INTO provider_cooldowns VALUES (%s,clock_timestamp())
+               ON CONFLICT DO NOTHING""",
+            (provider,),
         )
         row = db.execute(
             """SELECT retry_at,greatest(0,ceil(extract(epoch FROM retry_at-clock_timestamp()))) AS left
-               FROM provider_cooldowns WHERE provider='fxembed' FOR UPDATE"""
+               FROM provider_cooldowns WHERE provider=%s FOR UPDATE""",
+            (provider,),
         ).fetchone()
         if not delay:
             if row["retry_at"] != probe and row["left"] > 0:
                 return row["retry_at"], int(row["left"])
             level = db.execute(
-                """INSERT INTO provider_limit_state VALUES ('fxembed',1)
+                """INSERT INTO provider_limit_state VALUES (%s,1)
                    ON CONFLICT (provider) DO UPDATE SET level=least(provider_limit_state.level+1,3)
-                   RETURNING level"""
+                   RETURNING level""",
+                (provider,),
             ).fetchone()["level"]
             delay = DELAYS[level - 1]
         if row["retry_at"] != probe:
             delay = max(delay, int(row["left"]))
         until = db.execute(
             """UPDATE provider_cooldowns SET retry_at=clock_timestamp()+make_interval(secs=>%s)
-               WHERE provider='fxembed' RETURNING retry_at""",
-            (delay,),
+               WHERE provider=%s RETURNING retry_at""",
+            (delay, provider),
         ).fetchone()["retry_at"]
         return until, delay
 
@@ -223,6 +227,7 @@ class Request:
 
     def __init__(self, official):
         self.official = official
+        self.provider = OFFICIAL if official else MIRROR
         self.durable = _monitored.get()
         self.probe = self.status = None
         self.delay = 0
@@ -231,25 +236,27 @@ class Request:
 
     def __enter__(self):
         if self.durable:
-            self.probe = _reserve(self.official)
+            self.probe = _reserve(self.provider)
         if self.official:
             delay = official_gate.enter()
             if delay > 0:
                 if self.durable:
-                    until, _ = _pause(delay, self.probe)
-                    raise Waiting(until)
-                raise UpstreamError(429, delay)
+                    until, _ = _pause(delay, self.probe, self.provider)
+                    raise Waiting(until, self.provider)
+                error = UpstreamError(429, delay)
+                error.provider = self.provider
+                raise error
             if self.durable:
                 # Another lane can publish a limit during the coordinator round trip.
                 try:
                     with connect() as db:
                         row = db.execute(
-                            """SELECT retry_at FROM provider_cooldowns WHERE provider='fxembed'
+                            """SELECT retry_at FROM provider_cooldowns WHERE provider=%s
                                AND retry_at>clock_timestamp() AND retry_at IS DISTINCT FROM %s""",
-                            (self.probe,),
+                            (self.provider, self.probe),
                         ).fetchone()
                     if row:
-                        raise Waiting(row["retry_at"])
+                        raise Waiting(row["retry_at"], self.provider)
                 except Exception:
                     official_gate.finish(-1)
                     raise
@@ -259,7 +266,7 @@ class Request:
         if not self.delay or hint > self.delay:
             self.delay = hint or DELAYS[0]
             if self.durable:
-                _, self.delay = _pause(hint, self.probe)
+                _, self.delay = _pause(hint, self.probe, self.provider)
 
     def headers(self, status, headers):
         self.status = status
@@ -269,7 +276,7 @@ class Request:
         if wait:
             self.pause(wait)
         elif self.exhausted and self.durable and not self.probe:
-            self.probe = _hold_for_payload()
+            self.probe = _hold_for_payload(self.provider)
 
     def body(self, data):
         self.status = self.status or 200
@@ -297,6 +304,9 @@ class Request:
                 self.status = error.status
                 if error.status == 429 or error.retry_after or self.delay:
                     self.pause(error.retry_after)
+            if isinstance(error, Exception):
+                error.provider = self.provider
+                if self.delay:
                     error.retry_after = self.delay
                     error.limit_recorded = self.durable
             if self.durable:
@@ -306,6 +316,7 @@ class Request:
                 if not self.delay:
                     if self.status and (self.status == 408 or self.status >= 500):
                         previous = UpstreamError(self.status)
+                        previous.provider = self.provider
                     elif error and not self.status:
                         previous = error
                 _previous_error.set(previous)
@@ -318,8 +329,8 @@ class Request:
             ):
                 with connect() as db:
                     db.execute(
-                        "DELETE FROM provider_cooldowns WHERE provider='fxembed' AND retry_at=%s",
-                        (self.probe,),
+                        "DELETE FROM provider_cooldowns WHERE provider=%s AND retry_at=%s",
+                        (self.provider, self.probe),
                     )
         finally:
             if self.official:

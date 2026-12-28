@@ -9,7 +9,7 @@ import time
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from email.utils import parsedate_to_datetime
 from urllib.parse import urlencode, urlsplit
 
@@ -32,6 +32,8 @@ class SourceError(ValueError):
 
 def can_try_alternative(exc):
     """Only public, equivalent first-page requests can use another route."""
+    if getattr(exc, "retry_after", 0):
+        return False
     if isinstance(exc, UpstreamError):
         return can_switch(status=exc.status, retry_after=exc.retry_after)
     if isinstance(exc, SourceError):
@@ -65,6 +67,7 @@ class Conversation:
     previous: set[str] = field(default_factory=set)
     mirror: bool = False
     revisited: set[str] = field(default_factory=set)
+    prefer_mirror: bool = False
 
 
 PARSE_ERRORS = (ValueError, TypeError, KeyError, AttributeError, OverflowError, OSError)
@@ -73,8 +76,26 @@ _pace_lock = threading.Lock()
 _host_locks = {}
 _dispatch_locks = {}
 _client = ContextVar("public_api_pool", default=None)
-_pause_until = 0
+_pause_until = {}
+_attempt = ContextVar("public_provider_attempt", default=None)
 OFFICIAL = "https://api.fxtwitter.com"
+
+
+@contextmanager
+def _public_origin(origin):
+    """Carry quota and issuer through validation of a successful HTTP body."""
+    attempt = provider_limit.Request(origin == OFFICIAL)
+    token = _attempt.set(attempt)
+    try:
+        yield attempt
+    except (UpstreamError, SourceError, OSError, urllib3.exceptions.HTTPError) as exc:
+        exc.provider = attempt.provider
+        if attempt.delay:
+            exc.retry_after = attempt.delay
+            exc.limit_recorded = attempt.durable
+        raise
+    finally:
+        _attempt.reset(token)
 
 
 def secondary_origin():
@@ -119,7 +140,12 @@ def pace(endpoint):
         if delay > 12 and _client.get() is not None:
             # A long remaining-budget interval must not hold a lease or
             # block graceful shutdown. The queue refunds an unsent request.
-            raise provider_limit.Waiting(datetime.now(timezone.utc) + timedelta(seconds=delay))
+            provider = (
+                provider_limit.OFFICIAL if endpoint.startswith(OFFICIAL + "/") else provider_limit.MIRROR
+            )
+            raise provider_limit.Waiting(
+                datetime.now(UTC) + timedelta(seconds=delay), provider
+            )
         if delay > 0:
             time.sleep(delay)
         _next_request[host] = time.monotonic() + public_interval(endpoint.startswith(OFFICIAL + "/"))
@@ -185,6 +211,8 @@ def check_visibility(endpoint, data):
         elif str(owner.get("screen_name", target)).lower() != target.lower():
             return
         if data.get("reason") == "suspended" or owner.get("reason") == "suspended":
+            if str(data.get("code")) in ("401", "403"):
+                raise UpstreamError(int(data["code"]))
             # A timeline, an isolated handle lookup and a numeric echo can
             # never establish an account suspension on their own. Keep only
             # fields actually provided by the response, including on HTTP 4xx.
@@ -253,14 +281,23 @@ def _dispatch(endpoint, params, headers):
     mirror = secondary_origin() or os.getenv("FXEMBED_PROFILE_ORIGIN", "").rstrip("/")
     if not official and not (mirror and endpoint.startswith(mirror + "/")):
         return _request_json(endpoint, params, headers)
-    attempt = provider_limit.Request(official)
+    attempt = _attempt.get()
+    if attempt is None or attempt.official != official:
+        attempt = provider_limit.Request(official)
     # Library callers outside the queue have no database transaction or lease.
     # Workers always recheck the durable deadline after host pacing instead.
     if not attempt.durable:
+        # Keep a rejected target on hold even if a direct caller changes host.
+        path = urlsplit(endpoint).path
         with _pace_lock:
-            remaining = math.ceil(_pause_until - time.monotonic())
+            pauses = _pause_until or {}
+            until = max(pauses.get(attempt.provider, 0), pauses.get(path, 0))
+            remaining = math.ceil(until - time.monotonic())
         if remaining > 0:
-            raise UpstreamError(429, remaining)
+            exc = UpstreamError(429, remaining)
+            exc.provider = attempt.provider
+            exc.waiting = True
+            raise exc
     try:
         with attempt:
             data = _request_json(endpoint, params, headers, attempt)
@@ -269,7 +306,10 @@ def _dispatch(endpoint, params, headers):
     finally:
         if not attempt.durable and attempt.delay:
             with _pace_lock:
-                _pause_until = max(_pause_until, time.monotonic() + attempt.delay)
+                now = time.monotonic()
+                _pause_until = {k: v for k, v in (_pause_until or {}).items() if v > now}
+                for key in (attempt.provider, path):
+                    _pause_until[key] = max(_pause_until.get(key, 0), now + attempt.delay)
 
 
 def _request_json(endpoint, params, headers, attempt=None):
@@ -318,6 +358,8 @@ def _request_json(endpoint, params, headers, attempt=None):
                         and response.status in (401, 403, 404, 410)
                         and not params.get("cursor")
                     ):
+                        if response.status in (401, 403) and isinstance(reason, dict):
+                            reason = {**reason, "code": response.status}
                         check_visibility(endpoint, reason)
                 raise UpstreamError(
                     response.status, provider_limit.retry_after(response.headers.get("Retry-After", ""))
@@ -341,7 +383,7 @@ def iso_time(value):
     if value is None:
         return None
     if isinstance(value, (float, int)):
-        return datetime.fromtimestamp(value, timezone.utc).isoformat()
+        return datetime.fromtimestamp(value, UTC).isoformat()
     try:
         return datetime.fromisoformat(value).isoformat()
     except ValueError:
@@ -514,6 +556,7 @@ def _read_profile(origin, name, expected=None):
     }
 
 
+@_public_origin(OFFICIAL)
 def _verify_suspension(name, uid, *, reported=False):
     # Anonymous handle responses sometimes label an active account suspended.
     # A numeric lookup must confirm the same UID and handle before binding.
@@ -557,8 +600,17 @@ def public_profile(name, *, secondary_only=False, official_only=False, prior_uid
     primary_failure = None
     for origin in origins:
         try:
-            return _read_profile(origin, name)
+            with _public_origin(origin):
+                return _read_profile(origin, name)
+        except provider_limit.Waiting:
+            if primary_failure:
+                raise primary_failure
+            raise
         except (UpstreamError, SourceError, OSError, urllib3.exceptions.HTTPError) as exc:
+            if primary_failure and getattr(exc, "waiting", False):
+                raise primary_failure
+            if getattr(exc, "retry_after", 0):
+                raise
             if isinstance(exc, SourceError) and exc.code == "profile_unconfirmed":
                 # A mirror-only worker must not bypass the official lane.
                 if secondary_only:
@@ -628,7 +680,7 @@ def _status_request(origin, path, key, target, params):
         and isinstance(row.get("author"), dict)
         and row["author"].get("protected")
     ):
-        raise SourceError("Unexpected protected result", "invalid_response", retryable=True)
+        raise SourceError("Unexpected protected result", "invalid_response")
     try:
         items = convert(row, False)
         for item in items:
@@ -647,16 +699,28 @@ def _status_request(origin, path, key, target, params):
 
 def _supplement_comments(mirror, path, key, target, params, original, items):
     """A successful post may still omit the requested comment array."""
+    cursor = original.get("cursor")
+    bottom = cursor.get("bottom") if isinstance(cursor, dict) else cursor
+    if bottom:
+        return original, OFFICIAL
     replies = original.get("replies")
-    if isinstance(replies, list):
-        cursor = original.get("cursor")
-        bottom = cursor.get("bottom") if isinstance(cursor, dict) else cursor
-        if replies or bottom or original.get("thread") or params["ranking_mode"] != "recency":
-            return original, OFFICIAL
+    if isinstance(replies, list) and (
+        replies or original.get("thread") or params["ranking_mode"] != "recency"
+    ):
+        return original, OFFICIAL
     try:
-        data, rows = _status_request(mirror, path, key, target, params)
+        with _public_origin(mirror):
+            data, rows = _status_request(mirror, path, key, target, params)
+    except provider_limit.Waiting:
+        return original, OFFICIAL
     except (UpstreamError, SourceError, OSError, urllib3.exceptions.HTTPError) as exc:
-        if isinstance(exc, UpstreamError) and (exc.status == 429 or exc.retry_after):
+        if (
+            isinstance(exc, SourceError)
+            and exc.code in ("post_deleted", "post_suspended", "post_unavailable")
+            and not getattr(exc, "retry_after", 0)
+        ):
+            return original, OFFICIAL
+        if not getattr(exc, "waiting", False) and not can_try_alternative(exc):
             raise
         return original, OFFICIAL
     if rows[0]["author"]["id"] != items[0]["author"]["id"] or not isinstance(
@@ -676,12 +740,14 @@ def public_status(target, cursor, conversation):
         raise SourceError("Original origin disabled", "mirror_disabled")
     if cursor or conversation.ranking == "recency":
         routes = routes[:1]
-    origins = (OFFICIAL, mirror) if mirror else (OFFICIAL,)
-    if cursor:
-        origins = (mirror if conversation.mirror else OFFICIAL,)
     transient = failure = None
     remaining = 6  # Preserve the former three endpoint / two host ceiling.
     for index, (name, path, key) in enumerate(routes):
+        origins = (OFFICIAL, mirror) if mirror else (OFFICIAL,)
+        if cursor:
+            origins = (mirror if conversation.mirror else OFFICIAL,)
+        elif index == 0 and mirror and conversation.prefer_mirror:
+            origins = (mirror, OFFICIAL)
         params = (
             {"ranking_mode": conversation.ranking, "cursor": cursor} if name == routes[0][0] else {}
         )
@@ -692,18 +758,37 @@ def public_status(target, cursor, conversation):
                 break
             remaining -= 1
             try:
-                data, items = _status_request(origin, path, key, target, params)
+                with _public_origin(origin) as attempt:
+                    data, items = _status_request(origin, path, key, target, params)
+            except provider_limit.Waiting:
+                if origin == OFFICIAL or cursor or origin == origins[0]:
+                    raise
+                # A blocked optional mirror neither spent a call nor invalidated
+                # the primary error. Keep trying the remaining official routes.
+                mirror = None
+                remaining += 1
+                continue
             except (UpstreamError, SourceError, OSError, urllib3.exceptions.HTTPError) as exc:
+                if origin != OFFICIAL and origin != origins[0] and getattr(exc, "waiting", False):
+                    mirror = None
+                    remaining += 1
+                    continue
                 if cursor or not can_try_alternative(exc):
                     # Do not let an anonymous mirror permanently mark a post
                     # deleted when the official service is down.
                     if (
                         origin != OFFICIAL
-                        and transient
+                        and not getattr(exc, "retry_after", 0)
                         and isinstance(exc, SourceError)
                         and exc.code in ("post_deleted", "post_suspended", "post_unavailable")
                     ):
-                        raise transient from exc
+                        if transient:
+                            raise transient from exc
+                        unconfirmed = SourceError(
+                            "Unconfirmed mirror result", "invalid_response", retryable=True
+                        )
+                        unconfirmed.provider = provider_limit.MIRROR
+                        raise unconfirmed from exc
                     raise
                 failure = exc
                 if isinstance(exc, UpstreamError) and exc.status == 404:
@@ -718,7 +803,10 @@ def public_status(target, cursor, conversation):
                 count = data[key].get("replies")
                 if type(count) is int and 0 <= count < 2**63:
                     conversation.reported = count
-                    if count > 0 and params and not cursor and origin == OFFICIAL and mirror:
+                    if (
+                        count > 0 and params and not cursor and origin == OFFICIAL
+                        and mirror and origins[0] == OFFICIAL and not attempt.delay
+                    ):
                         data, origin = _supplement_comments(
                             mirror, path, key, target, params, data, items
                         )
@@ -866,12 +954,13 @@ def fetch_page(
                 if isinstance(row.get("author"), dict) and row["author"].get("id") == uid
             ]
             next_cursor = None
-        elif conversation.endpoint == "fxembed-v2-conversation" and isinstance(
-            data.get("replies"), list
+        elif conversation.endpoint == "fxembed-v2-conversation" and (
+            isinstance(data.get("replies"), list) or (not cursor and data.get("cursor"))
         ):
-            conversation.has_replies = True
+            conversation.has_replies = isinstance(data.get("replies"), list)
             rows = conversation_rows(
-                target, data["replies"], data.get("thread"), conversation.previous,
+                target, data["replies"] if conversation.has_replies else [],
+                data.get("thread"), conversation.previous,
                 revisited=conversation.revisited,
             )
             tokens = data.get("cursor") or {}
@@ -900,7 +989,7 @@ def fetch_page(
             # Explicitly accept a filtered guest subset only as a first-page
             # supplement. Never ask the mirror to relay to the official API.
             params["partial"] = "1"
-        with route_health.watch(secondary, profile, cursor, target):
+        with route_health.watch(secondary, profile, cursor, target), _public_origin(origin):
             data = request_json(origin + "/2/" + path, params, {})
             if not cursor:
                 check_visibility("/2/" + path, data)
