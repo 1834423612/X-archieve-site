@@ -135,6 +135,19 @@ class MirrorTests(TestCase):
         self.assertEqual(saved["failures"], 2)
         self.assertEqual(saved["page"]["token"], "stay-here")
 
+    def test_mirror_backoff_starts_after_request_finishes(self):
+        self.stalled()
+        earliest = self.db.execute(
+            "SELECT clock_timestamp()+interval '60 seconds' AS deadline"
+        ).fetchone()["deadline"]
+        mirror_progress.save(
+            self.db, "9", "statuses", {}, None, None, 0, retry=True, limited=0, budget=25
+        )
+        deadline = self.db.execute(
+            "SELECT retry_at FROM public_mirror_progress WHERE user_id='9'"
+        ).fetchone()["retry_at"]
+        self.assertGreaterEqual(deadline, earliest)
+
     def test_guest_progress_shared_across_backlog_jobs_but_not_lists(self):
         self.stalled()
         self.cool_primary()

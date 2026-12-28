@@ -175,9 +175,11 @@ def save(db, uid, route, saved, items, token, added, *, retry, limited, budget):
             head = previous.get("head") or [i["id"] for i in items if not i.get("_context")][:6] or head
     db.execute(
         """INSERT INTO public_mirror_progress(user_id,route,retry_at,page,head,failures,idle_rounds)
-           VALUES (%s,%s,now()+make_interval(secs=>%s),%s,%s,%s,%s)
+           -- Immediate pages must remain claimable within this transaction.
+           VALUES (%s,%s,CASE WHEN %s=0 THEN now() ELSE clock_timestamp()+make_interval(secs=>%s) END,
+                   %s,%s,%s,%s)
            ON CONFLICT(user_id,route) DO UPDATE SET checked_at=clock_timestamp(),
              retry_at=excluded.retry_at, page=excluded.page,head=excluded.head,
              failures=excluded.failures,idle_rounds=excluded.idle_rounds""",
-        (uid, route, delay, Jsonb(page) if page else None, head, failures, idle),
+        (uid, route, delay, delay, Jsonb(page) if page else None, head, failures, idle),
     )
