@@ -13,8 +13,9 @@ const requestFields = [
 ];
 const responseFields = [
   "accept-ranges", "allow", "content-disposition", "content-encoding",
-  "content-length", "content-range", "content-type", "etag", "last-modified",
-  "location", "retry-after", "www-authenticate",
+  "content-length", "content-range", "content-security-policy", "content-type",
+  "cross-origin-resource-policy", "etag", "last-modified", "location",
+  "retry-after", "www-authenticate", "x-content-type-options",
 ];
 
 const adminName = /^xarchive_fx_admin(?:\s*=|$)/;

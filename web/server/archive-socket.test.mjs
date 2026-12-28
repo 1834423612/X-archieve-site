@@ -184,6 +184,37 @@ test("media preserves signed redirects, byte ranges, HEAD and direct proxy overr
   assert.equal((await forward(request("/api/media/12"), socket)).status, 416);
 });
 
+test("private media retains its isolation headers without forwarding arbitrary upstream metadata", async (t) => {
+  const isolation = {
+    "X-Content-Type-Options": "nosniff",
+    "Content-Security-Policy": "default-src 'none'; sandbox",
+    "Cross-Origin-Resource-Policy": "same-origin",
+  };
+  const socket = await fixture(t, (_req, res) => {
+    res.writeHead(206, {
+      ...isolation,
+      "Content-Range": "bytes 0-2/6",
+      "Cache-Control": "public, max-age=3600",
+      "Access-Control-Allow-Origin": "*",
+      "X-Internal-Metadata": "private",
+      "Set-Cookie": "unrelated=1",
+    });
+    res.end("abc");
+  });
+  for (const method of ["GET", "HEAD"]) {
+    const response = await forward(request("/api/personal/media/50/854/1", {
+      method, headers: { range: "bytes=0-2" },
+    }), socket);
+    assert.equal(response.status, 206);
+    assert.equal(await response.text(), method === "HEAD" ? "" : "abc");
+    for (const [key, value] of Object.entries(isolation))
+      assert.equal(response.headers.get(key), value, key);
+    assert.equal(response.headers.get("cache-control"), "private, no-store");
+    for (const key of ["access-control-allow-origin", "x-internal-metadata", "set-cookie"])
+      assert.equal(response.headers.has(key), false, key);
+  }
+});
+
 test("empty responses preserve headers and do not synthesize a body", async (t) => {
   const socket = await fixture(t, (_req, res) => {
     res.writeHead(204, { Allow: "OPTIONS, GET", Connection: "close" });
