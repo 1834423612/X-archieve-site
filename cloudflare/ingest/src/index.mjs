@@ -130,7 +130,7 @@ async function publish({ key, stage, bytes, mime, sha256 }, env) {
       await bucket.put(key, staged.body, {
         onlyIf: new Headers({ 'If-None-Match': '*' }),
         sha256,
-        customMetadata: { sha256, xmedia: '2' },
+        customMetadata: { sha256, xmedia: '1' },
         httpMetadata: { contentType: mime, cacheControl: 'private, no-store' },
       })
     } finally {
@@ -144,7 +144,7 @@ async function publish({ key, stage, bytes, mime, sha256 }, env) {
     stored.size !== bytes ||
     stored.httpMetadata?.contentType !== mime ||
     stored.customMetadata?.sha256 !== sha256 ||
-    stored.customMetadata?.xmedia !== '2'
+    stored.customMetadata?.xmedia !== '1'
   ) {
     await stored.body.cancel()
     throw new Fault('PATH_CONFLICT', 409)
@@ -157,30 +157,30 @@ async function publish({ key, stage, bytes, mime, sha256 }, env) {
 }
 const hex = (buffer) => Array.from(new Uint8Array(buffer), (n) => n.toString(16).padStart(2, '0')).join('')
 const routes = {
-  '/v2/probe': ['bucket'],
-  '/v2/stage': ['bucket', 'url', 'kind', 'limit'],
-  '/v2/publish': ['bucket', 'stage', 'key', 'bytes', 'mime', 'sha256'],
-  '/v2/discard': ['bucket', 'stage'],
+  '/v1/probe': ['bucket'],
+  '/v1/stage': ['bucket', 'url', 'kind', 'limit'],
+  '/v1/publish': ['bucket', 'stage', 'key', 'bytes', 'mime', 'sha256'],
+  '/v1/discard': ['bucket', 'stage'],
 }
 async function route(request, env) {
   authenticate(request, env)
   const { pathname, search } = new URL(request.url)
   if (search) throw new Fault('NO_QUERY')
-  if (pathname === '/v2/health' && request.method === 'GET')
-    return json({ version: 2, bucket: env.BUCKET_NAME, maxBytes: maxSize(env) })
+  if (pathname === '/v1/health' && request.method === 'GET')
+    return json({ version: '1.0', bucket: env.BUCKET_NAME, maxBytes: maxSize(env) })
   if (!Object.hasOwn(routes, pathname) || request.method !== 'POST') throw new Fault('NOT_FOUND', 404)
   const body = await readJson(request)
   if (Object.keys(body).some((k) => !routes[pathname].includes(k))) throw new Fault('INVALID_BODY')
   if (body.bucket !== env.BUCKET_NAME) throw new Fault('WRONG_BUCKET', 409)
-  if (pathname === '/v2/probe') {
+  if (pathname === '/v1/probe') {
     const maxBytes = maxSize(env)
     const stage = crypto.randomUUID().replaceAll('-', '')
     const saved = await env.MEDIA.put(tempKey(stage), crypto.getRandomValues(new Uint8Array(32)))
     return json({ stage, etag: saved.etag, maxBytes })
   }
-  if (pathname === '/v2/stage') return json(await stage(body, env))
+  if (pathname === '/v1/stage') return json(await stage(body, env))
   if (typeof body.stage !== 'string' || !/^[a-f0-9]{32}$/.test(body.stage)) throw new Fault('INVALID_STAGE')
-  if (pathname === '/v2/publish') return json(await publish(body, env))
+  if (pathname === '/v1/publish') return json(await publish(body, env))
   await env.MEDIA.delete(tempKey(body.stage))
   return json({ ok: true })
 }

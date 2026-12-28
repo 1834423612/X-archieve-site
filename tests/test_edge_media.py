@@ -28,7 +28,7 @@ class EdgeQueue(TestCase):
         self.s3 = self.enterContext(patch("worker.media.bucket_client")).return_value
         self.s3.head_object.return_value = {
             "ContentLength": 42, "ContentType": "image/png", "ETag": '"abc"',
-            "Metadata": {"sha256": SHA, "xmedia": "2"},
+            "Metadata": {"sha256": SHA, "xmedia": "1"},
         }
         self.request = self.enterContext(patch("worker.edge_media.Client.call", side_effect=self.edge))
         self.conn = self.enterContext(connect())
@@ -125,7 +125,7 @@ class EdgeTransport(TestCase):
                 client.call("stage", {"kind":"image"})
             self.assertTrue(caught.exception.retryable)
             params = pool.return_value.urlopen.call_args
-            self.assertEqual(params.args, ("POST", "/v2/stage"))
+            self.assertEqual(params.args, ("POST", "/v1/stage"))
             self.assertFalse(params.kwargs["redirect"])
             self.assertEqual(json.loads(params.kwargs["body"]), {"bucket":"private-test", "kind":"image"})
             self.assertNotIn(CONFIG["ARCHIVE_MEDIA_WORKER_TOKEN"], str(caught.exception))

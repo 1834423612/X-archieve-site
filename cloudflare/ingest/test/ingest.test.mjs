@@ -76,7 +76,7 @@ before(async () => {
 })
 after(async () => mf?.dispose())
 async function call(path, body, expected = 200, secret = token) {
-  const res = await mf.dispatchFetch('https://archive.invalid/v2/' + path, {
+  const res = await mf.dispatchFetch('https://archive.invalid/v1/' + path, {
     method: body ? 'POST' : 'GET',
     headers: {
       authorization: 'Bearer ' + secret,
@@ -101,7 +101,7 @@ function publication({ stage, sha256, bytes, mime }, n = 'a') {
 }
 test('authenticate, enforce bucket, host, format and body allowlists before fetching', async () => {
   await call('health', null, 401, 'bad')
-  assert.equal((await call('health')).bucket, bucket)
+  assert.deepEqual(await call('health'), { bucket, version: '1.0', maxBytes: 512 * 1024 * 1024 })
   await call('stage', { ...png, bucket: 'other' }, 409)
   await call('stage', { ...png, headers: {} }, 400)
   for (const url of [
@@ -113,6 +113,25 @@ test('authenticate, enforce bucket, host, format and body allowlists before fetc
   ])
     await call('stage', { ...png, url }, 400)
   assert.equal(requests.length, 0)
+})
+test('v1 deployment with only a token digest rejects missing or incorrect credentials', async () => {
+  const instance = await runtime(bucket, '', upstream, { API_TOKEN_SHA256: hash(token) })
+  try {
+    for (const [authorization, status] of [
+      ['', 401],
+      ['Bearer ' + hash(token), 401],
+      ['Basic ' + token, 401],
+      ['Bearer ' + token, 200],
+    ]) {
+      const res = await instance.dispatchFetch('https://archive.invalid/v1/health', {
+        headers: { authorization },
+      })
+      assert.equal(res.status, status)
+      await res.text()
+    }
+  } finally {
+    await instance.dispose()
+  }
 })
 test('deployment probe creates and removes only a temporary object', async () => {
   await call('probe', { bucket: 'other' }, 409)

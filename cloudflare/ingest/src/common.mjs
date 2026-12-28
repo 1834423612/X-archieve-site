@@ -1,4 +1,5 @@
 import { createHash, timingSafeEqual } from 'node:crypto'
+import { Buffer } from 'node:buffer'
 
 export class Fault extends Error {
   constructor(code, status = 400, retryable = false, retryAfter = 0) {
@@ -11,18 +12,22 @@ export class Fault extends Error {
 const encode = new TextEncoder()
 const digest = (text) => createHash('sha256').update(text).digest()
 export function authenticate(request, env) {
-  if (
-    typeof env.API_TOKEN !== 'string' ||
-    env.API_TOKEN.length < 32 ||
-    !env.MEDIA ||
-    !env.BUCKET_NAME ||
-    env.BUCKET_NAME === 'replace-with-private-bucket'
-  ) {
+  if (!env.MEDIA || !env.BUCKET_NAME || env.BUCKET_NAME === 'replace-with-private-bucket') {
     throw new Fault('NOT_CONFIGURED', 503)
   }
-  if (
-    !timingSafeEqual(digest(request.headers.get('authorization') || ''), digest('Bearer ' + env.API_TOKEN))
-  ) {
+  // Managed deployments can provision just the verifier. Never accept the
+  // verifier itself as a bearer credential or downgrade on a malformed value.
+  let expected
+  if (env.API_TOKEN_SHA256 !== undefined) {
+    if (!/^[a-f0-9]{64}$/.test(env.API_TOKEN_SHA256)) throw new Fault('NOT_CONFIGURED', 503)
+    expected = Buffer.from(env.API_TOKEN_SHA256, 'hex')
+  } else {
+    if (typeof env.API_TOKEN !== 'string' || !/^[!-~]{32,512}$/.test(env.API_TOKEN))
+      throw new Fault('NOT_CONFIGURED', 503)
+    expected = digest(env.API_TOKEN)
+  }
+  const auth = request.headers.get('authorization') || ''
+  if (!/^Bearer [!-~]{32,512}$/.test(auth) || !timingSafeEqual(digest(auth.slice(7)), expected)) {
     throw new Fault('UNAUTHORIZED', 401)
   }
 }

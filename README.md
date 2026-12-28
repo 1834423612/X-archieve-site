@@ -211,7 +211,7 @@ set -a; source .env; set +a
 
 ### 写入与校验
 
-希望媒体采集绕开服务器带宽时，请按 [Cloudflare 采集 Worker 部署指南](cloudflare/ingest/README.md) 绑定同一个私有 R2 桶。它与上面的签名读取 Worker 可独立启用。后端配置 `ARCHIVE_MEDIA_WORKER_URL` 和 `ARCHIVE_MEDIA_WORKER_TOKEN` 后，队列自动优先使用采集 Worker，不会在失败后自行切换到服务器下载。两项均留空时沿用下方默认流程。
+希望媒体采集绕开服务器带宽时，请按 [Cloudflare 采集 Worker v1.0 部署指南](cloudflare/ingest/README.md) 直接绑定本站现有的 `R2_BUCKET`，保持桶的公开访问关闭。它与上面的签名读取 Worker 可独立启用。后端配置 `ARCHIVE_MEDIA_WORKER_URL` 和 `ARCHIVE_MEDIA_WORKER_TOKEN` 后，队列自动优先使用采集 Worker，不会在失败后自行切换到服务器下载。两项均留空时沿用下方默认流程。
 
 帖子附件、头像和头图通过 `media_slots` 标记用途，底层采用共享的 SHA-256 对象库。相同字节可以被多个角色引用。对象键末尾的上传代号用于区分不同上传，避免重试或回收时误删仍在使用的文件。
 

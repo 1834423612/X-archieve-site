@@ -1,13 +1,15 @@
-# X Archive 媒体采集 Worker 2.0
+# X Archive 媒体采集 Worker v1.0
 
-把 X CDN 的媒体直接写进站点使用的私有 R2 桶。适合已经在用 R2，希望减少服务器上下行流量的站点。使用 ZIP 时，`worker.js` 已打包好，可直接粘贴。本站后端也要更新到包含 `worker/edge_media.py` 的版本。
+直接使用本站现有的 `R2_BUCKET`，无需另建桶。“私有”指关闭存储桶的公开访问。Worker 通过 `MEDIA` 绑定写文件，访问者通过本站授权后查看。这个目录包含采集 Worker 的完整源码、配置模板、测试和打包脚本，跟随主仓库维护。后端接入代码位于 `worker/edge_media.py`。
+
+如果已经部署，日常更新见下方“更新已有 Worker”。首次使用可以直接粘贴发布包里的 `worker.js`，也可从源码部署。
 
 **流量路径**　X CDN → Cloudflare Worker → 私有 R2。服务器依旧抓取帖子和资料，给 Worker 发送媒体地址，接收小型 JSON 回执，并对新对象发 S3 HEAD 请求。浏览器预览、离线包、代理下载、导入和备份是其他路径。想让预览也绕开服务器，可另外部署仓库中的 `cloudflare/media.mjs` 签名读取服务。两者使用不同的子域和密钥。
 
 ## 在 Cloudflare 面板部署
 
 1. 打开 **R2 对象存储**，找到本站的私有桶。保持公开访问关闭。进入设置，在[对象生命周期规则](https://developers.cloudflare.com/r2/buckets/object-lifecycles/)中仅为前缀 `__xmedia_tmp/` 添加 1 天后删除对象的规则，保留中止未完成分片上传的规则。保存前检查前缀，**留空会影响整个桶，切勿对 `objects/` 设置过期清理**。
-2. 打开 **Workers 和 Pages**，新建一个独立 Worker，例如 `x-archive-ingest`，先部署默认模板。在设置中添加[兼容性标记](https://developers.cloudflare.com/workers/runtime-apis/nodejs/) `nodejs_compat`，兼容日期按 `wrangler.jsonc` 设置为 `2026-12-28`。
+2. 打开 **Workers 和 Pages**，新建一个独立 Worker，例如 `xarchieve-ingest`，先部署默认模板。在设置中添加[兼容性标记](https://developers.cloudflare.com/workers/runtime-apis/nodejs/) `nodejs_compat`，兼容日期按 `wrangler.jsonc` 设置为 `2026-12-28`。
 3. 按下表添加一个 R2 绑定、两个变量和一个[加密密钥](https://developers.cloudflare.com/workers/configuration/secrets/)。在密码管理器中生成独立的 64 位随机十六进制字符串作为密钥。也可以在可信的本机终端用 `openssl rand -hex 32` 生成，勿把结果贴进聊天或代码。
 4. 编辑代码，全选替换为 ZIP 中 `worker.js` 的完整内容，保存并部署。复制 Worker 的 HTTPS 根地址。不要用原先签名读取服务的地址。浏览器直接打开没有授权的地址时，收到 401 是正常现象。
 
@@ -17,6 +19,8 @@
 | 变量和密钥 → 文本 | `BUCKET_NAME` | 与后端 `R2_BUCKET` 完全一致的桶名 |
 | 变量和密钥 → 文本 | `MAX_MIB` | `512`，可设 1 到 4096，实际取后端与 Worker 上限的较小值 |
 | 变量和密钥 → 密钥 | `API_TOKEN` | 刚才生成的随机值 |
+
+已通过自动化配置的实例可能只有 `API_TOKEN_SHA256` 密钥，值为后端随机令牌的 SHA-256 小写十六进制摘要。它优先于 `API_TOKEN`。更新时保留原密钥，后端继续使用令牌原文。手动部署时按上表只设 `API_TOKEN` 即可。
 
 Worker 不需要数据库地址、R2 的 S3 密钥、X 登录凭据、D1 或 Cloudflare Queues。媒体 URL 可能含有临时查询参数，按私密信息处理。只接入自己控制的 Worker，关闭请求正文和授权头日志。
 
@@ -31,7 +35,7 @@ ARCHIVE_MEDIA_WORKER_TOKEN=替换成上面生成的同一个密钥
 ARCHIVE_MEDIA_WORKERS=1
 ```
 
-将示例域名换成上一步复制的地址，不带路径、端口、查询串或 `/v2`。媒体并发从 1 开始，使下载与翻页分开。有余量时可以提高到 2，最高 4。0 会让媒体与主抓取任务串行执行。
+将示例域名换成上一步复制的地址，不带路径、端口、查询串或 `/v1`。媒体并发从 1 开始，使下载与翻页分开。有余量时可以提高到 2，最高 4。0 会让媒体与主抓取任务串行执行。
 
 在宝塔终端执行以下两行。若使用面板独立的 Python 虚拟环境，先激活该环境。
 
@@ -40,7 +44,7 @@ cd /www/wwwroot/xarchive
 ./scripts/run --check-media-worker
 ```
 
-这一步写入随机 32 字节的临时对象，经本站的 S3 客户端核对 ETag 和长度，然后请求清理。它不联系 X，不启动网站，不运行数据库迁移。看到“媒体 Worker 与 R2 桶核验通过”后，重启宝塔中运行本站后端的 Python 项目。前端如果也更新了，照常构建并重启 Node 项目。仅改采集配置无需重新构建前端。
+这一步写入随机 32 字节的临时对象，经本站的 S3 客户端核对 ETag 和长度，然后请求清理。它不联系 X，不启动网站，不运行数据库迁移。看到“媒体 Worker 与 R2 桶核验通过”后，重启宝塔中运行本站后端的 Python 项目。前端如果也更新了，照常构建并重启 Node 项目。仅改采集配置无需重新构建前端。用 `scripts/run` 启动的开发服务会在 `.env` 变化后排空当前任务，重新读取采集地址和令牌。若已从进程环境传入任意一项，请在进程环境中配置完整的一对并重启服务。
 
 用一条允许归档、尚未保存的图片帖和一条 MP4 帖验证。检查站内状态、预览和 Worker 调用记录。已有相同哈希时，队列会直接复用有效副本。临时数据在正常情况下随即清理，断网或进程中断时由桶生命周期兜底。
 
@@ -62,7 +66,20 @@ cd /www/wwwroot/xarchive
 - 每次下载边读边计算 SHA-256，以 8 MiB 分片暂存。图像检查文件标识、尺寸和支持的文件尾特征。视频检查 MP4 容器、轨道、编码、尺寸和时长，索引区上限 8 MiB。这里没有逐帧解码或 HLS 拼接。需要原有本地媒体校验和 HLS 恢复能力时，保留原下载路径。
 - PostgreSQL 继续管理租约、重试、权限和去重。后端按哈希选择既有对象，或预留新的 `objects/前两位/完整哈希/上传代号`。Worker 对新键执行条件写入并读回校验哈希。后端核对对象元数据和任务归属后才发布。头像、头图、正文附件的角色保留在 `media_slots`，同一文件可有多个角色。不要手工改名或移动桶中的对象。
 - 数据落库确认和媒体可用是两个阶段。启用后会有额外的 R2 暂存、读回和删除操作。大视频需要核对 [Workers 运行限制](https://developers.cloudflare.com/workers/platform/limits/) 与自己的套餐，配置的文件上限不代表每次都能在 CPU 和请求时限内完成。
-- 这套协议由本站调度，不能直接接入初版 v1 客户端。`GET /v2/health` 与 `POST /v2/probe`、`/v2/stage`、`/v2/publish`、`/v2/discard` 均需 `Authorization: Bearer <API_TOKEN>`。POST 仅接受 JSON，包含 `bucket`，最大 16 KiB。`stage` 另需 `url,kind,limit`，`publish` 另需 `stage,key,bytes,mime,sha256`，`discard` 只接收额外的 `stage`。发布响应丢失后，同一键可重复核验。错误只返回分类、是否可重试和可选等待时间。
+- v1.0 由本站调度。`GET /v1/health` 与 `POST /v1/probe`、`/v1/stage`、`/v1/publish`、`/v1/discard` 均需 `Authorization: Bearer <API_TOKEN>`。POST 仅接受 JSON，包含 `bucket`，最大 16 KiB。`stage` 另需 `url,kind,limit`，`publish` 另需 `stage,key,bytes,mime,sha256`，`discard` 只接收额外的 `stage`。发布响应丢失后，同一键可重复核验。错误只返回分类、是否可重试和可选等待时间。
+
+## 更新已有 Worker
+
+在已登录 Wrangler 且有目标账户权限的环境中，确认 `wrangler.local.jsonc` 已指向对应的 Worker 和当前桶。从站点仓库根目录执行以下命令，更新采集代码后验证读写权限。Worker 仍使用已经配置的密钥。
+
+```sh
+cd cloudflare/ingest
+npm ci
+npm test
+npm run deploy
+cd ../..
+./scripts/run --check-media-worker
+```
 
 ## 从源码构建（可选）
 

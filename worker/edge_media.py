@@ -48,7 +48,7 @@ class Client:
         # cookies or follow a redirect carrying the transfer credential.
         try:
             response = self.pool.urlopen(
-                "POST", "/v2/" + action, redirect=False, retries=False, preload_content=False,
+                "POST", "/v1/" + action, redirect=False, retries=False, preload_content=False,
                 headers={"Authorization": "Bearer " + self.token, "Content-Type": "application/json",
                          "Accept-Encoding": "identity"},
                 body=json.dumps({**body, "bucket": self.bucket}).encode(),
