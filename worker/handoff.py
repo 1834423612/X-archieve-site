@@ -20,7 +20,7 @@ _NETWORK = {
 }
 
 
-def _local_error(job, exc):
+def local_error(job, exc):
     if isinstance(exc, UpstreamError) and (
         exc.status == 408 or 500 <= exc.status < 600
     ):
@@ -48,7 +48,7 @@ def carry_unused(j, exc):
         and j["run_after"] > j["updated_at"]
         and not getattr(exc, "retry_after", 0)
         and not getattr(exc, "pool_blocked", False)
-        and (isinstance(exc, provider_limit.Waiting) or _local_error(j, exc)
+        and (isinstance(exc, provider_limit.Waiting) or local_error(j, exc)
              or getattr(exc, "code", None) == "pool_mixed")
     ):
         permit["lease"] = j["lease_token"]
@@ -66,7 +66,7 @@ def record(db, j, exc):
         or (j.get("lease_owner") or "").startswith("pool-")
     ):
         return
-    error = _local_error(j, exc)
+    error = local_error(j, exc)
     if (
         not error
         or getattr(exc, "retry_after", 0)
@@ -131,7 +131,9 @@ _EARLY = sql.SQL("""jobs.state='ready' AND jobs.run_after>now()
     AND NOT EXISTS (SELECT FROM source_progress sp
         WHERE sp.scope=coalesce(jobs.payload->>'scope',jobs.job_id::text)||':fxembed'
           AND (sp.cursor IS NOT NULL OR (jobs.job_type='status' AND (sp.endpoint IS NOT NULL OR sp.pages>0))))
-    AND EXISTS (
+    AND {subject}""")
+
+PUBLIC_SUBJECT = sql.SQL("""EXISTS (
         SELECT FROM (SELECT public_job_owner(jobs.payload) AS uid,
             coalesce(jobs.payload->>'handle',jobs.payload->>'replyHandle') AS handle) subject
         WHERE NOT EXISTS (SELECT FROM protected_authors a
@@ -143,6 +145,7 @@ _EARLY = sql.SQL("""jobs.state='ready' AND jobs.run_after>now()
           AND ((jobs.job_type='timeline' AND EXISTS (
                 SELECT FROM targets t WHERE t.handle=subject.handle AND t.source='fxembed'
                   AND t.state IN ('syncing','waiting','ready')
+                  AND (jobs.payload->>'anchorUserId' IS NULL OR t.user_id=jobs.payload->>'anchorUserId')
                   AND t.user_id IS NOT DISTINCT FROM subject.uid
                   AND (jobs.payload->>'userId' IS NULL OR t.user_id=jobs.payload->>'userId')
                   AND (jobs.payload->>'checkpointOwner' IS NULL OR t.user_id=jobs.payload->>'checkpointOwner')))
@@ -177,10 +180,10 @@ def eligible(lane, due):
                     AND NOT EXISTS (SELECT FROM timeline_health h WHERE h.source='mirror'
                         AND h.route=list.variant AND NOT h.pagination AND h.retry_at>now()))))
             ELSE ({due}) END)""").format(
-            early=_EARLY.format(failed=sql.Literal(provider_limit.OFFICIAL)), due=due
+            early=_EARLY.format(failed=sql.Literal(provider_limit.OFFICIAL), subject=PUBLIC_SUBJECT), due=due
         )
     if lane in ("source", "all", "archive"):
         return sql.SQL("(({due}) OR ({early}))").format(
-            due=due, early=_EARLY.format(failed=sql.Literal(provider_limit.MIRROR))
+            due=due, early=_EARLY.format(failed=sql.Literal(provider_limit.MIRROR), subject=PUBLIC_SUBJECT)
         )
     return due

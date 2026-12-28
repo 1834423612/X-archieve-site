@@ -12,7 +12,7 @@ from .sources import secondary_origin
 CANDIDATES = sql.SQL("""jobs.job_type IN ('timeline','status') AND payload->>'source'='fxembed'
     AND jobs.state='ready' AND NOT payload ?| ARRAY['anchorPostId','privateUid','mark']
     AND (jobs.last_error_code IS NULL OR jobs.last_error_code ~ '^http_5[0-9]{2}$'
-        OR jobs.last_error_code IN ('route_cooling','http_408','page_budget','invalid_response',
+        OR jobs.last_error_code IN ('route_cooling','http_408','page_budget','invalid_response','source_check',
            'ReadTimeoutError','TimeoutError','ConnectTimeoutError','ConnectionResetError',
            'ConnectionError','NewConnectionError','NameResolutionError','ProtocolError','URLError'))""")
 
@@ -50,10 +50,10 @@ ELIGIBLE = sql.SQL(""" AND (
         AND mt.state IN ('syncing','waiting','ready') AND mt.source='fxembed'
         AND coalesce(jobs.payload->>'anchorUserId',jobs.payload->>'userId',mt.user_id) IS NOT DISTINCT FROM mt.user_id
         AND NOT EXISTS (SELECT FROM protected_authors a WHERE a.user_id=mt.user_id OR a.handle=mt.handle)
-        AND ((mt.user_id IS NULL AND NOT jobs.payload ? 'mirror')
+        AND ((mt.user_id IS NULL AND (NOT jobs.payload ? 'mirror' OR jobs.last_error_code='source_check'))
             OR (mt.user_id IS NOT NULL
                 AND (mp.retry_at IS NULL OR mp.retry_at<=now())
-                AND (avail.blocked OR (NOT avail.paging AND
+                AND (avail.blocked OR jobs.last_error_code='source_check' OR (NOT avail.paging AND
                      (jobs.payload->'mirror'->>'state' IS DISTINCT FROM 'profile' OR jobs.attempts>0 OR cp.pages>0))
                      OR (jobs.payload->>'profileRoute'='replies' AND cp.cursor IS NOT NULL
                          AND cp.updated_at>mp.checked_at))

@@ -10,7 +10,7 @@ CANDIDATES = sql.SQL("""jobs.job_type IN ('timeline','status') AND jobs.payload-
     AND coalesce(jobs.payload->>'profileRoute','replies') IN ('replies','statuses','media')
     AND coalesce(jobs.payload->>'recoveryRoute','replies') IN ('replies','statuses','media')
     AND (jobs.last_error_code IS NULL OR jobs.last_error_code ~ '^http_5[0-9]{2}$'
-        OR jobs.last_error_code IN ('route_cooling','page_budget','invalid_response','http_408',
+        OR jobs.last_error_code IN ('route_cooling','page_budget','invalid_response','http_408','source_check',
            'ReadTimeoutError','TimeoutError','ConnectTimeoutError','ConnectionResetError',
            'ConnectionError','NewConnectionError','NameResolutionError','ProtocolError','URLError'))""")
 

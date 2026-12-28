@@ -24,6 +24,7 @@ from . import (
     queue_metrics,
     reply_queue,
     route_health,
+    source_review,
     sources,
 )
 from .database import ROOT, connect, migrate
@@ -157,6 +158,8 @@ def claim(db, *, lane="all"):
                      THEN 1 ELSE 0 END
             END,""")
     due = handoff.eligible(lane, due)
+    if lane in ("source", "archive", "all", "mirror", "pool"):
+        jobs += source_review.eligible(provider)
     return db.execute(
         sql.SQL("""WITH candidate AS (
         SELECT jobs.job_id FROM jobs {} WHERE {} AND attempts<max_attempts AND {}
@@ -205,6 +208,9 @@ def heartbeat(job):
 
 def release(db, j, state, delay=0, error=None, reset=False, *, partial=False):
     fence(db, j)
+    if "publicReview" in j["payload"] and (not error or error == "page_budget"):
+        db.execute("UPDATE jobs SET payload=payload-'publicReview' WHERE job_id=%s", (j["job_id"],))
+        j["payload"].pop("publicReview", None)
     db.execute(
         """UPDATE jobs SET state=%s,lease_owner=NULL,lease_until=NULL,run_after=now()+make_interval(secs=>%s),
                   attempts=CASE WHEN %s THEN 0 ELSE attempts END,last_error_code=%s,updated_at=now()
@@ -548,6 +554,12 @@ def capture_replies(
         if item["id"] not in seen:
             unique.append(item)
             seen.add(item["id"])
+    # Notices carry no author, text or media. Never count them as a saved
+    # reply or let one prevent an actual reply being archived on a later pass.
+    for notice in conversation.unavailable:
+        if notice["id"] not in seen:
+            unique.append(notice)
+            seen.add(notice["id"])
     ingest_page(
         db, {"posts": unique}, "fxembed", endpoint=conversation.endpoint, profile_ids=profile_ids
     )
@@ -731,6 +743,8 @@ def collect_page(db, j, *, early_profile=False):
                         options = {"official_only": True} if mirror else {}
                         if mirror.get("state") == "unconfirmed" and j["attempts"] > 1:
                             options = {}
+                        if source_review.current(j):
+                            options["official_only"] = True
                         hint = tracked["prior_uid"] or p.get("profileHint")
                         if hint:
                             options["prior_uid"] = hint
@@ -788,6 +802,7 @@ def collect_page(db, j, *, early_profile=False):
             previous=set(progress.get("reply_ids") or []),
             mirror=bool(progress.get("cursor") and p.get("mirrorCursor")),
             prefer_mirror=bool((j.get("lease_owner") or "").startswith("mirror-") and not progress.get("cursor")),
+            single_source=bool(source_review.current(j)),
         )
         if mode == "status" and p["source"] == "fxembed"
         else None
@@ -1173,7 +1188,7 @@ def process_mirror(db, j, *, pool=False):
             )
             items = owned_timeline(rows, uid, with_replies=variant == "replies")
     except UpstreamError as exc:
-        if pool:
+        if pool or source_review.current(j) or getattr(exc, "generic_forbidden", False):
             raise
         if exc.status in (401, 402, 403):
             exc.provider = "fxembed_mirror"
@@ -1192,7 +1207,7 @@ def process_mirror(db, j, *, pool=False):
         else:
             retry = exc.status == 408 or 500 <= exc.status < 600
     except SourceError as exc:
-        if pool:
+        if pool or source_review.current(j):
             raise
         retry = getattr(exc, "retryable", False)
         if not uid and exc.code == "profile_unconfirmed":
@@ -1204,7 +1219,7 @@ def process_mirror(db, j, *, pool=False):
         if exc.code in ("profile_protected", "profile_login_required", "profile_restricted", "profile_mismatch"):
             raise
     except (ValueError, OSError, urllib3.exceptions.HTTPError):
-        if pool:
+        if pool or source_review.current(j):
             raise
         retry = True
     guard(db)
@@ -1288,6 +1303,13 @@ def process_mirror(db, j, *, pool=False):
             p["pool"] = pool_transfer.interrupted(previous, j["_poolStage"], False, False)
     else:
         p["mirror"] = {"state": state, "added": added}
+    if source_review.current(j) and state in ("profile", "supplement"):
+        # An independent list can disprove a blanket denial without closing
+        # the original checkpoint. Keep advancing that list while it has pages.
+        review = p.pop("publicReview")
+        delay = 60 if state == "supplement" and provider_limit.OFFICIAL in review["denied"] else 0
+        db.execute("""UPDATE jobs SET last_error_code=NULL,run_after=now()+make_interval(secs=>%s)
+                      WHERE job_id=%s""", (delay, j["job_id"]))
     # The primary still owns the retry budget, timestamps, error and cursor.
     db.execute(
         """UPDATE jobs SET state='ready', lease_owner=NULL,lease_until=NULL,
@@ -1401,7 +1423,7 @@ def return_pool_lease(db, j, exc):
         mirror_progress.hold(db, p, provider_limit.POOL)
     if status in (402, 403) or getattr(exc, "code", None) == "pool_restricted":
         # Never interpret a refused query as evidence that the author was suspended.
-        release(db, j, "paused", delay=delay or 60, error="http_403")
+        release(db, j, "paused", delay=delay or 60, error=f"http_{status}" if status else "pool_restricted")
         return
     if isinstance(exc, provider_limit.Waiting):
         if "pool" in p:
@@ -1425,10 +1447,12 @@ def return_pool_lease(db, j, exc):
 def handle_failure(db, j, exc):
     guard(db)
     fence(db, j)
-    handoff.record(db, j, exc)
     if j.get("_poolTried"):
         j["payload"].setdefault("pool", {})[j["_poolTried"]] = True
         persist_pool_attempt(db, j)
+    if source_review.review_failure(db, j, exc, release):
+        return
+    handoff.record(db, j, exc)
     if j.get("_poolLease") and isinstance(
         exc, (provider_limit.Waiting, UpstreamError, SourceError, OSError, urllib3.exceptions.HTTPError)
     ) and getattr(exc, "code", None) not in {
@@ -1437,12 +1461,10 @@ def handle_failure(db, j, exc):
     }:
         return return_pool_lease(db, j, exc)
     if isinstance(exc, provider_limit.Waiting) and exc.previous is not None:
-        # The alternative was blocked after a real failure. Keep that single
-        # attempt but do not start sweeps or switch providers during the pause.
-        until = exc.until
+        # A local 5xx followed by a blocked probe is not a target-wide wait.
+        # The blocked source has its own durable gate; keep the real error.
         exc = exc.previous
-        exc.limit_recorded = True
-        exc.retry_after = max(1, int((until - datetime.now(until.tzinfo)).total_seconds()))
+        handoff.record(db, j, exc)
     if isinstance(exc, provider_limit.Waiting):
         # No page was requested. Keep the previous error and all checkpoints,
         # and refund exactly the attempt taken by the primary lease.
@@ -1742,7 +1764,7 @@ def pool_scope(job, db=None):
     if job.get("_poolLease"):
         with sources.pool_primary():
             yield
-    elif job.get("payload", {}).get("pool"):
+    elif job.get("payload", {}).get("pool") or source_review.current(job):
         with sources.pool_already_tried():
             yield
     elif job.get("job_type") in ("timeline", "status") and pool_client.enabled():

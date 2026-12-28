@@ -73,7 +73,9 @@ class Conversation:
     previous: set[str] = field(default_factory=set)
     mirror: bool = False
     revisited: set[str] = field(default_factory=set)
+    unavailable: list[dict] = field(default_factory=list)
     prefer_mirror: bool = False
+    single_source: bool = False
     pool_supplement: bool = False
 
 
@@ -135,6 +137,8 @@ def _public_origin(origin):
         ok = True
     except (UpstreamError, SourceError, OSError, urllib3.exceptions.HTTPError) as exc:
         exc.provider = attempt.provider
+        if getattr(attempt, "generic_forbidden", False):
+            exc.generic_forbidden = True
         if attempt.pool_blocked or attempt.status in (401, 402, 403, 429):
             exc.pool_blocked = True
         if attempt.delay:
@@ -374,6 +378,21 @@ def _dispatch(endpoint, params, headers):
 
 def _request_json(endpoint, params, headers, attempt=None):
     def observe(data):
+        if attempt and (response.status == 403 or (
+            response.status == 200 and isinstance(data, dict) and str(data.get("code")) == "403"
+        )):
+            # Only an unexplained transport/envelope 403 is inconclusive.
+            # Exclude structured denials, child refusals and budget signals.
+            body = data if isinstance(data, dict) else {}
+            evidence = {k: v for k, v in body.items() if k not in ("code", "status", "statusCode")
+                        or str(v) != "403"}
+            attempt.generic_forbidden = (
+                not attempt.pool_blocked and not attempt.exhausted
+                and not any(body.get(k) for k in ("reason", "source_reason", "error", "errors", "upstream_status"))
+                and pool_client.public_result(evidence)
+                and not re.search(r"protected|private|login|log in|unauthori[sz]ed|rate.?limit|restricted|blocked",
+                                  str(body.get("message", "")), re.IGNORECASE)
+            )
         if attempt and attempt.provider != provider_limit.POOL:
             if isinstance(data, dict):
                 failed = response.status >= 400 or str(data.get("code", 200)) != "200"
@@ -472,6 +491,8 @@ def _read_pool(path, params, *, page=None):
     if code != 200 or is_recommendation(data):
         raise SourceError("Invalid pool response", "invalid_response", retryable=True)
     if not pool_client.public_result(data):
+        data = _minimize_context(data, path)
+    if not pool_client.public_result(data):
         # Never ingest a mixed page. A private quote, reply or unrelated
         # list entry does not establish the visibility of the focal subject.
         code = "pool_restricted" if pool_client.focal_refusal(data) else "pool_mixed"
@@ -537,6 +558,71 @@ def reply_parent(row):
     if not parent and isinstance(row.get("replying_to"), dict):
         parent = row["replying_to"].get("status")
     return parent
+
+
+def _notice(row):
+    """Only interpret typed refusals on this row, never its text or quoted author."""
+    if not isinstance(row, dict):
+        return None
+    for subject in (row, row.get("author")):
+        if not isinstance(subject, dict):
+            continue
+        reason = subject.get("reason")
+        if reason in ("deleted", "suspended"):
+            return reason
+        if _access_reason(subject) == "protected":
+            return "protected"
+        if pool_client.refused(subject):
+            return "unavailable"
+    if row.get("type") == "tombstone":
+        reason = row.get("_notice")
+        return reason if reason in ("deleted", "suspended", "protected") else "unavailable"
+    return None
+
+
+def _safe_context(row, *, reply=False):
+    if not isinstance(row, dict) or is_recommendation(row):
+        return row
+    if reply and (reason := _notice(row)):
+        pid, parent = row.get("id"), reply_parent(row)
+        if all(isinstance(x, str) and re.fullmatch("[1-9][0-9]{0,31}", x) for x in (pid, parent)) and pid != parent:
+            return {"id": pid, "replying_to_status": parent, "type": "tombstone", "_notice": reason}
+        return row
+    for key in ("quote", "quoted_tweet"):
+        quoted = row.get(key)
+        if isinstance(quoted, dict) and (reason := _notice(quoted)):
+            pid = quoted.get("id")
+            if pid and pid == row.get("id"):
+                # A purported self-quote cannot establish a separate public parent.
+                continue
+            safe = {"type": "tombstone", "_notice": reason}
+            if isinstance(pid, str) and re.fullmatch("[1-9][0-9]{0,31}", pid):
+                safe["id"] = pid
+            row = {**row, key: safe}
+    return row
+
+
+def _minimize_context(data, path):
+    """Keep the public subject, removing all payloads of identifiable denied children."""
+    result = dict(data)
+    for key in ("status", "tweet"):
+        if key in data:
+            result[key] = _safe_context(data[key])
+    for key in ("replies", "thread", "results"):
+        if isinstance(data.get(key), list):
+            rows = []
+            for row in data[key]:
+                if key == "results" and isinstance(row, dict) and _notice(row):
+                    # Only filter foreign timeline context, never a denied focal author.
+                    author = row.get("author")
+                    uid = author.get("id") if isinstance(author, dict) else None
+                    if isinstance(uid, str) and re.fullmatch("[1-9][0-9]{0,31}", uid) and (
+                        "/profile/id:" in path and f"/profile/id:{uid}/" not in path
+                    ):
+                        continue
+                rows.append(_safe_context(row, reply=key != "results"))
+            result[key] = rows
+    return result
 
 
 def convert(row, paid, depth=0, *, include_context=True):
@@ -622,9 +708,9 @@ def convert(row, paid, depth=0, *, include_context=True):
         and quote.get("type") == "tombstone"
         and quote.get("id")
         and quote.get("provider", "twitter") == "twitter"
-        and isinstance(quote.get("reason"), str)
+        and isinstance(quote.get("reason") or quote.get("_notice"), str)
     ):
-        item["_quoteReason"] = quote["reason"]
+        item["_quoteReason"] = quote.get("reason") or quote["_notice"]
     children = (
         convert(quote, paid, depth + 1)
         if include_context and depth < 2 and quote.get("id") and quote.get("author") and quote.get("type") != "tombstone"
@@ -828,7 +914,7 @@ def _parse_status(data, origin, path, key, target, params):
     ):
         raise SourceError("Unexpected protected result", "invalid_response")
     try:
-        items = convert(row, False)
+        items = convert(_safe_context(row), False)
         for item in items:
             normalize(item)
     except PARSE_ERRORS as exc:
@@ -952,6 +1038,8 @@ def public_status(target, cursor, conversation):
         origins = (OFFICIAL, mirror) if mirror else (OFFICIAL,)
         if cursor:
             origins = (mirror if conversation.mirror else OFFICIAL,)
+        elif conversation.single_source:
+            origins = (mirror if mirror and conversation.prefer_mirror else OFFICIAL,)
         elif index == 0 and mirror and conversation.prefer_mirror:
             origins = (mirror, OFFICIAL)
         params = (
@@ -1352,6 +1440,18 @@ def fetch_page(
                 continue
             if row.get("reposted_by") or row.get("reposted_status") or row.get("retweeted_tweet"):
                 continue
+            if reason := _notice(row):
+                pid = row.get("id")
+                if (
+                    isinstance(pid, str) and re.fullmatch("[1-9][0-9]{0,31}", pid)
+                    and pid not in (target, parent) and pid not in conversation.replies
+                ):
+                    conversation.unavailable.append({
+                        "id": pid, "replyTo": parent, "_unavailable": True, "_unavailableReason": reason,
+                    })
+                continue
+        if source == "fxembed":
+            row = _safe_context(row)
         try:
             # Search sometimes returns records just outside the requested window.
             # Filter the top-level event before expanding its quoted context.
