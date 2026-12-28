@@ -233,7 +233,7 @@ def bindings(db, user, payload):
             else:
                 if (
                     not allowed
-                    and not previous
+                    and (not previous or previous["state"] != "pending")
                     and db.execute(
                         "SELECT count(*) n FROM site_bindings WHERE owner_id=%s AND state='pending'",
                         (user["id"],),

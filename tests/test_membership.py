@@ -9,6 +9,27 @@ from worker.ingest import ingest_page
 
 
 class Membership(TestCase):
+    def test_declined_submission_must_take_a_new_pending_slot(self):
+        url = "/api/personal/bindings"
+
+        def apply(handle):
+            return self.client.post(url, json={"handle": handle})
+
+        first_id = apply("alpha").json["items"][0]["id"]
+        self.use("boss")
+        self.assertEqual(
+            self.client.post(url, json={"id": first_id, "approve": False}).status_code,
+            200,
+        )
+        self.use("alice")
+        for i in range(5):
+            self.assertEqual(apply(f"new{i}").status_code, 200)
+        self.assertEqual(apply("new0").status_code, 200)
+        self.assertEqual(apply("alpha").status_code, 400)
+        rows = self.client.get(url).json["items"]
+        self.assertEqual(sum(r["state"] == "pending" for r in rows), 5)
+        self.assertEqual({r["id"]: r["state"] for r in rows}[first_id], "declined")
+
     def test_protected_grant_is_separate_and_revocable_for_existing_links(self):
         self.use("alice", canCaptureAccount=True)
         self.assertEqual(self.submit("alpha").status_code, 202)
