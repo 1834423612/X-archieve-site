@@ -869,6 +869,7 @@ test("三栏与移动布局、主题持久化、统计、真实结果总数与�
   await filters.getByRole("button", { name: "应用筛选" }).click();
   await expect(filters).toBeHidden();
   await expect(page.getByRole("article").first()).toContainText(second.text);
+  await page.getByRole("navigation", {name:"主导航"}).getByRole("button", {name:"更多"}).click();
   await page.getByRole("button", { name: "归档统计" }).click();
   const summary = page.getByRole("dialog", { name: "归档统计" });
   await expect(summary).toContainText("已校验媒体");

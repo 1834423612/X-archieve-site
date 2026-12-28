@@ -8,6 +8,7 @@ import Icon from "./Icon";
 import { mutate } from "./client";
 import { switchSection } from "./reading-position";
 import { iconButton, primary } from "./styles";
+import { useSession } from "./SessionGate";
 
 const destinations = [
   ["", "主页", "house"],
@@ -19,6 +20,8 @@ const destinations = [
   ["crawl", "抓取管理", "cloud-download"],
   ["exports", "离线包", "package"],
   ["manage", "管理归档", "database"],
+  ["account-import", "X 绑定与导入", "folder-input"],
+  ["users", "用户权限", "users-round"],
 ];
 
 export const home = "/?collection=all";
@@ -44,28 +47,125 @@ export function SiteAvatar() {
   );
 }
 
+const secondary = new Set(["manage", "account-import", "users"]);
+
+// Use the browser's top layer so the rail can scroll on very short screens
+// without clipping the menu or intercepting a click outside it.
+function More({ current, children }) {
+  const trigger = useRef(null);
+  const menu = useRef(null);
+  const [expanded, setExpanded] = useState(false);
+  useLayoutEffect(() => {
+    const popup = menu.current;
+    const anchor = trigger.current;
+    function place() {
+      const box = anchor.getBoundingClientRect();
+      if (!box.width) return popup.hidePopover();
+      const above = box.top - 8;
+      const below = innerHeight - box.bottom - 8;
+      popup.style.left = Math.min(box.left, innerWidth - 200) + "px";
+      popup.style.maxHeight = Math.max(above, below) - 8 + "px";
+      popup.style.bottom =
+        above >= below ? innerHeight - box.top + 8 + "px" : "auto";
+      popup.style.top = above < below ? box.bottom + 8 + "px" : "auto";
+    }
+    function toggle(event) {
+      if (event.newState === "open") place();
+    }
+    popup.addEventListener("beforetoggle", toggle);
+    const rail = anchor.closest("aside");
+    if (expanded) {
+      rail.addEventListener("scroll", place);
+      window.addEventListener("resize", place);
+    }
+    return () => {
+      popup.removeEventListener("beforetoggle", toggle);
+      rail.removeEventListener("scroll", place);
+      window.removeEventListener("resize", place);
+    };
+  }, [expanded]);
+  return (
+    <div className="flex justify-center xl:justify-start">
+      <button
+        ref={trigger}
+        popoverTarget="archive-more"
+        aria-expanded={expanded}
+        aria-label="更多"
+        title="更多"
+        className={
+          "flex h-12 items-center gap-[21px] rounded-full px-[11px] text-[17px] font-medium transition-colors hover:bg-content/[.06] aria-expanded:bg-content/[.055] xl:pr-5 " +
+          (current ? "font-bold" : "")
+        }
+      >
+        <Icon
+          icon="lucide:circle-ellipsis"
+          size={26}
+          strokeWidth={current ? 2.5 : 2}
+        />
+        <span className="hidden xl:block">更多</span>
+      </button>
+      <div
+        ref={menu}
+        id="archive-more"
+        role="group"
+        aria-label="更多功能"
+        popover="auto"
+        onToggle={(e) => setExpanded(e.newState === "open")}
+        onClick={(e) => {
+          if (e.target.closest("a,button")) menu.current.hidePopover();
+        }}
+        onKeyDown={(e) => {
+          if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(e.key)) return;
+          e.preventDefault();
+          const rows = [...menu.current.querySelectorAll("button,a")];
+          const index = rows.indexOf(document.activeElement);
+          const next =
+            e.key === "Home"
+              ? 0
+              : e.key === "End"
+                ? rows.length - 1
+                : (index + rows.length + (e.key === "ArrowDown" ? 1 : -1)) %
+                  rows.length;
+          rows[next].focus();
+        }}
+        className="fixed inset-auto m-0 w-max min-w-[156px] overflow-y-auto overscroll-contain rounded-[18px] border border-content/10 bg-canvas py-1 text-content shadow-[0_8px_28px_rgba(0,0,0,.14)] motion-safe:transition-[opacity,scale] motion-safe:duration-150 starting:scale-95 starting:opacity-0"
+      >
+        {children}
+      </div>
+    </div>
+  );
+}
+
 function Links({ section, open, close, drawer = false, bottom = false }) {
   const router = useRouter();
-  const classes = bottom
-    ? "flex h-full flex-1 items-center justify-center rounded-full motion-safe:transition-transform motion-safe:duration-150 motion-safe:active:scale-90"
-    : "group flex w-full items-center py-px " +
-      (drawer ? "" : "justify-center xl:justify-start");
-  const nameStyle = drawer ? "" : "hidden xl:block";
-  function item(label, icon, active) {
-    return (
+  const { admin } = useSession();
+  const rail = !drawer && !bottom;
+  function row([path, name, icon], compact = false) {
+    const active = path === section;
+    const label = !admin && path === "crawl" ? "我的抓取" : name;
+    const classes = bottom
+      ? "flex h-full flex-1 items-center justify-center rounded-full motion-safe:transition-transform motion-safe:active:scale-90"
+      : compact
+        ? "flex min-h-10 w-full items-center gap-3 px-4 text-[15px] font-medium transition-colors hover:bg-content/[.06]"
+        : "group flex w-full items-center " +
+          (drawer ? "" : "justify-center xl:justify-start");
+    const content = (
       <span
         className={
           bottom
             ? "relative"
-            : "inline-flex items-center gap-5 rounded-full p-3 text-xl leading-6 transition-colors duration-200 group-hover:bg-content/10 " +
-              (drawer ? "" : "xl:pr-6 [@media(max-height:748px)]:py-2") +
-              (!drawer && active ? " max-xl:bg-accent/10 max-xl:text-link" : "")
+            : compact
+              ? "contents"
+              : "inline-flex items-center rounded-full transition-colors duration-150 group-hover:bg-content/[.06] " +
+                (drawer
+                  ? "gap-5 p-3 text-lg"
+                  : "h-12 gap-[21px] px-[11px] text-[17px] xl:pr-5 [@media(min-height:860px)]:h-[52px]")
         }
       >
         <Icon
           icon={active && icon === "house" ? "archive:home" : "lucide:" + icon}
-          size={bottom ? 25 : 26}
-          strokeWidth={active ? 2.5 : 1.8}
+          size={compact ? 19 : bottom ? 25 : 26}
+          strokeWidth={active ? 2.5 : 2}
           fill={
             active && ["bookmark", "heart"].includes(icon)
               ? "currentColor"
@@ -73,7 +173,12 @@ function Links({ section, open, close, drawer = false, bottom = false }) {
           }
         />
         {!bottom && (
-          <span className={nameStyle + (active ? " font-bold" : "")}>
+          <span
+            className={
+              (rail && !compact ? "hidden xl:block " : "") +
+              (active ? "font-bold" : "font-medium")
+            }
+          >
             {label}
           </span>
         )}
@@ -82,104 +187,120 @@ function Links({ section, open, close, drawer = false, bottom = false }) {
         )}
       </span>
     );
+    if (path === "stats" || path === "settings")
+      return (
+        <button key={path} className={classes} onClick={() => open(path)}>
+          {content}
+        </button>
+      );
+    const href = path ? "/" + path : home;
+    return (
+      <Link
+        key={path}
+        href={href}
+        prefetch={false}
+        aria-current={active ? "page" : undefined}
+        aria-label={label}
+        title={label}
+        onNavigate={(e) => {
+          const here = location.pathname + location.search === href;
+          e.preventDefault();
+          const follow = () => {
+            if (!here) return switchSection(router, href);
+            window.scrollTo({
+              top: 0,
+              behavior: matchMedia("(prefers-reduced-motion: reduce)").matches
+                ? "instant"
+                : "smooth",
+            });
+          };
+          if (close) close(follow);
+          else follow();
+        }}
+        className={classes}
+      >
+        {content}
+      </Link>
+    );
   }
+  const allowed = destinations.filter(([path]) =>
+    bottom
+      ? ["", "search", "bookmarks", "crawl", "authors"].includes(path)
+      : admin || !["manage", "exports", "users"].includes(path),
+  );
+  const stats = ["stats", "归档统计", "chart-no-axes-column"];
   return (
     <nav
       aria-label={bottom ? "底部导航" : drawer ? "所有页面" : "主导航"}
       className={
-        bottom
-          ? "flex h-16 w-full items-center justify-between"
-          : "w-full"
+        bottom ? "flex h-16 w-full items-center justify-between" : "w-full"
       }
     >
-      {destinations
-        .filter(
-          ([path]) =>
-            !bottom ||
-            ["", "search", "bookmarks", "crawl", "authors"].includes(path),
-        )
-        .map(([path, label, icon]) => (
-          <Link
-            key={path}
-            href={path ? "/" + path : home}
-            prefetch={false}
-            aria-current={path === section ? "page" : undefined}
-            aria-label={label}
-            title={label}
-            onNavigate={(e) => {
-              const href = path ? "/" + path : home;
-              const here = location.pathname + location.search === href;
-              e.preventDefault();
-              const follow = () => {
-                if (!here) return switchSection(router, href);
-                window.scrollTo({
-                  top: 0,
-                  behavior: matchMedia("(prefers-reduced-motion: reduce)")
-                    .matches
-                    ? "instant"
-                    : "smooth",
-                });
-              };
-              if (close) close(follow);
-              else follow();
-            }}
-            className={classes}
-          >
-            {item(label, icon, path === section)}
-          </Link>
-        ))}
-      {!bottom && (
-        <button
-          className={classes}
-          aria-label="归档统计"
-          title="归档统计"
-          onClick={() => open("stats")}
-        >
-          {item("归档统计", "chart-no-axes-column", false)}
-        </button>
+      {allowed
+        .filter(([path]) => !rail || !admin || !secondary.has(path))
+        .map((item) => row(item))}
+      {drawer && admin && row(stats)}
+      {rail && admin && (
+        <More current={secondary.has(section)}>
+          {allowed
+            .filter(([path]) => secondary.has(path))
+            .map((item) => row(item, true))}
+          {row(stats, true)}
+          {row(["settings", "设置和隐私", "settings"], true)}
+        </More>
       )}
     </nav>
   );
 }
 
 export function Navigation({ section, open }) {
+  const { user, capture } = useSession();
   const selecting = useInlineCleanup()?.active;
   return (
     <>
       <aside
         aria-label="站点导航"
-        className="sticky top-0 hidden h-dvh w-20 shrink-0 flex-col items-center overflow-y-auto px-2 [scrollbar-width:none] min-[680px]:flex xl:w-[275px] xl:items-start"
+        className="sticky top-0 hidden h-dvh w-20 shrink-0 flex-col items-center overflow-y-auto px-2 [scrollbar-width:none] min-[680px]:flex xl:w-[275px] xl:items-start xl:pr-3 xl:pl-[31px]"
       >
         <Link
           href={home}
           aria-label="备份站首页"
-          className="my-1 inline-flex min-h-[50px] items-center rounded-full px-3 transition-colors hover:bg-content/10"
+          className="mt-1 mb-[14px] inline-flex min-h-12 items-center rounded-full px-[10px] transition-colors hover:bg-content/10"
         >
-          <Logo />
+          <Icon icon="archive:box" size={28} />
         </Link>
         <Links section={section} open={open} />
-        <button
-          onClick={() => open("capture")}
-          className="my-3 grid min-h-12 w-12 shrink-0 place-items-center rounded-full bg-content text-[17px] font-bold text-canvas hover:opacity-90 xl:min-h-[52px] xl:w-[90%]"
-          aria-label="备份帖子"
-          title="备份帖子 (N)"
-        >
-          <span className="hidden xl:inline">备份帖子</span>
-          <span className="xl:hidden">
-            <Icon icon="lucide:plus" size={25} />
-          </span>
-        </button>
+        {capture && (
+          <button
+            onClick={() => open("capture")}
+            className="my-3 grid min-h-12 w-12 shrink-0 place-items-center rounded-full bg-content text-[17px] font-bold text-canvas hover:opacity-90 xl:w-full"
+            aria-label="备份帖子"
+            title="备份帖子 (N)"
+          >
+            <span className="hidden xl:inline">备份帖子</span>
+            <span className="xl:hidden">
+              <Icon icon="lucide:plus" size={25} />
+            </span>
+          </button>
+        )}
         <div className="mt-auto w-full py-3">
           <button
-            className="flex w-full items-center justify-center gap-3 rounded-full p-2 text-left hover:bg-content/10 xl:justify-start xl:p-3"
+            className="flex w-full items-center justify-center gap-3 rounded-full py-2 text-left transition-colors hover:bg-content/[.06] xl:justify-start xl:pr-3 xl:pl-1"
             aria-label="设置"
             title="设置"
             onClick={() => open("settings")}
           >
-            <SiteAvatar />
-            <span className="hidden flex-1 xl:block">
-              <b>我的归档</b>
-              <span className="block text-secondary">本地备份站</span>
+            <span
+              aria-hidden
+              className="grid size-10 shrink-0 place-items-center rounded-full bg-content/10 text-lg font-bold uppercase"
+            >
+              {user.username.slice(0, 1)}
+            </span>
+            <span className="hidden min-w-0 flex-1 xl:block">
+              <b className="block truncate text-[15px]">{user.username}</b>
+              <span className="block text-sm text-secondary">
+                {user.role === "admin" ? "管理员" : "我的归档"}
+              </span>
             </span>
             <span className="hidden xl:block">
               <Icon icon="lucide:ellipsis" />
@@ -189,15 +310,24 @@ export function Navigation({ section, open }) {
       </aside>
       <div className="fixed inset-x-0 bottom-0 z-30 border-t border-outline/70 bg-canvas/90 px-4 pb-[calc(4px+env(safe-area-inset-bottom))] backdrop-blur-xl min-[680px]:hidden">
         <Links section={section} bottom />
-        {!selecting && !["crawl", "exports", "manage", "posts"].includes(section) && (
-          <button
-            aria-label="备份帖子"
-            className="absolute right-4 bottom-[calc(100%+12px)] grid size-14 place-items-center rounded-full bg-accent text-white shadow-[0_5px_15px_#0003] motion-safe:transition-transform motion-safe:duration-150 motion-safe:active:scale-95"
-            onClick={() => open("capture")}
-          >
-            <Icon icon="lucide:plus" size={29} />
-          </button>
-        )}
+        {capture &&
+          !selecting &&
+          ![
+            "crawl",
+            "exports",
+            "manage",
+            "posts",
+            "account-import",
+            "users",
+          ].includes(section) && (
+            <button
+              aria-label="备份帖子"
+              className="absolute right-4 bottom-[calc(100%+12px)] grid size-14 place-items-center rounded-full bg-accent text-white shadow-[0_5px_15px_#0003] motion-safe:transition-transform motion-safe:duration-150 motion-safe:active:scale-95"
+              onClick={() => open("capture")}
+            >
+              <Icon icon="lucide:plus" size={29} />
+            </button>
+          )}
       </div>
     </>
   );
@@ -331,7 +461,8 @@ export function Drawer({ section, open, close }) {
   );
 }
 
-export function Composer({ modal = false, done }) {
+export function Composer({ modal = false, embedded = false, done }) {
+  const { user, admin } = useSession();
   const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -339,14 +470,27 @@ export function Composer({ modal = false, done }) {
   async function submit(e) {
     e.preventDefault();
     if (busy || !text.trim()) return;
+    if (!admin) {
+      for (const line of text
+        .split(/\r?\n/)
+        .map((item) => item.trim())
+        .filter(Boolean)) {
+        const post = /\/status(?:es)?\/\d+/i.test(line);
+        if (post && !user.canCapturePost) return setError("没有抓取帖子权限。");
+        if (!post && !user.canCaptureAccount)
+          return setError("没有抓取账号权限，请只提交帖子链接。");
+      }
+    }
     setBusy(true);
     setError("");
     try {
       const data = await mutate("/crawl", "POST", { text: text.trim() });
+      const skipped = data.duplicates - (data.linked || 0);
       const result = [
         data.queued && "已加入 " + data.queued + " 个抓取任务",
         data.added && "已添加 " + data.added + " 个账号",
-        data.duplicates && "已跳过 " + data.duplicates + " 个重复项",
+        data.linked && "正在关联已有归档 " + data.linked + " 项",
+        skipped > 0 && "已跳过 " + skipped + " 个重复项",
         data.excluded && data.excluded + " 项已排除",
       ]
         .filter(Boolean)
@@ -366,7 +510,8 @@ export function Composer({ modal = false, done }) {
         "flex gap-3 " +
         (modal
           ? "pt-3"
-          : "border-b border-line px-4 pt-4 pb-2 max-[679px]:hidden")
+          : "border-b border-line px-4 pt-4 pb-2 " +
+            (embedded ? "" : "max-[679px]:hidden"))
       }
     >
       <SiteAvatar />
@@ -389,12 +534,20 @@ export function Composer({ modal = false, done }) {
           }}
           className="block max-h-52 min-h-11 w-full resize-none bg-transparent py-2 text-xl leading-6 wrap-anywhere caret-accent outline-none placeholder:text-secondary [field-sizing:content] focus-visible:outline-none"
           aria-label="帖子链接或作者账号"
-          placeholder="粘贴帖子链接或 @用户名"
+          placeholder={
+            !admin && !user.canCaptureAccount
+              ? "粘贴帖子链接"
+              : !admin && !user.canCapturePost
+                ? "粘贴账号主页或 @用户名"
+                : "粘贴帖子链接或 @用户名"
+          }
         />
-        {(text || modal) && (
+        {(text || modal || embedded) && (
           <p className="flex gap-1.5 border-b border-line py-2 text-[13px] text-secondary">
             <Icon icon="lucide:lock-keyhole" size={16} />
-            每行一项。提交账号或主页链接会加入定期同步，提交帖子链接不会。
+            {admin
+              ? "每行一项。提交账号或主页链接会加入定期同步，提交帖子链接不会。"
+              : "每行一项。已有内容会关联到你的归档，其余内容等待抓取。"}
           </p>
         )}
         {error && (
@@ -406,7 +559,7 @@ export function Composer({ modal = false, done }) {
           <div className="-ml-2 flex text-accent">
             {[
               [null, "link", "输入帖子链接"],
-              ["/manage", "file-up", "从文件导入"],
+              [admin ? "/manage" : "/account-import", "file-up", "从文件导入"],
               ["/crawl", "list-checks", "查看抓取队列"],
             ].map(([href, icon, title]) => {
               const attr = {
