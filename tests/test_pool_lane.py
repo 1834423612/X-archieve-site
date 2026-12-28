@@ -73,6 +73,42 @@ class PoolLane(TestCase):
         self.assertIsNone(jobs.claim(self.db, lane="source"))
         self.assertIsNone(jobs.claim(self.db, lane="pool"))
 
+    def test_unreadable_reply_does_not_requeue_the_public_post_or_its_media(self):
+        self.transport.return_value = {
+            "status": {
+                **POST,
+                "replies": 80,
+                "media": {
+                    "photos": [{"url": "https://pbs.twimg.com/media/example.jpg"}]
+                },
+            },
+            "replies": [
+                REPLY,
+                {"id": "12", "replying_to_status": "10", "type": "tombstone"},
+            ],
+        }
+        self.run_lease(self.status())
+        self.transport.assert_called_once()
+        progress = self.db.execute(
+            "SELECT reply_count,reported_replies,reply_state FROM source_progress WHERE scope='pool-test:fxembed'"
+        ).fetchone()
+        self.assertEqual(
+            progress,
+            {"reply_count": 1, "reported_replies": 80, "reply_state": "visible_only"},
+        )
+        states = self.db.execute(
+            "SELECT job_type,state FROM jobs ORDER BY job_type"
+        ).fetchall()
+        self.assertEqual(
+            states,
+            [
+                {"job_type": "download", "state": "ready"},
+                {"job_type": "status", "state": "succeeded"},
+            ],
+        )
+        self.assertIsNone(jobs.claim(self.db, lane="source"))
+        self.assertIsNone(jobs.claim(self.db, lane="pool"))
+
     def test_partial_status_continues_once_without_copying_a_pool_token_or_reingesting_replies(self):
         self.transport.return_value = {
             "status": {**POST, "replies": 2}, "replies": [REPLY], "cursor": {"bottom": "discard"},

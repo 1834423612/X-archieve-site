@@ -134,9 +134,16 @@ class PoolClient(TestCase):
         self.enabled.touch()
         for count, extra, partial in (
             (1, {}, False),
-            (2, {}, True),
+            (2, {}, False),
+            (None, {}, False),
+            (0, {"cursor": {"top": "newer-only"}}, False),
+            (1, {"cursor": {"bottom": "  "}}, False),
+            (1, {"next_cursor": 123}, False),
+            (1, {"has_next_page": "false"}, False),
             (1, {"partial": True}, True),
             (1, {"cursor": {"bottom": "discard"}}, True),
+            (1, {"next_cursor": "discard"}, True),
+            (1, {"has_next_page": True}, True),
         ):
             self.http.reset_mock()
             self.http.side_effect = [
@@ -166,6 +173,37 @@ class PoolClient(TestCase):
                 POOL + "/2/conversation/10?ranking_mode=likes",
             )
             self.http.assert_called_once()
+
+    def test_pool_status_only_rechecks_for_real_content_or_pagination_gaps(self):
+        self.enabled.touch()
+        hidden = {"id": "11", "replying_to_status": "10", "type": "tombstone"}
+        for primary in (True, False):
+            for post, extra, expected in (
+                (POST, {}, False),
+                (POST, {"replies": [hidden]}, False),
+                (POST, {"replies": [], "cursor": {"top": "newer"}}, False),
+                (POST, {"cursor": {"bottom": "private-token"}}, True),
+                ({**POST, "text": "", "created_timestamp": 1700000000}, {}, True),
+                ({**POST, "media": {"photos": [{}]}}, {}, True),
+                ({**POST, "truncated": True}, {}, True),
+            ):
+                with self.subTest(primary=primary, post=post, extra=extra):
+                    self.http.reset_mock()
+                    self.http.side_effect = [
+                        *([] if primary else [response(503), response(503)]),
+                        response(data={"status": post, **extra}),
+                    ]
+                    c = sources.Conversation(ranking="recency")
+                    with sources.pool_primary() if primary else nullcontext():
+                        items, cursor = sources.fetch_page(
+                            "fxembed", "status", "10", None, conversation=c
+                        )
+                    self.assertEqual([r["id"] for r in items], ["10"])
+                    self.assertIsNone(cursor)
+                    self.assertEqual(c.pool_supplement, expected)
+                    self.assertEqual(self.http.call_count, 1 if primary else 3)
+                    if extra.get("replies"):
+                        self.assertEqual([r["id"] for r in c.unavailable], ["11"])
 
     def test_primary_listing_only_returns_and_resumes_its_own_ticket(self):
         self.enabled.touch()
@@ -334,7 +372,7 @@ class PoolClient(TestCase):
                 "fxembed", "status", "10", None, conversation=conversation
             )
             self.assertEqual([i["id"] for i in items], ["10", "11"])
-            self.assertTrue(conversation.pool_supplement)
+            self.assertFalse(conversation.pool_supplement)
             self.assertEqual(self.http.call_count, 2)
 
     def test_previous_pool_attempt_disables_supplements_for_the_task_only(self):
@@ -654,7 +692,7 @@ class PoolClient(TestCase):
             sum(c.args[1].startswith(POOL) for c in self.http.call_args_list), 1
         )
         self.assertLessEqual(self.http.call_count, 7)
-        self.assertTrue(conversation.pool_supplement)
+        self.assertFalse(conversation.pool_supplement)
         self.http.reset_mock()
         with self.assertRaises(UpstreamError):
             sources.fetch_page(

@@ -528,6 +528,10 @@ def _pool_page(exc, path, params):
     try:
         with _public_origin(pool_client.ORIGIN):
             data = _read_pool(path, params)
+        # Status reads inspect the original pagination metadata locally before
+        # stripping it. An optional timeline can only ever supply a partial head.
+        if path.startswith(("/2/conversation/", "/2/status/")):
+            return data
         return {**data, "cursor": None, "partial": True}
     except (provider_limit.Waiting, UpstreamError, SourceError, OSError, urllib3.exceptions.HTTPError):
         return None
@@ -954,6 +958,45 @@ def _pool_status(exc, path, key, target, params):
     return None
 
 
+def _pool_status_page(data, items, conversation, endpoint):
+    """Do not infer an unseen page from a public reply counter."""
+    status = data["status"]
+    count = status.get("replies")
+    if type(count) is int and 0 <= count < 2**63:
+        conversation.reported = count
+    tokens = data.get("cursor")
+    bottom = tokens.get("bottom") if isinstance(tokens, dict) else tokens
+    more = data.get("has_next_page") is True or any(
+        isinstance(token, str)
+        and 0 < len(token) <= 8192
+        and token.strip()
+        and "\x00" not in token
+        for token in (bottom, data.get("next_cursor"))
+    )
+    incomplete = (
+        items[0].get("complete") is False
+        or status.get("complete") is False
+        or any(
+            flag.get("partial") is True or flag.get("truncated") is True
+            for flag in (status, data)
+        )
+        or any(not media.get("url") for media in items[0].get("media", []))
+    )
+    if incomplete:
+        items[0]["complete"] = False
+    conversation.pool_supplement = incomplete or more
+    conversation.endpoint = endpoint
+    conversation.mirror = False
+    conversation.has_replies = endpoint == "fxembed-v2-conversation" and isinstance(
+        data.get("replies"), list
+    )
+    # This lane never owns pagination. Omit provider-specific continuation fields.
+    return {
+        k: v
+        for k, v in data.items()
+        if k not in ("cursor", "next_cursor", "has_next_page")
+    }, items
+
 
 def _primary_conversation(target, cursor, conversation):
     if cursor is not None or conversation.ranking not in ("likes", "recency"):
@@ -966,27 +1009,7 @@ def _primary_conversation(target, cursor, conversation):
         not isinstance(replies, list) or any(not isinstance(row, dict) for row in replies)
     ):
         raise SourceError("Invalid pool replies", "invalid_response", retryable=True)
-    count = data["status"].get("replies")
-    reported = type(count) is int and 0 <= count < 2**63
-    if reported:
-        conversation.reported = count
-    direct = {
-        row["id"] for row in replies or []
-        if isinstance(row, dict) and not is_recommendation(row)
-        and isinstance(row.get("id"), str) and row["id"] != target and reply_parent(row) == target
-    }
-    tokens = data.get("cursor")
-    conversation.pool_supplement = bool(
-        items[0].get("complete") is False or data.get("partial") or data.get("truncated")
-        or data.get("has_next_page") or data.get("next_cursor")
-        or (any(tokens.values()) if isinstance(tokens, dict) else tokens)
-        or not reported or replies is None or len(direct) != count
-    )
-    conversation.endpoint = "fxembed-v2-conversation"
-    conversation.mirror = False
-    conversation.has_replies = replies is not None
-    # This lane never owns pagination. Omit provider-specific continuation fields.
-    return {k: v for k, v in data.items() if k not in ("cursor", "next_cursor", "has_next_page")}, items
+    return _pool_status_page(data, items, conversation, "fxembed-v2-conversation")
 
 
 def public_status(target, cursor, conversation):
@@ -1088,13 +1111,7 @@ def public_status(target, cursor, conversation):
         recovered = _pool_status(exc, path, key, target, params)
         if recovered:
             data, items = recovered
-            count = data[key].get("replies")
-            if type(count) is int and 0 <= count < 2**63:
-                conversation.reported = count
-            conversation.endpoint = name
-            conversation.mirror = False
-            conversation.pool_supplement = True
-            return data, items
+            return _pool_status_page(data, items, conversation, name)
     raise transient or failure
 
 
