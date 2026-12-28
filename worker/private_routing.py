@@ -31,6 +31,55 @@ LABELS = {
 }
 
 
+def empty_profile(user):
+    # FxEmbed v2 passes through statuses; the older converter used tweets.
+    # Absent counts, False and a zero media count are not post counts.
+    counts = [user[key] for key in ("statuses", "tweets", "statuses_count") if key in user]
+    return (
+        bool(counts)
+        and all(type(value) is int and value == 0 for value in counts)
+        and not user.get("pinned_tweet_ids_str")
+        and not user.get("media_count")
+    )
+
+
+PARTIAL_END = "本轮已结束。已保留可见内容，其他列表未返回更多可归档的帖子，可手动复查。"
+
+
+def finish_legacy_partial(db, run):
+    """Stop pending recovery from an older worker without making a probe."""
+    if not (
+        run["empty_families"] is None and run["state"] == "retry"
+        and run["rechecking"] and run["fallback_listing"] and run["listing"] == REPLIES[0]
+    ):
+        return False
+    # A previous empty round already verified all missing routes. Otherwise
+    # the very first pass checks two reply and two text routes before media.
+    # Three empty heads among those four necessarily cover both families.
+    if not run["empty_rounds"]:
+        if run["fallback_listing"] != "media" or run["recovery_round"] != 1:
+            return False
+        evidence = db.execute(
+            """WITH recent AS (
+                 SELECT seq,result,saved,has_more,session_tag FROM private_fx_requests
+                 WHERE job_id=%s ORDER BY seq DESC LIMIT %s
+               ), heads AS (SELECT * FROM recent ORDER BY seq LIMIT 4)
+               SELECT count(*)=4 AND bool_and(session_tag=%s AND NOT has_more AND saved=0)
+                   AND count(*) FILTER (WHERE result='empty')>=3 AS verified FROM heads""",
+            (run["job_id"], run["requests"], run["session_tag"]),
+        ).fetchone()
+        if not evidence["verified"]:
+            return False
+    return bool(db.execute(
+        """UPDATE private_fx_runs r SET state='done',listing=fallback_listing,rechecking=false,
+               message=%s,due_at=NULL,changed_at=clock_timestamp()
+           FROM private_fx_progress p WHERE r.run_id=%s AND r.changed_at=%s
+             AND r.job_id=p.job_id AND p.cursor IS NULL
+             AND NOT (p.parked ?| %s) RETURNING run_id""",
+        (PARTIAL_END, run["run_id"], run["changed_at"], list(WITH_POSTS)),
+    ).fetchone())
+
+
 def _select(db, jid, listing):
     """Cursors are opaque and cannot be sent to another operation."""
     prior = db.execute(
@@ -129,8 +178,14 @@ def transition(db, run, *, accepted=False, complete=False, blank=False, retry_af
     recovery = run["recovery_round"]
     empty_rounds = run["empty_rounds"]
     empty = run["round_empty"] and blank
+    verified = set(run["empty_families"] or ())
+    if blank:
+        verified.add(ROUTE_FAMILY[current])
+    required = {"replies"} if ROUTE_FAMILY.get(fallback) == "statuses" else {"replies", "statuses"}
     if dest:
         message = f"下一步查询{LABELS[dest]}。"
+    elif fallback and required <= verified:
+        dest, check, state, message = fallback, False, "done", PARTIAL_END
     elif fallback:
         dest, check, state = REPLIES[0], True, "retry"
         gap = "本人回复" if ROUTE_FAMILY[fallback] == "statuses" else "普通帖子和本人回复"
@@ -139,13 +194,10 @@ def transition(db, run, *, accepted=False, complete=False, blank=False, retry_af
         empty_rounds = empty_rounds + 1 if empty else 0
         empty = True
         message = f"已保存可见内容，稍后自动补查{gap}。"
-        if empty_rounds >= 3:
-            state = "failed"
-            message = f"补查列表连续三轮都为空，已暂停。{gap}仍未核对完整。"
     elif empty:
-        dest, state = routes[0], "failed"
+        dest, state = routes[0], "done"
         empty_rounds += 1
-        message = "各列表均未返回可核对的帖子。已暂停，稍后可手动重试。"
+        message = "各列表均未返回可归档的帖子，本轮结束。"
     else:
         # Avoid tightly looping a failed set. One round spends at most one
         # reservation per operation, even if all operations fail immediately.
@@ -159,7 +211,7 @@ def transition(db, run, *, accepted=False, complete=False, blank=False, retry_af
         state, message = "failed", stop
         recovery = run["recovery_round"]  # No new round was actually scheduled.
     quota = None
-    if state != "failed":
+    if state not in ("failed", "done"):
         if retry_after:
             state = "retry"
             delay = max(fx.INTERVAL, min(retry_after, 2147483647))
@@ -170,8 +222,8 @@ def transition(db, run, *, accepted=False, complete=False, blank=False, retry_af
     if not db.execute(
         """UPDATE private_fx_runs SET listing=%s,state=%s,rechecking=%s,fallback_listing=%s,
                pages=pages+%s,page_tag=NULL,repeats=0,retries=%s,message=%s,
-               recovery_round=%s,empty_rounds=%s,round_empty=%s,
-               changed_at=clock_timestamp(),due_at=CASE WHEN %s='failed' THEN NULL
+               recovery_round=%s,empty_rounds=%s,round_empty=%s,empty_families=%s,
+               changed_at=clock_timestamp(),due_at=CASE WHEN %s IN ('failed','done') THEN NULL
                ELSE coalesce(%s::timestamptz,clock_timestamp()+make_interval(secs=>%s)) END
            WHERE run_id=%s AND state='running' AND changed_at=%s RETURNING run_id""",
         (
@@ -185,6 +237,7 @@ def transition(db, run, *, accepted=False, complete=False, blank=False, retry_af
             recovery,
             empty_rounds,
             empty,
+            sorted(verified),
             state,
             quota,
             delay,
@@ -193,5 +246,5 @@ def transition(db, run, *, accepted=False, complete=False, blank=False, retry_af
         ),
     ).fetchone():
         raise fx.Refused("本次授权已停止。")
-    if not single:
+    if not single and state != "done":
         _select(db, run["job_id"], dest)

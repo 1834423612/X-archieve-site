@@ -298,7 +298,9 @@ def _advance(db, run, payload, response, uid, more):
         has_posts = bool(updated and updated["has_posts"])
     state = "queued" if profile or (timeline and more) else "done"
     message = None
-    if empty and repeat >= 1 and more:
+    if profile and routing.empty_profile(response.get("user") or response["profile"]):
+        state, message = "done", "账号资料显示当前帖子数为 0，本轮结束。"
+    elif empty and repeat >= 1 and more:
         # End just this scan. An operator can continue beyond the two empty
         # pages. Do not erase the cursor or assert a complete account backup.
         state, message = "done", "连续两页为空页，本轮结束。已保留断点，可继续检查更早的帖子。"
@@ -332,7 +334,10 @@ def _advance(db, run, payload, response, uid, more):
             blank = True
         wait = response.get("retryAfter", 0)
         if blank or (not wait and state == "retry" and run["retries"] >= 1):
-            routing.transition(db, run, accepted=True, blank=blank, retry_after=wait)
+            known_empty = empty or response.get("pageState") == "end" or skipped in (
+                "reposts", "excluded"
+            )
+            routing.transition(db, run, accepted=True, blank=blank and known_empty, retry_after=wait)
             return
         if run["listing"] not in routing.REPLIES and state == "done":
             routing.transition(db, run, accepted=True, complete=True, retry_after=wait)
@@ -512,7 +517,7 @@ def tick():
                         return 5
                 # Older workers could leave a six-hour retry pending indefinitely.
                 # End it before waiting for the deadline or reserving another call.
-                if _stop_if_exhausted(db, run):
+                if routing.finish_legacy_partial(db, run) or _stop_if_exhausted(db, run):
                     return 0.1
                 if run["wait"] and run["wait"] > 0:
                     if run["wait"] > 5:

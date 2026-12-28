@@ -313,13 +313,35 @@ class AccountRuns(TestCase):
         )
         self.assertEqual(self.dashboard()["used"], 2)
 
-    def test_blank_heads_do_not_spend_forever_or_claim_full_coverage(self):
+    def test_explicit_zero_profile_finishes_without_a_timeline_request(self):
+        self.start()
+        self.launch.return_value["user"]["statuses"] = 0
+        runs.tick()
+        run = self.summary()["run"]
+        self.assertEqual(run["state"], "done")
+        self.assertIn("0", run["message"])
+        self.assertIsNone(run["nextAt"])
+        self.advance()
+        runs.tick()
+        self.launch.assert_called_once()
+
+    def test_conflicting_pin_does_not_skip_visible_posts(self):
+        self.start()
+        self.launch.return_value["user"].update(
+            statuses=0, pinned_tweet_ids_str=["12"]
+        )
+        runs.tick()
+        self.assertEqual(self.summary()["run"]["state"], "queued")
+        self.respond({"code": 200, "results": [post("12")]})
+        self.assertEqual(self.summary()["saved"], 1)
+
+    def test_blank_heads_finish_without_claiming_no_posts_ever_existed(self):
         self.start()
         runs.tick()
         for _ in range(7):
             self.respond({"code": 200, "results": [], "pageState": "end"})
-        self.assertEqual(self.summary()["run"]["state"], "failed")
-        self.assertTrue(self.summary()["run"]["partial"])
+        self.assertEqual(self.summary()["run"]["state"], "done")
+        self.assertFalse(self.summary()["run"]["partial"])
         self.assertIn("未返回", self.summary()["run"]["message"])
         self.advance()
         runs.tick()
@@ -418,20 +440,65 @@ class AccountRuns(TestCase):
         self.respond({"code": 200, "results": [post("12")]})
         self.assertEqual(self.summary()["run"]["state"], "done")
 
-    def test_three_consistently_blank_rounds_stop(self):
+    def test_empty_reply_recovery_never_schedules_another_round(self):
         self.recover_posts()
         empty = {"code": 200, "results": [], "pageState": "end"}
-        for cycle in range(3):
-            self.respond(empty)
-            self.respond(empty)
-            run = self.summary()["run"]
-            self.assertEqual(run["state"], "failed" if cycle == 2 else "retry")
-            self.assertTrue(run["partial"])
-        self.assertIn("空", self.summary()["run"]["message"])
+        self.respond(empty)
+        self.respond(empty)
+        run = self.summary()["run"]
+        self.assertEqual(run["state"], "done")
+        self.assertTrue(run["partial"])
+        self.assertIsNone(run["nextAt"])
         self.assertEqual(self.summary()["saved"], 1)
         self.advance()
         runs.tick()
+        self.assertEqual(self.launch.call_count, 6)
+
+    def test_media_after_empty_timelines_does_not_restart_a_reply_scan(self):
+        self.start()
+        runs.tick()
+        empty = {"code": 200, "results": [], "pageState": "end"}
+        self.respond({"code": 404, "reason": "route_not_found"})
+        for _ in range(3):
+            self.respond(empty)
+        self.page("media", "content", [post("10"), post("11"), post("12")])
+        for i in range(4):
+            self.page("blank" + str(i), "empty")
+        run = self.summary()["run"]
+        self.assertEqual(run["state"], "done")
+        self.assertTrue(run["partial"])
+        self.assertFalse(run["rechecking"])
+        self.assertIsNone(run["nextAt"])
+        self.assertEqual(self.summary()["saved"], 3)
+        self.advance()
+        runs.tick()
         self.assertEqual(self.launch.call_count, 10)
+
+    def test_old_media_only_retry_stops_before_another_request(self):
+        self.recover_posts()
+        self.db.execute(
+            """UPDATE private_fx_runs SET requests=9,pages=5,empty_families=NULL,
+               fallback_listing='media',due_at=now()+interval '1 hour'"""
+        )
+        self.db.execute(
+            """UPDATE private_fx_progress SET parked='{"media":{"cursor":"m"},
+               "articles":{"cursor":"a"}}'"""
+        )
+        self.db.execute(
+            """INSERT INTO private_fx_requests(job_id,session_tag,result,has_more,saved)
+               SELECT %s,'offline',CASE WHEN i=1 THEN 'missing' WHEN i=5 THEN 'ok'
+                   ELSE 'empty' END,i>=5,CASE WHEN i>=5 THEN 3 ELSE 0 END
+               FROM generate_series(1,9) i""", (self.jid,)
+        )
+        runs.tick()
+        run = self.summary()["run"]
+        self.assertEqual(run["state"], "done")
+        self.assertTrue(run["partial"])
+        self.assertIsNone(run["nextAt"])
+        self.assertEqual(self.launch.call_count, 4)
+        self.assertEqual(self.db.execute(
+            "SELECT parked #>> '{media,cursor}' AS m FROM private_fx_progress"
+        ).fetchone()["m"], "m")
 
     def test_failing_lists_followed_by_empty_article_are_not_a_complete_scan(self):
         self.start()
