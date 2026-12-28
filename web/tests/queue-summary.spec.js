@@ -62,13 +62,17 @@ test("区分正在执行、初次排队和等待重试，时间是最早开始�
   dashboard.providerCoolingUntil = later;
   dashboard.activity.running = 0;
   await main.getByRole("button", { name: "刷新抓取状态" }).click();
-  await expect(
-    main.getByRole("status").filter({ hasText: "全局限流等待" }),
-  ).toBeVisible();
-  await expect(main).not.toContainText("其他接口继续");
-  await expect(main.getByRole("status").filter({ hasText: "全局限流等待" })).toContainText("上游");
+  const sources = main.getByRole("group", { name: "公开来源状态" });
+  await expect(sources).toContainText("官方 · 限流");
+  await expect(sources).toContainText("自建 · 待命");
+  await expect(sources).toContainText("另一来源仍可抓取");
+  await expect(activity).not.toContainText("等待来源恢复");
+  await expect(activity).toContainText("自动重试");
+  dashboard.mirrorCoolingUntil = later;
+  await main.getByRole("button", { name: "刷新抓取状态" }).click();
+  await expect(sources).toContainText("自建 · 限流");
   await expect(activity).toContainText("等待来源恢复");
-  await expect(activity).not.toContainText("无需手动重试");
+  await expect(sources).not.toContainText("另一来源仍可抓取");
   expect(
     await page.evaluate(() => document.documentElement.scrollWidth),
   ).toBeLessThanOrEqual(320);

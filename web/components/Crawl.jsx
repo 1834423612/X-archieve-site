@@ -131,13 +131,18 @@ function Intake({ data, busy, submit }) {
             <p>
               FxEmbed 官方最短间隔 {Number(data.officialInterval.toFixed(3))} 秒
               {data.dualSource && <>，自建最短间隔 {data.mirrorInterval} 秒</>}
-              。 剩余额度偏低时自动放慢，触发限流后所有公开任务共同等待。
+              。剩余额度偏低时自动放慢。
             </p>
           ) : data?.dualSource ? (
             <p>
-              FxEmbed 官方与自建来源各自间隔 {data.interval} 秒，共享限流冷却。
+              FxEmbed 官方与自建来源各自间隔 {data.interval} 秒。
             </p>
           ) : null}
+          {data?.dualSource && (
+            <p>
+              官方与自建来源可同时抓取不同账号，分别限流。每个来源沿自己的断点翻页，同一账号按顺序处理。
+            </p>
+          )}
           {data && (
             <p>
               {!data.dualSource && <>同批任务错开 {data.interval} 秒，</>}
@@ -201,6 +206,7 @@ function useDashboard(filter, page, ready) {
         const data = await api(path, { signal: controller.signal });
         for (const until of [
           data.providerCoolingUntil,
+          data.mirrorCoolingUntil,
           ...(data.routeCooldowns ?? []).map((route) => route.until),
           data.activity?.nextRetryAt,
           data.activity?.nextQueuedAt,
@@ -330,6 +336,10 @@ export function Crawl({ onChange }) {
     Date.parse(data?.providerCoolingUntil) > Date.now()
       ? data.providerCoolingUntil
       : null;
+  const mirrorUntil =
+    data?.dualSource && Date.parse(data.mirrorCoolingUntil) > Date.now()
+      ? data.mirrorCoolingUntil
+      : null;
   function paginate(next) {
     setView({ filter, page: next });
     toolbar.current?.scrollIntoView({ block: "start" });
@@ -428,7 +438,7 @@ export function Crawl({ onChange }) {
         {data && ["all", "active", "retry"].includes(filter) && (
           <QueueActivity
             data={data}
-            until={providerUntil}
+            until={!data.dualSource || mirrorUntil ? providerUntil : null}
             retrying={retrying}
             toggle={() => switchTo(retrying ? "all" : "retry")}
           />
@@ -436,6 +446,9 @@ export function Crawl({ onChange }) {
         {data && filter !== "done" && (
           <Cooldowns
             until={providerUntil}
+            dualSource={data.dualSource && !privateOnly}
+            mirrorUntil={mirrorUntil}
+            runningSources={data.runningSources}
             routes={privateOnly ? [] : data.routeCooldowns}
           />
         )}
@@ -474,6 +487,7 @@ export function Crawl({ onChange }) {
                     key={target.handle}
                     target={target}
                     providerUntil={providerUntil}
+                    dualSource={data.dualSource}
                     openPrivate={openPrivate(target)}
                     busy={busy}
                     act={act}
@@ -484,10 +498,13 @@ export function Crawl({ onChange }) {
                   <JobRow
                     key={job.id}
                     job={job}
+                    dualSource={data.dualSource}
                     openPrivate={openPrivate(job)}
                     busy={busy}
                     act={act}
-                    providerUntil={providerUntil}
+                    providerUntil={
+                      job.requestSource === "mirror" ? mirrorUntil : providerUntil
+                    }
                   />
                 ))}
           </ul>

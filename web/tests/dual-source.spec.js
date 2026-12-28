@@ -53,14 +53,14 @@ test("双源显示每个来源的间隔与补抓结果，任务进度保持独�
     .filter({ hasText: "双源" })
     .click({ timeout: 4000 });
   await expect(main.getByText(/各自间隔 9 秒/)).toBeVisible();
-  await expect(main.getByText(/共享限流冷却/)).toBeVisible();
+  await expect(main.getByText(/分别限流/)).toBeVisible();
   const rows = main.getByRole("listitem");
   await expect(rows.nth(0)).toContainText("已读取账号资料");
   await expect(rows.nth(1)).toContainText("新增 3 条主帖");
   await expect(rows.nth(2)).toContainText("没有新增主帖");
   await expect(rows.nth(3)).toContainText("已接手单帖");
   await expect(rows.nth(4)).toContainText("交由官方来源处理");
-  await expect(rows.nth(5)).toContainText("需等待冷却");
+  await expect(rows.nth(5)).toContainText("上次请求受限");
   await expect(rows.nth(6)).not.toContainText("自建");
   await expect(rows.nth(1)).toContainText("排队中");
   await expect(rows.nth(1)).toContainText("已读 2 页");
@@ -79,6 +79,48 @@ test("单独列出官方和自建节流，提示剩余额度生效", async ({ pa
   await expect(main.getByText(/官方最短间隔 0.5 秒/)).toBeVisible();
   await expect(main.getByText(/自建最短间隔 6 秒/)).toBeVisible();
   await expect(main.getByText(/剩余额度/)).toBeVisible();
+});
+
+test("两边分别显示进行中的任务，限流只影响对应来源", async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 760 });
+  const first = "2099-01-01T01:30:00Z";
+  const second = "2099-01-01T02:00:00Z";
+  const settings = {
+    activity: { running: 2, queued: 2, retrying: 0 },
+    runningSources: { official: 1, mirror: 1 },
+    jobs: ["official", "mirror", "official", "mirror"].map((requestSource, index) => ({
+      id: String(index + 1), mode: "status", provider: "fxembed", requestSource,
+      target: String(100 + index), state: index < 2 ? "leased" : "ready",
+      attempts: 1, pages: 2, updatedAt: "2026-01-10T16:00:00Z",
+    })),
+  };
+  const main = await openCrawl(page, true, [], settings);
+  const sources = main.getByRole("group", { name: "公开来源状态" });
+  await expect(sources).toContainText("官方 · 抓取中 1");
+  await expect(sources).toContainText("自建 · 抓取中 1");
+  const rows = main.getByRole("listitem");
+  const refresh = main.getByRole("button", { name: "刷新抓取状态" });
+  settings.providerCoolingUntil = first;
+  await refresh.click();
+  await expect(sources).toContainText("官方 · 限流");
+  await expect(sources).toContainText("自建 · 抓取中 1");
+  await expect(rows.nth(2)).toContainText("官方限流");
+  await expect(rows.nth(3)).not.toContainText("限流");
+  await expect(rows.nth(3)).toContainText("排队中");
+  await expect(main).not.toContainText(/全局限流|等待来源恢复|共同等待/);
+  settings.mirrorCoolingUntil = second;
+  await refresh.click();
+  await expect(rows.nth(3)).toContainText("自建限流");
+  await expect(rows.nth(2).locator("time:visible")).toHaveAttribute("datetime", first);
+  await expect(rows.nth(3).locator("time:visible")).toHaveAttribute("datetime", second);
+  await expect(sources.locator("time")).toHaveCount(2);
+  settings.providerCoolingUntil = null;
+  await refresh.click();
+  await expect(rows.nth(2)).toContainText("排队中");
+  await expect(rows.nth(2)).not.toContainText("限流");
+  await expect(rows.nth(3)).toContainText("自建限流");
+  await expect(sources).toContainText("官方 · 抓取中 1");
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(320);
 });
 
 test("待补齐单列，接口记录区分空 500 和限流，窄屏保持可用", async ({

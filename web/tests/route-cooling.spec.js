@@ -131,8 +131,10 @@ test("接口冷却按来源和翻页范围显示，任务保留原错误和独�
   const refresh = main.getByRole("button", { name: "刷新抓取状态" });
   providerCoolingUntil = "2099-10-18T15:20:00Z";
   await refresh.click();
-  const alert = main.getByRole("status").filter({ hasText: "全局限流等待" });
+  const alert = main.getByRole("group", { name: "公开来源状态" });
   await expect(alert).toBeVisible();
+  await expect(alert).toContainText("官方 · 限流");
+  await expect(alert).toContainText("自建 · 部分接口等待");
   await expect(alert.locator("time")).toHaveAttribute(
     "datetime",
     providerCoolingUntil,
@@ -141,6 +143,14 @@ test("接口冷却按来源和翻页范围显示，任务保留原错误和独�
   await expect(alert).toContainText("自动探测");
   await expect(alert).toContainText("已存内容仍可阅读");
   await expect(main).not.toContainText("其他接口继续");
+  await expect(panel).not.toContainText("当前未收到上游");
+  // The independent mirror can probe earlier than the official provider.
+  await expect(panel.locator("summary time")).toHaveAttribute("datetime", until);
+  await expect(groups.first()).toContainText("自建 · 文章 · 翻页");
+  await expect(groups.nth(1).locator("time")).toHaveAttribute(
+    "datetime",
+    providerCoolingUntil,
+  );
   await expect(delayed.locator("time:visible")).toHaveAttribute(
     "datetime",
     later,
@@ -157,7 +167,7 @@ test("接口冷却按来源和翻页范围显示，任务保留原错误和独�
 
   providerCoolingUntil = past;
   await refresh.click();
-  await expect(alert).toHaveCount(0);
+  await expect(alert).not.toContainText("官方 · 限流");
   await expect(panel.locator("summary")).toBeVisible();
   await expect(running).toContainText("已进入队列");
   routeCooldowns = [

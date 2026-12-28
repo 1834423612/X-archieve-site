@@ -180,8 +180,42 @@ export function TimelineRequests({ rows }) {
   );
 }
 
-export function Cooldowns({ until, routes }) {
-  if (until)
+function SourceState({ label, until, count, waiting }) {
+  const summary = until
+    ? "限流"
+    : count
+      ? "抓取中 " + count
+      : waiting
+        ? "部分接口等待"
+        : "待命";
+  return (
+    <div className="flex min-w-0 flex-wrap items-baseline gap-x-2">
+      <span className="inline-flex items-center gap-1.5 font-medium text-content">
+        <span
+          className={
+            "size-2 shrink-0 rounded-full " +
+            (until ? "bg-amber-500" : count ? "bg-accent" : "bg-secondary/60")
+          }
+        />
+        {label} · {summary}
+      </span>
+      {until && (
+        <span className="text-secondary">
+          最早 <Deadline until={until} /> 自动探测
+        </span>
+      )}
+    </div>
+  );
+}
+
+export function Cooldowns({
+  until,
+  routes,
+  dualSource,
+  mirrorUntil,
+  runningSources,
+}) {
+  if (until && !dualSource)
     return (
       <div
         role="status"
@@ -200,15 +234,56 @@ export function Cooldowns({ until, routes }) {
             </span>
           </p>
           <p className="mt-1 text-secondary">
-            上游发出了限流或等待信号，本站已暂停官方和自建来源的请求。恢复后会继续抓取，无需手动重试。已存内容仍可阅读。
+            上游发出了限流或等待信号，本站已暂停官方来源的请求。恢复后会继续抓取，无需手动重试。已存内容仍可阅读。
           </p>
         </div>
       </div>
     );
   const active = (routes ?? [])
     .filter((r) => Date.parse(r.until) > Date.now())
+    .map((r) => {
+      const limit = r.source === "mirror" ? mirrorUntil : until;
+      return Date.parse(limit) > Date.parse(r.until) ? { ...r, until: limit } : r;
+    })
     .sort((a, b) => Date.parse(a.until) - Date.parse(b.until));
-  if (!active.length) return null;
+  const sources = dualSource && (
+    <div
+      role="group"
+      aria-label="公开来源状态"
+      className="grid grid-cols-2 gap-x-3 gap-y-1 border-b border-line px-4 py-2.5 text-[13px] leading-5"
+    >
+      <SourceState
+        label="官方"
+        count={runningSources?.official}
+        until={until}
+        waiting={active.some((r) => r.source === "official")}
+      />
+      <SourceState
+        label="自建"
+        count={runningSources?.mirror}
+        until={mirrorUntil}
+        waiting={active.some((r) => r.source === "mirror")}
+      />
+      {(until || mirrorUntil) && (
+        <p className="col-span-2 text-secondary" role="status">
+          {until && mirrorUntil
+            ? "两边都收到限流提示，分别等待恢复。"
+            : "另一来源仍可抓取其他账号。"}
+          无需手动重试，已存内容仍可阅读。
+        </p>
+      )}
+    </div>
+  );
+  if (!active.length) return sources || null;
+  return (
+    <>
+      {sources}
+      <RouteWaits active={active} limited={until || mirrorUntil} />
+    </>
+  );
+}
+
+function RouteWaits({ active, limited }) {
   // A probe's deadline is its lease expiry, not a scheduled request.
   const next = active.find((r) => !r.probing)?.until;
   return (
@@ -223,7 +298,11 @@ export function Cooldowns({ until, routes }) {
           <b className="font-semibold text-content">
             本站暂缓 {active.length} 类请求
           </b>
-          <span className="block">多账号请求失败，其他接口继续工作</span>
+          <span className="block">
+            {limited
+              ? "多账号请求失败，探测时间已计入来源限流"
+              : "多账号请求失败，其他接口继续工作"}
+          </span>
         </span>
         <span className="text-right">
           {next ? (
@@ -245,7 +324,11 @@ export function Cooldowns({ until, routes }) {
       </summary>
       <div className="px-4 pb-3">
         <p>
-          多个账号访问同一类列表时连续失败，等待时间由本站设置。当前未收到上游全局限流信号。首页和翻页分别计时，等待不消耗重试次数，已存内容不变。
+          多个账号访问同一类列表时连续失败，等待时间由本站设置。
+          {limited
+            ? "若来源仍限流，将等限流解除后再探测。"
+            : "当前未收到上游全局限流信号。"}
+          首页和翻页分别计时，等待不消耗重试次数，已存内容不变。
         </p>
         <dl className="mt-2 divide-y divide-line">
           {active.map(

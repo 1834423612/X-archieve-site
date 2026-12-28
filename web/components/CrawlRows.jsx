@@ -165,7 +165,7 @@ function MirrorResult({ mirror }) {
     handoff: "已接手单帖",
     unconfirmed: "账号状态未核实，交由官方来源核对",
     unavailable: "未取得有效结果，交由官方来源处理",
-    limited: "需等待冷却",
+    limited: "上次请求受限",
   }[mirror.state];
   if (!label) return null;
   return (
@@ -288,7 +288,10 @@ function JobDetails({ job, status, providerUntil, children }) {
             )}
           </p>
           {status === "limited" && (
-            <p>最早于 {localTime(providerUntil)} 检查 FxEmbed 是否解除限流。</p>
+            <p>
+              最早于 {localTime(providerUntil)} 检查
+              {job.requestSource === "mirror" ? "自建" : "官方"}来源是否解除限流。
+            </p>
           )}
           {job.state === "ready" &&
             Date.parse(job.routeCoolingUntil) > Date.now() && (
@@ -434,8 +437,14 @@ function stateAppearance(value, partial) {
   return ["clock", "text-secondary"];
 }
 
-function State({ value, partial }) {
+function State({ value, partial, source }) {
   const [icon, color] = stateAppearance(value, partial);
+  const text =
+    source && value === "limited"
+      ? source + "限流"
+      : source && value === "leased"
+        ? source + "抓取中"
+        : states[value] || value;
   return (
     <span
       className={
@@ -448,7 +457,7 @@ function State({ value, partial }) {
       ) : (
         <Icon icon={"lucide:" + icon} size={14} />
       )}
-      {partial ? "待补齐" : states[value] || value}
+      {partial ? "待补齐" : text}
     </span>
   );
 }
@@ -469,7 +478,7 @@ function LoginFlag({ open }) {
   );
 }
 
-export function JobRow({ job, busy, act, providerUntil, openPrivate }) {
+export function JobRow({ job, busy, act, providerUntil, openPrivate, dualSource }) {
   const active = ["ready", "leased"].includes(job.state);
   const partial =
     job.needsCoverage ??
@@ -519,6 +528,11 @@ export function JobRow({ job, busy, act, providerUntil, openPrivate }) {
         trailing={
           <State
             value={status}
+            source={
+              dualSource && job.provider === "fxembed"
+                ? job.requestSource === "mirror" ? "自建" : "官方"
+                : null
+            }
             partial={job.state === "succeeded" && partial}
           />
         }
@@ -606,6 +620,7 @@ export function JobRow({ job, busy, act, providerUntil, openPrivate }) {
 }
 
 export function TargetRow({
+  dualSource,
   target,
   busy,
   act,
@@ -634,7 +649,12 @@ export function TargetRow({
         author={target.author}
         handle={target.handle}
         href={authorHref(target.author)}
-        trailing={<State value={limited ? "limited" : target.state} />}
+        trailing={
+          <State
+            value={limited ? "limited" : target.state}
+            source={dualSource && "官方"}
+          />
+        }
       >
         <LoginFlag open={openPrivate} />
         <p>
