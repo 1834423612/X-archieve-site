@@ -1,32 +1,125 @@
 "use client";
 
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
-import { mutate, useResource } from "./client";
+import { dateLabel, mutate, useResource } from "./client";
 import { useSession } from "./SessionGate";
+import { useViewState } from "./useViewMemory";
+import { switchTab } from "./reading-position";
 import { Composer } from "./Navigation";
 import { ErrorBox, Loading } from "./Shared";
 import Icon from "./Icon";
-import { button, iconButton, textButton } from "./styles";
+import { button, iconButton, primary, textButton } from "./styles";
 
 const permissions = [
-  ["canCaptureAccount", "抓取账号"],
-  ["canCapturePost", "抓取帖子"],
-  ["canDeletePost", "删除帖子"],
-  ["canDeleteMedia", "删除媒体"],
-  ["canViewProtected", "查看受保护归档"],
+  ["canCaptureAccount", "抓取账号", "提交账号主页并关联已有归档"],
+  ["canCapturePost", "抓取帖子", "提交单条帖子链接"],
+  ["canDeletePost", "删除帖子", "仅从该用户的个人归档移除帖子"],
+  ["canDeleteMedia", "删除媒体", "仅从该用户的个人归档移除媒体"],
+  ["canViewProtected", "查看受保护归档", "仅限已关联的受保护账号和帖子"],
 ];
 
-function Person({ initial, hidden }) {
+function Identity({ user, pending = 0 }) {
+  return (
+    <>
+      <span aria-hidden="true" className="grid size-10 shrink-0 place-items-center rounded-full bg-content/10 text-lg font-bold uppercase">
+        {user.username[0]}
+      </span>
+      <span className="min-w-0 grow">
+        <b className="block break-all">{user.username}</b>
+        <span className="block text-[13px] leading-5 text-secondary">
+          {user.role === "admin" ? "管理员" : "普通用户"}
+          {pending > 0 && <span className="ml-2 font-semibold text-link">{pending} 项待审批</span>}
+        </span>
+      </span>
+    </>
+  );
+}
+
+function revealCurrent(node) {
+  if (node?.offsetWidth) node.scrollIntoView({ block: "nearest" });
+}
+
+function Directory({ id, revision, refresh }) {
+  const router = useRouter();
+  const { data, error } = useResource("/auth/users", revision, true);
+  // Keep the search in this history entry. Usernames stay out of the URL and storage.
+  const [filter, setFilter] = useViewState("user-search", "");
+  const [pendingOnly, setPendingOnly] = useViewState("user-pending", false);
+  const pending = data?.pendingCounts ?? {};
+  const search = filter.trim().toLowerCase();
+  const matches = data?.users.filter((u) =>
+    (!pendingOnly || pending[u.id]) && u.username.toLowerCase().includes(search),
+  );
+  const waiting = Object.values(pending).reduce((sum, count) => sum + count, 0);
+  return (
+    <section aria-label="站点用户" className={
+      "min-w-0 min-[920px]:flex min-[920px]:h-dvh min-[920px]:flex-col min-[920px]:border-r min-[920px]:border-line" +
+      (id ? " max-[919px]:hidden" : "")
+    }>
+      <div className="px-4 pt-2 pb-3">
+        <div className="mb-2 hidden items-center justify-between min-[920px]:flex">
+          <h1 className="text-xl font-extrabold">用户管理</h1>
+          <button className={iconButton} onClick={refresh} aria-label="刷新用户列表">
+            <Icon icon="lucide:refresh-cw" size={17} />
+          </button>
+        </div>
+        <label className="flex min-h-11 items-center gap-2 rounded-full bg-surface px-3 text-secondary focus-within:text-link focus-within:ring-1 focus-within:ring-accent">
+          <Icon icon="lucide:search" size={18} />
+          <input type="search" aria-label="查找用户" placeholder="查找用户名" autoComplete="off"
+            value={filter} onChange={(e) => setFilter(e.target.value)}
+            className="min-h-11 min-w-0 grow bg-transparent text-base text-content outline-none" />
+        </label>
+        <div className="mt-2 flex min-h-10 items-center justify-between gap-2 text-sm">
+          <span className="text-secondary" role="status">{data && matches.length + " 位用户"}</span>
+          <button type="button" aria-pressed={pendingOnly} onClick={() => setPendingOnly(!pendingOnly)}
+            className="min-h-10 rounded-full px-3 font-medium hover:bg-hover aria-pressed:bg-accent/10 aria-pressed:text-link">
+            待审批 {waiting}
+          </button>
+          <button className={iconButton + " min-[920px]:hidden"} onClick={refresh} aria-label="刷新用户列表">
+            <Icon icon="lucide:refresh-cw" size={17} />
+          </button>
+        </div>
+      </div>
+      {error ? <ErrorBox text={error} retry={refresh} /> : !data ? <Loading /> :
+        matches.length ? (
+          <ul className="space-y-1 px-2 pb-3 min-[920px]:overflow-y-auto min-[920px]:overscroll-contain">
+            {matches.map((user) => {
+              const href = "/users/" + user.id;
+              const active = String(user.id) === id;
+              return (
+                <li key={user.id}>
+                  <Link href={href} prefetch={false} aria-label={"管理用户 " + user.username}
+                    aria-current={active ? "page" : undefined}
+                    ref={active ? revealCurrent : undefined}
+                    onNavigate={(e) => {
+                      e.preventDefault();
+                      switchTab(router, href, false, "users");
+                    }}
+                    className="flex items-center gap-3 rounded-xl px-3 py-2.5 hover:bg-hover aria-[current=page]:bg-content/[.07] motion-safe:transition-colors">
+                    <Identity user={user} pending={pending[user.id]} />
+                    <Icon icon="lucide:chevron-right" size={17} className="shrink-0 text-secondary" />
+                  </Link>
+                </li>
+              );
+            })}
+          </ul>
+        ) : <p className="px-4 py-8 text-center text-secondary">没有匹配的用户</p>}
+    </section>
+  );
+}
+
+function Permissions({ initial }) {
   const [user, setUser] = useState(initial);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  async function save(name, value) {
+  async function save(name) {
     if (busy) return;
     setBusy(true);
     setError("");
     try {
-      const result = await mutate("/auth/users/" + user.id, "PATCH", { [name]: value });
+      const result = await mutate("/auth/users/" + user.id, "PATCH", { [name]: !user[name] });
       setUser(result.user);
     } catch (e) {
       setError(e.message);
@@ -34,57 +127,136 @@ function Person({ initial, hidden }) {
       setBusy(false);
     }
   }
+  if (user.role === "admin")
+    return <p className="px-5 py-4 text-sm text-secondary">管理员拥有全部权限，无法在此修改。</p>;
   return (
-    <li hidden={hidden} className="border-b border-line px-4 py-4">
-      <div className="flex items-center gap-3">
-        <span className="grid size-10 shrink-0 place-items-center rounded-full bg-surface text-lg font-bold uppercase">
-          {user.username[0]}
-        </span>
-        <b className="min-w-0 flex-1 break-all">{user.username}</b>
-        <span className="shrink-0 text-sm text-secondary">
-          {user.role === "admin" ? "管理员" : busy ? "保存中…" : "普通用户"}
-        </span>
+    <div role="group" aria-label={user.username} className="py-3">
+      <div className="flex items-center justify-between px-5 pb-2">
+        <h3 className="text-lg font-bold">归档权限</h3>
+        <span className="text-sm text-secondary" role="status">{busy ? "正在保存…" : "单项自动保存"}</span>
       </div>
-      {user.role === "user" && (
-        <div role="group" aria-label={user.username} className="mt-2 grid grid-cols-2 gap-x-5 text-sm min-[450px]:pl-[52px]">
-          {permissions.map(([name, label]) => (
-            <button key={name} type="button" role="switch" aria-checked={!!user[name]}
-              disabled={busy} onClick={() => save(name, !user[name])}
-              className="group flex min-h-11 items-center justify-between gap-1 rounded-lg px-1 last:col-span-2 hover:bg-hover disabled:opacity-60">
-              {label}
-              <span className="flex h-[22px] w-9 shrink-0 items-center rounded-full bg-secondary p-[3px] group-aria-checked:bg-accent">
-                <span className="size-4 rounded-full bg-white shadow-sm group-aria-checked:translate-x-[14px] motion-safe:transition-transform" />
-              </span>
-            </button>
-          ))}
-        </div>
-      )}
       {error && <ErrorBox text={error} />}
-    </li>
+      {permissions.map(([name, label, description]) => (
+        <button key={name} type="button" role="switch" aria-label={label} aria-checked={!!user[name]}
+          aria-describedby={"hint-" + name} disabled={busy} onClick={() => save(name)}
+          className="group flex min-h-14 w-full items-center justify-between gap-3 px-5 py-2.5 text-left hover:bg-hover disabled:opacity-65">
+          <span>
+            <span className="block font-medium">{label}</span>
+            <span className="block text-[13px] text-secondary" id={"hint-" + name}>{description}</span>
+          </span>
+          <span className="flex h-[22px] w-9 shrink-0 items-center rounded-full bg-secondary p-[3px] group-aria-checked:bg-accent">
+            <span className="size-4 rounded-full bg-white shadow-sm group-aria-checked:translate-x-[14px] motion-safe:transition-transform" />
+          </span>
+        </button>
+      ))}
+    </div>
   );
 }
 
-export function Users() {
+function UserDetails({ id, refresh }) {
+  const router = useRouter();
   const [revision, reload] = useState(0);
-  const { data, error } = useResource("/auth/users", revision);
-  const [filter, setFilter] = useState("");
-  if (error) return <ErrorBox text={error} retry={() => reload(revision + 1)} />;
-  if (!data) return <Loading />;
-  const matches = (u) => u.username.toLowerCase().includes(filter.trim().toLowerCase());
+  const detail = useResource("/auth/users/" + id, revision, true);
+  const [deciding, setDeciding] = useState(false);
+  const [error, setError] = useState("");
+  const [message, setMessage] = useState("");
+  const data = detail.data;
+  async function review(requestId, approve) {
+    if (deciding) return;
+    setDeciding(true);
+    setError("");
+    setMessage("");
+    try {
+      const result = await mutate("/personal/bindings", "POST", { id: requestId, approve });
+      setMessage(result.message || "审批结果已保存。");
+    } catch (e) {
+      setError(e.message);
+    } finally {
+      // The mutation returns the administrator's own bindings and a bounded
+      // global inbox. Re-read this person's records, even after a conflict.
+      reload((v) => v + 1);
+      refresh();
+    }
+  }
+  useEffect(() => {
+    setDeciding(false);
+  }, [data, detail.error]);
   return (
-    <>
-      <section className="border-b border-line p-4">
-        <input type="search" aria-label="查找用户" placeholder="查找用户名" value={filter}
-          className="min-h-11 w-full rounded-full bg-surface px-4 text-base" onChange={(e) => setFilter(e.target.value)} />
-        <p className="mt-3 text-sm leading-5 text-secondary">
-          每项权限单独保存。删除只影响用户自己的归档。查看受保护归档仅限已关联的账号和帖子。
-        </p>
-      </section>
-      <ul>
-        {data.users.map((user) => <Person key={user.id} initial={user} hidden={!matches(user)} />)}
-      </ul>
-      {!data.users.some(matches) && <p className="px-4 py-8 text-center text-secondary">没有匹配的用户</p>}
-    </>
+    <section aria-label="用户详情" className="min-w-0 min-[920px]:h-dvh min-[920px]:overflow-y-auto min-[920px]:overscroll-contain">
+      <header className="sticky top-0 z-10 grid h-14 grid-cols-[1fr_auto_1fr] items-center bg-canvas/95 px-2 backdrop-blur">
+        <Link href="/users" aria-label="返回用户列表" className={iconButton}
+          onNavigate={(e) => {
+            e.preventDefault();
+            switchTab(router, "/users", true, "users");
+          }}>
+          <Icon icon="lucide:chevron-left" />
+        </Link>
+        <h2 className="text-[17px] font-extrabold">用户详情</h2>
+        <Link href="/?collection=all" aria-label="关闭用户管理" className={iconButton + " justify-self-end"}>
+          <Icon icon="lucide:x" />
+        </Link>
+      </header>
+      {detail.error ? <ErrorBox text={detail.error} retry={() => reload((n) => n + 1)} /> :
+        !data ? <Loading /> : (
+          <>
+            <div className="flex flex-wrap items-center gap-3 border-b border-line px-5 py-4">
+              <Identity user={data.user} />
+              {data.createdAt && <span className="text-[13px] text-secondary">{dateLabel(data.createdAt)} 注册</span>}
+            </div>
+            <Permissions initial={data.user} />
+            <section className="border-t border-line py-4" aria-label="绑定申请">
+              <h3 className="px-5 text-lg font-bold">X 账号绑定申请</h3>
+              <p className="px-5 pt-1 pb-2 text-[13px] leading-5 text-secondary">
+                批准后会为该用户关联或抓取指定账号，不会授予其他抓取权限。绑定不证明账号所有权。
+              </p>
+              {error && <ErrorBox text={error} />}
+              {message && <p role="status" className="px-5 py-2 text-sm text-link">{message}</p>}
+              {data.bindings.length ? (
+                <ul className="divide-y divide-line">
+                  {data.bindings.map((item) => (
+                    <li key={item.id} className="flex flex-wrap items-center gap-2 px-5 py-3">
+                      <div className="min-w-0 grow">
+                        <strong className="block break-all">@{item.handle}</strong>
+                        {item.requestedAt && <span className="text-[13px] text-secondary">{dateLabel(item.requestedAt, true)} 申请</span>}
+                      </div>
+                      {item.state === "pending" ? (
+                        <div className="flex gap-2">
+                          <button className={button} disabled={deciding} onClick={() => review(item.id, false)}
+                            aria-label={"拒绝绑定 @" + item.handle}>拒绝</button>
+                          <button className={primary} disabled={deciding} onClick={() => review(item.id, true)}
+                            aria-label={"批准绑定 @" + item.handle}>批准</button>
+                        </div>
+                      ) : (
+                        <span className="text-sm text-secondary" title={item.decidedAt && dateLabel(item.decidedAt, true)}>
+                          {item.state === "approved" ? "已批准" : "已拒绝"}
+                        </span>
+                      )}
+                    </li>
+                  ))}
+                </ul>
+              ) : <p className="px-5 py-4 text-sm text-secondary">暂无绑定申请</p>}
+            </section>
+          </>
+        )}
+    </section>
+  );
+}
+
+export function Users({ id }) {
+  const [revision, reload] = useState(0);
+  const refresh = () => reload((n) => n + 1);
+  return (
+    <div className="min-[920px]:grid min-[920px]:grid-cols-[280px_minmax(0,1fr)]">
+      <Directory {...{ id, revision, refresh }} />
+      {id ? <UserDetails key={id} id={id} refresh={refresh} /> : (
+        <div className="hidden h-dvh items-center justify-center px-5 min-[920px]:flex">
+          <div className="max-w-72">
+            <h2 className="text-3xl font-extrabold">选择用户</h2>
+            <p className="mt-2 leading-6 text-secondary">查看该用户的归档权限，处理 X 账号绑定申请。</p>
+          </div>
+        </div>
+      )}
+    </div>
   );
 }
 

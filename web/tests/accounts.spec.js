@@ -15,6 +15,11 @@ const sample = {
 
 async function mock(page, initial) {
   const state = { user: initial ?? null, calls: [], member: { ...member }, posts: [sample] };
+  const bindings = [
+    { id: 73, handle: "to_accept", state: "pending" },
+    { id: 74, handle: "to_decline", state: "pending" },
+    { id: 75, handle: "old", state: "approved" },
+  ];
   await page.route("**/api/**", async (route) => {
     const req = route.request();
     const path = new URL(req.url()).pathname.slice(4);
@@ -34,10 +39,27 @@ async function mock(page, initial) {
         state.user = null;
         return ok({ user: null });
       case "/auth/users":
-        return ok({ users: [admin, state.member] });
+        return ok({
+          users: [admin, state.member],
+          pendingCounts: { 2: bindings.filter((b) => b.state === "pending").length },
+        });
+      case "/auth/users/1":
+        return ok({ user: admin, bindings: [{ id: 9, handle: "other_owner", state: "pending" }] });
       case "/auth/users/2":
+        if (req.method() === "GET")
+          return ok({ user: state.member, bindings, createdAt: "2026-02-13T04:00:00Z" });
         Object.assign(state.member, req.postDataJSON());
         return ok({ user: state.member });
+      case "/personal/bindings": {
+        const { id, approve } = req.postDataJSON();
+        const record = bindings.find((b) => b.id === id && b.state === "pending");
+        if (!record || state.conflict) {
+          if (record) record.state = "declined";
+          return route.fulfill({ status: 409, json: { error: "这项申请已经处理" } });
+        }
+        record.state = approve ? "approved" : "declined";
+        return ok({ items: [], requests: [{ id: 9, handle: "other_owner", username: "keeper" }] });
+      }
       case "/accounts":
         return ok({ accounts: [sample.author] });
       case "/status":
@@ -137,6 +159,14 @@ test("页面恢复时重新校验受保护权限，撤销后丢弃原有阅读�
 test("管理员可单独更新普通用户权限，管理员本人不提供降权控件", async ({ page }) => {
   const s = await mock(page, admin);
   await page.goto("/users");
+  const search = page.getByRole("searchbox", { name: "查找用户" });
+  await search.fill("READ");
+  await expect(page.getByRole("link", { name: "管理用户 keeper" })).toHaveCount(0);
+  await expect(page.getByRole("switch")).toHaveCount(0);
+  const reader = page.getByRole("link", { name: "管理用户 reader" });
+  await expect(reader).toContainText("2 项待审批");
+  await reader.click();
+  await page.waitForURL("**/users/2");
   const account = page.getByRole("group", { name: "reader" });
   await expect(account.getByRole("switch")).toHaveCount(5);
   await account.getByRole("switch", { name: "抓取帖子" }).click();
@@ -149,6 +179,53 @@ test("管理员可单独更新普通用户权限，管理员本人不提供降�
   await account.getByRole("switch", { name: "查看受保护归档" }).click();
   await expect(account.getByRole("switch", { name: "查看受保护归档" })).toBeChecked();
   expect(s.member.canViewProtected).toBeTruthy();
+  await page.getByRole("link", { name: "返回用户列表" }).click();
+  await expect(search).toHaveValue("READ");
+  await search.fill("");
+  await page.getByRole("link", { name: "管理用户 keeper" }).click();
+  await expect(page.getByText("@other_owner", { exact: true })).toBeVisible();
+  await expect(page.getByRole("switch")).toHaveCount(0);
+  await expect(page.getByText("@to_accept", { exact: true })).toHaveCount(0);
+});
+
+for (const width of [320, 1366]) {
+  test(width + "px 按用户审批绑定，只提交所选申请并刷新该用户记录", async ({ page }) => {
+    const s = await mock(page, admin);
+    await page.setViewportSize({ width, height: 736 });
+    await page.goto("/users/2");
+    const search = page.getByRole("searchbox", { name: "查找用户" });
+    await expect(page.getByText("@old", { exact: true })).toBeVisible();
+    if (width > 1000) {
+      await expect(search).toBeVisible();
+      const selected = page.getByRole("link", { name: "管理用户 reader" });
+      await expect(selected).toHaveAttribute("aria-current", "page");
+      await expect(selected).not.toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
+    } else await expect(search).not.toBeVisible();
+    await button(page, "批准绑定 @to_accept").click();
+    const record = (handle) => page.getByRole("listitem").filter({ hasText: "@" + handle });
+    await expect(record("to_accept")).toContainText("已批准");
+    await button(page, "拒绝绑定 @to_decline").click();
+    await expect(record("to_decline")).toContainText("已拒绝");
+    expect(s.calls.filter(([, url]) => url === "/personal/bindings")).toEqual([
+      ["POST", "/personal/bindings", { id: 73, approve: true }],
+      ["POST", "/personal/bindings", { id: 74, approve: false }],
+    ]);
+    await expect(page.getByText("@other_owner", { exact: true })).toHaveCount(0);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
+    await page.getByRole("link", { name: "返回用户列表" }).click();
+    await expect(search).toBeVisible();
+    await expect(page.getByRole("link", { name: "管理用户 reader" })).not.toContainText("待审批");
+  });
+}
+
+test("并发审批冲突后校准服务器记录，不重放操作", async ({ page }) => {
+  const s = await mock(page, admin);
+  s.conflict = true;
+  await page.goto("/users/2");
+  await button(page, "批准绑定 @to_accept").click();
+  await expect(page.getByText("这项申请已经处理")).toBeVisible();
+  await expect(page.getByRole("listitem").filter({ hasText: "@to_accept" })).toContainText("已拒绝");
+  expect(s.calls.filter(([method]) => method === "POST")).toHaveLength(1);
 });
 
 test("普通用户看不到管理员工具，直接访问受限页面不调用管理接口", async ({ page }) => {
@@ -156,9 +233,11 @@ test("普通用户看不到管理员工具，直接访问受限页面不调用�
   await page.goto("/");
   await expect(page.getByText(sample.text)).toBeVisible();
   await expect(button(page, "备份帖子")).toHaveCount(0);
-  await expect(page.getByRole("link", { name: /离线包|管理归档|用户权限/ })).toHaveCount(0);
+  await expect(page.getByRole("link", { name: /离线包|管理归档|用户管理/ })).toHaveCount(0);
   await expect(page.getByRole("link", { name: "X 绑定与导入" }).first()).toBeVisible();
   await page.goto("/users");
+  await expect(page.getByText("仅管理员可访问此页")).toBeVisible();
+  await page.goto("/users/2");
   await expect(page.getByText("仅管理员可访问此页")).toBeVisible();
   await page.goto("/manage");
   await expect(page.getByText("仅管理员可访问此页")).toBeVisible();
@@ -168,7 +247,8 @@ test("普通用户看不到管理员工具，直接访问受限页面不调用�
   await expect(page.getByText("受保护 · 需管理员授权")).toBeVisible();
   await expect(page.getByRole("link", { name: "@private" })).toHaveCount(0);
   await expect(page.getByRole("textbox", { name: /帖子链接/ })).toHaveCount(0);
-  expect(s.calls.some(([, path]) => ["/auth/users", "/crawl", "/status", "/storage"].includes(path))).toBe(false);
+  expect(s.calls.some(([, path]) => path.startsWith("/auth/users") ||
+    ["/personal/bindings", "/crawl", "/status", "/storage"].includes(path))).toBe(false);
 });
 
 test("普通用户只可按授权关联帖子，API 会话失效后退回登录", async ({ page }) => {

@@ -13,7 +13,7 @@ const titles = {
   crawl: "抓取管理",
   exports: "离线包",
   posts: "帖子详情",
-  users: "用户权限",
+  users: "用户管理",
   "account-import": "X 绑定与导入",
 };
 
@@ -23,7 +23,9 @@ export async function generateMetadata({ params }) {
     title:
       section === "authors" && id
         ? "作者主页"
-        : titles[section] || "页面不存在",
+        : section === "users" && id
+          ? "用户详情"
+          : titles[section] || "页面不存在",
   };
 }
 
@@ -33,7 +35,8 @@ export default async function Page({ params, searchParams }) {
   if (
     !Object.hasOwn(titles, section) ||
     segments.length > 2 ||
-    (id && !["authors", "posts"].includes(section)) ||
+    (id && !["authors", "posts", "users"].includes(section)) ||
+    (section === "users" && id && !/^[1-9][0-9]{0,18}$/.test(id)) ||
     (section === "posts" && !id)
   )
     notFound();

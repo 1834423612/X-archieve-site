@@ -42,7 +42,7 @@ const titles = {
   bookmarks: "书签",
   media: "媒体库",
   search: "探索",
-  users: "用户权限",
+  users: "用户管理",
   "account-import": "X 绑定与导入",
 };
 // A document referrer says nothing about the previous client-side route.
@@ -122,7 +122,8 @@ function TopBar({
       <header
         className={
           "sticky top-0 z-30 bg-canvas/85 backdrop-blur-md" +
-          (onProfile ? " max-[679px]:hidden" : "")
+          (onProfile ? " max-[679px]:hidden" : "") +
+          (section === "users" && admin ? " min-[920px]:hidden" : "")
         }
       >
         {!section ? (
@@ -193,7 +194,7 @@ function TopBar({
               settings
             ) : (
               <>
-                {!["manage", "crawl", "exports"].includes(section) && (
+                {!["manage", "crawl", "exports", "users"].includes(section) && (
                   <Link
                     aria-label="搜索归档"
                     className={iconButton + " text-content"}
@@ -256,6 +257,7 @@ function BookmarkNotice() {
 
 export default function Reader({ section, id, filters }) {
   const { user, admin, capture } = useSession();
+  const directory = admin && section === "users";
   const router = useRouter();
   const scope = JSON.stringify([section, id, filters]);
   useReadingHistory(scope);
@@ -289,11 +291,11 @@ export default function Reader({ section, id, filters }) {
   const [message, notify] = useState("");
   const refresh = useCallback(() => setRevision((x) => x + 1), []);
   const status = useResource(
-    admin ? "/status" : null,
+    admin && (!directory || dialog?.name === "stats") ? "/status" : null,
     revision + statusRevision + cleanupRevision,
   );
   const accounts = useReadingResource(
-    section === "authors" && !id ? "/accounts" : "/accounts?limit=5",
+    directory ? null : section === "authors" && !id ? "/accounts" : "/accounts?limit=5",
     revision + cleanupRevision,
     section === "authors" && !id,
   );
@@ -408,7 +410,8 @@ export default function Reader({ section, id, filters }) {
         <div
           ref={layer}
           data-reading-layer=""
-          className="min-h-dvh w-full min-w-0 max-w-[600px] border-line bg-canvas pb-[calc(80px+env(safe-area-inset-bottom))] min-[600px]:border-x min-[680px]:pb-16"
+          className={"min-h-dvh w-full min-w-0 border-line bg-canvas pb-[calc(80px+env(safe-area-inset-bottom))] min-[600px]:border-x min-[680px]:pb-16 " +
+            (directory ? "max-w-[600px] min-[920px]:max-w-[960px] min-[920px]:pb-0" : "max-w-[600px]")}
           onTouchStart={(e) => {
             gesture.current =
               !section &&
@@ -433,11 +436,11 @@ export default function Reader({ section, id, filters }) {
             gesture.current = null;
           }}
         >
-          <TopBar
+          {(!directory || !id) && <TopBar
             {...{ section, id, filters, profile, accounts, open }}
             drawerButton={drawerButton}
             drawerOpen={dialog?.name === "drawer"}
-          />
+          />}
           <main
             id="reading"
             className="min-w-0 focus:outline-none"
@@ -450,7 +453,7 @@ export default function Reader({ section, id, filters }) {
             {!admin && ["manage", "exports", "users"].includes(section) ? (
               <Restricted />
             ) : section === "users" ? (
-              <Users />
+              <Users id={id} />
             ) : section === "account-import" ? (
               <AccountImport user={user} onChange={refresh} />
             ) : section === "crawl" ? (
@@ -482,7 +485,7 @@ export default function Reader({ section, id, filters }) {
             )}
           </main>
         </div>
-        <Sidebar {...{ section, id, filters, actions, accounts, open }} />
+        {!directory && <Sidebar {...{ section, id, filters, actions, accounts, open }} />}
         {dialog?.name === "drawer" && <Drawer {...{ section, open, close }} />}
         {capture && dialog?.name === "capture" && (
           <ArchiveDialog name="备份帖子" close={close}>
