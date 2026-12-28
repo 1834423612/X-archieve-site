@@ -386,10 +386,13 @@ def dashboard(db, args, *, private=None):
     # pagination. Ambiguous/disabled subjects still need a public control.
     private_handles = {i["target"].lower() for i in private if i["kind"] == "timeline"}
     hidden = ([int(i["id"]) for i in private], list(private_handles))
-    global_limit = db.execute(
-        """SELECT retry_at FROM provider_cooldowns
-           WHERE provider='fxembed' AND retry_at>clock_timestamp()"""
-    ).fetchone()
+    limits = {
+        row["provider"]: row["retry_at"].isoformat()
+        for row in db.execute(
+            """SELECT provider,retry_at FROM provider_cooldowns
+               WHERE provider IN ('fxembed','fxembed_mirror') AND retry_at>clock_timestamp()"""
+        )
+    }
     selected = args.get("filter", "all")
     if selected not in ("all", "retry") and selected not in STATES:
         raise ValueError("未知的任务筛选条件。")
@@ -397,9 +400,15 @@ def dashboard(db, args, *, private=None):
     if not re.fullmatch(r"[1-9][0-9]{0,6}", page):
         raise ValueError("页码无效。")
     counts = {key: 0 for key in STATES}
+    running_sources = {"official": 0, "mirror": 0}
     activity = {"running": 0, "queued": 0, "retrying": 0, "nextRetryAt": None, "nextQueuedAt": None}
     visible = """WITH classified AS (
         SELECT t.*,
+            CASE WHEN t.provider='fxembed' AND (
+                (t.job_state='leased' AND starts_with(j.lease_owner,'mirror-'))
+                OR (t.mode='status' AND j.payload->>'mirrorCursor'='true'
+                    AND sp.cursor IS NOT NULL AND t.job_state<>'succeeded'))
+                THEN 'fxembed_mirror' ELSE t.provider END AS active_provider,
             (t.job_state='ready' AND t.last_error_code IS NOT NULL AND j.attempts>0) AS retry,
             CASE WHEN t.job_state='succeeded' AND (
                     sp.state IN ('media_only','posts_only','partial_scan')
@@ -410,7 +419,8 @@ def dashboard(db, args, *, private=None):
                 CASE WHEN j.payload->>'backlog'='true' OR t.mode='window' THEN t.job_id END
                 ORDER BY t.job_id DESC) AS recency
         FROM collection_tasks t JOIN jobs j USING(job_id)
-        LEFT JOIN source_progress sp ON sp.scope=t.scope AND t.job_state='succeeded'
+        LEFT JOIN source_progress sp ON sp.scope=t.scope AND (t.job_state='succeeded'
+            OR (t.mode='status' AND j.payload->>'mirrorCursor'='true'))
         WHERE t.last_error_code IS DISTINCT FROM 'merged_sweep'
           AND NOT t.job_id=ANY(%s::bigint[])
           AND NOT (t.mode='timeline' AND lower(t.target)=ANY(%s::text[]))
@@ -420,20 +430,22 @@ def dashboard(db, args, *, private=None):
     )"""
     # Keep the global schedule and the rows on this page consistent with claim().
     cooldowns = """
-      LEFT JOIN provider_cooldowns c ON c.provider=r.provider
+      LEFT JOIN provider_cooldowns c ON c.provider=r.active_provider
       LEFT JOIN timeline_health h ON h.source='official' AND h.retry_at>now()
           AND h.route=j.payload->>'profileRoute' AND h.pagination=(p.cursor IS NOT NULL)
-          AND r.provider='fxembed' AND r.mode='timeline' AND r.job_state='ready'"""
+          AND r.active_provider='fxembed' AND r.mode='timeline' AND r.job_state='ready'"""
     run_after = "greatest(j.run_after,c.retry_at,h.retry_at)"
     # Only ready jobs need progress and cooldown lookups. Keep both groups in
     # one snapshot so a lease change cannot count a task twice.
     for row in db.execute(
         visible
         + f"""
-        SELECT bucket AS job_state,false AS retry,count(*) n,NULL AS next_at
+        SELECT bucket AS job_state,false AS retry,count(*) n,NULL AS next_at,
+               count(*) FILTER (WHERE active_provider='fxembed') AS official,
+               count(*) FILTER (WHERE active_provider='fxembed_mirror') AS mirror
         FROM visible WHERE job_state<>'ready' GROUP BY bucket
         UNION ALL
-        SELECT r.job_state,r.retry,count(*) n,min({run_after}) AS next_at
+        SELECT r.job_state,r.retry,count(*) n,min({run_after}) AS next_at,0,0
         FROM visible r JOIN jobs j ON j.job_id=r.job_id AND j.state='ready'
         LEFT JOIN source_progress p ON p.scope=r.scope AND r.mode='timeline' AND p.cursor IS NOT NULL
         {cooldowns}
@@ -442,6 +454,7 @@ def dashboard(db, args, *, private=None):
     ):
         if row["job_state"] == "leased":
             activity["running"] = row["n"]
+            running_sources = {key: row[key] for key in running_sources}
         elif row["job_state"] == "ready":
             activity["retrying" if row["retry"] else "queued"] = row["n"]
             activity["nextRetryAt" if row["retry"] else "nextQueuedAt"] = row["next_at"].isoformat()
@@ -466,6 +479,8 @@ def dashboard(db, args, *, private=None):
         WHERE (%s OR bucket=ANY(%s) OR (%s AND retry))
         ORDER BY updated_at DESC,job_id DESC LIMIT %s OFFSET %s)
       SELECT r.job_id::text id,r.mode,r.target,r.provider,r.job_state state,r.last_error_code error,
+             CASE r.active_provider WHEN 'fxembed_mirror' THEN 'mirror'
+                 WHEN 'fxembed' THEN 'official' END AS "requestSource",
              r.retry AS "autoRetry", j.payload->'mirror' AS mirror,
              r.bucket='partial' AS "needsCoverage",
              CASE WHEN r.bucket='partial' AND t.state='waiting' THEN t.next_sync END AS "nextSync",
@@ -521,7 +536,9 @@ def dashboard(db, args, *, private=None):
         "officialInterval": public_interval(True),
         "mirrorInterval": public_interval(False) if secondary_origin() else None,
         "dualSource": bool(secondary_origin()),
-        "providerCoolingUntil": global_limit["retry_at"].isoformat() if global_limit else None,
+        "runningSources": running_sources,
+        "providerCoolingUntil": limits.get("fxembed"),
+        "mirrorCoolingUntil": limits.get("fxembed_mirror"),
         "routeCooldowns": timestamps(db.execute(
             """SELECT source,route,pagination,retry_at AS "until",level,
                       last_error_code AS "lastError",probing FROM timeline_health

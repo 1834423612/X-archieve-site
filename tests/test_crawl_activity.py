@@ -37,6 +37,42 @@ class CrawlActivityTests(TestCase):
     def status(self, key):
         queue(self.db, "status", key, {"source": "fxembed", "id": key})
 
+    def test_mirror_lease_and_pinned_pages_use_their_own_cooldown(self):
+        self.enterContext(patch.dict("os.environ", {"FXEMBED_SECONDARY_ORIGIN": "https://mirror.test"}))
+        for key in ("10", "11", "12", "13"):
+            queue(self.db, "status", key, {
+                "scope": key, "source": "fxembed", "id": key, "mirrorCursor": True,
+            })
+        self.db.execute("""INSERT INTO source_progress(scope,state,cursor)
+            VALUES ('10:fxembed','partial','PRIVATE-CURSOR'),('11:fxembed','partial',NULL)""")
+        self.db.execute("""UPDATE jobs SET state='leased',lease_until=now()+interval '5 minutes',
+            lease_owner=CASE WHEN dedupe_key='12' THEN 'mirror-SECRET' ELSE 'SECRET' END
+            WHERE dedupe_key IN ('12','13')""")
+        self.db.execute("""INSERT INTO provider_cooldowns(provider,retry_at) VALUES
+            ('fxembed',now()+interval '2 hours'),('fxembed_mirror',now()+interval '1 hour')""")
+        data = self.dashboard()
+        actual = {row["target"]: row for row in data["jobs"]}
+        official = (self.now + timedelta(hours=2)).isoformat()
+        mirror = (self.now + timedelta(hours=1)).isoformat()
+        self.assertEqual(data["providerCoolingUntil"], official)
+        self.assertEqual(data["mirrorCoolingUntil"], mirror)
+        self.assertEqual(data["runningSources"], {"official": 1, "mirror": 1})
+        self.assertEqual(data["activity"]["nextQueuedAt"], mirror)
+        for key, source, until in (
+            ("10", "mirror", mirror), ("11", "official", official),
+            ("12", "mirror", mirror), ("13", "official", official),
+        ):
+            self.assertEqual(actual[key]["requestSource"], source)
+            self.assertEqual(actual[key]["runAfter"], until)
+            self.assertEqual(actual[key]["provider"], "fxembed")
+        self.assertNotIn("SECRET", str(data))
+        self.assertNotIn("PRIVATE-CURSOR", str(data))
+        self.db.execute("DELETE FROM provider_cooldowns WHERE provider='fxembed'")
+        data = self.dashboard()
+        self.assertIsNone(data["providerCoolingUntil"])
+        self.assertEqual(data["mirrorCoolingUntil"], mirror)
+        self.assertEqual(data["activity"]["nextQueuedAt"], self.now.isoformat())
+
     def test_unconfirmed_profile_can_resume_with_an_anchor_before_first_page(self):
         self.db.execute(
             "INSERT INTO targets(handle,source,state) VALUES ('sample','fxembed','paused')"
