@@ -2,6 +2,17 @@
 
 from psycopg import sql
 
+from .sources import secondary_origin
+
+
+def conversation_wait():
+    """Earliest available source for a new public conversation without a cursor."""
+    if secondary_origin():
+        return sql.SQL("""(SELECT min(retry_at) FROM provider_cooldowns
+            WHERE provider IN ('fxembed','fxembed_mirror') AND retry_at>now() HAVING count(*)=2)""")
+    return sql.SQL("(SELECT retry_at FROM provider_cooldowns WHERE provider='fxembed' AND retry_at>now())")
+
+
 # All repairs run under the scheduler's writer lock. The reply queue also
 # rechecks its scope at request and commit time. A formerly public URL is
 # insufficient if its owner, target or access status has since changed.
@@ -51,7 +62,10 @@ def resume_checkpoints(db):
               AND (j.last_error_code='page_budget' OR
                    (j.last_error_code IN ('repeated_page','repeated_cursor','invalid_cursor')
                     AND NOT j.payload ? 'cursorProbe'))
-              AND NOT EXISTS (SELECT FROM provider_cooldowns WHERE provider='fxembed' AND retry_at>now())
+              AND public_hold_until(j.payload) IS NULL
+              AND NOT EXISTS (SELECT FROM provider_cooldowns WHERE retry_at>now()
+                  AND provider=CASE WHEN j.job_type='status' AND j.payload->>'mirrorCursor'='true'
+                      AND p.cursor IS NOT NULL THEN 'fxembed_mirror' ELSE 'fxembed' END)
               AND ((j.job_type='timeline' AND j.payload->>'backlog'='true' AND p.cursor IS NOT NULL
                     AND {}
                     AND NOT EXISTS (
@@ -130,7 +144,7 @@ def recheck_conversation(db, maximum):
               JOIN posts root ON root.post_id=j.payload->>'id'
               JOIN source_progress p ON p.scope=coalesce(j.payload->>'scope',j.job_id::text)||':fxembed'
              WHERE {} AND {}<=now()
-               AND NOT EXISTS (SELECT FROM provider_cooldowns WHERE provider='fxembed' AND retry_at>now())
+               AND {} IS NULL AND public_hold_until(j.payload) IS NULL
                AND NOT EXISTS (SELECT FROM jobs r WHERE r.job_type='status'
                     AND r.payload ? 'replyRechecks' AND r.state IN ('ready','leased'))
                AND (SELECT count(*) FROM jobs WHERE payload ? 'replyQueue'
@@ -144,6 +158,6 @@ def recheck_conversation(db, maximum):
               FROM candidate c WHERE j.job_id=c.job_id RETURNING c.scope
         )
         UPDATE source_progress p SET seen=ARRAY[]::text[] FROM resumed WHERE p.scope=resumed.scope
-        """).format(RECHECK_ELIGIBLE, RECHECK_AT),
+        """).format(RECHECK_ELIGIBLE, RECHECK_AT, conversation_wait()),
         (maximum,),
     )

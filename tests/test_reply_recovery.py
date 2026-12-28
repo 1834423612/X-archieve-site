@@ -202,6 +202,31 @@ class ReplyRecovery(TestCase):
         self.assertEqual(self.job()["payload"]["replyRechecks"], 1)
         self.assertIsNotNone(self.db.execute("SELECT FROM provider_cooldowns").fetchone())
 
+    def test_independent_recheck_uses_the_ready_host_and_respects_the_owner_hold(self):
+        self.seed()
+        self.age(1801)
+        self.enterContext(patch.dict("os.environ", {"FXEMBED_SECONDARY_ORIGIN": "https://mirror.example.org"}))
+        self.db.execute("INSERT INTO provider_cooldowns VALUES('fxembed',now()+interval '2 hours')")
+        self.db.execute("""INSERT INTO public_target_holds(provider,target,retry_at)
+                           VALUES ('fxembed','uid:7',now()+interval '1 hour')""")
+        jobs.schedule(self.db)
+        self.assertEqual(self.job()["state"], "succeeded")
+        self.db.execute("DELETE FROM public_target_holds")
+        blocked = self.db.execute("""INSERT INTO provider_cooldowns
+                           VALUES('fxembed_mirror',now()+interval '5 minutes') RETURNING retry_at""").fetchone()
+        self.assertEqual(self.recheck_time(), blocked["retry_at"].isoformat())
+        jobs.schedule(self.db)
+        self.assertEqual(self.job()["state"], "succeeded")
+        self.db.execute("DELETE FROM provider_cooldowns WHERE provider='fxembed_mirror'")
+        jobs.schedule(self.db)
+        self.assertIsNone(jobs.claim(self.db, lane="source"))
+        task = jobs.claim(self.db, lane="mirror")
+        self.assertIsNotNone(task)
+        self.http.return_value = page(direct=("72",))
+        jobs.process(self.db, task)
+        self.assertEqual(self.http.call_args.args[0], "https://mirror.example.org/2/conversation/70")
+        self.assertEqual(self.job()["state"], "succeeded")
+
     def test_dashboard_never_promises_a_recheck_before_provider_pause_ends(self):
         self.seed()
         self.age(1801)

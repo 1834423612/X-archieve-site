@@ -6,6 +6,8 @@ and retry. These hints never authorize an account session or a paid lookup.
 
 import os
 
+from psycopg import sql
+
 from . import public_recovery
 from .evidence import is_recommendation
 
@@ -66,15 +68,16 @@ def dispatch(db):
         return
     public_recovery.recheck_conversation(db, maximum)
     db.execute(
-        """WITH next AS (
+        sql.SQL("""WITH next AS (
             SELECT c.post_id FROM reply_candidates c
             JOIN public_reply_targets t ON t.post_id=c.post_id
                  AND t.user_id=c.author_uid AND t.handle=c.handle
             WHERE c.requested<c.reported
               AND (SELECT count(*) FROM jobs
                    WHERE payload ?| ARRAY['replyQueue','replyRechecks'] AND state IN ('ready','leased')) < %s
-              AND NOT EXISTS (SELECT FROM provider_cooldowns
-                              WHERE provider='fxembed' AND retry_at>now())
+              AND {} IS NULL
+              AND NOT EXISTS (SELECT FROM public_target_holds WHERE retry_at>now() AND target IN
+                              ('post:'||c.post_id,'uid:'||c.author_uid,'handle:'||c.handle))
               AND NOT EXISTS (
                   SELECT FROM jobs j LEFT JOIN source_progress p
                     ON p.scope=coalesce(j.payload->>'scope',j.job_id::text)||':fxembed'
@@ -96,7 +99,9 @@ def dispatch(db):
         SELECT 'status',scope,jsonb_build_object(
             'source','fxembed','id',post_id,'scope',scope,'replyQueue',true,
             'replyHandle',handle,'userId',author_uid,'replyExpected',reported
-        ),parent_job_id,150 FROM chosen ON CONFLICT(job_type,dedupe_key) DO NOTHING""",
+        ),parent_job_id,150 FROM chosen ON CONFLICT(job_type,dedupe_key) DO NOTHING""").format(
+            public_recovery.conversation_wait()
+        ),
         (maximum,),
     )
 

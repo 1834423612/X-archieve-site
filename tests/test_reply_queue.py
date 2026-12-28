@@ -126,6 +126,20 @@ class ReplyQueueTest(TestCase):
         self.db.execute("DELETE FROM provider_cooldowns")
         self.assertEqual(self.lease()["payload"]["id"], "88")
 
+    def test_healthy_mirror_admits_independent_comment_hints_while_official_is_cooling(self):
+        self.publish(row("10"), row("11"))
+        self.assertEqual(len(self.children()), 1)
+        self.enterContext(patch.dict("os.environ", {"FXEMBED_SECONDARY_ORIGIN": "https://mirror.example.org"}))
+        self.db.execute("""INSERT INTO provider_cooldowns VALUES
+                          ('fxembed',now()+interval '1 hour'),('fxembed_mirror',now()+interval '1 hour')""")
+        jobs.schedule(self.db)
+        self.assertEqual(len(self.children()), 1)
+        self.db.execute("DELETE FROM provider_cooldowns WHERE provider='fxembed_mirror'")
+        jobs.schedule(self.db)
+        self.assertEqual(len(self.children()), 2)
+        self.assertIsNone(jobs.claim(self.db, lane="source"))
+        self.assertTrue(jobs.claim(self.db, lane="mirror")["payload"]["replyQueue"])
+
     def test_repeated_page_does_not_repeat_lookup_but_larger_count_can_refresh(self):
         self.publish(row())
         self.http.return_value = {

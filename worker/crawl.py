@@ -470,9 +470,10 @@ def dashboard(db, args, *, private=None):
     recheck = sql.SQL("NULL::timestamptz")
     if selected in ("all", "partial") and counts["partial"] and reply_queue.limit():
         recheck = sql.SQL("""
-            CASE WHEN r.bucket='partial' AND {eligible}
-                 THEN CASE WHEN {due}<c.retry_at THEN c.retry_at ELSE {due} END END
-        """).format(eligible=public_recovery.RECHECK_ELIGIBLE, due=public_recovery.RECHECK_AT)
+            CASE WHEN r.bucket='partial' AND {eligible} AND {due} IS NOT NULL
+                 THEN greatest({due}, {wait}, public_hold_until(j.payload)) END
+        """).format(eligible=public_recovery.RECHECK_ELIGIBLE, due=public_recovery.RECHECK_AT,
+                    wait=public_recovery.conversation_wait())
     jobs = db.execute(
         sql.SQL(visible
         + f""", recent AS (SELECT * FROM visible
