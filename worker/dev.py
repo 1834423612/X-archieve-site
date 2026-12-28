@@ -14,7 +14,7 @@ from pathlib import Path
 
 from waitress import create_server, wasyncore
 
-from . import jobs, private_runs, supervisor
+from . import jobs, private_runs, site_auth, supervisor
 from .api import app
 from .backup import recover_exclusions
 from .database import ROOT, migrate, service_connections
@@ -74,6 +74,8 @@ def serve(path, shutdown, *, root=ROOT, parent=None):
     stalled = set()
     with listener(path) as sock:
         migrate()
+        if parent is not None and os.getenv("ARCHIVE_REQUIRE_LOGIN", "1") != "0":
+            site_auth.prepare()
         recover_exclusions()
         def application(environ, start_response):
             failed = stopped.is_set() and not reloading and not shutdown.is_set()

@@ -30,6 +30,7 @@ class SignedMediaTest(unittest.TestCase):
             )
         )
         self.enterContext(patch("worker.api.connect", return_value=nullcontext(None)))
+        self.enterContext(patch("worker.site_auth.current_user", return_value={"id":1,"role":"admin"}))
         self.read = self.enterContext(patch("worker.api.readable", return_value=self.replica))
         self.client = app.test_client()
 

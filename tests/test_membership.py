@@ -1,0 +1,216 @@
+import os
+from contextlib import nullcontext
+from unittest import TestCase
+from unittest.mock import patch
+
+from worker import api
+from worker.database import connect
+from worker.ingest import ingest_page
+
+
+class Membership(TestCase):
+    def test_protected_grant_is_separate_and_revocable_for_existing_links(self):
+        self.use("alice", canCaptureAccount=True)
+        self.assertEqual(self.submit("alpha").status_code, 202)
+        self.db.execute(
+            "INSERT INTO protected_authors(user_id,handle) VALUES ('88','alpha')"
+        )
+        self.assertEqual(
+            self.client.get("/api/mine").json["items"][0]["state"], "restricted"
+        )
+        self.assertEqual(self.client.get("/api/accounts/88").status_code, 404)
+        self.assertEqual(self.client.get("/api/feed").json["total"], 0)
+        self.assertEqual(
+            self.client.get(f"/api/media-status?ids={self.vid}").json["media"], []
+        )
+        self.db.execute(
+            "UPDATE site_users SET can_view_protected=true WHERE username='alice'"
+        )
+        self.assertEqual(self.client.get("/api/feed").json["total"], 2)
+        self.db.execute(
+            "UPDATE site_users SET can_view_protected=false WHERE username='alice'"
+        )
+        self.assertEqual(self.client.get("/api/posts/7081").status_code, 404)
+
+    def test_binding_approval_is_narrow_and_does_not_grant_queue_access(self):
+        url = "/api/personal/bindings"
+        item = self.client.post(url, json={"handle": "https://x.com/Alpha"})
+        self.assertEqual(item.status_code, 200)
+        request_id = item.json["items"][0]["id"]
+        self.assertEqual(self.client.get("/api/feed").json["total"], 0)
+        self.use("bob")
+        self.assertEqual(self.client.get(url).json["items"], [])
+        self.assertEqual(
+            self.client.post(url, json={"id": request_id, "approve": True}).status_code,
+            403,
+        )
+        self.use("boss")
+        self.assertEqual(self.client.get(url).json["requests"][0]["username"], "alice")
+        self.assertEqual(
+            self.client.post(url, json={"id": request_id, "approve": True}).status_code,
+            200,
+        )
+        self.assertEqual(
+            self.client.post(url, json={"id": request_id, "approve": True}).status_code,
+            409,
+        )
+        self.use("alice")
+        self.assertEqual(self.client.get("/api/feed").json["total"], 2)
+        self.assertEqual(self.submit("omega").status_code, 403)
+        self.use("bob", canCaptureAccount=True)
+        item = self.client.post(url, json={"handle": "@alpha"})
+        self.assertEqual(item.json["items"][0]["state"], "approved")
+        self.assertEqual(self.client.get("/api/feed").json["total"], 2)
+
+    def setUp(self):
+        self.db = connect()
+        self.addCleanup(self.db.close)
+        self.addCleanup(self.db.rollback)
+        self.enterContext(
+            patch.dict(os.environ, ARCHIVE_REQUIRE_LOGIN="1", ARCHIVE_PASSWORD="")
+        )
+        self.enterContext(
+            patch("worker.api.connect", return_value=nullcontext(self.db))
+        )
+        self.identity = self.enterContext(patch("worker.site_auth.current_user"))
+        self.client = api.app.test_client()
+        self.members = {}
+        for name in ("alice", "bob", "boss"):
+            uid = self.db.execute(
+                "INSERT INTO site_users(username,password_hash) VALUES (%s,'test-only') RETURNING id",
+                (name,),
+            ).fetchone()["id"]
+            self.members[name] = {
+                "id": uid,
+                "username": name,
+                "role": "admin" if name == "boss" else "user",
+                "canCaptureAccount": False,
+                "canCapturePost": False,
+                "canDeletePost": False,
+                "canDeleteMedia": False,
+            }
+        self.use("alice")
+        self.posts = [
+            {
+                "id": "7081",
+                "text": "blue sky",
+                "author": {"id": "88", "name": "Alpha", "handle": "alpha"},
+                "createdAt": "2025-01-01T01:02:00Z",
+                "quoteId": "7083",
+                "media": [
+                    {"kind": "image", "url": "https://pbs.twimg.com/media/photo.jpg"}
+                ],
+            },
+            {
+                "id": "7082",
+                "text": "same author",
+                "author": {"id": "88", "handle": "alpha"},
+                "createdAt": "2025-01-02T01:02:00Z",
+            },
+            {
+                "id": "7083",
+                "text": "secret",
+                "author": {"id": "89", "handle": "omega"},
+                "createdAt": "2025-01-03T01:02:00Z",
+            },
+        ]
+        ingest_page(self.db, {"posts": self.posts})
+        self.db.execute(
+            "INSERT INTO targets(handle,user_id,source) VALUES ('alpha','88','fxembed')"
+        )
+        self.db.execute("UPDATE marks SET liked=true")
+        self.vid = self.db.execute(
+            "SELECT variant_id FROM media_variants LIMIT 1"
+        ).fetchone()["variant_id"]
+
+    def use(self, name, **grants):
+        self.db.execute("RESET search_path")
+        self.identity.return_value = (
+            dict(self.members[name], **grants) if name else None
+        )
+
+    def submit(self, text):
+        return self.client.post("/api/crawl", json={"text": text})
+
+    def test_default_deny_and_capture_permissions(self):
+        self.use(None)
+        self.assertEqual(self.client.get("/api/feed").status_code, 401)
+        self.assertEqual(self.client.get(f"/api/media/{self.vid}").status_code, 401)
+        self.use("alice")
+        for path in ("crawl", "storage", "private-fx/session", "organize", "exports"):
+            self.assertIn(self.client.get("/api/" + path).status_code, (403, 404))
+        self.assertEqual(self.submit("alpha").status_code, 403)
+        self.use("alice", canCaptureAccount=True)
+        self.assertEqual(
+            self.submit("@alpha\nhttps://x.com/i/status/7081").status_code, 403
+        )
+        self.assertEqual(self.client.get("/api/mine").json["items"], [])
+        self.assertEqual(
+            self.client.post(
+                "/api/crawl", json={"text": "alpha", "refresh": True}
+            ).status_code,
+            403,
+        )
+        self.assertEqual(self.client.get("/api/status").json["posts"], 0)
+
+    def test_reuse_acl_search_marks_and_media(self):
+        self.use("alice", canCapturePost=True)
+        link = self.submit("https://x.com/alpha/status/7081")
+        self.assertEqual((link.json["linked"], link.json["queued"]), (1, 0))
+        self.assertEqual(self.client.get("/api/feed").json["total"], 1)
+        self.assertEqual(self.client.get("/api/feed?q=secret").json["total"], 0)
+        self.assertEqual(
+            self.client.get("/api/accounts/88").json["account"]["count"], 1
+        )
+        self.assertEqual(self.client.get("/api/accounts/89").status_code, 404)
+        self.assertEqual(self.client.get("/api/posts/7082").status_code, 404)
+        self.assertIsNone(self.client.get("/api/posts/7081").json["quote"])
+        self.assertFalse(self.client.get("/api/feed").json["posts"][0]["liked"])
+        self.assertEqual(
+            self.client.put("/api/posts/7081/marks", json={"liked": True}).status_code,
+            200,
+        )
+        self.assertEqual(self.client.delete("/api/posts/7081").status_code, 403)
+        self.assertEqual(self.client.delete(f"/api/media/{self.vid}").status_code, 403)
+        self.use("bob", canCaptureAccount=True)
+        self.assertEqual(self.client.get("/api/accounts").json["accounts"], [])
+        self.assertEqual(
+            self.client.get(f"/api/media-status?ids={self.vid}").json["media"], []
+        )
+        self.assertEqual(
+            self.client.put("/api/posts/7081/marks", json={"liked": True}).status_code,
+            404,
+        )
+        self.assertEqual(self.submit("@ALPHA").json["linked"], 1)
+        self.assertEqual(self.client.get("/api/feed").json["total"], 2)
+        self.assertEqual(self.client.get("/api/feed?collection=liked").json["total"], 0)
+        self.assertEqual(
+            len(self.client.get(f"/api/media-status?ids={self.vid}").json["media"]), 1
+        )
+        self.use("alice", canDeleteMedia=True, canDeletePost=True)
+        self.assertEqual(self.client.delete(f"/api/media/{self.vid}").status_code, 200)
+        self.assertEqual(self.client.get("/api/posts/7081").json["post"]["media"], [])
+        self.assertEqual(self.client.delete("/api/posts/7081").status_code, 200)
+        self.assertEqual(self.client.get("/api/feed").json["total"], 0)
+        self.use("bob")
+        self.assertEqual(
+            len(self.client.get("/api/posts/7081").json["post"]["media"]), 1
+        )
+        self.use("boss")
+        self.assertEqual(self.client.get("/api/feed").json["total"], 3)
+
+    def test_single_job_shared_by_two_accounts(self):
+        for index, name in enumerate(("alice", "bob")):
+            self.use(name, canCaptureAccount=True, canCapturePost=True)
+            result = self.submit("@fresh\nhttps://x.com/whatever/status/873")
+            self.assertEqual(result.status_code, 202)
+            self.assertEqual(result.json["linked"], index * 2)
+            self.assertEqual(len(self.client.get("/api/mine").json["items"]), 2)
+        self.assertEqual(
+            self.db.execute(
+                "SELECT count(*) n FROM jobs WHERE job_type='status'"
+            ).fetchone()["n"],
+            1,
+        )
+        self.db.execute("UPDATE targets SET user_id='89' WHERE handle='fresh'")
+        self.assertEqual(self.client.get("/api/feed").json["total"], 1)

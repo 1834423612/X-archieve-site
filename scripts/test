@@ -8,6 +8,9 @@ createdb "$test_name"
 trap 'dropdb --if-exists "$test_name"' EXIT
 export DATABASE_URL="host='$PGHOST' port=$PGPORT user=archive dbname=$test_name"
 export ARCHIVE_STORAGE=local
+# Legacy single-reader fixtures use the anonymous test client. Access-control
+# suites explicitly enable sessions. Every scripts/run entry enforces login.
+export ARCHIVE_REQUIRE_LOGIN=0
 # A local production activation marker must not cause a test to use live accounts.
 export FXEMBED_POOL_ORIGIN=''
 export ARCHIVE_INTENT_DIR="$PWD/.runtime/$test_name/transfers"

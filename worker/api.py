@@ -8,26 +8,29 @@ from datetime import UTC, date, datetime, time, timezone
 from decimal import Decimal
 from urllib.parse import urlsplit
 
-from flask import Flask, Response, abort, jsonify, request
+from flask import Flask, Response, abort, g, jsonify, request
 from psycopg import DataError, IntegrityError, OperationalError
 from psycopg.pq import TransactionStatus
 from waitress import serve
 from werkzeug.exceptions import HTTPException
 from werkzeug.http import parse_range_header
 
-from . import bulk_retry, crawl, force_run, private_fx, private_runs, reader
+from . import bulk_retry, crawl, force_run, membership, private_fx, private_runs, reader, site_auth
 from .backup import recover_exclusions
-from .database import connect, migrate
+from .database import ROOT, connect, migrate
 from .deletions import remove_posts
 from .export_jobs import exports, prepare_export_retry
 from .imports import import_collection_text
 from .ingest import guard, handle, identifier, queue
 from .media import open_object, readable
 from .organize import organize
+from .personal_imports import imports as personal_imports
 from .signed_media import signed_url
 from .xkit_import import import_document
 
 app = Flask(__name__)
+app.register_blueprint(site_auth.auth)
+app.register_blueprint(personal_imports)
 app.register_blueprint(organize)
 app.register_blueprint(exports)
 app.register_blueprint(private_fx.private_fx)
@@ -38,8 +41,11 @@ app.config["MAX_CONTENT_LENGTH"] = 20 * 1024 * 1024
 def tailnet_origin(value):
     if not os.getenv("ARCHIVE_API_SOCKET"):
         return False
+    port = "3000"
+    with contextlib.suppress(OSError, UnicodeError):
+        port = (ROOT / ".runtime/web.port").read_text(encoding="ascii").strip()
     return any(
-        value.removesuffix("/") == f"http://{host.strip().lower()}:3000"
+        value.removesuffix("/") == f"http://{host.strip().lower()}:{port}"
         for host in os.getenv("ARCHIVE_TAILSCALE_HOSTS", "").split(",")
         if host.strip()
     )
@@ -53,7 +59,9 @@ def safe_origin(value):
         if u.hostname in ("127.0.0.1", "localhost", "::1") or tailnet_origin(value):
             return True
         return bool(
-            os.getenv("ARCHIVE_PASSWORD") and value.rstrip("/") == os.getenv("ARCHIVE_PUBLIC_ORIGIN")
+            (os.getenv("ARCHIVE_PASSWORD") or
+             (os.getenv("ARCHIVE_PRODUCTION") == "1" and u.scheme == "https"))
+            and value.rstrip("/") == os.getenv("ARCHIVE_PUBLIC_ORIGIN")
         )
     except ValueError:
         return False
@@ -96,8 +104,35 @@ def private():
                 status=401,
                 headers={"WWW-Authenticate": 'Basic realm="Private archive", charset="UTF-8"'},
             )
+    g.site_user = None
+    g.member = None
+    if os.getenv("ARCHIVE_REQUIRE_LOGIN", "1") != "0":
+        if origin and origin != request.host_url.removesuffix("/"):
+            abort(403)
+        if request.method not in ("GET", "HEAD", "OPTIONS") and request.headers.get(
+            "Sec-Fetch-Site", "same-origin"
+        ) != "same-origin":
+            abort(403)
+        if request.blueprint != "site_auth" and request.endpoint != "health":
+            g.site_user = site_auth.current_user()
+            if not g.site_user:
+                return jsonify(error="请先登录备份站。"), 401
+            if g.site_user["role"] != "admin":
+                g.member = g.site_user
+                if request.blueprint != "personal_imports":
+                    membership.check_access(g.member)
+    if request.blueprint == "personal_imports" and request.mimetype == "application/octet-stream":
+        return None
     if request.method in ("POST", "PUT", "PATCH") and not request.is_json:
         abort(415)
+
+
+@contextlib.contextmanager
+def reader_connection():
+    with connect() as db:
+        if g.member:
+            membership.scope(db, g.member)
+        yield db
 
 
 @app.after_request
@@ -143,7 +178,7 @@ def health():
 
 @app.get("/api/feed")
 def feed():
-    with connect() as db:
+    with reader_connection() as db:
         return reader.feed(db, request.args)
 
 
@@ -154,20 +189,22 @@ def all_accounts():
         if not re.fullmatch(r"[1-9][0-9]?", limit) or int(limit) > 20:
             raise ValueError("作者数量应为 1 至 20。")
         limit = int(limit)
-    with connect() as db:
+    with reader_connection() as db:
+        if g.member:
+            return {"accounts": membership.accounts(db, limit)}
         return {"accounts": reader.accounts(db, limit=limit)}
 
 
 @app.get("/api/accounts/<uid>")
 def account(uid):
-    with connect() as db:
+    with reader_connection() as db:
         result = reader.accounts(db, uid)
         return {"account": result} if result else abort(404)
 
 
 @app.get("/api/posts/<pid>")
 def detail(pid):
-    with connect() as db:
+    with reader_connection() as db:
         return reader.detail(db, identifier(pid)) or abort(404)
 
 
@@ -178,7 +215,9 @@ def marks(pid):
         k not in ("liked", "bookmarked") or type(v) is not bool for k, v in data.items()
     ):
         raise ValueError("Invalid collection selection")
-    with connect() as db:
+    with reader_connection() as db:
+        if g.member:
+            return membership.mark(db, pid, data)
         guard(db)
         row = db.execute(
             """UPDATE marks SET liked=coalesce(%s,liked),bookmarked=coalesce(%s,bookmarked)
@@ -190,9 +229,35 @@ def marks(pid):
 
 @app.delete("/api/posts/<pid>")
 def remove(pid):
-    with connect() as db:
+    with reader_connection() as db:
+        if g.member:
+            return membership.remove_post(db, pid)
         result = remove_posts(db, [pid], request.headers.get("Idempotency-Key"))
         return {**result, "excluded": pid}
+
+
+@app.delete("/api/media/<int:vid>")
+def remove_media(vid):
+    if not g.member:
+        abort(403)
+    with reader_connection() as db:
+        return membership.remove_media(db, vid)
+
+
+@app.get("/api/mine")
+def my_archive():
+    if not g.site_user:
+        abort(401)
+    with connect() as db:
+        return membership.mine(db, g.site_user)
+
+
+@app.route("/api/personal/bindings", methods=["GET", "POST"])
+def bindings():
+    if not g.site_user:
+        abort(401)
+    with connect() as db:
+        return membership.bindings(db, g.site_user, body() if request.method == "POST" else None)
 
 
 @app.post("/api/import")
@@ -215,7 +280,7 @@ def target():
     data = body()
     name = handle(str(data.get("handle", "")).strip().removeprefix("@")).lower()
     with connect() as db:
-        result = crawl.enqueue(db, [("handle", name)])
+        result = submit(db, [("handle", name)])
         return {"handle": name, "duplicate": bool(result["duplicates"]), **result}, 201
 
 
@@ -225,13 +290,14 @@ def capture():
     if kind != "status":
         raise ValueError("请提供 X 帖子链接。")
     with connect() as db:
-        result = crawl.enqueue(db, [(kind, pid)])
+        result = submit(db, [(kind, pid)])
         if result["excluded"]:
             abort(409)
         return {
             "queued": pid if result["queued"] else None,
             "duplicate": bool(result["duplicates"]),
             "duplicates": result["duplicates"],
+            "linked": result.get("linked", 0),
         }, 202
 
 
@@ -249,16 +315,26 @@ def crawl_status():
         }
 
 
+def submit(db, items):
+    if g.site_user:
+        return membership.submit(db, g.site_user, items)
+    return crawl.enqueue(db, items)
+
+
 @app.post("/api/crawl")
 def crawl_batch():
     data = body()
     items = crawl.parse_batch(data.get("text"))
     with connect() as db:
+        if g.member and set(data) != {"text"}:
+            abort(403)
         if "anchorPostId" in data:
             if "refresh" in data:
                 raise ValueError("核对作者和更新帖子快照不能合并提交。")
             return crawl.enqueue_anchor(db, items, data["anchorPostId"]), 202
-        return crawl.enqueue(db, items, refresh=data.get("refresh", False)), 202
+        if "refresh" in data:
+            return crawl.enqueue(db, items, refresh=data["refresh"]), 202
+        return submit(db, items), 202
 
 
 @app.post("/api/targets/<name>/<action>")
@@ -352,7 +428,9 @@ def storage_summary():
 
 @app.get("/api/status")
 def status():
-    with connect() as db:
+    with reader_connection() as db:
+        if g.member:
+            return membership.status(db)
         totals = db.execute(reader.ARCHIVE_SUBJECTS + """
             SELECT (SELECT count(*) FROM posts WHERE NOT is_stub) posts,(SELECT count(*) FROM subjects) accounts,
             count(*) AS "discoveredMedia",count(*) FILTER(WHERE is_complete) AS "verifiedMedia" FROM media_slot_completion""").fetchone()
@@ -464,18 +542,18 @@ def media_status():
     ids = sorted({int(value) for value in values[0].split(",")})
     if ids[-1] > 2**63 - 1:
         raise ValueError("媒体编号超出范围。")
-    with connect() as db:
+    with reader_connection() as db:
         return {"media": reader.media_status(db, ids)}
 
 
 @app.get("/api/media/<int:vid>")
 def media(vid):
-    with connect() as db:
+    with reader_connection() as db:
         r = readable(db, vid)
     if not r:
         abort(404)
     if (
-        request.args.get("signed") == "1"
+        not g.member and request.args.get("signed") == "1"
         and request.args.get("proxy") != "1"
         and (url := signed_url(r))
     ):
@@ -517,6 +595,7 @@ def media(vid):
 
 if __name__ == "__main__":
     migrate()
+    site_auth.prepare()
     recover_exclusions()
     serve(
         app,
