@@ -267,6 +267,21 @@ class SiteAuthTests(TestCase):
         self.assertEqual(admin.get("/api/auth/users/0").status_code, 404)
         self.assertEqual(admin.get("/api/auth/session").json["user"]["role"], "admin")
 
+    def test_login_rechecks_the_hash_after_interleaved_password_change(self):
+        self.register()
+        self.client.post("/api/auth/logout", json={})
+
+        def change_after_check(stored, password):
+            matched = check_password_hash(stored, password)
+            self.db.execute("UPDATE site_users SET password_hash='changed'")
+            return matched
+
+        with patch.object(site_auth, "check_password_hash", side_effect=change_after_check):
+            response = self.client.post("/api/auth/login", json=CREDS)
+        self.assertEqual(response.status_code, 401)
+        self.assertIsNone(response.headers.get("Set-Cookie"))
+        self.assertIsNone(self.db.execute("SELECT FROM site_sessions").fetchone())
+
     def test_invalid_credentials_and_privilege_injection(self):
         for bad in (
             {"role": "admin"},

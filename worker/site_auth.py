@@ -240,6 +240,15 @@ def logout():
     return response
 
 
+def valid_password(password):
+    return (
+        isinstance(password, str)
+        and 12 <= len(password) <= 128
+        and bool(password.strip())
+        and not re.search(r"[\ud800-\udfff]", password)
+    )
+
+
 def _credentials(*, register):
     data = request.get_json()
     fields = (
@@ -256,12 +265,7 @@ def _credentials(*, register):
         return {
             "error": "用户名需为 3–32 个字母、数字、下划线、点或短横线，不能以点或短横线开头。"
         }, 400
-    if (
-        not isinstance(password, str)
-        or not 12 <= len(password) <= 128
-        or not password.strip()
-        or re.search(r"[\ud800-\udfff]", password)
-    ):
+    if not valid_password(password):
         return {"error": "密码需为 12–128 个字符，不能全为空白。"}, 400
     if limited := _limit_attempts(register, username):
         return limited
@@ -282,6 +286,15 @@ def _credentials(*, register):
         if not check_password_hash(stored, password) or not row:
             return {"error": "用户名或密码错误。"}, 401
         with connect() as db:
+            # Serialize session creation with password changes and revocation
+            # without holding a row lock during the expensive password check.
+            row = db.execute(
+                f"""SELECT {_PROFILE} FROM site_users
+                    WHERE id=%s AND password_hash=%s FOR SHARE""",
+                (row["id"], stored),
+            ).fetchone()
+            if not row:
+                return {"error": "用户名或密码错误。"}, 401
             db.execute(
                 "DELETE FROM site_auth_attempts WHERE bucket=%s",
                 (_digest(f"user:{username.lower()}"),),
