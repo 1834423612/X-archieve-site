@@ -271,7 +271,7 @@ def resume_reply_scope(db, maximum):
                AND p.availability IN ('available','unknown') AND j.run_after<=now()
                AND public_hold_until(j.payload) IS NULL AND {}
                AND (SELECT count(*) FROM jobs WHERE payload ?| ARRAY['replyQueue','replyRechecks']
-                    AND state IN ('ready','leased'))<%s
+                    AND (state='ready' OR state='leased'))<%s
              ORDER BY j.updated_at,j.job_id LIMIT 1 FOR UPDATE OF j SKIP LOCKED
         )
         UPDATE jobs j SET state='ready',last_error_code=NULL,updated_at=clock_timestamp(),

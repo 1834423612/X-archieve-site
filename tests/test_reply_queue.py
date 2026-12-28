@@ -3,7 +3,7 @@
 from unittest import TestCase
 from unittest.mock import patch
 
-from worker import crawl, jobs, public_recovery
+from worker import crawl, jobs, public_recovery, reply_queue
 from worker.database import connect
 from worker.ingest import exclude
 from worker.media import UpstreamError
@@ -53,6 +53,24 @@ class ReplyQueueTest(TestCase):
         return self.db.execute(
             "SELECT * FROM jobs WHERE job_type='status' AND payload ? 'replyQueue' ORDER BY job_id"
         ).fetchall()
+
+    def test_dispatch_does_not_recheck_the_whole_backlog_to_pick_one(self):
+        from worker.ingest import ingest_page
+        self.db.execute("UPDATE targets SET user_id='9' WHERE handle='reader'")
+        ingest_page(self.db, {"posts": [{"id": str(i), "author": {"id": "9"}}
+                                       for i in range(2000, 2500)]})
+        parent = self.db.execute("""INSERT INTO jobs(job_type,dedupe_key,payload)
+            VALUES ('timeline','seed','{}') RETURNING job_id""").fetchone()["job_id"]
+        self.db.execute("""INSERT INTO reply_candidates(post_id,author_uid,handle,parent_job_id,reported)
+            SELECT post_id,'9','reader',%s,2 FROM posts ORDER BY post_id""", (parent,))
+        self.db.execute("ANALYZE reply_candidates")
+        # Count eligibility checks without relying on machine timings.
+        self.db.execute("CREATE TEMP SEQUENCE checked")
+        self.db.execute("""CREATE TEMP VIEW public_reply_targets AS
+            SELECT * FROM xarchive.public_reply_targets WHERE nextval('checked')>2""")
+        reply_queue.dispatch(self.db)
+        self.assertEqual(len(self.children()), 1)
+        self.assertLess(self.db.execute("SELECT last_value FROM checked").fetchone()["last_value"], 20)
 
     def lease(self):
         job = jobs.claim(self.db, lane="source")

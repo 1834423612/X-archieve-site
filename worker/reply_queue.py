@@ -68,29 +68,33 @@ def dispatch(db):
     maximum = limit()
     if not maximum or public_recovery.resume_reply_scope(db, maximum):
         return
+    # Walk reply_candidates_pending in order. A join followed by a sort
+    # evaluated the privacy checks for the whole backlog under the writer
+    # lock. The correlated scalar subquery stops after the first match.
     db.execute(
         sql.SQL("""WITH next AS (
             SELECT c.post_id FROM reply_candidates c
-            JOIN public_reply_targets t ON t.post_id=c.post_id
-                 AND t.user_id=c.author_uid AND t.handle=c.handle
             WHERE c.requested<c.reported
               AND (SELECT count(*) FROM jobs
-                   WHERE payload ?| ARRAY['replyQueue','replyRechecks'] AND state IN ('ready','leased')) < %s
+                   WHERE payload ?| ARRAY['replyQueue','replyRechecks'] AND (state='ready' OR state='leased')) < %s
               AND {} IS NULL
-              AND NOT EXISTS (SELECT FROM public_target_holds WHERE retry_at>now() AND target IN
-                              ('post:'||c.post_id,'uid:'||c.author_uid,'handle:'||c.handle))
-              AND NOT EXISTS (
-                  SELECT FROM jobs j LEFT JOIN source_progress p
-                    ON p.scope=coalesce(j.payload->>'scope',j.job_id::text)||':fxembed'
-                  WHERE j.job_type='status' AND j.payload->>'id'=c.post_id
-                    AND (j.state<>'succeeded' OR (
-                        NOT j.payload ?| ARRAY['mark','replyQueue']
-                        AND NOT starts_with(j.dedupe_key,'enrich:')
-                        AND (p.reported_replies>=c.reported OR j.updated_at>=c.observed_at)
-                    )))
-              AND NOT EXISTS (SELECT FROM source_progress s WHERE s.target=c.post_id
-                    AND s.mode='status' AND s.provider='fxembed'
-                    AND (s.reply_state='visible_only' OR s.direct_reply_count>=c.reported))
+              AND (SELECT true FROM public_reply_targets t
+                   WHERE t.post_id=c.post_id AND t.user_id=c.author_uid AND t.handle=c.handle
+                     AND NOT EXISTS (SELECT FROM public_target_holds WHERE retry_at>now() AND target IN
+                                     ('post:'||c.post_id,'uid:'||c.author_uid,'handle:'||c.handle))
+                     AND NOT EXISTS (
+                         SELECT FROM jobs j LEFT JOIN source_progress p
+                           ON p.scope=coalesce(j.payload->>'scope',j.job_id::text)||':fxembed'
+                         WHERE j.job_type='status' AND j.payload->>'id'=c.post_id
+                           AND (j.state<>'succeeded' OR (
+                               NOT j.payload ?| ARRAY['mark','replyQueue']
+                               AND NOT starts_with(j.dedupe_key,'enrich:')
+                               AND (p.reported_replies>=c.reported OR j.updated_at>=c.observed_at)
+                           )))
+                     AND NOT EXISTS (SELECT FROM source_progress s WHERE s.target=c.post_id
+                           AND s.mode='status' AND s.provider='fxembed'
+                           AND (s.reply_state='visible_only' OR s.direct_reply_count>=c.reported))
+                   LIMIT 1)
             ORDER BY c.observed_at,c.post_id LIMIT 1 FOR UPDATE OF c SKIP LOCKED
         ), chosen AS (
             UPDATE reply_candidates c SET requested=reported
