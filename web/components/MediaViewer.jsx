@@ -20,7 +20,7 @@ import Icon from "./Icon";
 import styles from "./MediaViewer.module.css";
 
 const control =
-  "grid size-9 shrink-0 place-items-center rounded-full bg-black/75 text-white backdrop-blur-sm hover:bg-zinc-800/95 focus-visible:outline-white max-[899px]:size-10 max-[899px]:bg-[#27313b]/90";
+  "grid size-9 shrink-0 place-items-center rounded-full bg-black/75 text-white backdrop-blur-sm hover:bg-zinc-800/95 focus-visible:outline-white max-[899px]:size-10 max-[899px]:bg-[#222e39]/95";
 const wide = "(min-width: 900px)";
 const postUrl = (id) => "/posts/" + encodeURIComponent(id);
 
@@ -215,7 +215,11 @@ function PostPanel({ post, close, actions, collapsed }) {
         data.replies.map((reply) => {
           if (reply.unavailable)
             return (
-              <UnavailableReply key={reply.id} reason={reply.unavailable} panel />
+              <UnavailableReply
+                key={reply.id}
+                reason={reply.unavailable}
+                panel
+              />
             );
           return (
             <Link
@@ -724,7 +728,7 @@ export default function MediaViewer(view) {
   const url = localMedia(item.url);
   const panel = !!post && desktop;
   const pullToClose = !desktop && !video && url ? dismiss : null;
-  const controlsHidden = !desktop && hidden && !video;
+  const controlsHidden = hidden && (!desktop || video);
   const toggle = () => {
     setZoom((z) => !z);
     setHidden(false);
@@ -869,6 +873,7 @@ export default function MediaViewer(view) {
         else dismiss();
       }}
       onKeyDown={(e) => {
+        if (controlsHidden && e.key === "Tab") setHidden(false);
         if (
           e.defaultPrevented ||
           cleanup?.reviewing ||
@@ -895,7 +900,7 @@ export default function MediaViewer(view) {
           inert={controlsHidden}
           aria-hidden={controlsHidden}
           className={
-            "pointer-events-none absolute inset-x-0 top-0 z-20 flex items-center gap-1 p-3 pt-[calc(12px+env(safe-area-inset-top))] max-[899px]:px-4 sm:gap-2 [&>a]:pointer-events-auto [&>button]:pointer-events-auto [&>dialog]:pointer-events-auto motion-safe:transition-opacity motion-safe:duration-150 " +
+            "pointer-events-none absolute inset-x-0 top-0 z-20 flex items-center gap-1 p-3 pt-[calc(12px+env(safe-area-inset-top))] max-[899px]:px-5 sm:gap-2 [&>a]:pointer-events-auto [&>button]:pointer-events-auto [&>dialog]:pointer-events-auto motion-safe:transition-opacity motion-safe:duration-150 " +
             (controlsHidden ? "opacity-0" : "")
           }
         >
@@ -938,7 +943,7 @@ export default function MediaViewer(view) {
                   <Icon icon={zoom ? "lucide:zoom-out" : "lucide:zoom-in"} />
                 </button>
               )}
-              {(desktop || more) && (
+              {(desktop || (more && !video)) && (
                 <a
                   download
                   href={url + "?proxy=1"}
@@ -1018,7 +1023,17 @@ export default function MediaViewer(view) {
                       }
                     />
                   ) : active ? (
-                    <ArchiveVideo item={slide} full playback={playback?.[i]} />
+                    <ArchiveVideo
+                      item={slide}
+                      playback={playback?.[i]}
+                      viewer={{
+                        hidden: controlsHidden,
+                        setHidden,
+                        settings: more,
+                        setSettings: setMore,
+                        postId: post?.id,
+                      }}
+                    />
                   ) : (
                     <div className="grid size-full place-items-center bg-black">
                       <Icon icon="lucide:play" size={36} />
@@ -1028,7 +1043,7 @@ export default function MediaViewer(view) {
               );
             })}
           </MediaTrack>
-          {vertical && desktop && (
+          {vertical && desktop && !controlsHidden && (
             <div className="absolute right-3 bottom-24 z-10 flex flex-col gap-3">
               {[-1, 1].map(
                 (d) =>
@@ -1052,6 +1067,7 @@ export default function MediaViewer(view) {
             </div>
           )}
           {vertical &&
+            !controlsHidden &&
             !vertical.next &&
             vertical.hasMore &&
             (vertical.busy || vertical.error) && (
@@ -1135,14 +1151,9 @@ export default function MediaViewer(view) {
               </div>
             </div>
           </div>
-        ) : actions ? (
+        ) : controlsHidden ? null : actions ? (
           <div
-            inert={controlsHidden}
-            aria-hidden={controlsHidden}
-            className={
-              "mx-auto flex w-full shrink-0 items-center justify-between px-4 pb-[env(safe-area-inset-bottom)] h-[calc(48px+env(safe-area-inset-bottom))] max-w-[390px] min-[900px]:max-w-[576px] motion-safe:transition-opacity motion-safe:duration-150 " +
-              (controlsHidden ? "pointer-events-none opacity-0" : "")
-            }
+            className="mx-auto flex w-full shrink-0 items-center justify-between px-4 pb-[env(safe-area-inset-bottom)] h-[calc(48px+env(safe-area-inset-bottom))] max-w-[390px] min-[900px]:max-w-[576px]"
             onClick={(e) => {
               if (e.target.closest('a[href^="/posts/"]')) dismiss(true);
             }}
@@ -1160,7 +1171,7 @@ export default function MediaViewer(view) {
       {panel && (
         <PostPanel
           key={post.id}
-          collapsed={collapsed}
+          collapsed={collapsed || controlsHidden}
           post={post}
           close={() => dismiss(true)}
           actions={sideActions}

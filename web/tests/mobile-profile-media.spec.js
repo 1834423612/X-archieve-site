@@ -1,5 +1,5 @@
 import { test, expect } from "@playwright/test";
-import { clip } from "./clip";
+import { serveClip } from "./clip";
 
 test.use({
   viewport: { width: 390, height: 844 },
@@ -47,8 +47,7 @@ async function archive(page, video = false) {
   }));
   await page.route("**/api/**", (route) => {
     const path = new URL(route.request().url()).pathname;
-    if (path === "/api/media/5")
-      return route.fulfill({ contentType: "video/webm", body: clip });
+    if (path === "/api/media/5") return serveClip(route);
     if (path.startsWith("/api/media/"))
       return route.fulfill({
         contentType: "image/svg+xml",
@@ -241,7 +240,6 @@ test("竖屏视频全屏居中，播放进度与操作区互不遮挡", async ({
   await expect(video).toHaveJSProperty("paused", false);
   await expect(viewer.getByText("@viewnotes")).toBeVisible();
   expect((await video.boundingBox()).height).toBe(844);
-  await video.tap();
   const controls = viewer.locator("[data-controls]");
   await expect(controls).toHaveCSS("opacity", "1");
   const actions = viewer.getByRole("group", { name: "帖子操作" });
@@ -250,6 +248,9 @@ test("竖屏视频全屏居中，播放进度与操作区互不遮挡", async ({
     .getByRole("slider", { name: "播放进度" })
     .boundingBox();
   expect(row.y + row.height).toBeLessThanOrEqual(progress.y);
+  expect(844 - (progress.y + progress.height / 2)).toBeCloseTo(54, 0);
+  await expect(controls).toHaveCSS("background-image", "none");
+  await expect(controls.locator("[data-seek-thumb]")).toHaveCSS("opacity", "0");
   await viewer.getByRole("button", { name: "播放设置" }).tap();
   await viewer.getByRole("button", { name: "1.5 倍速", exact: true }).tap();
   await expect(video).toHaveJSProperty("playbackRate", 1.5);
@@ -257,4 +258,89 @@ test("竖屏视频全屏居中，播放进度与操作区互不遮挡", async ({
   await expect
     .poll(() => viewer.evaluate((node) => node.scrollWidth))
     .toBe(320);
+});
+
+test("单击收起整套界面，左右双击仅跳转且保留暂停和沉浸状态", async ({
+  page,
+}) => {
+  await archive(page, true);
+  await page.goto("/");
+  await page.locator("article video").first().tap();
+  const viewer = page.getByRole("dialog", { name: "媒体查看器" });
+  const video = viewer.locator("video");
+  await viewer.getByRole("button", { name: "暂停", exact: true }).tap();
+  await video.evaluate((v) => {
+    v.currentTime = 3;
+  });
+  await expect(video).toHaveJSProperty("currentTime", 3);
+  const bar = viewer.locator("[data-controls]");
+  const close = viewer.getByRole("button", { name: "关闭媒体" });
+  const actions = viewer.getByRole("group", { name: "帖子操作" });
+  const twice = async (x) => {
+    await page.touchscreen.tap(x, 382);
+    await page.touchscreen.tap(x, 382);
+  };
+  await twice(302);
+  await expect(viewer.getByText("+10秒")).toBeVisible();
+  await expect(video).toHaveJSProperty("currentTime", 13);
+  await expect(bar).toHaveCSS("opacity", "1");
+  await video.tap();
+  await expect(bar).toHaveCSS("opacity", "0");
+  await expect(close).toBeHidden();
+  await expect(actions).toBeHidden();
+  await twice(74);
+  await expect(viewer.getByText("−10秒")).toBeVisible();
+  await expect(video).toHaveJSProperty("currentTime", 3);
+  await twice(74);
+  await expect(video).toHaveJSProperty("currentTime", 0);
+  await expect(viewer.getByText("−10秒")).toBeHidden();
+  await expect(bar).toHaveCSS("opacity", "0");
+  await expect(video).toHaveJSProperty("paused", true);
+  await video.tap();
+  await expect(close).toBeVisible();
+  await expect(actions).toBeVisible();
+  await expect(bar).toHaveCSS("opacity", "1");
+});
+
+test("从更多操作和倍速打开同一设置，快退和快进独立保留到下次访问", async ({
+  page,
+}) => {
+  await archive(page, true);
+  await page.goto("/");
+  const viewer = page.getByRole("dialog", { name: "媒体查看器" });
+  const open = () => page.locator("article video").first().tap();
+  await open();
+  await viewer.getByRole("button", { name: "更多媒体操作" }).tap();
+  const back = page.getByRole("spinbutton", { name: "双击左侧快退秒数" });
+  const forward = page.getByRole("spinbutton", { name: "双击右侧快进秒数" });
+  await expect(back).toHaveValue("10");
+  await back.fill("4");
+  await forward.fill("7");
+  await page.getByRole("button", { name: "完成", exact: true }).tap();
+  await viewer.getByRole("button", { name: "关闭媒体" }).tap();
+  await page.reload();
+  await open();
+  await viewer.getByRole("button", { name: "暂停", exact: true }).tap();
+  await viewer.getByRole("button", { name: "播放设置" }).tap();
+  await expect(back).toHaveValue("4");
+  await expect(forward).toHaveValue("7");
+  await forward.fill("0");
+  await expect(
+    page.getByRole("button", { name: "完成", exact: true }),
+  ).toBeDisabled();
+  await page.keyboard.press("Escape");
+  const video = viewer.locator("video");
+  await video.evaluate((v) => {
+    v.currentTime = 5;
+  });
+  await expect(video).toHaveJSProperty("currentTime", 5);
+  for (const [x, result] of [
+    [280, 12],
+    [80, 8],
+    [280, 15],
+  ]) {
+    await page.touchscreen.tap(x, 385);
+    await page.touchscreen.tap(x, 385);
+    await expect(video).toHaveJSProperty("currentTime", result);
+  }
 });

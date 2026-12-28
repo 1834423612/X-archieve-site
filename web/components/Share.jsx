@@ -4,7 +4,7 @@ import Icon from "./Icon";
 import { actionIcon, menuItem, PostPopover } from "./PostMenus";
 import { field } from "./styles";
 
-export default function Share({ post, toggle, busy, size = 18, error }) {
+export default function Share({ post, toggle, busy, size = 18, error, panel }) {
   const [notice, setNotice] = useState("");
   const [fallback, setFallback] = useState("");
   async function copy() {
@@ -25,7 +25,9 @@ export default function Share({ post, toggle, busy, size = 18, error }) {
     <PostPopover
       name="分享帖子"
       label="分享帖子"
-      trigger={<Icon icon="lucide:upload" size={size} />}
+      trigger={
+        <Icon icon={panel ? "lucide:share-2" : "lucide:upload"} size={size} />
+      }
       triggerClass={actionIcon + " -mr-2"}
       onOpen={() => {
         setNotice("");

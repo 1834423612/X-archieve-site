@@ -1,5 +1,5 @@
 import { expect, test } from "@playwright/test";
-import { clip } from "./clip";
+import { serveClip } from "./clip";
 
 async function feed(page, withPhoto = false, carousel = false) {
   const author = { id: "7", handle: "reader", name: "读书人" };
@@ -55,24 +55,7 @@ async function feed(page, withPhoto = false, carousel = false) {
           "base64",
         ),
       });
-    if (path.startsWith("/api/media/")) {
-      const range = route.request().headers().range;
-      const from = Number(range?.match(/bytes=(\d+)/)?.[1] || 0);
-      return route.fulfill({
-        status: range ? 206 : 200,
-        contentType: "video/webm",
-        headers: {
-          "Accept-Ranges": "bytes",
-          ...(range
-            ? {
-                "Content-Range":
-                  "bytes " + from + "-" + (clip.length - 1) + "/" + clip.length,
-              }
-            : {}),
-        },
-        body: clip.subarray(from),
-      });
-    }
+    if (path.startsWith("/api/media/")) return serveClip(route);
     return route.fulfill({
       json: { accounts: 1, posts: posts.length, targets: [], jobs: [] },
     });
@@ -235,7 +218,8 @@ test.describe("触屏自动播放", () => {
       await expect(badge).toBeVisible();
       expect(
         await sound.evaluate(
-          (button, { x, y }) => button.contains(document.elementFromPoint(x, y)),
+          (button, { x, y }) =>
+            button.contains(document.elementFromPoint(x, y)),
           point,
         ),
       ).toBe(true);
@@ -266,8 +250,6 @@ test.describe("触屏自动播放", () => {
     await expect(video).toHaveJSProperty("paused", true);
     await expect(clip).toHaveJSProperty("paused", false);
     await expect(clip).toHaveJSProperty("muted", true);
-    await expect(bar).toHaveCSS("opacity", "0");
-    await clip.tap();
     await expect(bar).toHaveCSS("opacity", "1");
     await expect(clip).toHaveJSProperty("paused", false);
     await clip.tap();
@@ -278,7 +260,9 @@ test.describe("触屏自动播放", () => {
     await expect(clip).toHaveJSProperty("paused", true);
     await full.getByRole("button", { name: "播放", exact: true }).tap();
     await expect(clip).toHaveJSProperty("paused", false);
-    await expect(bar).toHaveCSS("opacity", "0", { timeout: 4000 });
+    // Neither playback nor the inline preview's inactivity timer hides it.
+    await page.waitForTimeout(2800);
+    await expect(bar).toHaveCSS("opacity", "1");
     await viewer.getByRole("button", { name: "关闭媒体" }).tap();
     await expect(page).toHaveURL(/\/$/);
   });

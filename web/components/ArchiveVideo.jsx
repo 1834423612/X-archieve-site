@@ -5,6 +5,8 @@ import { enterView } from "./reading-position";
 import { localMedia } from "./client";
 import { mediaStatusLabel } from "./useMediaAvailability";
 import { rememberMuted, viewerMuted } from "./viewerPreferences";
+import useVideoTap from "./useVideoTap";
+import VideoSettings from "./VideoSettings";
 import Icon from "./Icon";
 
 const clamp = (n, max = 1) => Math.min(max, Math.max(0, n));
@@ -44,7 +46,8 @@ function play(video, manual = false) {
   video.loop = autoplayEnabled();
   if (!manual && !state.full) video.muted = true;
   video.play().catch((error) => {
-    if (players.get(video) !== state || active !== video || state.paused) return;
+    if (players.get(video) !== state || active !== video || state.paused)
+      return;
     // Some browsers require another user gesture for each audible video.
     // Fall back for this element only, without changing the saved choice.
     if (state.full && !video.muted && error.name === "NotAllowedError") {
@@ -204,7 +207,7 @@ function Control({
   );
 }
 
-function Progress({ time, duration, buffered, seek, scrub }) {
+function Progress({ time, duration, buffered, seek, scrub, expanded }) {
   const drag = useRef(null);
   const [preview, setPreview] = useState(null);
   const played = duration ? percent(time / duration) : "0%";
@@ -225,7 +228,12 @@ function Progress({ time, duration, buffered, seek, scrub }) {
     setPreview(null);
   }
   return (
-    <div className="group/seek relative z-10 -mb-0.5 flex h-8 items-center rounded-md has-focus-visible:outline-2 has-focus-visible:outline-white @max-[245px]:h-6">
+    <div
+      className={
+        "group/seek relative z-10 flex items-center rounded-md has-focus-visible:outline-2 has-focus-visible:outline-white " +
+        (expanded ? "-mb-1 h-6" : "-mb-0.5 h-8 @max-[245px]:h-6")
+      }
+    >
       {preview !== null && duration > 0 && (
         <span
           role="tooltip"
@@ -235,12 +243,22 @@ function Progress({ time, duration, buffered, seek, scrub }) {
           {clock(duration * preview)}
         </span>
       )}
-      <div className="relative h-[5px] w-full origin-center scale-y-[.6] rounded-full bg-white/30 transition-transform duration-150 group-hover/seek:scale-y-100 group-focus-within/seek:scale-y-100 motion-reduce:transition-none">
+      <div
+        className={
+          "relative h-[5px] w-full origin-center scale-y-[.6] rounded-full transition-transform duration-150 motion-reduce:transition-none " +
+          (expanded
+            ? "bg-white/20 pointer-fine:group-hover/seek:scale-y-100 group-has-focus-visible/seek:scale-y-100"
+            : "bg-white/30 group-hover/seek:scale-y-100 group-focus-within/seek:scale-y-100")
+        }
+      >
         {duration > 0 &&
           buffered.map(([start, end]) => (
             <span
               key={start}
-              className="absolute h-full rounded-full bg-white/40"
+              className={
+                "absolute h-full rounded-full " +
+                (expanded ? "bg-white/10" : "bg-white/40")
+              }
               style={{
                 left: percent(start / duration),
                 width: percent((end - start) / duration),
@@ -253,7 +271,13 @@ function Progress({ time, duration, buffered, seek, scrub }) {
         />
       </div>
       <span
-        className="absolute top-1/2 size-3 -translate-x-1/2 -translate-y-1/2 rounded-full bg-white shadow-sm pointer-fine:scale-75 pointer-fine:opacity-0 group-hover/seek:scale-100 group-hover/seek:opacity-100 group-focus-within/seek:scale-100 group-focus-within/seek:opacity-100 motion-safe:transition-[opacity,scale] motion-safe:duration-150"
+        data-seek-thumb
+        className={
+          "absolute top-1/2 size-3 -translate-x-1/2 -translate-y-1/2 rounded-full bg-white shadow-sm motion-safe:transition-[opacity,scale] motion-safe:duration-150 " +
+          (expanded
+            ? "opacity-0 group-active/seek:opacity-100 group-has-focus-visible/seek:opacity-100 pointer-fine:group-hover/seek:opacity-100"
+            : "pointer-fine:scale-75 pointer-fine:opacity-0 group-hover/seek:scale-100 group-hover/seek:opacity-100 group-focus-within/seek:scale-100 group-focus-within/seek:opacity-100")
+        }
         style={{ left: played }}
       />
       <input
@@ -311,7 +335,7 @@ function Progress({ time, duration, buffered, seek, scrub }) {
 
 export default function ArchiveVideo({
   item,
-  full = false,
+  viewer,
   onExpand,
   suspended = false,
   compact = false,
@@ -322,12 +346,13 @@ export default function ArchiveVideo({
   return (
     <Player
       key={src}
-      {...{ src, item, full, compact, onExpand, suspended, playback }}
+      {...{ src, item, viewer, compact, onExpand, suspended, playback }}
     />
   );
 }
 
-function Player({ src, item, full, compact, onExpand, suspended, playback }) {
+function Player({ src, item, viewer, compact, onExpand, suspended, playback }) {
+  const full = !!viewer;
   const box = useRef(null);
   const video = useRef(null);
   const timer = useRef(null);
@@ -352,19 +377,34 @@ function Player({ src, item, full, compact, onExpand, suspended, playback }) {
   const [ready, setReady] = useState(false);
   const [held, setHeld] = useState(false);
   const [visible, setVisible] = useState(false);
-  const [settings, setSettings] = useState(false);
+  const [localSettings, setLocalSettings] = useState(false);
+  const settings = viewer?.settings ?? localSettings;
+  const setSettings = viewer?.setSettings ?? setLocalSettings;
   const [rate, setRate] = useState(1);
   const [fullscreen, setFullscreen] = useState(false);
   const [pip, setPip] = useState(null);
   const [failed, setFailed] = useState(false);
   const silent = muted || !volume;
-  const controls = visible || settings || held || previewTime !== null;
+  const expanded = full || fullscreen;
+  const controls = full
+    ? !viewer.hidden
+    : fullscreen
+      ? visible
+      : visible || settings || held || previewTime !== null;
+  const { tap, cancelTap, feedback } = useVideoTap(
+    video,
+    expanded,
+    () =>
+      full
+        ? viewer.setHidden((value) => !value)
+        : setVisible((value) => !value),
+    seek,
+  );
   const displayTime = previewTime ?? time;
   const remaining = Math.max(
     playing ? 1 : 0,
     Math.ceil(duration - displayTime),
   );
-  const expanded = full || fullscreen;
 
   function hide() {
     clearTimeout(timer.current);
@@ -373,6 +413,11 @@ function Player({ src, item, full, compact, onExpand, suspended, playback }) {
   }
 
   function reveal() {
+    if (expanded) {
+      if (full) viewer.setHidden(false);
+      else setVisible(true);
+      return;
+    }
     setVisible(true);
     clearTimeout(timer.current);
     timer.current = setTimeout(() => {
@@ -461,8 +506,17 @@ function Player({ src, item, full, compact, onExpand, suspended, playback }) {
 
   useEffect(() => {
     const v = video.current;
-    const updateFull = () =>
-      setFullscreen(document.fullscreenElement === box.current);
+    const updateFull = () => {
+      const entered = document.fullscreenElement === box.current;
+      setFullscreen(entered);
+      if (!entered) return;
+      clearTimeout(timer.current);
+      setVisible(true);
+      if (!full) {
+        v.muted = viewerMuted(v.muted);
+        if (!v.muted && !v.volume) v.volume = 1;
+      }
+    };
     const updatePip = () => {
       setPip(document.pictureInPictureElement === v);
       choosePlayer();
@@ -480,7 +534,7 @@ function Player({ src, item, full, compact, onExpand, suspended, playback }) {
       v.removeEventListener("enterpictureinpicture", updatePip);
       v.removeEventListener("leavepictureinpicture", updatePip);
     };
-  }, []);
+  }, [full]);
 
   function toggle() {
     const v = video.current;
@@ -500,12 +554,16 @@ function Player({ src, item, full, compact, onExpand, suspended, playback }) {
       reveal();
       return;
     }
+    if (expanded) {
+      if (!touch.current?.moved) tap(event);
+      return;
+    }
     const type = event.nativeEvent.pointerType || pointer.current;
     if (type === "touch" || type === "pen") {
       // Decide on a completed tap, never on pointerdown during a scroll/swipe.
       if (touch.current?.moved) return;
-      if (!expanded && onExpand) return onExpand();
-      if (expanded || !video.current.paused) {
+      if (onExpand) return onExpand();
+      if (!video.current.paused) {
         if (controls) {
           setHeld(false);
           hide();
@@ -520,20 +578,21 @@ function Player({ src, item, full, compact, onExpand, suspended, playback }) {
     const v = video.current;
     if (!v.volume) v.volume = 1;
     v.muted = !silent;
-    if (full) rememberMuted(v.muted);
+    if (expanded) rememberMuted(v.muted);
   }
 
   function seek(seconds) {
-    if (!duration) return;
+    if (!duration) return false;
     const next = clamp(seconds, duration);
     setTime(next);
     video.current.currentTime = next;
+    return true;
   }
 
   function changeVolume(value) {
     video.current.volume = clamp(value);
     video.current.muted = value <= 0;
-    if (full) rememberMuted(video.current.muted);
+    if (expanded) rememberMuted(video.current.muted);
   }
 
   async function display(mode) {
@@ -626,10 +685,16 @@ function Player({ src, item, full, compact, onExpand, suspended, playback }) {
       onClick={(e) => e.stopPropagation()}
       onKeyDown={keys}
       onPointerMove={(e) => {
-        if (e.pointerType !== "mouse") {
+        if (e.pointerType !== "mouse" || expanded) {
           const start = touch.current;
-          if (start && Math.hypot(e.clientX - start.x, e.clientY - start.y) > 8)
+          if (
+            start &&
+            (e.pointerType !== "mouse" || e.buttons) &&
+            Math.hypot(e.clientX - start.x, e.clientY - start.y) > 8
+          ) {
             start.moved = true;
+            cancelTap();
+          }
           return;
         }
         pointer.current = "mouse";
@@ -638,7 +703,7 @@ function Player({ src, item, full, compact, onExpand, suspended, playback }) {
       onPointerDown={(e) => {
         pointer.current = e.pointerType;
         touch.current =
-          e.pointerType === "mouse"
+          e.pointerType === "mouse" && !expanded
             ? null
             : {
                 x: e.clientX,
@@ -646,6 +711,7 @@ function Player({ src, item, full, compact, onExpand, suspended, playback }) {
                 moved: !e.isPrimary,
               };
         if (e.target.closest("video,[data-preview-mute]")) return;
+        if (expanded && settings) return;
         adjusting.current = e.target.tagName === "INPUT";
         if (
           settings &&
@@ -667,16 +733,19 @@ function Player({ src, item, full, compact, onExpand, suspended, playback }) {
       onPointerCancel={() => {
         if (touch.current) touch.current.moved = true;
         adjusting.current = false;
-        hide();
+        cancelTap();
+        if (!expanded) hide();
       }}
       onPointerLeave={(e) => {
-        if (e.pointerType === "mouse" && !adjusting.current) hide();
+        if (!expanded && e.pointerType === "mouse" && !adjusting.current)
+          hide();
       }}
       onFocus={(e) => {
         if (e.target.matches(":focus-visible")) reveal();
       }}
       onBlur={(e) => {
-        if (!e.currentTarget.contains(e.relatedTarget)) setSettings(false);
+        if (!expanded && !e.currentTarget.contains(e.relatedTarget))
+          setSettings(false);
       }}
     >
       <video
@@ -686,7 +755,12 @@ function Player({ src, item, full, compact, onExpand, suspended, playback }) {
         playsInline
         preload={full && !suspended ? "metadata" : "none"}
         aria-label={item.alt || "归档视频"}
-        className="absolute inset-0 size-full cursor-pointer object-contain"
+        className={
+          "absolute inset-0 size-full cursor-pointer object-contain " +
+          (full && !fullscreen && controls
+            ? "max-[899px]:portrait:object-[50%_40%]"
+            : "")
+        }
         onClick={pressSurface}
         onLoadedMetadata={({ currentTarget: v }) => {
           if (v.videoHeight) setRatio(v.videoWidth / v.videoHeight);
@@ -747,8 +821,10 @@ function Player({ src, item, full, compact, onExpand, suspended, playback }) {
             setHeld(true);
             return;
           }
-          hide();
-          setSettings(false);
+          if (!expanded) {
+            hide();
+            setSettings(false);
+          }
         }}
         onEnded={() => setEnded(true)}
         onError={() => {
@@ -791,20 +867,44 @@ function Player({ src, item, full, compact, onExpand, suspended, playback }) {
               {notice}
             </span>
           )}
-          {ready && !playing && !held && !settings && !buffering && (
-            <button
-              type="button"
-              aria-label={ended ? "重新播放" : "播放视频"}
-              className="absolute top-1/2 left-1/2 z-10 grid size-12 @max-[252px]:top-[40%] @max-[252px]:size-11 -translate-x-1/2 -translate-y-1/2 place-items-center rounded-full bg-black/60 shadow-sm hover:bg-black/75 active:bg-black/85 motion-safe:transition-[background-color,scale] motion-safe:duration-150 motion-safe:active:scale-95"
-              onClick={toggle}
+          {expanded && feedback && (
+            <span
+              key={feedback.time}
+              role="status"
+              className={
+                "pointer-events-none absolute top-1/2 z-10 flex h-12 -translate-y-1/2 items-center gap-2 rounded-full bg-neutral-700/70 px-4 text-[17px] font-semibold tabular-nums backdrop-blur-xl motion-safe:transition-[opacity,scale] motion-safe:duration-150 motion-safe:starting:scale-90 motion-safe:starting:opacity-0 " +
+                (feedback.right ? "right-3" : "left-3 flex-row-reverse")
+              }
             >
+              {(feedback.right ? "+" : "−") + feedback.seconds + "秒"}
               <Icon
-                icon={ended ? "lucide:rotate-ccw" : "lucide:play"}
-                className={ended ? "" : "translate-x-px [&_path]:fill-current"}
-                size={21}
+                icon={feedback.right ? "lucide:fast-forward" : "lucide:rewind"}
+                size={16}
+                className="[&_path]:fill-current"
               />
-            </button>
+            </span>
           )}
+          {!expanded &&
+            ready &&
+            !playing &&
+            !held &&
+            !settings &&
+            !buffering && (
+              <button
+                type="button"
+                aria-label={ended ? "重新播放" : "播放视频"}
+                className="absolute top-1/2 left-1/2 z-10 grid size-12 @max-[252px]:top-[40%] @max-[252px]:size-11 -translate-x-1/2 -translate-y-1/2 place-items-center rounded-full bg-black/60 shadow-sm hover:bg-black/75 active:bg-black/85 motion-safe:transition-[background-color,scale] motion-safe:duration-150 motion-safe:active:scale-95"
+                onClick={toggle}
+              >
+                <Icon
+                  icon={ended ? "lucide:rotate-ccw" : "lucide:play"}
+                  className={
+                    ended ? "" : "translate-x-px [&_path]:fill-current"
+                  }
+                  size={21}
+                />
+              </button>
+            )}
           {onExpand && !expanded && !settings && (
             <div
               className={
@@ -821,14 +921,19 @@ function Player({ src, item, full, compact, onExpand, suspended, playback }) {
           )}
           <div
             data-controls
+            inert={expanded && !controls}
+            aria-hidden={expanded && !controls}
             data-video-controls={
-              full && !fullscreen && controls ? "open" : undefined
+              expanded ? (controls ? "open" : "hidden") : undefined
             }
             className={
-              "peer/controls absolute inset-x-0 bottom-0 bg-linear-to-t from-black/75 to-transparent px-2 pb-2.5 has-focus-visible:pointer-events-auto has-focus-visible:opacity-100 motion-safe:transition-opacity motion-safe:duration-200 motion-safe:ease-out @min-[650px]:px-3 @min-[650px]:pb-3 " +
-              (full && !fullscreen
-                ? "max-[899px]:px-0 max-[899px]:pb-[calc(8px+env(safe-area-inset-bottom))] "
-                : "") +
+              "peer/controls absolute inset-x-0 bottom-0 motion-safe:transition-opacity motion-safe:duration-150 motion-safe:ease-out " +
+              (expanded
+                ? "pb-[calc(6px+env(safe-area-inset-bottom))] before:pointer-events-none before:absolute before:inset-x-0 before:bottom-0 before:bg-linear-to-t before:from-black/85 before:via-black/55 before:to-transparent " +
+                  (full && !fullscreen
+                    ? "before:h-[calc(262px+env(safe-area-inset-bottom))] min-[900px]:before:h-32 [@media(max-height:480px)]:before:h-44 "
+                    : "before:h-32 ")
+                : "bg-linear-to-t from-black/75 to-transparent px-2 pb-2.5 has-focus-visible:pointer-events-auto has-focus-visible:opacity-100 @min-[650px]:px-3 @min-[650px]:pb-3 ") +
               (controls ? "opacity-100" : "pointer-events-none opacity-0")
             }
             onClick={(e) => {
@@ -839,13 +944,13 @@ function Player({ src, item, full, compact, onExpand, suspended, playback }) {
           >
             <Progress
               time={displayTime}
-              {...{ duration, buffered, seek, scrub }}
+              {...{ duration, buffered, seek, scrub, expanded }}
             />
             <div
               className={
-                "flex items-center " +
-                (full && !fullscreen
-                  ? "max-[899px]:gap-1 max-[899px]:px-3 max-[899px]:[&>span]:text-left max-[899px]:[&_button]:size-10"
+                "relative flex items-center " +
+                (expanded
+                  ? "gap-1.5 px-3.5 [&_button]:size-10 max-[349px]:gap-0 max-[349px]:px-1 max-[899px]:[&>span]:text-left"
                   : "")
               }
             >
@@ -858,19 +963,31 @@ function Player({ src, item, full, compact, onExpand, suspended, playback }) {
                 onClick={toggle}
               />
               <span
-                className="min-w-0 flex-1 truncate pr-1.5 text-right text-sm font-medium whitespace-nowrap tabular-nums drop-shadow-sm @max-[234px]:text-xs"
+                className={
+                  "min-w-0 flex-1 truncate pr-1.5 text-right text-sm whitespace-nowrap tabular-nums drop-shadow-sm @max-[234px]:text-xs " +
+                  (expanded ? "font-normal text-white/70" : "font-medium")
+                }
                 aria-hidden="true"
               >
-                <span data-clock className="@max-[340px]:hidden">
-                  {clock(displayTime, true)}
-                  <span className="text-white/50">
+                <span
+                  data-clock
+                  className={
+                    expanded ? "@max-[300px]:hidden" : "@max-[340px]:hidden"
+                  }
+                >
+                  {clock(displayTime, !expanded)}
+                  <span className={expanded ? "" : "text-white/50"}>
                     {" "}
-                    / {clock(duration, true)}
+                    / {clock(duration, !expanded)}
                   </span>
                 </span>
                 <span
                   data-clock
-                  className="hidden @min-[144px]:@max-[340px]:inline"
+                  className={
+                    expanded
+                      ? "hidden @max-[300px]:inline"
+                      : "hidden @min-[144px]:@max-[340px]:inline"
+                  }
                 >
                   {clock(remaining, true)}
                 </span>
@@ -878,7 +995,7 @@ function Player({ src, item, full, compact, onExpand, suspended, playback }) {
               <div
                 className={
                   "group/volume relative @max-[76px]:hidden " +
-                  (full && !fullscreen ? "max-[899px]:order-1" : "")
+                  (expanded ? "max-[899px]:order-1" : "")
                 }
               >
                 <Control
@@ -910,10 +1027,10 @@ function Player({ src, item, full, compact, onExpand, suspended, playback }) {
                 aria-expanded={settings}
                 onClick={() => setSettings(!settings)}
               >
-                {full && !fullscreen ? (
+                {expanded ? (
                   <>
-                    <span className="text-[15px] font-bold min-[900px]:hidden">
-                      {rate}×
+                    <span className="text-[19px] font-semibold min-[900px]:hidden">
+                      {rate}x
                     </span>
                     <Icon
                       icon="lucide:settings"
@@ -928,7 +1045,7 @@ function Player({ src, item, full, compact, onExpand, suspended, playback }) {
                   shortcut="P"
                   className={
                     "@max-[276px]:hidden " +
-                    (full && !fullscreen ? "max-[899px]:order-3" : "")
+                    (expanded ? "max-[899px]:order-3" : "")
                   }
                   label={pip ? "退出画中画" : "画中画"}
                   icon="picture-in-picture-2"
@@ -938,18 +1055,20 @@ function Player({ src, item, full, compact, onExpand, suspended, playback }) {
               <Control
                 shortcut="F"
                 className={
-                  full && !fullscreen
-                    ? "max-[899px]:order-2"
-                    : expanded
-                      ? ""
-                      : "@max-[171px]:hidden"
+                  expanded ? "max-[899px]:order-2" : "@max-[171px]:hidden"
                 }
                 label={fullscreen ? "退出全屏" : "全屏"}
-                icon={fullscreen ? "minimize" : "maximize"}
+                icon={
+                  fullscreen
+                    ? "minimize-2"
+                    : expanded
+                      ? "maximize-2"
+                      : "maximize"
+                }
                 onClick={() => display("full")}
               />
             </div>
-            {settings && (
+            {settings && !expanded && (
               <div
                 role="group"
                 data-rates
@@ -980,6 +1099,13 @@ function Player({ src, item, full, compact, onExpand, suspended, playback }) {
               </div>
             )}
           </div>
+          {settings && expanded && (
+            <VideoSettings
+              {...{ video, src, rate, speeds }}
+              postId={viewer?.postId}
+              close={() => setSettings(false)}
+            />
+          )}
           {!expanded && !controls && !buffering && (
             <>
               {duration > 0 && (playing || (ready && time === 0)) && (

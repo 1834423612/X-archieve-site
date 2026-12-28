@@ -698,6 +698,7 @@ function usePostActions({ post, onMarks, detail, replyCount }) {
           )}
           <Share
             post={current}
+            panel={panel}
             busy={busy}
             toggle={toggle}
             size={size}

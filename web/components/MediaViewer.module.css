@@ -26,8 +26,58 @@
   visibility: hidden;
 }
 
-.stage:has([data-video-controls="open"]) .dock {
-  translate: 0 -78px;
+/* One scrim, drawn behind the seek bar and the entire post dock by the
+   player. Keep this layer transparent even over portrait footage. */
+.stage:has([data-video-controls]) .dock {
+  bottom: calc(66px + env(safe-area-inset-bottom));
+  padding-block: 0 5px;
+  background: none;
+}
+
+.stage:has([data-video-controls]) .dock > div > div:first-child {
+  padding-bottom: 10px;
+}
+
+.stage:has([data-video-controls]) .dock > div > a {
+  margin-bottom: 11px;
+  font-size: 15px;
+  line-height: 20px;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .stage video {
+    transition: object-position 180ms ease-out;
+  }
+}
+
+@media (min-width: 620px) and (max-height: 480px) {
+  .stage:has([data-video-controls]) .dock > div {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(340px, 58%);
+    gap: 16px;
+    align-items: center;
+    max-width: 760px;
+  }
+  .stage:has([data-video-controls]) .dock > div > div:first-child {
+    padding-bottom: 0;
+  }
+}
+
+.stage:has([data-video-controls]) .actions > :is(button, span, a),
+.stage:has([data-video-controls]) .actions > div > button {
+  background-color: rgb(34 46 57 / 94%);
+  background-clip: padding-box;
+  border-block: 1.5px solid transparent;
+}
+
+@media (max-height: 700px) {
+  .stage:has([data-video-controls]) .dock > div > a {
+    -webkit-line-clamp: 1;
+    margin-bottom: 6px;
+  }
+  .stage:has([data-video-controls]) .dock > div > div:first-child {
+    padding-bottom: 6px;
+  }
 }
 
 /* The panel action group contains reply, reposts/history, like and a

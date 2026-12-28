@@ -30,3 +30,22 @@ export function viewerMuted(initial) {
 export function rememberMuted(muted) {
   write(audioKey, muted ? "off" : "on");
 }
+
+const jumpsKey = "archive.viewer.seek";
+
+export function validSeconds(value) {
+  const seconds = Number(value);
+  return Number.isInteger(seconds) && seconds >= 1 && seconds <= 120;
+}
+
+export function jumpSeconds() {
+  const pair = read(jumpsKey)?.split(",");
+  return pair?.length === 2 && pair.every(validSeconds)
+    ? pair.map(Number)
+    : [10, 10];
+}
+
+export function rememberJumps(pair) {
+  if (pair.length === 2 && pair.every(validSeconds))
+    write(jumpsKey, pair.join(","));
+}
