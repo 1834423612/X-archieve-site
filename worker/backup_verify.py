@@ -34,6 +34,8 @@ def add_database_dump(db, archive, manifest, directory):
                 "--no-acl",
                 "--format=custom",
                 "--schema=xarchive",
+                # Keep definitions for foreign keys, never copy site credentials or sessions.
+                "--exclude-table-data=xarchive.site_*",
                 "--snapshot",
                 snapshot,
                 "--file",

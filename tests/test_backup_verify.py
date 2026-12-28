@@ -26,6 +26,9 @@ class BackupVerifyTests(unittest.TestCase):
                     ["pg_restore", "--list", str(root / "schema.dump")], text=True
                 )
                 self.assertIn("TABLE xarchive posts", listing)
+                self.assertIn("TABLE DATA xarchive posts", listing)
+                self.assertIn("TABLE xarchive site_users", listing)
+                self.assertNotIn("TABLE DATA xarchive site_", listing)
                 with zipfile.ZipFile(root / "corrupt.zip", "w") as damaged:
                     for name in archive.namelist():
                         damaged.writestr(
