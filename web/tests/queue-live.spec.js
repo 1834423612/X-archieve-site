@@ -99,6 +99,42 @@ async function setup(page) {
   await expect(page.locator('[data-job-id="1"]')).toBeVisible();
   return { live, queries };
 }
+for (const width of [360, 1376]) {
+  test("跨页重试等待项，区分受限与来源核实 " + width, async ({ page }) => {
+    await page.setViewportSize({ width, height: 820 });
+    const { live } = await setup(page);
+    live.counts.paused = 25;
+    live.jobs = [
+      { ...sample(1), state: "paused", error: "http_401" },
+      { ...sample(2), state: "paused", error: "post_restricted" },
+      { ...sample(3), state: "paused", error: "sources_forbidden" },
+    ];
+    let requests = 0;
+    await page.route("**/api/jobs/retry-pending", async (route) => {
+      expect(route.request().method()).toBe("POST");
+      expect(route.request().postDataJSON()).toEqual({});
+      requests++;
+      await route.fulfill({ json: { queued: 18 }, status: 202 });
+    });
+    await page.getByRole("button", { name: "待处理", exact: true }).click();
+    await expect(page.locator('[data-job-id="2"]')).toContainText("访问受限");
+    await expect(page.locator('[data-job-id="3"]')).toContainText("多源 403");
+    const button = page.getByRole("button", { name: "一键重试", exact: true });
+    await button.click();
+    await expect(page.getByText("已重新排队 18 项", { exact: false })).toBeVisible();
+    expect(requests).toBe(1);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
+  });
+}
+
+test("来源核实提示优先于单一来源冷却", async ({ page }) => {
+  const { live } = await setup(page);
+  live.jobs[0] = {
+    ...sample(1), error: "source_check", queueStage: "checking",
+    reviewSources: ["pool"], routeCoolingUntil: new Date(Date.now() + 60000).toISOString(),
+  };
+  await expect(page.locator('[data-job-id="1"]')).toContainText("换源核实", { timeout: 10000 });
+});
 test("任务维持阅读位置、跟踪跨页并且不遗留过时状态", async ({ page }) => {
   const { live, queries } = await setup(page);
   const row = page.locator('[data-job-id="6"]');

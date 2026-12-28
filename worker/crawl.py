@@ -285,12 +285,24 @@ def retry_job(db, jid):
     guard(db)
     row = db.execute(
         """UPDATE jobs SET state='ready',attempts=0,updated_at=now(),
-             payload=payload-'checkpointOwner',
+             payload=payload-'checkpointOwner'-'publicReview'-'publicHandoff',
              run_after=CASE WHEN last_error_code IN ('http_429','manual_pause') THEN greatest(run_after,now())
                            ELSE now() END,
-             last_error_code=CASE WHEN last_error_code='manual_pause' THEN NULL ELSE last_error_code END
+             last_error_code=CASE WHEN last_error_code IN ('manual_pause','sources_forbidden','reply_scope_changed')
+                                  THEN NULL ELSE last_error_code END
           WHERE job_id=%s AND state IN ('paused','dead_letter')
           AND last_error_code IS DISTINCT FROM 'merged_sweep'
+          AND (last_error_code IS DISTINCT FROM 'reply_scope_changed' OR NOT jobs.payload ? 'replyQueue'
+               OR EXISTS (SELECT FROM public_reply_targets rp JOIN posts p USING(post_id)
+                   WHERE rp.post_id=jobs.payload->>'id' AND rp.user_id=jobs.payload->>'userId'
+                     AND rp.handle=jobs.payload->>'replyHandle' AND p.availability IN ('available','unknown')))
+          AND (last_error_code IS DISTINCT FROM 'sources_forbidden' OR (
+              NOT EXISTS (SELECT FROM private_fx_runs r WHERE r.job_id=jobs.job_id
+                          AND r.state IN ('queued','running','waiting','retry'))
+              AND NOT EXISTS (SELECT FROM private_fx_progress p WHERE p.job_id=jobs.job_id)
+              AND NOT EXISTS (SELECT FROM private_fx_items i WHERE i.post_id=jobs.payload->>'id')
+              AND NOT EXISTS (SELECT FROM targets t WHERE t.state='disabled'
+                          AND (t.handle=jobs.payload->>'handle' OR t.user_id=public_job_owner(jobs.payload)))))
           AND NOT EXISTS (
               SELECT FROM jobs active WHERE active.state IN ('ready','leased')
                 AND active.job_type=jobs.job_type AND (
@@ -401,6 +413,10 @@ def _watch_ids(args):
 
 
 def _describe_job(job):
+    denied = job.pop("review_denied", None)
+    if denied and job.get("error") in ("source_check", "source_unconfirmed", "sources_forbidden", "issuer_retry"):
+        names = {"fxembed": "official", "fxembed_mirror": "mirror", "fxembed_pool": "pool"}
+        job["reviewSources"] = [names[key] for key in names if key in denied]
     more = job.pop("pool_more")
     preferred = job.pop("preferred")
     pages = job.pop("pool_pages")
@@ -414,8 +430,11 @@ def _describe_job(job):
     } if more or pages is not None else None
     waiting = job.pop("waiting")
     blocked = job.pop("blocked")
+    checking = job.pop("checking", False)
     if job["state"] != "ready":
         stage = {"leased": "running", "succeeded": "done"}.get(job["state"], "paused")
+    elif checking:
+        stage = "checking"
     elif blocked:
         stage = "cooling"
     elif job["autoRetry"]:
@@ -579,6 +598,18 @@ def dashboard(db, args, *, private=None):
            SELECT *,false FROM visible v WHERE (job_id=ANY(%s::bigint[]) OR job_id IN (SELECT job_id FROM current_work))
               AND NOT EXISTS (SELECT FROM recent z WHERE z.job_id=v.job_id))
       SELECT r.job_id::text id,r.mode,r.target,r.provider,r.job_state state,r.last_error_code error,
+             j.payload->'publicReview'->'denied' AS review_denied,
+             CASE WHEN r.last_error_code='reply_scope_changed' AND j.payload ? 'replyQueue'
+               THEN CASE
+                 WHEN EXISTS (SELECT FROM remote_posts rp WHERE rp.post_id=r.target AND rp.resolved_at IS NULL)
+                   THEN 'unavailable'
+                 WHEN EXISTS (SELECT FROM public_reply_targets rp WHERE rp.post_id=r.target
+                      AND rp.user_id=j.payload->>'userId' AND rp.handle=j.payload->>'replyHandle')
+                   THEN 'eligible'
+                 ELSE 'inactive' END END AS "replyScope",
+             public_hold_until(j.payload) IS NOT NULL AS "targetLimited",
+             (r.last_error_code='source_check' AND
+                 (j.payload->'publicReview'->>'until')::bigint>extract(epoch FROM now())) AS checking,
              r.on_page,r.preferred,r.advanced AS "hasProgress",
              {run_after}>now() AS waiting,coalesce({waits}>now(),false) AS blocked,
              j.payload->'pool'->>'route' AS pool_route,coalesce(j.payload->'pool' ? 'next',false) AS pool_more,

@@ -12,6 +12,14 @@ const states = {
   continue: "等待续抓",
   scheduled: "等待调度",
   retry: "等待重试",
+  checking: "换源核实",
+  source_check: "单个来源返回 403，正在核实其他公开来源。",
+  source_unconfirmed: "不同来源的结果不一致，稍后自动复查。",
+  sources_forbidden: "多个公开来源均返回 403，暂时无法确认访问权限。",
+  issuer_retry: "该页只能由原来源续读，已保留断点。",
+  reply_scope_changed: "评论补查暂停。原帖或作者暂不符合公开采集条件，恢复后会自动续查。",
+  pool_restricted: "号池返回的内容受限，未保存受限数据。",
+  profile_restricted: "来源限制了此账号的访问，本站保留已存内容。",
   cooling: "接口冷却中",
   limited: "全局限流",
   rate: "来源限流",
@@ -149,6 +157,7 @@ function jobStatus(job, providerUntil, now) {
   if (job.state === "paused" && job.error === "page_budget")
     return "checkpoint";
   if (job.state !== "ready") return job.state;
+  if (job.queueStage === "checking") return "checking";
   if (job.provider === "fxembed" && Date.parse(providerUntil) > now)
     return "limited";
   if (Date.parse(job.routeCoolingUntil) > now) return "cooling";
@@ -410,6 +419,13 @@ function JobDetails({ job, status, providerUntil, tracking, children }) {
 }
 
 function JobNotice({ job, status, earliest }) {
+  if (status === "checking") {
+    return (
+      <p className="mt-1 text-secondary">
+        {job.reviewSources?.map(sourceName).join("、") || "单个来源"}返回 403，等待其他公开来源核实。
+      </p>
+    );
+  }
   if (job.needsCoverage) {
     if (job.nextSync)
       return (
@@ -440,6 +456,12 @@ function JobNotice({ job, status, earliest }) {
       return <p>本轮补查已结束，仍有缺口。可在帖子菜单更新快照。</p>;
   }
   if (status === "manual") return <p>进度已保留，任务不会自动恢复。</p>;
+  if (job.state === "paused" && job.error === "reply_scope_changed") {
+    if (job.replyScope === "eligible")
+      return <p className="mt-1 text-link">作者和原帖已核对，等待评论队列自动补位。</p>;
+    if (job.replyScope === "unavailable")
+      return <p className="mt-1">来源暂未提供原帖，已保留快照。确认原帖恢复后会继续补查评论。</p>;
+  }
   if (status === "checkpoint") return <p>{states.page_budget}</p>;
   if (["paused", "dead_letter"].includes(status)) {
     return (
@@ -457,7 +479,15 @@ function JobNotice({ job, status, earliest }) {
   if (delayedStates.includes(status)) {
     return (
       <p className={schedule}>
-        <span>{status === "cooling" ? "接口" : "额度"}恢复后自动继续</span>
+        <span>
+          {job.provider === "fxembed" && job.requestSource
+            ? sourceName(job.requestSource)
+            : "当前来源"}
+          {status === "cooling" ? "接口冷却" : "限流"}
+          {job.targetLimited || (job.mode === "status" && job.pages > 0)
+            ? "，恢复后自动继续"
+            : "，可由其他来源接手。原断点恢复后自动继续"}
+        </span>
         {earliest && (
           <span className="text-secondary">
             最早 <RunTime value={earliest} />
@@ -514,7 +544,8 @@ function stateAppearance(value, partial) {
       "circle-check",
       "text-emerald-700 [[data-theme=dark]_&]:text-emerald-400",
     ];
-  if (value === "retry") return ["rotate-cw", "text-link"];
+  if (value === "retry" || value === "checking")
+    return ["rotate-cw", "text-link"];
   if (value === "leased") return [null, "text-link"];
   return ["clock", "text-secondary"];
 }
@@ -732,6 +763,13 @@ export function JobRow({
           <p className="truncate">{name}</p>
         )}
         <JobProgress job={job} />
+        {["paused", "dead_letter"].includes(job.state) &&
+          /^(sources_forbidden|pool_restricted|(post|profile)_(restricted|protected|login_required))$/.test(job.error) && (
+            <span className={"mt-1 inline-flex items-center gap-1 rounded-full bg-amber-500/10 px-2 py-0.5 font-medium " + warning}>
+              <Icon icon="lucide:lock-keyhole" size={13} />
+              {job.error === "sources_forbidden" ? "多源 403 · 待核实" : "访问受限"}
+            </span>
+          )}
         {active && (job.coverageCheck || job.replyRechecks > 0) && (
           <p className="text-link">
             {job.coverageCheck
@@ -755,7 +793,8 @@ export function JobRow({
           providerUntil={providerUntil}
           tracking={tracking}
         >
-          {(active || ["paused", "dead_letter"].includes(job.state)) && (
+          {(active || ["paused", "dead_letter"].includes(job.state)) &&
+            !["unavailable", "inactive"].includes(job.replyScope) && (
             <button
               type="button"
               className={button + " my-0.5 shrink-0"}

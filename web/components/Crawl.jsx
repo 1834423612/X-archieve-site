@@ -313,12 +313,23 @@ export function Crawl({ onChange }) {
       } else if (path === "/crawl") {
         switchTo(result.added && !result.queued ? "targets" : "all");
       }
-      setNotice({ text: message || summary(result) });
+      if (path === "/jobs/retry-pending") {
+        setNotice({
+          bulk: true,
+          text: result.queued
+            ? "已重新排队 " + result.queued + " 项，可在「未完成」查看进度。"
+            : "没有可以安全重试的公开任务。",
+        });
+      } else {
+        setNotice({ text: message || summary(result) });
+      }
       latest = path === "/crawl" && !!(result.queued || result.added);
       onChange?.();
       return true;
     } catch (e) {
-      if (reportError) reportError(e.message);
+      if (path === "/jobs/retry-pending")
+        setNotice({ bulk: true, error: e.message });
+      else if (reportError) reportError(e.message);
       else setNotice({ error: e.message });
       return false;
     } finally {
@@ -347,7 +358,9 @@ export function Crawl({ onChange }) {
       retry: "等待重试",
       tracked: "跟踪任务",
       targets: "定时同步",
-      private: "需登录",
+      private: session?.targets.some((item) => item.reason === "sources_forbidden")
+        ? "登录与核实"
+        : "需登录",
     }[filter] ?? "抓取队列";
   const count =
     targets || tracked
@@ -387,7 +400,7 @@ export function Crawl({ onChange }) {
           busy={busy}
           submit={(text) => act("/crawl", null, { text })}
         />
-        {notice && (
+        {notice && !notice.bulk && (
           <div className="px-4 pb-3">
             {notice.error ? (
               <ErrorBox text={notice.error} />
@@ -484,6 +497,35 @@ export function Crawl({ onChange }) {
             </button>
           ))}
         </div>
+        {filter === "paused" && (
+          <div className="border-b border-line px-4 py-3 text-[13px] leading-5">
+            <div className="flex items-center justify-between gap-3">
+              <div>
+                <h3 className="text-[15px] font-bold">重试所有页的失败任务</h3>
+                <p className="mt-0.5 text-secondary">
+                  包含旧 401 和临时错误。跳过手动暂停、权限受限和已被替代的任务。
+                </p>
+              </div>
+              <button
+                type="button"
+                className={primary + " shrink-0 disabled:opacity-50"}
+                disabled={busy || !data || !rows?.length}
+                onClick={() => act("/jobs/retry-pending")}
+              >
+                <Icon icon="lucide:rotate-cw" size={16} />
+                一键重试
+              </button>
+            </div>
+            {notice?.bulk && (
+              <p
+                className={"mt-2 " + (notice.error ? "text-danger" : "text-link")}
+                role={notice.error ? "alert" : "status"}
+              >
+                {notice.error || notice.text}
+              </p>
+            )}
+          </div>
+        )}
         {filter === "partial" && (
           <p className="border-b border-line bg-surface px-4 py-3 text-[13px] leading-5 text-secondary">
             这里只列出仍缺少帖子或回复的最新记录。补查启动后，任务会移到「未完成」。
@@ -552,6 +594,10 @@ export function Crawl({ onChange }) {
               providerUntil={providerUntil}
               open={setPrivateId}
               auth={selected ? null : auth}
+              busy={busy}
+              retryPublic={(id) =>
+                act("/jobs/" + id + "/retry", "已交回公开队列重试。")
+              }
             />
           ) : (
             <p className="p-4 text-secondary">个人会话暂不可用。</p>
