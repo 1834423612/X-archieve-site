@@ -65,6 +65,14 @@ const withheld = {
   text: "原帖不可用，仅保留转推记录。",
   media: [],
 };
+const identified = {
+  ...legacy,
+  id: "35",
+  repostAuthor: shared.author,
+  repostCreatedAt: shared.createdAt,
+  text: "已确认原作者的转帖",
+  media: [],
+};
 
 for (const width of [390, 1440]) {
   test(
@@ -79,7 +87,10 @@ for (const width of [390, 1440]) {
       );
       await page.route("**/api/feed*", (route) =>
         route.fulfill({
-          json: { posts: [shared, legacy, withheld], nextCursor: null },
+          json: {
+            posts: [shared, legacy, withheld, identified],
+            nextCursor: null,
+          },
         }),
       );
       await page.route("**/api/posts/32*", (route) =>
@@ -94,26 +105,34 @@ for (const width of [390, 1440]) {
       );
       await page.goto("/");
       const card = (id) => page.locator('article[data-post-id="' + id + '"]');
-      for (const id of ["32", "33", "34"]) {
+      for (const id of ["32", "33", "34", "35"]) {
         await expect(card(id).locator('a[href="/authors/10"]')).toContainText(
           "已转帖",
         );
         await expect(card(id).locator("header")).not.toContainText(author.name);
       }
-      await expect(card("32").getByLabel("查看作者主页")).toHaveAttribute(
-        "href",
-        "/authors/20",
-      );
-      await expect(card("32").locator("header")).toContainText("@open");
-      await expect(card("32").locator("time")).toHaveAttribute(
-        "datetime",
-        shared.createdAt,
-      );
-      await expect(card("33").locator("header")).toContainText("@earlier");
+      for (const id of ["32", "35"]) {
+        const profile = card(id).getByLabel("查看作者主页");
+        await expect(profile).toHaveAttribute("href", "/authors/20");
+        await expect(profile.locator('img[src*="/api/media/91"]')).toHaveCount(1);
+        await expect(card(id).locator("header")).toContainText(publicAuthor.name);
+        await expect(card(id).locator("header")).toContainText("@open");
+        await expect(card(id).locator("time")).toHaveAttribute(
+          "datetime",
+          shared.createdAt,
+        );
+      }
+      const legacyHeader = card("33").locator("header");
+      await expect(legacyHeader).not.toContainText("原帖作者");
+      await expect(
+        legacyHeader.getByText("@earlier", { exact: true }),
+      ).toHaveCount(1);
+      await expect(card("33").getByText("E", { exact: true })).toBeVisible();
       await expect(card("33").locator("time")).toHaveCount(0);
       await expect(card("34").locator("header")).toContainText(
         "原帖作者不可用",
       );
+      await expect(card("34").getByText("?", { exact: true })).toBeVisible();
       for (const id of ["33", "34"]) {
         await expect(card(id).getByLabel("查看作者主页")).toHaveCount(0);
         await expect(
@@ -133,11 +152,18 @@ for (const width of [390, 1440]) {
       await card("33").getByRole("button", { name: "查看图片 1" }).click();
       const older = page.getByRole("dialog").filter({ hasText: legacy.text });
       await expect(older.getByText("@earlier", { exact: true })).toBeVisible();
+      await expect(older).not.toContainText("原帖作者");
+      await expect(older.getByText("E", { exact: true })).toBeVisible();
       await expect(older.getByRole("link", { name: /earlier/ })).toHaveCount(0);
       await expect(older.locator('a[href="/authors/10"]')).toContainText(
         "已转帖",
       );
       await older.getByLabel("关闭媒体").click();
+      await card("33").getByText(legacy.text).click();
+      const focused = page.locator("#focused-post header");
+      await expect(focused.getByText("@earlier", { exact: true })).toBeVisible();
+      await expect(focused).not.toContainText("原帖作者");
+      await page.goBack();
       await card("32").getByText(shared.text).click();
       await expect(page).toHaveURL(/\/posts\/32$/);
       await expect(page.locator("#focused-post header")).toContainText("@open");
@@ -159,7 +185,7 @@ test("离线读本的作者和转帖人沿用同一受保护标记", async ({ pa
       window.archiveEvents = rows;
       window.archiveTitle = "离线作者";
     },
-    [quoted, repost, legacy, withheld],
+    [quoted, repost, legacy, withheld, identified],
   );
   await page.addScriptTag({
     path: join(__dirname, "../offline/reader.js"),
@@ -171,13 +197,21 @@ test("离线读本的作者和转帖人沿用同一受保护标记", async ({ pa
     page.locator("article header").nth(1).locator(locks),
   ).toHaveCount(0);
   await expect(page.locator("article").nth(1).locator(locks)).toHaveCount(1);
-  await expect(page.locator("article header").nth(2)).toContainText("@earlier");
+  const legacyHeader = page.locator("article header").nth(2);
+  await expect(legacyHeader).not.toContainText("原帖作者");
+  await expect(
+    legacyHeader.getByText("@earlier", { exact: true }),
+  ).toHaveCount(1);
+  await expect(legacyHeader.getByText("E", { exact: true })).toBeVisible();
   await expect(page.locator("article header").nth(3)).toContainText(
     "原帖作者不可用",
   );
   await expect(
     page.locator("article header").nth(3).locator(locks),
   ).toHaveCount(0);
+  await expect(page.locator("article header").nth(4)).toContainText(
+    publicAuthor.name + " @open",
+  );
 });
 
 test.beforeEach(async ({ page }) => {

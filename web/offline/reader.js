@@ -37,15 +37,21 @@
     const item = element("article", null, "space-y-2 px-4 py-3");
     const meta = element("header", null, "flex items-center gap-2");
     const author = p.repostAuthor || p.author;
+    const unnamed = p.repostAuthor && !author.name;
     if (objectPath(author.avatar)) {
       const avatar = element("img", null, "size-10 rounded-full object-cover");
       avatar.alt = ""; avatar.src = author.avatar;
       meta.append(avatar);
+    } else if (unnamed) {
+      const initial = author.handle?.[0]?.toUpperCase() || "?";
+      const avatar = element("span", initial, "grid size-10 shrink-0 place-items-center rounded-full bg-avatar font-bold text-white");
+      avatar.setAttribute("aria-hidden", "true");
+      meta.append(avatar);
     }
     const info = element("div");
-    info.append(authorName(p.repostAuthor && !author.name
-      ? { name: author.handle ? "原帖作者" : "原帖作者不可用" } : author));
-    if (author.handle) info.append(element("span", " @" + author.handle, "text-sm text-secondary"));
+    info.append(authorName(unnamed
+      ? { ...author, name: author.handle ? "@" + author.handle : "原帖作者不可用" } : author));
+    if (!unnamed && author.handle) info.append(element("span", " @" + author.handle, "text-sm text-secondary"));
     const date = p.repostAuthor ? p.repostCreatedAt : p.createdAt || p.eventAt;
     if (date) info.append(element("div", new Date(date).toLocaleString("zh-CN"), "text-xs text-secondary"));
     meta.append(info);

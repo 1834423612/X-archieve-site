@@ -5,7 +5,7 @@ import { useRouter } from "next/navigation";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import ArchiveVideo from "./ArchiveVideo";
 import { AuthorHover, AuthorLink } from "./AuthorCard";
-import { postByline, RepostHeader } from "./Repost";
+import { postAuthor, postByline, RepostHeader } from "./Repost";
 import { downloadUrl, localMedia, mutate, dateLabel, useResource } from "./client";
 import {
   AuthorName,
@@ -687,8 +687,8 @@ function MediaTrack({
                   style={{ left: index * 100 + "%", top: i ? "100%" : "-100%" }}
                 >
                   <Icon icon="lucide:play" size={32} />
-                  {postByline(target.post)?.author?.handle && (
-                    <span>@{postByline(target.post).author.handle}</span>
+                  {postAuthor(target.post)?.handle && (
+                    <span>@{postAuthor(target.post).handle}</span>
                   )}
                 </div>
               ),

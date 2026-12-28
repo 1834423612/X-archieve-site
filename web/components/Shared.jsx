@@ -101,7 +101,7 @@ export function Avatar({ author, small = false, large = false }) {
       {url && failed !== url ? (
         <img alt="" src={url} onError={() => setFailed(url)} />
       ) : (
-        Array.from(author.name || author.handle || "?")[0]
+        author.avatarInitial || Array.from(author.name || author.handle || "?")[0]
       )}
     </span>
   );

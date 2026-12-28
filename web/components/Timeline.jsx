@@ -8,7 +8,7 @@ import { previewText, textParts } from "./post-text.mjs";
 import Share from "./Share";
 import { actionIcon, PostMenu } from "./PostMenus";
 import { AuthorCard, AuthorHover, AuthorLink } from "./AuthorCard";
-import { postByline, RepostHeader } from "./Repost";
+import { postAuthor, postByline, RepostHeader } from "./Repost";
 import {
   readFeed,
   saveFeed,
@@ -1316,7 +1316,7 @@ export function PostDetail({ id, revision, retry }) {
               post={{ ...data.post, ...marks[id] }}
               linkedAbove={!!parent}
               parent={
-                postByline(parent)?.author ??
+                postAuthor(parent) ??
                 (data.parent === null || fallback.error ? null : undefined)
               }
               quote={data.quote}
@@ -1356,7 +1356,7 @@ export function PostDetail({ id, revision, retry }) {
                         directReply={p.replyTo === id}
                         parent={
                           p.parentAuthor === undefined
-                            ? postByline(thread.get(p.replyTo))?.author
+                            ? postAuthor(thread.get(p.replyTo))
                             : p.parentAuthor
                         }
                         quote={thread.get(p.quoteId)}

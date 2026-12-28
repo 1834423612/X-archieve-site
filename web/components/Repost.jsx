@@ -3,16 +3,26 @@ import Icon from "./Icon";
 import { AuthorName } from "./Shared";
 import { dateLabel } from "./client";
 
+// Replies and swipe previews need the original handle even when it is
+// already used as the primary label in the byline.
+export function postAuthor(post) {
+  return post?.repostAuthor ?? post?.author;
+}
+
 // Standard events already carry the original author. A legacy snapshot
 // belongs to the reposter, so keep its event identity out of the byline.
 export function postByline(post) {
   const original = post?.repostAuthor;
   if (!original) return post;
   return {
-    author: {
-      ...original,
-      name: original.name || (original.handle ? "原帖作者" : "原帖作者不可用"),
-    },
+    author: original.name
+      ? original
+      : {
+          ...original,
+          name: original.handle ? "@" + original.handle : "原帖作者不可用",
+          avatarInitial: original.handle?.[0]?.toUpperCase() || "?",
+          handle: null,
+        },
     createdAt: post.repostCreatedAt ?? null,
   };
 }
