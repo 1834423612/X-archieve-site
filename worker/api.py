@@ -115,6 +115,8 @@ def private():
             "Sec-Fetch-Site", "same-origin"
         ) != "same-origin":
             abort(403)
+        if mismatch := site_auth.check_viewer():
+            return mismatch
         if request.blueprint != "site_auth" and request.endpoint != "health":
             g.site_user = site_auth.current_user()
             if not g.site_user:

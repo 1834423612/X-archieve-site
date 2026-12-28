@@ -19,6 +19,7 @@ from .database import ROOT, connect
 auth = Blueprint("site_auth", __name__, url_prefix="/api/auth")
 _COOKIE = "xarchive_session"
 _LIFETIME = 30 * 24 * 60 * 60
+_MAX_ACCOUNTS = 5
 _TOKEN = re.compile(r"[A-Za-z0-9_-]{43}")
 _USERNAME = re.compile(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]{2,31}")
 _PASSWORD_METHOD = "scrypt:32768:8:3"
@@ -157,21 +158,90 @@ def _cookie_options():
     }
 
 
-def _sign_in(db, row):
-    token = secrets.token_urlsafe(32)
-    db.execute(
-        "DELETE FROM site_sessions WHERE expires_at<=now() OR token_hash=%s",
+def _changed():
+    return {"error": "当前账号已变更，请刷新页面。", "code": "account_changed"}, 409
+
+
+def check_viewer():
+    """An expected viewer can only reject a request, never authenticate one."""
+    expected = request.headers.get("X-Archive-User")
+    viewers = request.args.getlist("viewer")
+    guest = request.endpoint in ("site_auth.login", "site_auth.register")
+    if not guest and expected is None and not viewers:
+        return None
+    user = current_user()
+    if guest and user:
+        return _changed()
+    actual = str(user["id"]) if user else "0"
+    if (expected is not None and expected != actual) or (
+        viewers and viewers != [actual]
+    ):
+        if not user:
+            return {"error": "请先登录。"}, 401
+        return _changed()
+
+
+def _browser_sessions(db, *, lock=False):
+    # Lock at most five live sessions, current first. A concurrent switch
+    # rotates the token, so a delayed second mutation cannot target its successor.
+    return db.execute(
+        f"""SELECT {_PROFILE},s.browser_id,s.token_hash
+           FROM site_sessions active JOIN site_sessions s USING(browser_id)
+           JOIN site_users u ON u.id=s.user_id
+           WHERE active.token_hash=%s AND active.expires_at>clock_timestamp()
+             AND s.expires_at>clock_timestamp()
+           ORDER BY (active.user_id=s.user_id) DESC,s.selected_at DESC,s.user_id"""
+        + (" FOR UPDATE OF active,s" if lock else ""),
         (_cookie_digest(),),
-    )
-    db.execute(
-        """INSERT INTO site_sessions(token_hash,user_id,expires_at)
-           VALUES (%s,%s,now()+%s*interval '1 second')""",
-        (_digest(token), row["id"], _LIFETIME),
-    )
+    ).fetchall()
+
+
+def _account_list(rows):
+    return {
+        "currentId": rows[0]["id"],
+        "accounts": [{k: row[k] for k in ("id", "username", "role")} for row in rows],
+    }
+
+
+def _selected(row, token):
     _remember(_user(row))
     response = jsonify(user=g._site_user)
     response.set_cookie(_COOKIE, token, max_age=_LIFETIME, **_cookie_options())
     return response
+
+
+def _park(db, row):
+    # The inactive session retains its original expiry and revocation semantics.
+    # A random placeholder replaces the previous digest; it cannot be replayed.
+    db.execute(
+        "UPDATE site_sessions SET token_hash=%s WHERE token_hash=%s",
+        (secrets.token_bytes(32), row["token_hash"]),
+    )
+
+
+def _sign_in(db, row, *, add=False):
+    token = secrets.token_urlsafe(32)
+    group = None
+    if add:
+        sessions = _browser_sessions(db, lock=True)
+        if not sessions:
+            return _changed()
+        if any(s["id"] == row["id"] for s in sessions):
+            return {"error": "这个账号已登录，请直接切换。"}, 409
+        if len(sessions) >= _MAX_ACCOUNTS:
+            return {"error": "最多同时登录 5 个账号，请先移除一个。"}, 409
+        group = sessions[0]["browser_id"]
+        _park(db, sessions[0])
+    db.execute(
+        "DELETE FROM site_sessions WHERE expires_at<=clock_timestamp() OR token_hash=%s",
+        (_cookie_digest(),),
+    )
+    db.execute(
+        """INSERT INTO site_sessions(token_hash,user_id,expires_at,browser_id)
+           VALUES (%s,%s,now()+%s*interval '1 second',coalesce(%s::uuid,gen_random_uuid()))""",
+        (_digest(token), row["id"], _LIFETIME, group),
+    )
+    return _selected(row, token)
 
 
 def _too_many(seconds):
@@ -229,11 +299,72 @@ def login():
     return _credentials(register=False)
 
 
+@auth.get("/accounts")
+@auth.post("/add")
+@auth.post("/switch")
+@auth.post("/remove")
+def device_accounts():
+    user = current_user()
+    if not user:
+        return {"error": "请先登录。"}, 401
+    expected = request.headers.get("X-Archive-User")
+    if not expected or request.args:
+        return {"error": "请从当前账号页面操作。"}, 400
+    if expected != str(user["id"]):
+        return _changed()
+    if request.method in ("GET", "HEAD"):
+        with connect() as db:
+            rows = _browser_sessions(db)
+            return _account_list(rows) if rows else _changed()
+    if request.path.endswith("/add"):
+        return _credentials(register=False, add=True)
+    data = request.get_json()
+    uid = data.get("id")
+    if set(data) != {"id"} or type(uid) is not int or not 0 < uid < 2**63:
+        return {"error": "请选择已登录的账号。"}, 400
+    with connect() as db:
+        rows = _browser_sessions(db, lock=True)
+        if not rows:
+            return _changed()
+        if uid == rows[0]["id"]:
+            return {"error": "这是当前账号。"}, 400
+        target = next((r for r in rows if r["id"] == uid), None)
+        if not target:
+            return {"error": "找不到该账号，请重新登录。"}, 404
+        if request.path.endswith("/remove"):
+            db.execute(
+                "DELETE FROM site_sessions WHERE token_hash=%s", (target["token_hash"],)
+            )
+            return _account_list([r for r in rows if r["id"] != uid])
+        _park(db, rows[0])
+        return _activate(db, target)
+
+
+def _activate(db, row):
+    token = secrets.token_urlsafe(32)
+    db.execute(
+        """UPDATE site_sessions SET token_hash=%s,selected_at=clock_timestamp()
+                  WHERE token_hash=%s""",
+        (_digest(token), row["token_hash"]),
+    )
+    return _selected(row, token)
+
+
 @auth.post("/logout")
 def logout():
-    if token := _cookie_digest():
+    if request.args:
+        return {"error": "退出参数无效。"}, 400
+    if _cookie_digest():
         with connect() as db:
-            db.execute("DELETE FROM site_sessions WHERE token_hash=%s", (token,))
+            rows = _browser_sessions(db, lock=True)
+            if not rows:
+                return _changed()
+            db.execute(
+                "DELETE FROM site_sessions WHERE token_hash=%s",
+                (rows[0]["token_hash"],),
+            )
+            if len(rows) > 1:
+                return _activate(db, rows[1])
     _remember(None)
     response = jsonify(user=None)
     response.delete_cookie(_COOKIE, **_cookie_options())
@@ -249,7 +380,7 @@ def valid_password(password):
     )
 
 
-def _credentials(*, register):
+def _credentials(*, register, add=False):
     data = request.get_json()
     fields = (
         {"username", "password", "setupCode"} if register else {"username", "password"}
@@ -299,7 +430,7 @@ def _credentials(*, register):
                 "DELETE FROM site_auth_attempts WHERE bucket=%s",
                 (_digest(f"user:{username.lower()}"),),
             )
-            return _sign_in(db, row)
+            return _sign_in(db, row, add=add)
     finally:
         _HASH_SLOTS.release()
 

@@ -99,10 +99,11 @@ class ChangePasswordTests(TestCase):
         self.assertEqual(self.client.post(URL, json=CHANGE).json, {"changed": True})
 
     def test_attempt_budget_is_shared_with_login(self):
+        guest = api.app.test_client()
         with patch.object(site_auth, "check_password_hash", return_value=False):
             for _ in range(9):
                 self.assertEqual(
-                    self.client.post("/api/auth/login", json=CREDS).status_code, 401
+                    guest.post("/api/auth/login", json=CREDS).status_code, 401
                 )
             self.assertEqual(self.client.post(URL, json=CHANGE).status_code, 400)
         blocked = self.client.post(URL, json=CHANGE)
