@@ -10,6 +10,7 @@ from urllib.parse import urlsplit
 
 from flask import Flask, Response, abort, jsonify, request
 from psycopg import DataError, IntegrityError, OperationalError
+from psycopg.pq import TransactionStatus
 from waitress import serve
 from werkzeug.exceptions import HTTPException
 from werkzeug.http import parse_range_header
@@ -228,6 +229,10 @@ def capture():
 @app.get("/api/crawl")
 def crawl_status():
     with connect() as db:
+        # Leasing continues while the dashboard is being assembled. Keep all
+        # counts, rows and source assignments on the same read-only snapshot.
+        if db.info.transaction_status == TransactionStatus.IDLE:
+            db.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
         session = private_fx.dashboard(db)
         return {
             **crawl.dashboard(db, request.args, private=session.get("targets", [])),

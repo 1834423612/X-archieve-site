@@ -13,6 +13,7 @@ from . import (
     pool_client,
     private_targets,
     public_recovery,
+    queue_metrics,
     reply_queue,
     source_diagnostics,
 )
@@ -439,7 +440,7 @@ def dashboard(db, args, *, private=None):
         for row in db.execute(
             """SELECT provider,retry_at FROM provider_cooldowns
                WHERE provider IN ('fxembed','fxembed_mirror','fxembed_pool')
-                 AND retry_at>clock_timestamp()"""
+                 AND retry_at>now()"""
         )
     }
     selected = args.get("filter", "all")
@@ -494,7 +495,7 @@ def dashboard(db, args, *, private=None):
           AND NOT t.job_id=ANY(%s::bigint[])
           AND NOT (t.mode='timeline' AND lower(t.target)=ANY(%s::text[]))
           AND NOT (t.mode='status' AND EXISTS (SELECT FROM exclusions e WHERE e.post_id=t.target))
-    ), visible AS NOT MATERIALIZED (
+    ), visible AS MATERIALIZED (
         SELECT * FROM classified WHERE bucket<>'partial' OR recency=1
     )"""
     # Keep the global schedule and the rows on this page consistent with claim().
@@ -628,6 +629,7 @@ def dashboard(db, args, *, private=None):
         ),
     ).fetchall()
     primary, watched = [], []
+    metrics = queue_metrics.dashboard(db, jobs)
     for job in jobs:
         _describe_job(job)
         (primary if job.pop("on_page") else watched).append(job)
@@ -635,6 +637,7 @@ def dashboard(db, args, *, private=None):
         "jobs": timestamps(primary),
         "watched": timestamps(watched),
         "breakdown": breakdown,
+        "metrics": metrics,
         "targets": [row for row in targets(db) if row["handle"].lower() not in private_handles],
         "counts": counts,
         "retryCount": activity["retrying"],
