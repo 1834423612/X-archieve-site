@@ -69,8 +69,12 @@ function allowed(headers, protocol, privatePath, method) {
 }
 
 function unavailable(status) {
+  const error = {
+    403: "请求来源不受信任",
+    504: "读取状态超时，请稍后重试。",
+  }[status] ?? "归档服务暂时无法连接";
   return Response.json(
-    { error: status === 403 ? "请求来源不受信任" : "归档服务暂时无法连接" },
+    { error },
     { status, headers: { "Cache-Control": "private, no-store" } },
   );
 }
@@ -98,6 +102,7 @@ export async function forward(request, socketPath, signMedia = false) {
   // Node does not select chunked framing automatically for DELETE uploads.
   if (request.body && !headers["content-length"])
     headers["transfer-encoding"] = "chunked";
+  let expired = false;
   try {
     const incoming = await new Promise((resolve, reject) => {
       const upstream = httpRequest({
@@ -105,6 +110,15 @@ export async function forward(request, socketPath, signMedia = false) {
         headers, signal, agent: false,
       }, resolve);
       upstream.on("error", reject);
+      // Socket idle time excludes connection setup and restarts on every byte.
+      // Bound only short dashboard reads, including an incomplete JSON body.
+      if (method === "GET" && ["/api/crawl", "/api/status", "/api/private-fx/session"].includes(url.pathname)) {
+        const deadline = setTimeout(() => {
+          expired = true;
+          upstream.destroy(new Error("Dashboard timeout"));
+        }, 20_000);
+        upstream.once("close", () => clearTimeout(deadline));
+      }
       upstream.setTimeout(120_000, () => upstream.destroy(new Error("API timeout")));
       if (request.body) pipeline(Readable.fromWeb(request.body), upstream).catch(reject);
       else upstream.end();
@@ -128,6 +142,6 @@ export async function forward(request, socketPath, signMedia = false) {
     });
     return new Response(stream, { status, headers: outgoing });
   } catch {
-    return unavailable(502);
+    return unavailable(expired ? 504 : 502);
   }
 }

@@ -51,6 +51,55 @@ async function fixture(t, handler) {
   return socket;
 }
 
+test("stuck dashboard reads release the socket before the next polling cycle", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const socket = await fixture(t, (_req, res) => {
+    t.mock.timers.tick(21_000);
+    setImmediate(() => res.end("too late"));
+  });
+  for (const path of ["/api/crawl?filter=all&page=2", "/api/status", "/api/private-fx/session"]) {
+    const response = await forward(request(path), socket);
+    assert.equal(response.status, 504);
+    assert.match((await response.json()).error, /超时/);
+  }
+});
+
+test("a partial queue response cannot hang body consumption indefinitely", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let finish;
+  const socket = await fixture(t, (_req, res) => {
+    res.write('{"jobs":');
+    finish = () => res.end("[]}");
+  });
+  const response = await forward(request("/api/crawl"), socket);
+  const body = response.text();
+  t.mock.timers.tick(21_000);
+  setImmediate(finish);
+  await assert.rejects(body);
+});
+
+test("dashboard deadlines do not shorten downloads, long jobs or retry writes", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const calls = [];
+  const socket = await fixture(t, (req, res) => {
+    calls.push([req.method, req.url]);
+    t.mock.timers.tick(30_000);
+    res.end("finished");
+  });
+  const paths = [
+    ["POST", "/api/crawl"],
+    ["POST", "/api/jobs/force-run"],
+    ["GET", "/api/media/12"],
+    ["GET", "/api/exports/12/download"],
+    ["POST", "/api/import"],
+  ];
+  for (const [method, path] of paths) {
+    const response = await forward(request(path, { method }), socket);
+    assert.equal(await response.text(), "finished");
+  }
+  assert.deepEqual(calls, paths);
+});
+
 test("socket forwards mutation bodies, auth and idempotency without forwarding browser cookies", async (t) => {
   const socket = await fixture(t, async (req, res) => {
     const body = [];
