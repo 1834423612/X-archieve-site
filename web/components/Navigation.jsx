@@ -21,7 +21,7 @@ const destinations = [
   ["exports", "离线包", "package"],
   ["manage", "管理归档", "database"],
   ["account-import", "X 绑定与导入", "folder-input"],
-  ["users", "用户权限", "users-round"],
+  ["users", "用户管理", "users-round"],
 ];
 
 export const home = "/?collection=all";
@@ -51,7 +51,9 @@ const secondary = new Set(["manage", "account-import", "users"]);
 
 // Use the browser's top layer so the rail can scroll on very short screens
 // without clipping the menu or intercepting a click outside it.
-function More({ current, children }) {
+function RailPopover({ account = false, current, children }) {
+  const id = account ? "archive-account-menu" : "archive-more";
+  const label = account ? "账号菜单" : "更多";
   const trigger = useRef(null);
   const menu = useRef(null);
   const [expanded, setExpanded] = useState(false);
@@ -63,7 +65,11 @@ function More({ current, children }) {
       if (!box.width) return popup.hidePopover();
       const above = box.top - 8;
       const below = innerHeight - box.bottom - 8;
-      popup.style.left = Math.min(box.left, innerWidth - 200) + "px";
+      popup.style.left =
+        Math.max(
+          8,
+          Math.min(account ? box.right - 276 : box.left, innerWidth - 300),
+        ) + "px";
       popup.style.maxHeight = Math.max(above, below) - 8 + "px";
       popup.style.bottom =
         above >= below ? innerHeight - box.top + 8 + "px" : "auto";
@@ -85,34 +91,50 @@ function More({ current, children }) {
     };
   }, [expanded]);
   return (
-    <div className="flex justify-center xl:justify-start">
+    <div
+      className={
+        account ? "hidden xl:flex" : "flex justify-center xl:justify-start"
+      }
+    >
       <button
         ref={trigger}
-        popoverTarget="archive-more"
+        popoverTarget={id}
         aria-expanded={expanded}
-        aria-label="更多"
-        title="更多"
+        aria-label={label}
+        title={label}
         className={
-          "flex h-12 items-center gap-[21px] rounded-full px-[11px] text-[17px] font-medium transition-colors hover:bg-content/[.06] aria-expanded:bg-content/[.055] xl:pr-5 " +
-          (current ? "font-bold" : "")
+          account
+            ? "grid size-10 place-items-center rounded-full hover:bg-content/10"
+            : "flex h-12 items-center gap-[21px] rounded-full px-[11px] text-[17px] font-medium transition-colors hover:bg-content/[.06] aria-expanded:bg-content/[.055] xl:pr-5 " +
+              (current ? "font-bold" : "")
         }
       >
-        <Icon
-          icon="lucide:circle-ellipsis"
-          size={26}
-          strokeWidth={current ? 2.5 : 2}
-        />
-        <span className="hidden xl:block">更多</span>
+        {account ? (
+          <Icon icon="lucide:ellipsis" />
+        ) : (
+          <>
+            <Icon
+              icon="lucide:circle-ellipsis"
+              size={26}
+              strokeWidth={current ? 2.5 : 2}
+            />
+            <span className="hidden xl:block">更多</span>
+          </>
+        )}
       </button>
       <div
         ref={menu}
-        id="archive-more"
+        id={id}
         role="group"
-        aria-label="更多功能"
+        aria-label={account ? "当前账号" : "更多功能"}
         popover="auto"
         onToggle={(e) => setExpanded(e.newState === "open")}
         onClick={(e) => {
-          if (e.target.closest("a,button")) menu.current.hidePopover();
+          if (e.target.closest("a,button")) {
+            menu.current.hidePopover();
+            if (e.target.closest("[data-pin]"))
+              trigger.current.focus({ preventScroll: true });
+          }
         }}
         onKeyDown={(e) => {
           if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(e.key)) return;
@@ -128,7 +150,7 @@ function More({ current, children }) {
                   rows.length;
           rows[next].focus();
         }}
-        className="fixed inset-auto m-0 w-max min-w-[156px] overflow-y-auto overscroll-contain rounded-[18px] border border-content/10 bg-canvas py-1 text-content shadow-[0_8px_28px_rgba(0,0,0,.14)] motion-safe:transition-[opacity,scale] motion-safe:duration-150 starting:scale-95 starting:opacity-0"
+        className="fixed inset-auto m-0 w-max min-w-[192px] overflow-y-auto overscroll-contain rounded-[18px] border border-content/10 bg-canvas py-1 text-content shadow-[0_8px_28px_rgba(0,0,0,.14)] motion-safe:transition-[opacity,scale] motion-safe:duration-150 starting:scale-95 starting:opacity-0"
       >
         {children}
       </div>
@@ -136,17 +158,135 @@ function More({ current, children }) {
   );
 }
 
+function AccountMenu({ user, open }) {
+  const { logout, admin } = useSession();
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState(false);
+  const identity = (
+    <>
+      <span
+        aria-hidden
+        className="grid size-10 shrink-0 place-items-center rounded-full bg-content/10 text-lg font-bold uppercase"
+      >
+        {user.username.slice(0, 1)}
+      </span>
+      <span className="hidden min-w-0 flex-1 xl:block">
+        <b className="block truncate text-[15px]">{user.username}</b>
+        <span className="block text-sm text-secondary">
+          {admin ? "管理员" : "我的归档"}
+        </span>
+      </span>
+    </>
+  );
+  const action =
+    "flex min-h-10 w-full items-center px-4 py-2 text-left font-medium hover:bg-content/[.06]";
+  return (
+    <div className="mt-auto w-full pt-3 pb-2">
+      {error && (
+        <p role="alert" className="text-sm text-danger">
+          未能退出，请重试
+        </p>
+      )}
+      <div className="flex w-full items-center rounded-full py-1 transition-colors hover:bg-content/[.055] has-[[aria-expanded=true]]:bg-content/[.055] xl:pr-1">
+        <button
+          className="flex min-w-0 grow items-center justify-center gap-3 rounded-full py-1 text-left xl:justify-start xl:pl-1"
+          aria-label="设置"
+          title="设置"
+          onClick={() => open("settings")}
+        >
+          {identity}
+        </button>
+        <RailPopover account>
+          <div className="w-[288px] py-1">
+            <div className="mx-3 mb-1 flex items-center gap-3 border-b border-line px-1 pt-2 pb-3">
+              {identity}
+              <Icon icon="lucide:check" size={18} />
+            </div>
+            <button className={action} onClick={() => open("settings","account")}>
+              管理账号
+            </button>
+            <Link className={action} href="/account-import" prefetch={false}>
+              X 绑定与导入
+            </Link>
+            {admin && (
+              <Link className={action} href="/users" prefetch={false}>
+                用户管理
+              </Link>
+            )}
+            <button
+              className={action}
+              disabled={pending}
+              onClick={async () => {
+                setPending(true);
+                setError(false);
+                try {
+                  await logout();
+                } catch {
+                  setError(true);
+                  setPending(false);
+                }
+              }}
+            >
+              <span className="truncate">退出登录 @{user.username}</span>
+            </button>
+          </div>
+        </RailPopover>
+      </div>
+    </div>
+  );
+}
+
+function usePins(key) {
+  const [pins, setPins] = useState([]);
+  useLayoutEffect(() => {
+    if (!key) return;
+    function read() {
+      try {
+        const stored = JSON.parse(localStorage.getItem(key) || "[]");
+        setPins(
+          Array.isArray(stored)
+            ? [...new Set(stored.filter((p) => typeof p === "string"))]
+            : [],
+        );
+      } catch {
+        setPins([]);
+      }
+    }
+    function update(event) {
+      if (event.key === key || !event.key) read();
+    }
+    read();
+    window.addEventListener("storage", update);
+    return () => window.removeEventListener("storage", update);
+  }, [key]);
+  function toggle(path) {
+    const next = pins.includes(path)
+      ? pins.filter((p) => p !== path)
+      : [...pins, path];
+    setPins(next);
+    try {
+      localStorage.setItem(key, JSON.stringify(next));
+    } catch {
+      /* current session only */
+    }
+  }
+  return [pins, toggle];
+}
+
 function Links({ section, open, close, drawer = false, bottom = false }) {
   const router = useRouter();
-  const { admin } = useSession();
+  const { admin, user } = useSession();
   const rail = !drawer && !bottom;
+  const [pins, toggle] = usePins(
+    rail ? "archive.navigation.pins." + user.id : null,
+  );
   function row([path, name, icon], compact = false) {
     const active = path === section;
     const label = !admin && path === "crawl" ? "我的抓取" : name;
     const classes = bottom
       ? "flex h-full flex-1 items-center justify-center rounded-full motion-safe:transition-transform motion-safe:active:scale-90"
       : compact
-        ? "flex min-h-10 w-full items-center gap-3 px-4 text-[15px] font-medium transition-colors hover:bg-content/[.06]"
+        ? "flex min-h-10 grow items-center gap-3 pr-2 pl-4 text-[15px] font-medium transition-colors hover:bg-content/[.06]"
         : "group flex w-full items-center " +
           (drawer ? "" : "justify-center xl:justify-start");
     const content = (
@@ -189,7 +329,13 @@ function Links({ section, open, close, drawer = false, bottom = false }) {
     );
     if (path === "stats" || path === "settings")
       return (
-        <button key={path} className={classes} onClick={() => open(path)}>
+        <button
+          key={path}
+          aria-label={label}
+          title={label}
+          className={classes}
+          onClick={() => open(path)}
+        >
           {content}
         </button>
       );
@@ -229,6 +375,17 @@ function Links({ section, open, close, drawer = false, bottom = false }) {
       : admin || !["manage", "exports", "users"].includes(path),
   );
   const stats = ["stats", "归档统计", "chart-no-axes-column"];
+  const collapsible = ([path]) =>
+    admin ? secondary.has(path) : path === "media";
+  const extras = [
+    ...allowed.filter(collapsible),
+    ...(admin ? [stats] : []),
+    ["settings", "设置和隐私", "settings"],
+  ];
+  const pinned = pins
+    .map((path) => extras.find((item) => item[0] === path))
+    .filter(Boolean);
+  const rest = extras.filter(([path]) => !pins.includes(path));
   return (
     <nav
       aria-label={bottom ? "底部导航" : drawer ? "所有页面" : "主导航"}
@@ -237,17 +394,47 @@ function Links({ section, open, close, drawer = false, bottom = false }) {
       }
     >
       {allowed
-        .filter(([path]) => !rail || !admin || !secondary.has(path))
+        .filter((item) => !rail || !collapsible(item))
         .map((item) => row(item))}
       {drawer && admin && row(stats)}
-      {rail && admin && (
-        <More current={secondary.has(section)}>
-          {allowed
-            .filter(([path]) => secondary.has(path))
-            .map((item) => row(item, true))}
-          {row(stats, true)}
-          {row(["settings", "设置和隐私", "settings"], true)}
-        </More>
+      {rail && pinned.map((item) => row(item))}
+      {rail && (
+        <RailPopover current={rest.some(([path]) => path === section)}>
+          {pinned.length > 0 && (
+            <div className="mb-1 border-b border-line pb-1">
+              <h3 className="px-4 pt-1 pb-0.5 text-[13px] text-secondary">
+                已固定
+              </h3>
+              {pinned.map(([path, label]) => (
+                <button
+                  key={path}
+                  data-pin=""
+                  aria-label={"取消固定" + label}
+                  title={"取消固定" + label}
+                  onClick={() => toggle(path)}
+                  className="flex min-h-10 w-full items-center justify-between gap-3 pr-3 pl-4 text-sm hover:bg-hover"
+                >
+                  {label}
+                  <Icon icon="archive:pin" size={17} className="text-accent" />
+                </button>
+              ))}
+            </div>
+          )}
+          {rest.map((item) => (
+            <div key={item[0]} className="flex items-center pr-1">
+              {row(item, true)}
+              <button
+                data-pin=""
+                aria-label={"固定" + item[1]}
+                title={"固定" + item[1] + "到主导航"}
+                onClick={() => toggle(item[0])}
+                className="grid size-9 place-items-center rounded-full text-secondary transition-colors hover:bg-accent/10 hover:text-link"
+              >
+                <Icon icon="lucide:pin" size={16} />
+              </button>
+            </div>
+          ))}
+        </RailPopover>
       )}
     </nav>
   );
@@ -283,30 +470,7 @@ export function Navigation({ section, open }) {
             </span>
           </button>
         )}
-        <div className="mt-auto w-full py-3">
-          <button
-            className="flex w-full items-center justify-center gap-3 rounded-full py-2 text-left transition-colors hover:bg-content/[.06] xl:justify-start xl:pr-3 xl:pl-1"
-            aria-label="设置"
-            title="设置"
-            onClick={() => open("settings")}
-          >
-            <span
-              aria-hidden
-              className="grid size-10 shrink-0 place-items-center rounded-full bg-content/10 text-lg font-bold uppercase"
-            >
-              {user.username.slice(0, 1)}
-            </span>
-            <span className="hidden min-w-0 flex-1 xl:block">
-              <b className="block truncate text-[15px]">{user.username}</b>
-              <span className="block text-sm text-secondary">
-                {user.role === "admin" ? "管理员" : "我的归档"}
-              </span>
-            </span>
-            <span className="hidden xl:block">
-              <Icon icon="lucide:ellipsis" />
-            </span>
-          </button>
-        </div>
+        <AccountMenu user={user} open={open} />
       </aside>
       <div className="fixed inset-x-0 bottom-0 z-30 border-t border-outline/70 bg-canvas/90 px-4 pb-[calc(4px+env(safe-area-inset-bottom))] backdrop-blur-xl min-[680px]:hidden">
         <Links section={section} bottom />

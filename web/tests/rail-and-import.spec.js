@@ -81,16 +81,81 @@ for (const [width, height] of [
       await more.click();
       await expect(popup).toBeInViewport({ ratio: 1 });
       await expect(more).toHaveAttribute("aria-expanded", "true");
-      await popup.getByRole("link", { name: "用户权限" }).focus();
+      await popup.getByRole("link", { name: "用户管理" }).focus();
       await page.keyboard.press("End");
       await expect(
-        popup.getByRole("button", { name: "设置和隐私" }),
+        popup.getByRole("button", { name: "固定设置和隐私" }),
       ).toBeFocused();
       await page.keyboard.press("Escape");
       await expect(popup).toBeHidden();
       await more.click();
       await page.mouse.click(width - 12, height / 2);
       await expect(popup).toBeHidden();
+    },
+  );
+}
+
+test("图钉按账号记住一级入口，取消固定后回到更多", async ({ page }) => {
+  await open(page);
+  const nav = page.getByRole("navigation", { name: "主导航" });
+  const more = nav.getByRole("button", { name: "更多", exact: true });
+  const link = nav.getByRole("link", { name: "用户管理" });
+  await more.click();
+  await page.getByRole("button", { name: "固定用户管理", exact: true }).click();
+  await expect(more).toHaveAttribute("aria-expanded", "false");
+  await expect(link).toBeVisible();
+  await page.reload();
+  await expect(link).toBeVisible();
+  await more.click();
+  await page.getByRole("button", { name: "取消固定用户管理" }).click();
+  await expect(link).toBeHidden();
+  await more.click();
+  await expect(link).toBeVisible();
+  await page.keyboard.press("Escape");
+  await page.getByRole("button", { name: "账号菜单" }).click();
+  const account = page.getByRole("group", { name: "当前账号" });
+  await expect(account).toContainText("tester");
+  await account.getByRole("button", { name: "管理账号" }).click();
+  await expect(page.getByRole("dialog", { name: "设置" })).toBeVisible();
+});
+
+for (const width of [360, 1440]) {
+  test(
+    width + "px 在设置中搜索、预览外观、返回和检查密码输入",
+    async ({ page }) => {
+      await page.setViewportSize({ width, height: 790 });
+      await open(page);
+      await page.keyboard.press("Shift+?");
+      const modal = page.getByRole("dialog", { name: "设置" });
+      const search = modal.getByRole("searchbox");
+      await search.fill("颜色");
+      await search.press("Enter");
+      await modal.getByRole("button", { name: "紫色" }).click();
+      await expect(page.locator("html")).toHaveAttribute(
+        "data-accent",
+        "purple",
+      );
+      await modal.getByRole("slider").press("End");
+      await expect(page.locator("html")).toHaveAttribute("data-size", "5");
+      await modal.getByRole("button", { name: "安全和访问" }).click();
+      await modal.getByRole("button", { name: /更改密码/ }).click();
+      await modal.getByLabel("当前密码").fill("old-password-fixture");
+      await modal
+        .getByLabel("新密码", { exact: true })
+        .fill("new-password-fixture");
+      await modal.getByLabel("确认新密码").fill("not-same-fixture");
+      await modal.getByRole("button", { name: "保存新密码" }).click();
+      await expect(modal.getByRole("alert")).toContainText("不一致");
+      await modal.getByRole("button", { name: "返回上一级" }).click();
+      await expect(
+        modal.getByRole("heading", { name: "安全和访问" }),
+      ).toBeVisible();
+      await page.reload();
+      await expect(page.locator("html")).toHaveAttribute("data-size", "5");
+      await expect(page.locator("html")).toHaveAttribute(
+        "data-accent",
+        "purple",
+      );
     },
   );
 }
