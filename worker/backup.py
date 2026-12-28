@@ -30,8 +30,9 @@ from .media import CHUNK, open_object, publish_file
 BASE_FILES = ("posts", "marks", "rules", "exclusions", "media")
 V2_FILES = ("profiles", "relations", "authors", "targets", "progress", "tasks")
 EXTRA_FILES = (*V2_FILES, "parseFailures", "versionTimes")
-SOURCE_FILES = ("remoteAccounts", "remotePosts", "profilePins")
+SOURCE_FILES = ("remoteAccounts", "remotePosts", "profilePins", "privateLinks")
 FXEMBED_ENDPOINTS = (
+    "fxembed-session",
     "fxembed-v2-conversation",
     "fxembed-v2-status",
     "fxembed-v1-status",
@@ -147,6 +148,21 @@ def export_bundle(db, path, database_dump=False):
             lines(archive, "remoteAccounts.jsonl", db.execute("SELECT * FROM remote_accounts ORDER BY handle"))
             lines(archive, "remotePosts.jsonl", db.execute("SELECT * FROM remote_posts ORDER BY post_id"))
             lines(archive, "profilePins.jsonl", db.execute("SELECT * FROM profile_pins ORDER BY user_id"))
+            # Store only private ownership and event references, never job IDs,
+            # cursors, site accounts, permissions or credentials. Private items
+            # precede their events so upgraded legacy wrappers can be replayed.
+            lines(
+                archive,
+                "privateLinks.jsonl",
+                db.execute("""SELECT p.author_uid AS owner_id,i.post_id,NULL::text AS source_event_id,
+                                    a.is_stub AS retired
+                             FROM private_fx_items i JOIN private_fx_progress p USING(job_id)
+                             JOIN posts a USING(post_id)
+                             UNION
+                             SELECT e.owner_user_id,e.displayed_post_id,e.source_event_id,false
+                             FROM private_fx_reposts r JOIN timeline_events e USING(event_id)
+                             ORDER BY owner_id,source_event_id NULLS FIRST,post_id"""),
+            )
             lines(
                 archive,
                 "tasks.jsonl",
@@ -195,6 +211,82 @@ def export_bundle(db, path, database_dump=False):
         os.fsync(temp.fileno())
         os.link(temp.name, path)
     return {"objects": len(manifest["objects"])}
+
+
+def _legacy_private_links(posts):
+    # Earlier bundles carried the private endpoint only on rows with evidence.
+    # Never infer private ownership from text, handles or unrelated local data.
+    for row in posts:
+        if row.get("_endpoint") != "fxembed-session":
+            continue
+        owner = row.get("owner") or row["author"]
+        rid = row.get("eventId") if row.get("kind") == "repost" else None
+        yield {
+            "owner_id": owner["id"],
+            "post_id": row["id"],
+            "source_event_id": rid if rid != row["id"] else None,
+            "retired": False,
+        }
+
+
+def _restore_private_links(db, rows):
+    """Rebuild visibility from platform IDs, never from a saved job or authorization."""
+    from .private_reposts import _upgrade
+
+    owners = {}
+    for row in rows:
+        uid, pid = identifier(row["owner_id"]), identifier(row["post_id"])
+        if not db.execute(
+            """SELECT 1 FROM posts WHERE post_id=%s AND NOT is_stub
+               AND NOT EXISTS (SELECT FROM exclusions WHERE post_id=%s)""",
+            (pid, pid),
+        ).fetchone():
+            continue
+        if uid not in owners:
+            # Both association tables require a progress FK. Reserve a negative
+            # key under the archive guard, disjoint from all runnable jobs.
+            owners[uid] = db.execute(
+                """SELECT job_id FROM private_fx_progress WHERE author_uid=%s AND job_id<0 LIMIT 1""",
+                (uid,),
+            ).fetchone() or db.execute(
+                """INSERT INTO private_fx_progress(job_id,kind,subject,author_uid)
+                   SELECT least(0,min(job_id))-1,'timeline',%s,%s FROM private_fx_progress
+                   RETURNING job_id""",
+                (uid, uid),
+            ).fetchone()
+        jid = owners[uid]["job_id"]
+        if row["source_event_id"] is None:
+            db.execute(
+                """INSERT INTO private_fx_items(job_id,post_id)
+                   SELECT %s,post_id FROM posts WHERE post_id=%s AND author_user_id=%s
+                   ON CONFLICT DO NOTHING""",
+                (jid, pid, uid),
+            )
+            if row["retired"]:
+                # Retire even when a newer deletion journal suppresses the
+                # original. The old snapshot must never become the live post.
+                db.execute(
+                    """UPDATE posts SET is_stub=true,selected_version_id=NULL
+                       WHERE post_id=%s AND author_user_id=%s""",
+                    (pid, uid),
+                )
+            continue
+        rid = identifier(row["source_event_id"])
+        event = db.execute(
+            """SELECT event_id,displayed_post_id FROM timeline_events
+               WHERE owner_user_id=%s AND event_kind='repost' AND source_event_id=%s""",
+            (uid, rid),
+        ).fetchone()
+        if not event or event["displayed_post_id"] not in (rid, pid):
+            raise ValueError("Missing or conflicting private repost")
+        if event["displayed_post_id"] != pid:
+            # Replay saw the legacy wrapper first, so its dedupe key won.
+            _upgrade(db, uid, {"eventId": rid, "id": pid})
+        db.execute(
+            """INSERT INTO private_fx_reposts(job_id,event_id)
+               VALUES (%s,%s) ON CONFLICT DO NOTHING""",
+            (jid, event["event_id"]),
+        )
 
 
 def restore_bundle(db, path, latest_journal):
@@ -252,7 +344,11 @@ def restore_bundle(db, path, latest_journal):
                 from .evidence import sanitize
 
                 row["_evidence"] = sanitize(row["_evidence"])
-            count += ingest_page(db, {"posts": [row]}, source, endpoint=endpoint)["saved"]
+            # Older bundles may hold several complete versions of a repost.
+            # Keep their media slots without expanding sparse event references.
+            count += ingest_page(
+                db, {"posts": [row]}, source, endpoint=endpoint, preserve_snapshots=True
+            )["saved"]
         for row in records("versionTimes"):
             db.execute(
                 "UPDATE post_versions SET observed_at=%s WHERE post_id=%s AND content_sha256=%s",
@@ -280,6 +376,10 @@ def restore_bundle(db, path, latest_journal):
                         ORDER BY response_id DESC LIMIT 1 ON CONFLICT DO NOTHING""",
                 (source, target, row["relation_type"], source, target),
             )
+        if "privateLinks" in files:
+            _restore_private_links(db, records("privateLinks"))
+        else:
+            _restore_private_links(db, _legacy_private_links(records("posts")))
         for row in records("marks"):
             db.execute(
                 "UPDATE marks SET liked=%s,bookmarked=%s WHERE post_id=%s",
