@@ -139,7 +139,7 @@ DATABASE_URL='postgresql://user:password@db.example.com:5432/archive?sslmode=ver
 
 补抓成功返回 `partial: true`、原始状态 `source_code` 和空游标。查看 `X-FxEmbed-Source` 区分来源。`source_route` 表示实际使用的列表，`media` 只能说明已读到媒体帖。没有可核实的匹配帖子时保留原响应。登录态实例、受拒绝或限流的请求、已有游标的历史页不使用这些选项。官方的[时间线接口](https://docs.fxembed.com/api/twitter/operations/2profilehandlestatuses/)和[匿名访问限制](https://docs.fxembed.com/deployment/credentials/)仍适用。
 
-设置 `ARCHIVE_MEDIA_WORKERS=4` 可并行处理四项下载，独立于时间线调用和个人授权额度。可以设为 1 到 4，设为 0 恢复串行。每个下载线程复用 CDN 和 R2 连接，仍逐次检查 DNS、目标地址和文件完整性。上传后读回校验 SHA-256，副本生效与任务完成一起提交。源文件校验失败时，只有匹配同一条已存响应、同一作者、帖子和附件位置、同一个视频 ID 的唯一未加密 HLS 备选可尝试一次。访问被拒、限流或内容超限不会触发切换。载入环境变量后，可用 `.venv/bin/python -m worker.audit_account 用户名1 用户名2` 只读检查账号计数、下载延迟、校验结果和待处理任务。
+设置 `ARCHIVE_MEDIA_WORKERS=4` 可并行处理四项下载，独立于时间线调用和个人授权额度。本地下载支持 1 到 4 路，使用 R2 和采集 Worker 时可设 1 到 40 路，0 恢复串行。Worker 根据成功和限流情况调整并发。每个下载线程复用连接，上传后读回校验 SHA-256，副本生效与任务完成一起提交。源文件校验失败时，只有匹配同一条已存响应、同一作者、帖子和附件位置、同一个视频 ID 的唯一未加密 HLS 备选可尝试一次。访问被拒、限流或内容超限不会触发切换。载入环境变量后，可用 `.venv/bin/python -m worker.audit_account 用户名1 用户名2` 只读检查账号计数、下载延迟、校验结果和待处理任务。
 
 | 手头的内容 | 操作 | 得到的结果 |
 | --- | --- | --- |
@@ -211,7 +211,7 @@ set -a; source .env; set +a
 
 ### 写入与校验
 
-希望媒体采集绕开服务器带宽时，请按 [Cloudflare 采集 Worker v1.0 部署指南](cloudflare/ingest/README.md) 直接绑定本站现有的 `R2_BUCKET`，保持桶的公开访问关闭。它与上面的签名读取 Worker 可独立启用。后端配置 `ARCHIVE_MEDIA_WORKER_URL` 和 `ARCHIVE_MEDIA_WORKER_TOKEN` 后，队列自动优先使用采集 Worker，不会在失败后自行切换到服务器下载。两项均留空时沿用下方默认流程。
+希望媒体采集绕开服务器带宽时，请按 [Cloudflare 采集 Worker v1.0 部署指南](cloudflare/ingest/README.md) 直接绑定本站现有的 `R2_BUCKET`，保持桶的公开访问关闭。它与上面的签名读取 Worker 可独立启用。后端配置 `ARCHIVE_MEDIA_WORKER_URL` 和 `ARCHIVE_MEDIA_WORKER_TOKEN` 后，默认只使用采集 Worker。连续两次超出 Worker 资源限制时，可[按设备启用直连补下载](cloudflare/ingest/README.md#按设备设置直连补下载)。两项均留空时沿用下方默认流程。
 
 帖子附件、头像和头图通过 `media_slots` 标记用途，底层采用共享的 SHA-256 对象库。相同字节可以被多个角色引用。对象键末尾的上传代号用于区分不同上传，避免重试或回收时误删仍在使用的文件。
 

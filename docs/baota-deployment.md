@@ -39,6 +39,15 @@ SETUP
 
 确认显示 `v24.x` 并且构建成功。若提示找不到 Node，在宝塔终端用 `command -v node` 找到安装位置，把包含 `node` 的目录加入两个项目的 PATH，后台生成离线包也会用它。
 
+**媒体下载方式**　希望节省服务器流量时，在「文件」编辑 `.env`，按[采集 Worker 指南](../cloudflare/ingest/README.md)填好 R2、Worker 地址和令牌。`ARCHIVE_MEDIA_WORKERS` 建议先填 `4`，有余量再调高，最高 `40`。修改后重启 Python 项目。地址和令牌都留空会让服务器直接下载所有媒体。
+
+Worker 模式下直连补下载默认关闭。要查看当前服务器设置，在宝塔终端执行下面两行。只有明确接受本机额外流量时，才在第二行末尾加 ` 2` 开启两路补下载。加 ` 0` 关闭，无需重启。迁移时跳过 `.state/media-fallback.json`，在新设备上单独选择。
+
+```bash
+cd /www/wwwroot/xarchive
+runuser -u xarchive -- .venv/bin/python -m worker.media_fallback
+```
+
 ## 3. 在面板保活前后端
 
 | 面板选项 | 后台 | 网页 |

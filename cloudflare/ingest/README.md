@@ -32,10 +32,12 @@ Worker 不需要数据库地址、R2 的 S3 密钥、X 登录凭据、D1 或 Clo
 ARCHIVE_STORAGE=r2
 ARCHIVE_MEDIA_WORKER_URL=https://ingest.example.org
 ARCHIVE_MEDIA_WORKER_TOKEN=替换成上面生成的同一个密钥
-ARCHIVE_MEDIA_WORKERS=1
+ARCHIVE_MEDIA_WORKERS=4
 ```
 
-将示例域名换成上一步复制的地址，不带路径、端口、查询串或 `/v1`。媒体并发从 1 开始，使下载与翻页分开。有余量时可以提高到 2，最高 4。0 会让媒体与主抓取任务串行执行。
+将示例域名换成上一步复制的地址，不带路径、端口、查询串或 `/v1`。启用 R2 和 Worker 时，`ARCHIVE_MEDIA_WORKERS` 可设为 1 到 40，建议从 4 开始。修改上限后重启后端。积压较多时可逐步调高，同时观察每分钟成功数和失败数。0 表示与主抓取任务串行执行。本地下载上限仍为 4。
+
+后台从最多 4 路开始，成功后逐步增加，遇到限流会暂停领新任务并降低并发，队列空闲时仅保留一路轮询。暂存媒体期间释放数据库连接。每个后端服务连接池最多使用 `12 + min(18, 下载并发上限)` 个 PostgreSQL 连接，部署时还要给其他站点、维护和独立命令留余量。
 
 在宝塔终端执行以下两行。若使用面板独立的 Python 虚拟环境，先激活该环境。
 
@@ -50,7 +52,25 @@ cd /www/wwwroot/xarchive
 
 运行 `./scripts/run --audit-r2` 可只读核对归档，`workerTemporary` 是扫描前已存在的采集临时对象。如果持续增加，请检查临时前缀的生命周期规则和 Worker 日志。
 
-**关闭与回退**　同时移除后端的 `ARCHIVE_MEDIA_WORKER_URL` 和 `ARCHIVE_MEDIA_WORKER_TOKEN`，再重启后端。可以保留 `ARCHIVE_STORAGE=r2`，恢复由服务器下载、校验和上传。已落库媒体仍沿用原路径。只填一项、鉴权失败或上游异常时不会偷偷改走服务器下载。修复配置后可从管理页重试已暂停任务。
+### 按设备设置直连补下载
+
+默认关闭。希望服务器只走 Worker 时，保留完整的 Worker 地址和令牌，并保持补下载关闭。Worker 返回的是临时标识和最终对象回执。网站核对入库后，才按当前用户权限提供媒体地址。
+
+仅当同一任务连续两次收到 Cloudflare 1102，才允许已开启的设备尝试直连。凭据错误、限流、上游拒绝、文件超限、回执不符都不会触发直连。直连会使用运行后端的这台机器的网络和临时磁盘，包含下载、上传到 R2 和读回校验。任务继续使用原来的租约、重试次数、去重和校验流程。
+
+在项目根目录以运行后端的用户执行。设置立即用于后续补下载，关闭时允许已开始的传输结束。
+
+```bash
+.venv/bin/python -m worker.media_fallback     # 查看本机设置
+.venv/bin/python -m worker.media_fallback 2   # 允许本机补下载，最多两路，可选 1 到 4
+.venv/bin/python -m worker.media_fallback 0   # 关闭本机补下载
+```
+
+本机选项保存在 `.state/media-fallback.json`，绑定 Linux 机器标识和主机名。不要将它复制进镜像或迁往其他主机。标识不匹配或文件不可读时保持关闭。搬家时先停旧后端，避免两个后端同时处理同一队列。
+
+### 排查与回退
+
+**完全停用 Worker**　同时移除后端的 `ARCHIVE_MEDIA_WORKER_URL` 和 `ARCHIVE_MEDIA_WORKER_TOKEN`，再重启后端。保留 `ARCHIVE_STORAGE=r2` 时，所有新媒体都会由服务器下载、校验和上传。已落库媒体仍沿用原路径。修复配置后可从管理页重试已暂停任务。
 
 | 状态 | 处理 |
 | --- | --- |
@@ -59,11 +79,12 @@ cd /www/wwwroot/xarchive
 | `edge_wrong_bucket` 或 `edge_object_mismatch` | 检查两个桶名、实际绑定、S3 访问权限和对象元数据，暂停接入直至探测通过 |
 | `edge_mp4_required`、`edge_invalid_media` | 确认来源提供完整的 MP4 或受支持的图像，只有 HLS 时可关闭采集 Worker 后用原下载器重试 |
 | `edge_upstream_429`、`edge_unavailable` 或 `edge_unreachable` | 查看上游限流、Worker 资源和连通性。队列按退避时间和尝试上限处理，可先降低并发 |
+| `edge_resource_limit` | Worker 返回 1102。查看 Cloudflare 的 CPU 和内存指标。单个文件反复超限时，提高并发无法增加该请求的资源额度 |
 
 ## 运行边界
 
 - 允许 `pbs.twimg.com`、`abs.twimg.com` 的 JPEG、PNG、GIF、WebP、AVIF 以及 `video.twimg.com` 的 MP4 和 MP4 动图。只接受 HTTPS 直链。拒绝重定向、局部响应、任意转发头和超额数据。受保护内容仍由网站权限控制，Worker 不接收 X Cookie。
-- 每次下载边读边计算 SHA-256，以 8 MiB 分片暂存。图像检查文件标识、尺寸和支持的文件尾特征。视频检查 MP4 容器、轨道、编码、尺寸和时长，索引区上限 8 MiB。这里没有逐帧解码或 HLS 拼接。需要原有本地媒体校验和 HLS 恢复能力时，保留原下载路径。
+- 每次下载边读边计算 SHA-256，以 5 MiB 分片暂存，写入正式对象后再流式读回校验。图像检查文件标识、尺寸和支持的文件尾特征，保留 JPEG 结束标记后的空格填充。视频检查 MP4 容器、轨道、编码、尺寸和时长，索引区上限 8 MiB。这里没有逐帧解码或 HLS 拼接。需要原有本地媒体校验和 HLS 恢复能力时，保留原下载路径。
 - PostgreSQL 继续管理租约、重试、权限和去重。后端按哈希选择既有对象，或预留新的 `objects/前两位/完整哈希/上传代号`。Worker 对新键执行条件写入并读回校验哈希。后端核对对象元数据和任务归属后才发布。头像、头图、正文附件的角色保留在 `media_slots`，同一文件可有多个角色。不要手工改名或移动桶中的对象。
 - 数据落库确认和媒体可用是两个阶段。启用后会有额外的 R2 暂存、读回和删除操作。大视频需要核对 [Workers 运行限制](https://developers.cloudflare.com/workers/platform/limits/) 与自己的套餐，配置的文件上限不代表每次都能在 CPU 和请求时限内完成。
 - v1.0 由本站调度。`GET /v1/health` 与 `POST /v1/probe`、`/v1/stage`、`/v1/publish`、`/v1/discard` 均需 `Authorization: Bearer <API_TOKEN>`。POST 仅接受 JSON，包含 `bucket`，最大 16 KiB。`stage` 另需 `url,kind,limit`，`publish` 另需 `stage,key,bytes,mime,sha256`，`discard` 只接收额外的 `stage`。发布响应丢失后，同一键可重复核验。错误只返回分类、是否可重试和可选等待时间。
