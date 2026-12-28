@@ -21,7 +21,8 @@ PINNED = sql.SQL("""(jobs.job_type='status' AND jobs.payload->>'source'='fxembed
         WHERE sp.scope=coalesce(jobs.payload->>'scope',jobs.job_id::text)||':fxembed'
         AND sp.cursor IS NOT NULL))""")
 
-AVAILABLE = sql.SQL(" AND public_hold_until(jobs.payload) IS NULL")
+AVAILABLE = sql.SQL(""" AND (NOT EXISTS (SELECT FROM public_target_holds WHERE retry_at>now())
+    OR public_hold_until(jobs.payload) IS NULL)""")
 
 JOINS = sql.SQL(""" LEFT JOIN targets mt ON jobs.job_type='timeline' AND mt.handle=jobs.payload->>'handle'
     LEFT JOIN source_progress cp ON cp.scope=coalesce(jobs.payload->>'scope',jobs.job_id::text)||':fxembed'

@@ -94,6 +94,7 @@ def source_workers():
 
 def claim(db, *, lane="all"):
     jobs = _LANES[lane]
+    active = sql.SQL("")
     if lane == "mirror" and not secondary_origin():
         return None
     if lane == "pool" and not pool_client.enabled():
@@ -102,22 +103,27 @@ def claim(db, *, lane="all"):
         secondary_origin() or source_workers() > 1 or pool_client.enabled()
     ):
         guard(db)
+        # Resolve the handful of active leases once, not once per pair of
+        # candidate and active job. Use the same precedence as public_job_owner.
+        active = sql.SQL("""active AS MATERIALIZED (
+            SELECT job_id,payload,public_job_owner(payload) AS uid FROM jobs
+            WHERE state='leased' AND lease_until>clock_timestamp()
+              AND job_type IN ('status','timeline','window')), """)
         jobs += sql.SQL(""" AND NOT EXISTS (
-            SELECT FROM jobs busy WHERE busy.job_id<>jobs.job_id
-            AND busy.state='leased' AND busy.lease_until>clock_timestamp()
-            AND busy.job_type IN ('status','timeline','window') AND (
+            SELECT FROM active busy WHERE busy.job_id<>jobs.job_id AND (
                 coalesce(busy.payload->>'handle',busy.payload->>'replyHandle')=
                    coalesce(jobs.payload->>'handle',jobs.payload->>'replyHandle')
                 OR busy.payload->>'id'=jobs.payload->>'id'
                 OR busy.payload->>'scope'=jobs.payload->>'scope'
-                OR public_job_owner(busy.payload)=public_job_owner(jobs.payload)))""")
+                OR busy.uid=coalesce(jobs.payload->>'anchorUserId',jobs.payload->>'userId',
+                                    jobs.payload->>'checkpointOwner',public_job_owner(jobs.payload))))""")
     # Expired-lease cleanup must not wait for a different lane's final commit.
     db.execute(
-        sql.SQL("""WITH expired AS (
+        sql.SQL("""WITH {}expired AS (
             SELECT job_id FROM jobs WHERE {} AND state='leased'
               AND lease_until<now() AND attempts>=max_attempts FOR UPDATE SKIP LOCKED)
             UPDATE jobs SET state='dead_letter',lease_owner=NULL,lease_until=NULL,
-                last_error_code='lease_expired' FROM expired WHERE jobs.job_id=expired.job_id""").format(jobs)
+                last_error_code='lease_expired' FROM expired WHERE jobs.job_id=expired.job_id""").format(active, jobs)
     )
     health_join = health_rank = sql.SQL("")
     provider = sql.SQL("jobs.payload->>'source'")
@@ -162,7 +168,7 @@ def claim(db, *, lane="all"):
     if lane in ("source", "archive", "all", "mirror", "pool"):
         jobs += source_review.eligible(provider)
     return db.execute(
-        sql.SQL("""WITH candidate AS (
+        sql.SQL("""WITH {}candidate AS (
         SELECT jobs.job_id FROM jobs {} WHERE {} AND attempts<max_attempts AND {}
           AND NOT EXISTS (SELECT FROM provider_cooldowns WHERE provider={}
                           AND retry_at>now())
@@ -183,7 +189,7 @@ def claim(db, *, lane="all"):
         UPDATE jobs j SET state='leased',lease_token=lease_token+1,lease_until=now()+interval '15 minutes',
           payload=CASE WHEN j.payload ? 'forceNext' THEN j.payload-'forceNext' ELSE j.payload END,
           lease_owner=%s,attempts=attempts+CASE WHEN %s AND j.job_type='timeline' THEN 0 ELSE 1 END,updated_at=now()
-        FROM candidate c WHERE j.job_id=c.job_id RETURNING j.*""").format(health_join, jobs, due, provider, health_rank),
+        FROM candidate c WHERE j.job_id=c.job_id RETURNING j.*""").format(active, health_join, jobs, due, provider, health_rank),
         ((lane + "-" if lane in ("mirror", "pool") else "") + uuid.uuid4().hex, lane in ("mirror", "pool")),
     ).fetchone()
 
