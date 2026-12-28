@@ -6,7 +6,7 @@ import os
 import re
 import secrets
 import stat
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from threading import BoundedSemaphore
@@ -137,7 +137,10 @@ def current_user():
     if g.get("_site_request") is not _request_marker():
         row = None
         if token := _cookie_digest():
-            with connect() as db:
+            stack = request.environ.get("xarchive.reader_stack")
+            if stack is not None:
+                request.environ["xarchive.reader_db"] = stack.enter_context(connect())
+            with (nullcontext(request.environ["xarchive.reader_db"]) if stack is not None else connect()) as db:
                 row = db.execute(
                     f"""SELECT {_PROFILE} FROM site_users u JOIN site_sessions s ON u.id=s.user_id
                        WHERE s.token_hash=%s AND s.expires_at>now()""",

@@ -111,9 +111,11 @@ def mine(db, user):
 def scope(db, user):
     # SET LOCAL lasts only until this transaction ends, including a rollback.
     # Validate the active schema instead of falling through to the global tables.
-    db.execute("SET LOCAL search_path=site_reader,xarchive,public")
     row = db.execute(
-        "SELECT current_schema() AS name, set_config('xarchive.viewer',%s,true)",
+        """WITH scoped AS MATERIALIZED (
+               SELECT set_config('search_path','site_reader,xarchive,public',true),
+                      set_config('xarchive.viewer',%s,true)
+           ) SELECT current_schema() AS name FROM scoped""",
         (str(user["id"]),),
     ).fetchone()
     if row["name"] != "site_reader":

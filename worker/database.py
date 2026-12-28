@@ -87,8 +87,13 @@ def _check_session(conn):
 
 def _reset_session(conn):
     # An interrupted export or object upload may still own a session-level lock.
-    with conn.transaction():
+    # This single statement needs no extra BEGIN/COMMIT over a remote link.
+    previous = conn.autocommit
+    conn.autocommit = True
+    try:
         conn.execute("SELECT pg_advisory_unlock_all()")
+    finally:
+        conn.autocommit = previous
     if hasattr(conn, "_archive_idle_since"):
         _idle(conn)
 

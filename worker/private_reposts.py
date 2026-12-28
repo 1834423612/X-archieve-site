@@ -328,6 +328,9 @@ def _upgrade_many(db, owner, items):
     if len(changed) != len(items):
         raise ValueError("Conflicting repost event")
     _reuse_media(db, rids, pids)
+    # A mark edit no longer takes the archive guard. Freeze the old rows
+    # before copying them so a concurrent update cannot be silently dropped.
+    db.execute("SELECT post_id FROM marks WHERE post_id=ANY(%s) FOR UPDATE", (rids,))
     db.execute(
         """INSERT INTO private_fx_reposts(job_id,event_id)
            SELECT i.job_id,e.event_id FROM timeline_events e JOIN private_fx_items i

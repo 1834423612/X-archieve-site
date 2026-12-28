@@ -32,6 +32,25 @@ class IngestBatchTest(unittest.TestCase):
         self.addCleanup(self.db.rollback)
 
     @unittest.skipUnless(psycopg.Pipeline.is_supported(), "libpq lacks pipelines")
+    def test_distinct_profile_assets_do_not_flush_per_author(self):
+        posts = [
+            {"id": str(50100 + i), "author": {**AUTHOR, "id": str(50200 + i), "handle": f"user{i}"}}
+            for i in range(20)
+        ]
+        for _ in range(2):
+            with tempfile.TemporaryFile() as trace:
+                self.db.pgconn.trace(trace.fileno())
+                try:
+                    ingest_page(self.db, {"posts": posts}, "fxembed")
+                finally:
+                    self.db.pgconn.untrace()
+                trace.seek(0)
+                barriers = sum(b"\tReadyForQuery" in line or b"\tFlush" in line for line in trace)
+            self.assertLess(barriers, 15)
+            self.assertEqual(self.db.execute("SELECT count(*) n FROM jobs").fetchone()["n"], 40)
+            self.assertEqual(self.db.execute("SELECT count(*) n FROM handle_history").fetchone()["n"], 20)
+
+    @unittest.skipUnless(psycopg.Pipeline.is_supported(), "libpq lacks pipelines")
     def test_shared_author_page_bounds_protocol_syncs(self):
         posts = [photo_post(str(12060 + i)) for i in range(20)]
         with tempfile.TemporaryFile() as trace:

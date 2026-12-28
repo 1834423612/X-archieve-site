@@ -123,6 +123,10 @@ def private():
             "Sec-Fetch-Site", "same-origin"
         ) != "same-origin":
             abort(403)
+        if request.endpoint in {
+            "feed", "all_accounts", "account", "detail", "marks", "status", "media_status", "media",
+        }:
+            request.environ["xarchive.reader_stack"] = contextlib.ExitStack()
         if mismatch := site_auth.check_viewer():
             return mismatch
         if request.blueprint != "site_auth" and request.endpoint != "health":
@@ -143,10 +147,21 @@ def private():
 
 @contextlib.contextmanager
 def reader_connection():
-    with connect() as db:
+    # Commit (or roll back) at the handler boundary, before any streaming.
+    with request.environ.pop("xarchive.reader_stack", contextlib.ExitStack()) as stack:
+        db = request.environ.pop("xarchive.reader_db", None)
+        if db is None:
+            db = stack.enter_context(connect())
         if g.member:
             membership.scope(db, g.member)
         yield db
+
+
+@app.teardown_request
+def close_unused_reader(error):
+    # An invalid viewer, permission or input can stop dispatch after auth.
+    if stack := request.environ.pop("xarchive.reader_stack", None):
+        stack.close()
 
 
 @app.after_request
@@ -232,7 +247,8 @@ def marks(pid):
     with reader_connection() as db:
         if g.member:
             return membership.mark(db, pid, data)
-        guard(db)
+        # A row update serializes competing edits and deletion of this post.
+        # Unrelated ingestion, downloads and exports must not stall this click.
         row = db.execute(
             """UPDATE marks SET liked=coalesce(%s,liked),bookmarked=coalesce(%s,bookmarked)
                          WHERE post_id=%s RETURNING liked,bookmarked""",

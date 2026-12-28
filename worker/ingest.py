@@ -182,7 +182,9 @@ def upsert_author(db, a, rid, *, promote=False):
         priority = 5 if role == "avatar" else 10
         # A previous observation as a commenter may already own this URL.
         # Reuse that job without dropping its retry delay or reviving a lease.
-        existing = db.execute(
+        # Pass generated IDs directly through the CTE. Fetching a slot/variant
+        # here would drain the ingest pipeline for every avatar and banner.
+        db.execute(
             """WITH matched AS (
                    UPDATE profile_assets SET last_response_id=%s
                    WHERE user_id=%s AND role=%s AND source_url=%s RETURNING slot_id
@@ -192,45 +194,36 @@ def upsert_author(db, a, rid, *, promote=False):
                    WHERE %s AND v.variant_key='playback' AND v.state IN ('queued','failed')
                      AND j.job_type='download' AND j.dedupe_key=v.variant_id::text
                      AND j.media_variant_id=v.variant_id AND j.state='ready' AND j.priority=100
+               ), slot AS (
+                   INSERT INTO media_slots(user_snapshot_id,slot_index,role,media_kind)
+                   SELECT snapshot_id,(SELECT count(*)::int FROM profile_assets WHERE user_id=%s AND role=%s),%s,'image'
+                   FROM user_snapshots WHERE user_id=%s AND response_id=%s
+                   AND NOT EXISTS (SELECT FROM matched) RETURNING slot_id
+               ), asset AS (
+                   INSERT INTO profile_assets SELECT %s,%s,%s,slot_id,%s FROM slot RETURNING slot_id
+               ), variant AS (
+                   INSERT INTO media_variants(slot_id,variant_key,response_id,source_url,source_url_observed_at)
+                   SELECT slot_id,'playback',%s,%s,now() FROM asset RETURNING variant_id
                )
-               SELECT slot_id FROM matched""",
-            (rid, uid, role, url, priority, promote),
-        ).fetchone()
-        if existing:
-            continue
-        slot = db.execute(
-            """INSERT INTO media_slots(user_snapshot_id,slot_index,role,media_kind)
-                         SELECT snapshot_id,(SELECT count(*)::int FROM profile_assets WHERE user_id=%s AND role=%s),%s,'image'
-                         FROM user_snapshots WHERE user_id=%s AND response_id=%s RETURNING slot_id""",
-            (uid, role, role, uid, rid),
-        ).fetchone()["slot_id"]
-        db.execute("INSERT INTO profile_assets VALUES (%s,%s,%s,%s,%s)", (uid, role, url, slot, rid))
-        vid = db.execute(
-            """INSERT INTO media_variants(slot_id,variant_key,response_id,source_url,source_url_observed_at)
-                         VALUES (%s,'playback',%s,%s,now()) RETURNING variant_id""",
-            (slot, rid, url),
-        ).fetchone()["variant_id"]
-        queue(db, "download", str(vid), {"profile": uid}, vid, priority=priority)
+               INSERT INTO jobs(job_type,dedupe_key,payload,media_variant_id,priority)
+               SELECT 'download',variant_id::text,%s,variant_id,%s FROM variant""",
+            (rid, uid, role, url, priority, promote, uid, role, role, uid, rid,
+             uid, role, url, rid, rid, url, Jsonb({"profile": uid}), priority),
+        )
     if a["handle"]:
-        last = db.execute(
-            "SELECT * FROM handle_history WHERE user_id=%s AND superseded_observed_at IS NULL ORDER BY history_id DESC LIMIT 1",
-            (uid,),
-        ).fetchone()
-        if last and last["handle"].lower() == a["handle"].lower():
-            db.execute(
-                "UPDATE handle_history SET last_observed_at=clock_timestamp(),last_response_id=%s WHERE history_id=%s",
-                (rid, last["history_id"]),
-            )
-        else:
-            db.execute(
-                "UPDATE handle_history SET superseded_observed_at=clock_timestamp() WHERE user_id=%s AND superseded_observed_at IS NULL",
-                (uid,),
-            )
-            db.execute(
-                """INSERT INTO handle_history(user_id,handle,first_observed_at,last_observed_at,first_response_id,last_response_id)
-                          VALUES (%s,%s,clock_timestamp(),clock_timestamp(),%s,%s)""",
-                (uid, a["handle"], rid, rid),
-            )
+        db.execute(
+            """WITH refreshed AS (
+                   UPDATE handle_history SET last_observed_at=clock_timestamp(),last_response_id=%s
+                   WHERE user_id=%s AND superseded_observed_at IS NULL AND normalized_handle=lower(%s)
+                   RETURNING history_id
+               ), closed AS (
+                   UPDATE handle_history SET superseded_observed_at=clock_timestamp()
+                   WHERE user_id=%s AND superseded_observed_at IS NULL AND NOT EXISTS (SELECT FROM refreshed)
+               )
+               INSERT INTO handle_history(user_id,handle,first_observed_at,last_observed_at,first_response_id,last_response_id)
+               SELECT %s,%s,clock_timestamp(),clock_timestamp(),%s,%s WHERE NOT EXISTS (SELECT FROM refreshed)""",
+            (rid, uid, a["handle"], uid, uid, a["handle"], rid, rid),
+        )
 
 
 def queue(db, job, key, payload, variant=None, *, priority=100):
@@ -373,15 +366,14 @@ def save_event(db, p, rid, authors, profile_ids):
 
 
 def observation(db, source, endpoint, purpose):
-    run = db.execute(
-        """INSERT INTO fetch_runs(source_name,source_version,purpose,state,finished_at)
-                      VALUES (%s,'1',%s,'finished',now()) RETURNING run_id""",
-        (source, purpose),
-    ).fetchone()["run_id"]
     return db.execute(
-        """INSERT INTO raw_responses(run_id,endpoint_name,body_sanitization_version,record_scoped,last_parse_state,last_parsed_at)
-                      VALUES (%s,%s,'normalized-record-v1',true,'parsed',now()) RETURNING response_id""",
-        (run, endpoint or source),
+        """WITH run AS (
+               INSERT INTO fetch_runs(source_name,source_version,purpose,state,finished_at)
+               VALUES (%s,'1',%s,'finished',now()) RETURNING run_id
+           )
+           INSERT INTO raw_responses(run_id,endpoint_name,body_sanitization_version,record_scoped,last_parse_state,last_parsed_at)
+           SELECT run_id,%s,'normalized-record-v1',true,'parsed',now() FROM run RETURNING response_id""",
+        (source, purpose, endpoint or source),
     ).fetchone()["response_id"]
 
 

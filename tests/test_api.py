@@ -31,6 +31,18 @@ class ApiTests(TestCase):
         }
         ingest_page(self.db, {"posts": [self.post]})
 
+    def test_mark_does_not_wait_for_unrelated_archive_writer(self):
+        from worker.ingest import guard
+        self.db.rollback()
+        self.db.execute("INSERT INTO posts(post_id) VALUES ('912')")
+        self.db.execute("INSERT INTO marks(post_id) VALUES ('912')")
+        with connect() as writer:
+            guard(writer)
+            self.db.execute("SET LOCAL lock_timeout='250ms'")
+            res = self.client.put("/api/posts/912/marks", json={"liked": True})
+            self.assertEqual(res.status_code, 200)
+            self.assertTrue(res.json["liked"])
+
     def test_reader_search_collections_and_exclusion(self):
         for url in (
             "/api/feed?q=星海",
