@@ -28,6 +28,7 @@ _PERMISSIONS = {
     "canCapturePost": "can_capture_post",
     "canDeletePost": "can_delete_post",
     "canDeleteMedia": "can_delete_media",
+    "canViewProtected": "can_view_protected",
 }
 _PROFILE = "id,username,role," + ",".join(_PERMISSIONS.values())
 
@@ -303,8 +304,8 @@ def _register(username, password, code):
                 return {"error": "管理员设置码无效或已使用。"}, 403
         row = db.execute(
             """INSERT INTO site_users(username,password_hash,role,can_capture_account,
-                                      can_capture_post,can_delete_post,can_delete_media)
-               VALUES (%s,%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING RETURNING *""",
+                                      can_capture_post,can_delete_post,can_delete_media,can_view_protected)
+               VALUES (%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING RETURNING *""",
             (
                 username,
                 hashed,
@@ -349,7 +350,8 @@ def users(user_id=None):
             """UPDATE site_users SET can_capture_account=coalesce(%s,can_capture_account),
                        can_capture_post=coalesce(%s,can_capture_post),
                        can_delete_post=coalesce(%s,can_delete_post),
-                       can_delete_media=coalesce(%s,can_delete_media)
+                       can_delete_media=coalesce(%s,can_delete_media),
+                       can_view_protected=coalesce(%s,can_view_protected)
                WHERE id=%s AND role='user' RETURNING *""",
             (*(fields.get(k) for k in _PERMISSIONS), user_id),
         ).fetchone()

@@ -13,7 +13,13 @@ from worker import site_auth
 from worker.database import connect
 
 CREDS = {"username": "Reader_1", "password": "测试账号 password 123 "}
-FLAGS = ("canCaptureAccount", "canCapturePost", "canDeletePost", "canDeleteMedia")
+FLAGS = (
+    "canCaptureAccount",
+    "canCapturePost",
+    "canDeletePost",
+    "canDeleteMedia",
+    "canViewProtected",
+)
 
 
 class SiteAuthTests(TestCase):
@@ -224,6 +230,7 @@ class SiteAuthTests(TestCase):
     def test_invalid_credentials_and_privilege_injection(self):
         for bad in (
             {"role": "admin"},
+            {"canViewProtected": True},
             {"canDeleteMedia": True},
             {"password": "short"},
             {"password": " " * 12},
@@ -236,6 +243,37 @@ class SiteAuthTests(TestCase):
         self.assertIsNone(self.db.execute("SELECT FROM site_users").fetchone())
         self.assertEqual(
             self.client.post("/api/auth/logout", data="{}").status_code, 415
+        )
+
+    def test_protected_visibility_is_separate_from_capture_and_deletion_grants(self):
+        ordinary = self.register().json["user"]
+        url = f"/api/auth/users/{ordinary['id']}"
+        owner = self.app.test_client()
+        self.register(owner, username="Owner", setupCode=self.code)
+        grant = {"canViewProtected": True}
+        self.assertEqual(self.client.patch(url, json=grant).status_code, 403)
+        self.assertEqual(
+            owner.patch(url, json=grant).json["user"], {**ordinary, **grant}
+        )
+        self.assertTrue(
+            self.client.get("/api/auth/session").json["user"]["canViewProtected"]
+        )
+        owner.patch(
+            url,
+            json={
+                "canViewProtected": False,
+                "canCaptureAccount": True,
+                "canCapturePost": True,
+            },
+        )
+        self.assertEqual(
+            self.client.get("/api/auth/session").json["user"],
+            {
+                **ordinary,
+                "canCaptureAccount": True,
+                "canCapturePost": True,
+                "canViewProtected": False,
+            },
         )
 
     def test_login_limits_are_shared_between_clients_and_have_a_fixed_expiry(self):
