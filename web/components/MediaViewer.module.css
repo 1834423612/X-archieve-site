@@ -7,7 +7,7 @@
     max(14px, env(safe-area-inset-left));
   background: linear-gradient(
     transparent,
-    rgb(0 0 0 / 48%) 48%,
+    rgb(0 0 0 / 63%) 36%,
     rgb(0 0 0 / 84%)
   );
   pointer-events: none;
@@ -68,9 +68,32 @@
 }
 .actions > :is(button, span, a) [title] {
   display: block;
-  max-width: calc((100vw - 230px) / 3);
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+.actions > button > span:nth-of-type(2) {
+  min-width: 0;
+}
+@media (max-width: 375px) {
+  .dock {
+    padding-inline: max(8px, env(safe-area-inset-left))
+      max(8px, env(safe-area-inset-right));
+  }
+  .actions {
+    gap: 4px;
+  }
+  .actions > :is(button, span, a) [title] {
+    font-size: 11px;
+    margin-left: 2px;
+  }
+  .actions > button > span:first-child {
+    width: 28px;
+  }
+  .actions > :is(button, span, a) svg {
+    width: 18px;
+    height: 18px;
+  }
 }
 @media (max-height: 480px) {
   .dock {

@@ -89,7 +89,7 @@ export default function MobileProfileBar({ author, back, drawer }) {
             alt=""
           />
         )}
-        <span className="absolute inset-0 bg-linear-to-b from-black/60 to-black/40 backdrop-blur-lg" />
+        <span className="absolute inset-0 bg-linear-to-b from-black/65 to-black/60 backdrop-blur-lg" />
       </div>
       {back}
       <div
@@ -106,7 +106,7 @@ export default function MobileProfileBar({ author, back, drawer }) {
           </AuthorName>
         </div>
         {Number.isSafeInteger(author.count) && (
-          <div className="truncate text-sm leading-5 text-white/85">
+          <div className="truncate text-sm leading-5 text-white/95">
             {author.count.toLocaleString("zh-CN")} 个帖子
           </div>
         )}

@@ -33,9 +33,9 @@ async function archive(page, video = false) {
     text: "周末的城市漫步 " + index,
     createdAt: "2026-01-01T12:00:00Z",
     metrics: {
-      replies: 59,
-      reposts: 13,
-      likes: 178,
+      replies: 29750128,
+      reposts: 99827,
+      likes: 947239,
       bookmarks: 5,
       views: 8200,
     },
@@ -195,6 +195,39 @@ test("作者主页预览里再次点击同一作者时只收起照片", async ({
   await expect(viewer).toBeHidden();
   await expect(page).toHaveURL(/\/authors\/42$/);
   await expect.poll(reading).toEqual(before);
+});
+
+test("窄屏深色预览不截断互动数字，控件保留触摸范围", async ({
+  page,
+  baseURL,
+}) => {
+  await page.setViewportSize({ width: 320, height: 640 });
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await page
+    .context()
+    .addCookies([{ name: "archive_theme", value: "dark", url: baseURL }]);
+  await archive(page);
+  await page.goto("/");
+  await page.getByRole("button", { name: "查看图片 1" }).first().tap();
+  const viewer = page.getByRole("dialog", { name: "媒体查看器" });
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
+  const group = viewer.getByRole("group", { name: "帖子操作" });
+  const counts = group.locator(
+    'span[title$="29,750,128"], span[title$="99,827"], span[title$="947,239"]',
+  );
+  await expect(counts).toHaveCount(3);
+  expect(
+    await counts.evaluateAll((els) =>
+      els.every((el) => el.scrollWidth <= el.clientWidth),
+    ),
+  ).toBe(true);
+  const triggers = group.locator("a:visible, button:visible");
+  await expect(triggers).toHaveCount(4);
+  for (const trigger of await triggers.all()) {
+    const box = await trigger.boundingBox();
+    expect(Math.min(box.width, box.height)).toBeGreaterThanOrEqual(40);
+    expect(box.x + box.width).toBeLessThanOrEqual(320);
+  }
 });
 
 test("竖屏视频全屏居中，播放进度与操作区互不遮挡", async ({ page }) => {
