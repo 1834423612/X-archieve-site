@@ -5,6 +5,7 @@ import { useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
 import { dateLabel, mutate, useResource } from "./client";
 import { useSession } from "./SessionGate";
+import { ArchiveDialog } from "./ArchiveDialog";
 import { useViewState } from "./useViewMemory";
 import { switchTab } from "./reading-position";
 import { Composer } from "./Navigation";
@@ -110,12 +111,46 @@ function Directory({ id, revision, refresh }) {
   );
 }
 
-function Permissions({ initial }) {
+function UserRole({ target, disabled, change }) {
+  const { user: actor } = useSession();
+  const [confirming, setConfirming] = useState(false);
+  const promote = target.role === "user";
+  const label = promote ? "设为管理员" : "设为普通用户";
+  if (actor.id === target.id)
+    return <p className="px-5 pt-4 text-sm text-secondary">不能更改自己的用户类型</p>;
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-2 px-5 py-3">
+      <span className="font-medium">用户类型</span>
+      <button type="button" className={button} disabled={disabled} onClick={() => setConfirming(true)}>
+        {label}
+      </button>
+      {confirming && (
+        <ArchiveDialog name="确认更改用户类型" close={() => setConfirming(false)}>
+          <p className="break-all">将 <strong>{target.username}</strong> {label}？</p>
+          <p className="mt-2 text-sm leading-6 text-secondary">
+            {promote
+              ? "该账号将能查看受保护归档、管理全站用户、抓取任务和删除全站内容。"
+              : "该账号将失去管理员权限，恢复原有的单项授权。"}
+            该账号在所有设备上都需要重新登录。
+          </p>
+          <div className="mt-5 flex flex-wrap justify-end gap-2">
+            <button type="button" className={button} onClick={() => setConfirming(false)}>取消</button>
+            <button type="button" className={primary} disabled={disabled} onClick={() => {
+              setConfirming(false);
+              change({ adminId: actor.id, username: target.username, role: promote ? "admin" : "user" });
+            }}>确认{label}</button>
+          </div>
+        </ArchiveDialog>
+      )}
+    </div>
+  );
+}
+
+function Permissions({ initial, disabled, busy, setBusy }) {
   const [user, setUser] = useState(initial);
-  const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   async function save(name) {
-    if (busy) return;
+    if (disabled) return;
     setBusy(true);
     setError("");
     try {
@@ -138,7 +173,7 @@ function Permissions({ initial }) {
       {error && <ErrorBox text={error} />}
       {permissions.map(([name, label, description]) => (
         <button key={name} type="button" role="switch" aria-label={label} aria-checked={!!user[name]}
-          aria-describedby={"hint-" + name} disabled={busy} onClick={() => save(name)}
+          aria-describedby={"hint-" + name} disabled={disabled} onClick={() => save(name)}
           className="group flex min-h-14 w-full items-center justify-between gap-3 px-5 py-2.5 text-left hover:bg-hover disabled:opacity-65">
           <span>
             <span className="block font-medium">{label}</span>
@@ -158,22 +193,23 @@ function UserDetails({ id, refresh }) {
   const [revision, reload] = useState(0);
   const detail = useResource("/auth/users/" + id, revision, true);
   const [deciding, setDeciding] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const disabled = deciding || saving;
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
   const data = detail.data;
-  async function review(requestId, approve) {
-    if (deciding) return;
+  async function update(path, method, body) {
+    if (disabled) return;
     setDeciding(true);
     setError("");
     setMessage("");
     try {
-      const result = await mutate("/personal/bindings", "POST", { id: requestId, approve });
-      setMessage(result.message || "审批结果已保存。");
+      const result = await mutate(path, method, body);
+      setMessage(result.message || (method === "PATCH" ? "用户类型已更新，该用户需要重新登录。" : "审批结果已保存。"));
     } catch (e) {
       setError(e.message);
     } finally {
-      // The mutation returns the administrator's own bindings and a bounded
-      // global inbox. Re-read this person's records, even after a conflict.
+      // Re-read this user's role, grants and bindings even after a conflict.
       reload((v) => v + 1);
       refresh();
     }
@@ -181,6 +217,9 @@ function UserDetails({ id, refresh }) {
   useEffect(() => {
     setDeciding(false);
   }, [data, detail.error]);
+  function review(requestId, approve) {
+    return update("/personal/bindings", "POST", { id: requestId, approve });
+  }
   return (
     <section aria-label="用户详情" className="min-w-0 min-[920px]:h-dvh min-[920px]:overflow-y-auto min-[920px]:overscroll-contain">
       <header className="sticky top-0 z-10 grid h-14 grid-cols-[1fr_auto_1fr] items-center bg-canvas/95 px-2 backdrop-blur">
@@ -203,14 +242,17 @@ function UserDetails({ id, refresh }) {
               <Identity user={data.user} />
               {data.createdAt && <span className="text-[13px] text-secondary">{dateLabel(data.createdAt)} 注册</span>}
             </div>
-            <Permissions initial={data.user} />
+            <UserRole target={data.user} disabled={disabled}
+              change={(body) => update("/auth/users/" + id + "/role", "PATCH", body)} />
+            {error && <ErrorBox text={error} />}
+            {message && <p role="status" className="px-5 py-2 text-sm text-link">{message}</p>}
+            <Permissions key={data.user.role} initial={data.user}
+              disabled={disabled} busy={saving} setBusy={setSaving} />
             <section className="border-t border-line py-4" aria-label="绑定申请">
               <h3 className="px-5 text-lg font-bold">X 账号绑定申请</h3>
               <p className="px-5 pt-1 pb-2 text-[13px] leading-5 text-secondary">
                 批准后会为该用户关联或抓取指定账号，不会授予其他抓取权限。绑定不证明账号所有权。
               </p>
-              {error && <ErrorBox text={error} />}
-              {message && <p role="status" className="px-5 py-2 text-sm text-link">{message}</p>}
               {data.bindings.length ? (
                 <ul className="divide-y divide-line">
                   {data.bindings.map((item) => (
@@ -221,9 +263,9 @@ function UserDetails({ id, refresh }) {
                       </div>
                       {item.state === "pending" ? (
                         <div className="flex gap-2">
-                          <button className={button} disabled={deciding} onClick={() => review(item.id, false)}
+                          <button className={button} disabled={disabled} onClick={() => review(item.id, false)}
                             aria-label={"拒绝绑定 @" + item.handle}>拒绝</button>
-                          <button className={primary} disabled={deciding} onClick={() => review(item.id, true)}
+                          <button className={primary} disabled={disabled} onClick={() => review(item.id, true)}
                             aria-label={"批准绑定 @" + item.handle}>批准</button>
                         </div>
                       ) : (

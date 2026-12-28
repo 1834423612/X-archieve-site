@@ -45,6 +45,12 @@ async function mock(page, initial) {
         });
       case "/auth/users/1":
         return ok({ user: admin, bindings: [{ id: 9, handle: "other_owner", state: "pending" }] });
+      case "/auth/users/2/role": {
+        if (state.staleActor)
+          return route.fulfill({ status: 409, json: { error: "当前登录账号已切换，请刷新页面后重试。" } });
+        state.member.role = req.postDataJSON().role;
+        return ok({ user: state.member });
+      }
       case "/auth/users/2":
         if (req.method() === "GET")
           return ok({ user: state.member, bindings, createdAt: "2026-02-13T04:00:00Z" });
@@ -185,7 +191,47 @@ test("管理员可单独更新普通用户权限，管理员本人不提供降�
   await page.getByRole("link", { name: "管理用户 keeper" }).click();
   await expect(page.getByText("@other_owner", { exact: true })).toBeVisible();
   await expect(page.getByRole("switch")).toHaveCount(0);
+  await expect(button(page, "设为普通用户")).toHaveCount(0);
+  await expect(page.getByText("不能更改自己的用户类型")).toBeVisible();
   await expect(page.getByText("@to_accept", { exact: true })).toHaveCount(0);
+});
+
+test("管理员核对目标账号后才能变更类型，降级后恢复原单项授权", async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 700 });
+  const s = await mock(page, admin);
+  s.member.canCapturePost = true;
+  await page.goto("/users/2");
+  const writes = () => s.calls.filter(([method]) => method === "PATCH");
+  await button(page, "设为管理员").click();
+  const prompt = page.getByRole("dialog", { name: "确认更改用户类型" });
+  await expect(prompt).toContainText("reader");
+  await expect(prompt).toContainText("所有设备");
+  await button(prompt, "取消").click();
+  expect(writes()).toEqual([]);
+  await button(page, "设为管理员").click();
+  await button(prompt, "确认设为管理员").click();
+  await expect(button(page, "设为普通用户")).toBeVisible();
+  await expect(page.getByRole("switch")).toHaveCount(0);
+  await button(page, "设为普通用户").click();
+  await expect(prompt).toContainText("原有的单项授权");
+  await button(prompt, "确认设为普通用户").click();
+  await expect(page.getByRole("switch", { name: "抓取帖子" })).toBeChecked();
+  await expect(page.getByRole("switch", { name: "查看受保护归档" })).not.toBeChecked();
+  expect(writes()).toEqual(["admin","user"].map((role) => [
+    "PATCH", "/auth/users/2/role", { adminId: 1, username: "reader", role },
+  ]));
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(320);
+});
+
+test("管理员身份变化时显示冲突提示，不重放角色操作", async ({ page }) => {
+  const s = await mock(page, admin);
+  s.staleActor = true;
+  await page.goto("/users/2");
+  await button(page, "设为管理员").click();
+  await button(page, "确认设为管理员").click();
+  await expect(page.getByText(/当前登录账号已切换/)).toBeVisible();
+  await expect(page.getByRole("switch")).toHaveCount(5);
+  expect(s.calls.filter(([method]) => method === "PATCH")).toHaveLength(1);
 });
 
 for (const width of [320, 1366]) {
