@@ -203,41 +203,33 @@ class PublicPost(TestCase):
                     sources.fetch_page("fxembed", "status", "10", None)
                 self.assertEqual(self.http.call_count, 2)
 
-    def test_mirror_first_can_complete_omitted_comments_without_repeating_a_valid_cursor(self):
+    def test_mirror_first_keeps_its_post_and_cursor_even_without_comments(self):
         for bottom in (None, "guest-page"):
             self.http.reset_mock()
             self.http.side_effect = [
                 {"status": post(replies=3, text="guest"), "cursor": {"bottom": bottom}},
-                {"status": post(), "replies": [post("11", replying_to={"status": "10"})],
-                 "cursor": {"bottom": "official-page"}},
             ]
             conversation = sources.Conversation(prefer_mirror=True)
             items, cursor = sources.fetch_page("fxembed", "status", "10", None, conversation=conversation)
             self.assertEqual(items[0]["text"], "guest")
-            self.assertEqual([r["id"] for r in items], ["10"] if bottom else ["10", "11"])
-            self.assertEqual(cursor, bottom or "official-page")
-            self.assertEqual(conversation.mirror, bool(bottom))
-            self.assertEqual(self.http.call_count, 1 if bottom else 2)
+            self.assertEqual([r["id"] for r in items], ["10"])
+            self.assertEqual(cursor, bottom)
+            self.assertTrue(conversation.mirror)
+            self.http.assert_called_once()
 
-    def test_missing_comment_array_can_use_mirror_but_never_discard_the_primary_post(self):
-        original = {"status": post(replies=1, text="full origin text")}
-        for mirror in (
-            UpstreamError(404),
-            {"status": {"type": "tombstone", "id": "10", "reason": "deleted"}},
-            {"status": post(uid="99"), "replies": [post("11", replying_to={"status": "10"})]},
-            {"status": post(), "replies": [post("11", replying_to={"status": "10"})]},
-        ):
+    def test_missing_comments_keep_the_original_post_and_media_in_one_request(self):
+        media = {"photos": [{"url": "https://pbs.twimg.com/media/example.jpg"}]}
+        for count in (None, 1, 1200):
             self.http.reset_mock()
-            self.http.side_effect = [original, mirror]
+            self.http.return_value = {"status": post(replies=count, text="full origin text", media=media)}
             c = sources.Conversation()
-            items, _ = sources.fetch_page("fxembed", "status", "10", None, conversation=c)
+            items, cursor = sources.fetch_page("fxembed", "status", "10", None, conversation=c)
             self.assertEqual(items[0]["text"], "full origin text")
-            expected = (
-                isinstance(mirror, dict) and mirror["status"].get("author", {}).get("id") == "9"
-            )
-            self.assertEqual([i["id"] for i in items], ["10", "11"] if expected else ["10"])
-            self.assertEqual(c.mirror, expected)
-            self.assertEqual(self.http.call_count, 2)
+            self.assertIn("example", items[0]["media"][0]["url"])
+            self.assertEqual(c.reported, count)
+            self.assertIsNone(cursor)
+            self.assertFalse(c.mirror or c.has_replies or c.pool_supplement)
+            self.http.assert_called_once()
 
     def test_thread_recovers_only_the_target_authors_connected_descendants(self):
         self.http.side_effect = [
@@ -289,7 +281,7 @@ class PublicPost(TestCase):
         self.assertLessEqual(self.http.call_count, 6)
         self.assertTrue(any(c.args[0].endswith("/2/thread/10") for c in self.http.call_args_list))
 
-    def test_final_ranking_can_recover_a_contradictory_empty_comment_page(self):
+    def test_empty_recency_page_does_not_query_another_host_for_a_count_gap(self):
         self.http.side_effect = [
             {"status": post(replies=1), "replies": [], "cursor": {"bottom": None}},
             {
@@ -300,6 +292,7 @@ class PublicPost(TestCase):
         ]
         c = sources.Conversation(ranking="recency")
         items, cursor = sources.fetch_page("fxembed", "status", "10", None, conversation=c)
-        self.assertEqual([i["id"] for i in items], ["10", "11"])
-        self.assertTrue(c.mirror)
-        self.assertEqual(cursor, "mirror-older")
+        self.assertEqual([i["id"] for i in items], ["10"])
+        self.assertFalse(c.mirror)
+        self.assertIsNone(cursor)
+        self.http.assert_called_once()

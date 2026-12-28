@@ -8,7 +8,7 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
-from worker import jobs, pool_client, provider_limit, sources
+from worker import pool_client, provider_limit, sources
 from worker.database import connect
 from worker.ingest import digest
 from worker.media import UpstreamError
@@ -613,72 +613,30 @@ class PoolClient(TestCase):
         self.assertEqual(self.http.call_count, 3)
         self.assertTrue(self.http.call_args.args[1].startswith(MIRROR))
 
-    def test_only_one_pool_call_for_missing_comments_and_no_foreign_cursor(self):
+    def test_missing_comments_do_not_start_a_mirror_or_pool_request(self):
         self.enabled.touch()
-        self.http.side_effect = [
-            response(data={"status": POST}),
-            response(503),
-            response(
-                data={
-                    "status": {**POST, "text": "secondary"},
-                    "replies": [REPLY],
-                    "cursor": {"bottom": "private-token"},
-                }
-            ),
-        ]
+        self.http.side_effect = [response(data={"status": POST})]
         conversation = sources.Conversation()
         items, cursor = sources.fetch_page(
             "fxembed", "status", "10", None, conversation=conversation
         )
-        self.assertEqual(([i["id"] for i in items], cursor), (["10", "11"], None))
+        self.assertEqual(([i["id"] for i in items], cursor), (["10"], None))
         self.assertEqual(items[0]["text"], "example")
-        self.assertTrue(conversation.pool_supplement)
-        self.assertFalse(conversation.mirror)
-        self.assertEqual(
-            self.http.call_args.args[1], POOL + "/2/conversation/10?ranking_mode=likes"
-        )
-        self.assertEqual(self.http.call_count, 3)
-        db = self.enterContext(connect())
-        try:
-            db.execute(
-                "INSERT INTO source_progress(scope,state) VALUES ('pool:test','in_progress')"
-            )
-            self.assertEqual(
-                jobs.capture_replies(
-                    db,
-                    "pool:test",
-                    "10",
-                    conversation,
-                    {},
-                    items,
-                    cursor,
-                    profile_ids={"9"},
-                ),
-                (None, False),
-            )
-            progress = db.execute(
-                "SELECT reply_state,cursor FROM source_progress WHERE scope='pool:test'"
-            ).fetchone()
-            self.assertEqual(progress, {"reply_state": "partial", "cursor": None})
-        finally:
-            db.rollback()
+        self.assertEqual(conversation.reported, 2)
+        self.assertFalse(conversation.pool_supplement or conversation.mirror)
+        self.http.assert_called_once()
 
-    def test_missing_official_replies_after_mirror_outage_do_not_repeat_the_mirror(
-        self,
-    ):
+    def test_official_post_after_mirror_failure_needs_no_pool_comment_probe(self):
         self.enabled.touch()
-        self.http.side_effect = [
-            response(502),
-            response(data={"status": POST}),
-            response(data={"status": POST, "replies": [REPLY]}),
-        ]
+        self.http.side_effect = [response(502), response(data={"status": POST})]
         conversation = sources.Conversation(prefer_mirror=True)
         items, cursor = sources.fetch_page(
             "fxembed", "status", "10", None, conversation=conversation
         )
-        self.assertEqual(([i["id"] for i in items], cursor), (["10", "11"], None))
-        self.assertTrue(self.http.call_args.args[1].startswith(POOL))
-        self.assertEqual(self.http.call_count, 3)
+        self.assertEqual(([i["id"] for i in items], cursor), (["10"], None))
+        self.assertFalse(conversation.pool_supplement or conversation.mirror)
+        self.assertTrue(self.http.call_args.args[1].startswith(sources.OFFICIAL))
+        self.assertEqual(self.http.call_count, 2)
 
     def test_mirror_and_official_misses_do_not_expand_post_budget_repeatedly(self):
         self.enabled.touch()

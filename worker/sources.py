@@ -954,49 +954,6 @@ def _pool_status(exc, path, key, target, params):
     return None
 
 
-def _supplement_comments(
-    primary, alternate, path, key, target, params, original, items, *, mirror_failure=None
-):
-    """A successful post may still omit the requested comment array."""
-    cursor = original.get("cursor")
-    bottom = cursor.get("bottom") if isinstance(cursor, dict) else cursor
-    if bottom:
-        return original, primary
-    replies = original.get("replies")
-    if isinstance(replies, list) and (
-        replies or original.get("thread") or params["ranking_mode"] != "recency"
-    ):
-        return original, primary
-    if not mirror_failure:
-        try:
-            with _public_origin(alternate):
-                data, rows = _status_request(alternate, path, key, target, params)
-        except provider_limit.Waiting:
-            return original, primary
-        except (UpstreamError, SourceError, OSError, urllib3.exceptions.HTTPError) as exc:
-            if (
-                isinstance(exc, SourceError)
-                and exc.code in ("post_deleted", "post_suspended", "post_unavailable")
-                and not getattr(exc, "retry_after", 0)
-            ):
-                return original, primary
-            if not getattr(exc, "waiting", False) and not can_try_alternative(exc):
-                raise
-            mirror_failure = exc
-    if mirror_failure:
-        recovered = _pool_status(mirror_failure, path, key, target, params)
-        if not recovered:
-            return original, primary
-        data, rows = recovered
-        alternate = pool_client.ORIGIN
-    if rows[0]["author"]["id"] != items[0]["author"]["id"] or not isinstance(
-        data.get("replies"), list
-    ):
-        return original, primary
-    # Keep the original focal post. All comment state, including its cursor,
-    # belongs to the source that actually supplied the replies.
-    return {**data, key: original[key]}, alternate
-
 
 def _primary_conversation(target, cursor, conversation):
     if cursor is not None or conversation.ranking not in ("likes", "recency"):
@@ -1066,7 +1023,7 @@ def public_status(target, cursor, conversation):
                 break
             remaining -= 1
             try:
-                with _public_origin(origin) as attempt:
+                with _public_origin(origin):
                     data, items = _status_request(origin, path, key, target, params)
             except provider_limit.Waiting:
                 if origin == OFFICIAL or cursor or origin == origins[0]:
@@ -1117,22 +1074,14 @@ def public_status(target, cursor, conversation):
                     transient = transient or exc
                 continue
             if items:
+                # Reply totals can include inaccessible or deleted posts. A
+                # successful focal post ends failover even without a reply list.
                 count = data[key].get("replies")
                 if type(count) is int and 0 <= count < 2**63:
                     conversation.reported = count
-                    prior_miss = pool_candidate[0] if pool_candidate and pool_candidate[1] == name else None
-                    if (
-                        count > 0 and params and not cursor and len(origins) == 2
-                        and (origin == origins[0] or prior_miss)
-                        and not attempt.delay and not attempt.pool_blocked
-                    ):
-                        data, origin = _supplement_comments(
-                            origin, origins[1], path, key, target, params, data, items,
-                            mirror_failure=prior_miss,
-                        )
             conversation.endpoint = name
             conversation.mirror = origin == mirror
-            conversation.pool_supplement = origin == pool_client.ORIGIN
+            conversation.pool_supplement = False
             return data, items
     if pool_candidate:
         exc, name, path, key, params = pool_candidate
