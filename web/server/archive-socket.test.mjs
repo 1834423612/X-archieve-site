@@ -51,6 +51,32 @@ async function fixture(t, handler) {
   return socket;
 }
 
+test("site sessions are narrowly forwarded and only auth endpoints can set them", async (t) => {
+  const token = "xarchive_session=" + "B".repeat(43);
+  const loginCookie = token + "; Expires=Fri, 01 Jan 2038 00:00:00 GMT; Max-Age=2592000; HttpOnly; Path=/; SameSite=Lax";
+  const expired = "xarchive_session=; Max-Age=0; HttpOnly; Path=/; SameSite=Lax";
+  let update = loginCookie;
+  const socket = await fixture(t, (req, res) => {
+    res.setHeader("Set-Cookie", update);
+    res.end(req.headers.cookie || "");
+  });
+  const call = (path, cookie = "private=1; " + token) => forward(request("/api/" + path,
+    { method:"POST", headers:{ origin, cookie } }), socket);
+  const feed = await call("feed");
+  assert.equal(await feed.text(), token);
+  assert.equal(feed.headers.get("set-cookie"), null);
+  assert.equal(await (await call("feed", token + "; " + token)).text(), "");
+  for (const name of ["login","register"])
+    assert.equal((await call("auth/" + name)).headers.get("set-cookie"), loginCookie);
+  for (const unsafe of [loginCookie + "; Domain=example.org", loginCookie.replace("HttpOnly",""),
+    loginCookie.replace("Lax","None"), [loginCookie,loginCookie]]) {
+    update = unsafe;
+    assert.equal((await call("auth/login")).headers.get("set-cookie"), null);
+  }
+  update = expired;
+  assert.equal((await call("auth/logout")).headers.get("set-cookie"), expired);
+});
+
 test("stuck dashboard reads release the socket before the next polling cycle", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const socket = await fixture(t, (_req, res) => {
