@@ -333,7 +333,9 @@ function PostText({ text, detail, itemId }) {
         dir="auto"
         className={
           "whitespace-pre-wrap wrap-anywhere " +
-          (detail ? "text-[17px] leading-6" : "text-[15px] leading-5")
+          (detail
+            ? "text-[length:calc(17px+var(--reading-adjust,0px))] leading-[calc(24px+var(--reading-adjust,0px))]"
+            : "text-[length:calc(15px+var(--reading-adjust,0px))] leading-[calc(20px+var(--reading-adjust,0px))]")
         }
       >
         {textParts(shown).map(({ value, href }, i) =>

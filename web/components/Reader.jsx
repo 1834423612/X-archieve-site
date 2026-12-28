@@ -24,7 +24,9 @@ import { useReaderMotion } from "./useReaderMotion";
 import { useReadingResource } from "./useReadingResource";
 import ReadingUpdates from "./ReadingUpdates";
 import { iconButton } from "./styles";
-import { Settings, Summary, ArchiveDialog } from "./ArchiveDialog";
+import { ArchiveDialog } from "./ArchiveDialog";
+import Settings from "./ReaderSettings";
+import Summary from "./ArchiveSummary";
 import { Navigation, Drawer, Composer, Logo, home } from "./Navigation";
 import { Authors, Profile, SearchBox, Sidebar, Tabs } from "./Discover";
 import MobileProfileBar from "./MobileProfileBar";
@@ -269,7 +271,7 @@ export default function Reader({ section, id, filters }) {
   // Each opening owns its close callback, even if a pending capture finishes later.
   const trigger = useRef(null);
   const drawerButton = useRef(null);
-  const open = useCallback((name) => {
+  const open = useCallback((name, initialPage) => {
     if (name === "drawer") {
       if (!drawerButton.current?.offsetWidth) return;
       drawerButton.current.focus({ preventScroll: true });
@@ -277,7 +279,7 @@ export default function Reader({ section, id, filters }) {
         history.pushState({ ...history.state, archiveDrawer: true }, "");
     }
     trigger.current = document.activeElement;
-    setDialog({ name });
+    setDialog({ name, initialPage });
   }, []);
   useLayoutEffect(() => {
     if (dialog) return;
@@ -498,7 +500,7 @@ export default function Reader({ section, id, filters }) {
             />
           </ArchiveDialog>
         )}
-        {dialog?.name === "settings" && <Settings close={close} />}
+        {dialog?.name === "settings" && <Settings close={close} initialPage={dialog.initialPage} />}
         {admin && dialog?.name === "stats" && (
           <Summary status={status} retry={refresh} close={close} />
         )}

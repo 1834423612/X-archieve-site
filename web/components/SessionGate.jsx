@@ -200,17 +200,20 @@ export default function SessionGate({ children }) {
     };
   }, [attempt]);
 
-  async function logout() {
-    await mutate("/auth/logout", "POST", {});
+  function signedOut() {
     broadcastChange();
     leaveSession();
+  }
+  async function logout() {
+    await mutate("/auth/logout", "POST", {});
+    signedOut();
   }
   const user = session?.user;
   if (user) {
     const admin = user.role === "admin";
     const capture = admin || user.canCaptureAccount || user.canCapturePost;
     return (
-      <Session.Provider value={{ user, admin, capture, logout }}>
+      <Session.Provider value={{ user, admin, capture, logout, signedOut }}>
         {children}
       </Session.Provider>
     );

@@ -89,6 +89,16 @@
   }
 }
 
+html[data-accent="gold"] { --color-accent: #f5bf28; --color-link: light-dark(#855d00,#ffda76); }
+html[data-accent="pink"] { --color-accent: #e6347a; --color-link: light-dark(#b71858,#ff86b5); }
+html[data-accent="purple"] { --color-accent: #7652ff; --color-link: light-dark(#6141ca,#b7a5ff); }
+html[data-accent="orange"] { --color-accent: #fa7a29; --color-link: light-dark(#ae490d,#ffa873); }
+html[data-accent="green"] { --color-accent: #35b47a; --color-link: light-dark(#137145,#60d8a3); }
+html[data-size="1"] { --reading-adjust: -2px; }
+html[data-size="2"] { --reading-adjust: -1px; }
+html[data-size="4"] { --reading-adjust: 2px; }
+html[data-size="5"] { --reading-adjust: 4px; }
+
 /* Keep the viewport stable when the iPhone keyboard opens. */
 @media (pointer: coarse) {
   input:is([type="search"], [type="text"], :not([type])), select {

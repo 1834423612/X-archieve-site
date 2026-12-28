@@ -276,6 +276,7 @@ test("首次打开静音自动播放，手动关闭跨刷新保留，允许重�
   await expect(video).toHaveJSProperty("paused", false);
   await expect(video).toHaveJSProperty("muted", true);
   await page.keyboard.press("Shift+?");
+  await page.getByRole("dialog", { name: "设置" }).getByRole("button", {name:"视频播放"}).click();
   const pref = page.getByRole("switch", { name: "静音自动播放视频" });
   await expect(pref).toBeChecked();
   await pref.click();
