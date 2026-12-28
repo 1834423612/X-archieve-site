@@ -64,8 +64,6 @@ SETUP
 
 ```nginx
 client_max_body_size 20m;
-location = /api/private-fx { return 404; }
-location ^~ /api/private-fx/ { return 404; }
 ```
 
 在已有的 `location /` 代理块中核对以下配置，避免重复创建代理块。保持 Cookie 和 Set-Cookie 正常透传。检查配置通过后重载 Nginx。参见 [Nginx 代理说明](https://nginx.org/en/docs/http/ngx_http_proxy_module.html)。
@@ -75,6 +73,7 @@ proxy_set_header Host $http_host;
 proxy_set_header X-Forwarded-Host $http_host;
 proxy_set_header X-Forwarded-Proto $scheme;
 proxy_set_header Origin $http_origin;
+proxy_set_header X-Archive-User $http_x_archive_user;
 proxy_set_header Range $http_range;
 proxy_set_header If-Range $http_if_range;
 proxy_cache off;
@@ -82,17 +81,25 @@ proxy_buffering off;
 proxy_read_timeout 180s;
 ```
 
+**从旧版升级**　先完成后台和网页升级并启用站内登录。若之前单独为 `/api/private-fx` 和 `/api/private-fx/` 设置了两条 `return 404` 规则，需移除它们才能使用个人归档。让该路径经同一 `location /` 转发给网页，保持浏览器的 Origin 和 X-Archive-User 原值，不要替请求填写管理员身份或伪造同源头。不要把 API 套接字、项目目录或上游会话文件映射成对外路径。
+
 ## 5. 创建管理员，给用户授权
 
 1. 浏览器打开 `https://archive.example.org/api/health`，正常显示 `{"status":"ok"}`。这个公开检查只验证 API 和数据库，不能证明抓取或媒体服务正常。
 2. 首次启动后，在宝塔「文件」仅由服务器管理员查看 `/www/wwwroot/xarchive/.state/admin-setup.txt`。打开站点首页，选择「创建管理员」，填写用户名、密码及一次性初始化码。不要把该文件放到公开目录或分享给其他人。迁移已初始化的数据库时用原管理员登录。
 3. 普通用户在「登录备份站 → 注册账号」创建账号。管理员从「更多 → 用户管理」点进该用户，分别授权抓取账号、抓取帖子、删除帖子、删除媒体、查看受保护归档。用户可从「我的抓取」提交任务。普通用户删除只影响自己的归档。
 4. 只想备份自己的 X 账号时，可在「X 绑定与导入」选择导出包，或填主页申请绑定。管理员可在用户详情批准单个申请。详见[账号与数据范围](../README.md#账号与数据范围)。
-5. 用隐私窗口检查未登录时只能看见登录页，再用普通账号核对授权范围。
+5. 用隐私窗口检查未登录时只能看见登录页，再用普通账号核对授权范围。管理员在「用户管理」还可以调整其他账号的用户类型。升为管理员会获得全站权限，包括控制个人查询。切勿在共用的浏览器配置文件中保留管理员登录，切换已登录账号无需再次输入密码。
+
+### 可选的个人 Fx 归档
+
+默认关闭。需要时由后端运行用户按[本机 FxEmbed 配置](fxembed-access.md#构建并启用)安装并启用。以上述目录为例，后端在 `/www/wwwroot/xarchive` 时，私有工具目录应为 `/www/wwwroot/FxEmbed`。它不需要公开域名或单独的监听端口。后端进程也要能执行 Node.js。不要将这两个项目目录作为静态站点根目录。
+
+生产模式使用上面的两个启动命令，脚本会为前后端设置 `ARCHIVE_PRODUCTION=1` 和 `ARCHIVE_REQUIRE_LOGIN=1`。请通过与 `ARCHIVE_PUBLIC_ORIGIN` 完全一致的 HTTPS 域名登录本站管理员账号。在「抓取管理 → 需登录」核对是否显示个人会话状态。查看状态不消耗上游额度，按目标确认后才会执行。普通用户不能发起查询。站内登录不能代替后端保存的 X 会话。
 
 ## 故障、迁移和更新
 
 - **502 / 503**　看两个项目的日志。检查反代端口与 `.runtime/web.port` 是否一致、两个进程是否同用户、数据库链接是否可用。首次迁移需要时间。
-- **403 或登录后反复跳转**　检查 HTTPS 域名、转发头和 Cookie，关闭站点缓存。公网禁止个人 Fx 管理接口。
+- **403 或登录后反复跳转**　核对浏览器地址、`ARCHIVE_PUBLIC_ORIGIN`、转发头和 Cookie，关闭代理缓存。只有个人查询失败时，再核对两个服务是否都由生产脚本启动、当前站内用户是否仍为管理员，以及旧版路径拦截规则是否仍在。
 - **迁移已有站点**　先停旧后台，等队列收尾。迁移完整 PostgreSQL 数据库、媒体、`.env`、`.state`（含用户导入媒体）和外置持久目录。站内归档备份不含用户和个人导入，不能用于整站搬家。不要复制 `.runtime`、虚拟环境或构建产物。
 - **更新**　先停网页再停后台。备份代码和数据，更新源码并保留配置、持久目录，重新安装依赖和构建，再按后台、网页的顺序启动。若需回滚，先核对旧版是否兼容当前数据库。若有不兼容迁移，先在独立空库和独立存储恢复备份并核对，再切回。
