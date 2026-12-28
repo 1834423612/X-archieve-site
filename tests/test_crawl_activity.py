@@ -47,6 +47,11 @@ class CrawlActivityTests(TestCase):
         self.assertEqual(data["pages"], 2)
         self.assertEqual(len(data["jobs"]), PAGE_SIZE)
         self.assertEqual([j["id"] for j in data["watched"]], [str(leased["job_id"])])
+        off_page = self.dashboard(filter="queued")
+        self.assertEqual(off_page["watched"], [])
+        self.assertEqual(off_page["currentWork"], {"official": {
+            "id": str(leased["job_id"]), "mode": "status", "handle": None, "pages": 0,
+        }})
         self.assertEqual(self.dashboard(filter="running")["jobs"][0]["queueStage"], "running")
         self.assertEqual(data["breakdown"]["fresh"], PAGE_SIZE+1)
         for bad in ("1,x", "1,0","9"*30,",".join(["1"]*50)):
@@ -131,6 +136,7 @@ class CrawlActivityTests(TestCase):
         self.assertEqual(data["activity"]["nextQueuedAt"], self.now.isoformat())
         jobs = {row["target"]: row for row in data["jobs"]}
         self.assertEqual(jobs["26"]["requestSource"], "pool")
+        self.assertEqual(data["currentWork"]["pool"]["id"], jobs["26"]["id"])
         self.assertEqual(jobs["26"]["provider"], "fxembed")
         self.assertEqual(jobs["26"]["runAfter"], until)
         self.assertEqual(jobs["27"]["requestSource"], "official")

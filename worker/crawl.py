@@ -571,9 +571,12 @@ def dashboard(db, args, *, private=None):
         + f""", recent AS (SELECT * FROM visible
         WHERE (%s OR bucket=ANY(%s) OR (%s AND retry) OR (%s AND job_state='leased')
                OR (%s AND job_state='ready' AND NOT retry))
-        ORDER BY updated_at DESC,job_id DESC LIMIT %s OFFSET %s), listed AS (
+        ORDER BY updated_at DESC,job_id DESC LIMIT %s OFFSET %s), current_work AS (
+           SELECT DISTINCT ON (active_provider) job_id FROM visible WHERE job_state='leased'
+           ORDER BY active_provider,updated_at DESC,job_id DESC
+        ), listed AS (
            SELECT *,true AS on_page FROM recent UNION ALL
-           SELECT *,false FROM visible v WHERE job_id=ANY(%s::bigint[])
+           SELECT *,false FROM visible v WHERE (job_id=ANY(%s::bigint[]) OR job_id IN (SELECT job_id FROM current_work))
               AND NOT EXISTS (SELECT FROM recent z WHERE z.job_id=v.job_id))
       SELECT r.job_id::text id,r.mode,r.target,r.provider,r.job_state state,r.last_error_code error,
              r.on_page,r.preferred,r.advanced AS "hasProgress",
@@ -629,12 +632,26 @@ def dashboard(db, args, *, private=None):
         ),
     ).fetchall()
     primary, watched = [], []
-    metrics = queue_metrics.dashboard(db, jobs)
+    current_work = {}
     for job in jobs:
         _describe_job(job)
-        (primary if job.pop("on_page") else watched).append(job)
+        source = job["requestSource"]
+        if job["state"] == "leased" and source and source not in current_work:
+            # Only expose the public identity and the checkpoint for this source.
+            pool = job["poolProgress"] or {}
+            current_work[source] = {
+                "id": job["id"], "mode": job["mode"],
+                "handle": (job["author"] or {}).get("handle"),
+                "pages": (pool.get("pages") or 0) if source == "pool" else job["pages"],
+            }
+        if job.pop("on_page"):
+            primary.append(job)
+        elif int(job["id"]) in watch:
+            watched.append(job)
+    metrics = queue_metrics.dashboard(db, primary + watched)
     return {
         "jobs": timestamps(primary),
+        "currentWork": current_work,
         "watched": timestamps(watched),
         "breakdown": breakdown,
         "metrics": metrics,
