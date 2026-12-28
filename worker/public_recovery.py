@@ -218,6 +218,34 @@ RECHECK_ELIGIBLE = sql.SQL("""
 """).format(_PUBLIC_POST)
 
 
+def resume_reply_scope(db, maximum):
+    """A parent may recover from a temporary pause after its replies stopped.
+
+    Re-admit only the latest eligible child. Never reopen a manual pause or
+    move a conversation cursor to a different post, owner or source.
+    """
+    return db.execute(
+        sql.SQL("""WITH due AS (
+            SELECT j.job_id FROM jobs j
+              JOIN posts p ON p.post_id=j.payload->>'id'
+             WHERE j.job_type='status' AND j.state='paused' AND j.last_error_code='reply_scope_changed'
+               AND j.payload->>'source'='fxembed' AND j.payload->>'replyQueue'='true'
+               AND j.payload->>'userId'=p.author_user_id
+               AND (NOT j.payload ? 'replyOwnerId' OR j.payload->>'replyOwnerId'=p.author_user_id)
+               AND NOT j.payload ?| ARRAY['anchorPostId','loginRequired','requiresLogin']
+               AND p.availability IN ('available','unknown') AND j.run_after<=now()
+               AND public_hold_until(j.payload) IS NULL AND {}
+               AND (SELECT count(*) FROM jobs WHERE payload ?| ARRAY['replyQueue','replyRechecks']
+                    AND state IN ('ready','leased'))<%s
+             ORDER BY j.updated_at,j.job_id LIMIT 1 FOR UPDATE OF j SKIP LOCKED
+        )
+        UPDATE jobs j SET state='ready',last_error_code=NULL,updated_at=clock_timestamp(),
+               attempts=greatest(0,j.attempts-1)
+          FROM due WHERE j.job_id=due.job_id RETURNING j.job_id""").format(_PUBLIC_POST),
+        (maximum,),
+    ).fetchone()
+
+
 def recheck_conversation(db, maximum):
     """Use one spare comment slot for the latest snapshot of a proven gap.
 

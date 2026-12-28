@@ -64,7 +64,7 @@ def observe(db, job, uid, items):
 def dispatch(db):
     """Promote at most one hint per scheduler tick under the archive writer lock."""
     maximum = limit()
-    if not maximum:
+    if not maximum or public_recovery.resume_reply_scope(db, maximum):
         return
     public_recovery.recheck_conversation(db, maximum)
     db.execute(

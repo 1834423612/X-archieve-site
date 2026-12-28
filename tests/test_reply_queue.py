@@ -166,6 +166,46 @@ class ReplyQueueTest(TestCase):
         self.assertTrue(crawl.control_target(self.db, "reader", "resume"))
         self.assertEqual(self.children()[0]["state"], "paused")
 
+    def test_parent_recovery_resumes_only_the_same_public_reply_checkpoint(self):
+        self.publish(row())
+        job = self.lease()
+        self.db.execute("UPDATE targets SET state='paused' WHERE handle='reader'")
+        jobs.process(self.db, job)
+        self.assertEqual(self.children()[0]["last_error_code"], "reply_scope_changed")
+        self.http.assert_not_called()
+        jobs.schedule(self.db)
+        self.assertEqual(self.children()[0]["state"], "paused")
+        self.db.execute("UPDATE targets SET state='syncing' WHERE handle='reader'")
+        with patch.dict("os.environ", {"ARCHIVE_REPLY_QUEUE_LIMIT": "0"}):
+            jobs.schedule(self.db)
+        self.assertEqual(self.children()[0]["state"], "paused")
+        jobs.schedule(self.db)
+        jobs.schedule(self.db)
+        self.assertEqual(len(self.children()), 1)
+        resumed = self.lease()
+        self.assertEqual(resumed["job_id"], job["job_id"])
+        self.assertEqual(resumed["payload"]["scope"], job["payload"]["scope"])
+        self.assertIsNone(resumed["last_error_code"])
+
+    def test_old_replies_get_a_turn_even_if_new_timeline_heads_keep_arriving(self):
+        self.publish(row())
+        self.db.execute("UPDATE jobs SET run_after=now()-interval '6 minutes' WHERE job_type='status'")
+        crawl.enqueue(self.db, [("handle", "fresh")])
+        with self.db.pipeline():
+            jobs.schedule(self.db)
+        self.assertEqual(self.lease()["payload"]["id"], "10")
+
+    def test_moved_owner_and_unavailable_post_cannot_resume_automatically(self):
+        self.publish(row())
+        self.db.execute("UPDATE jobs SET state='paused',last_error_code='reply_scope_changed' WHERE job_type='status'")
+        self.db.execute("UPDATE targets SET user_id='88' WHERE handle='reader'")
+        jobs.schedule(self.db)
+        self.assertEqual(self.children()[0]["state"], "paused")
+        self.db.execute("UPDATE targets SET user_id='9' WHERE handle='reader'")
+        self.db.execute("UPDATE posts SET availability='unavailable' WHERE post_id='10'")
+        jobs.schedule(self.db)
+        self.assertEqual(self.children()[0]["state"], "paused")
+
     def test_private_evidence_before_dispatch_or_after_lease_blocks_request(self):
         self.publish(row(), row("20"))
         job = self.lease()
