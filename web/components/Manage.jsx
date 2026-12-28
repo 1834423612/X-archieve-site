@@ -138,7 +138,8 @@ function Intake({ refresh, paidSearchConfigured }) {
         const result = await mutate("/capture", "POST", { url: value.trim() });
         setValue("");
         setMessage(
-          result.duplicate
+          result.linked ? "正在关联已有归档。"
+          : result.duplicate
             ? "此帖已添加过，已跳过重复抓取。可在帖子菜单更新归档快照。"
             : "已提交帖子链接，可在抓取管理中查看进度。",
         );
@@ -156,7 +157,7 @@ function Intake({ refresh, paidSearchConfigured }) {
           handle: value.trim().replace(/^@/, ""),
         });
         setValue("");
-        setMessage(result.duplicate ? "此账号已在同步列表中。" : "账号来源已保存。");
+        setMessage(result.linked ? "正在关联已有归档。" : result.duplicate ? "此账号已在同步列表中。" : "账号来源已保存。");
       }
       refresh();
     } catch (e) {

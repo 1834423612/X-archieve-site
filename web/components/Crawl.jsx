@@ -181,12 +181,13 @@ function Intake({ data, busy, submit }) {
   );
 }
 
-function summary({ queued, added, duplicates, excluded }) {
+function summary({ queued, added, duplicates, excluded, linked = 0 }) {
   return (
     [
       queued && "已加入 " + queued + " 条帖子",
       added && "新增 " + added + " 个同步账号",
-      duplicates && "跳过 " + duplicates + " 个重复项",
+      linked && "正在关联已有归档 " + linked + " 项",
+      duplicates > linked && "跳过 " + (duplicates - linked) + " 个重复项",
       excluded && "跳过 " + excluded + " 条已排除的帖子",
     ]
       .filter(Boolean)

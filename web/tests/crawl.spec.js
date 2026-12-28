@@ -46,7 +46,7 @@ test("手机批量提交，查看回复范围，暂停并恢复同一任务", as
       requests.push([url.pathname, req.postDataJSON()]);
       if (url.pathname === "/api/crawl") {
         return route.fulfill({
-          json: { queued: 1, added: 1, duplicates: 1, excluded: 0 },
+          json: { queued: 1, added: 1, duplicates: 2, linked: 1, excluded: 0 },
         });
       }
       if (url.pathname === "/api/jobs/71/pause")
@@ -85,6 +85,7 @@ test("手机批量提交，查看回复范围，暂停并恢复同一任务", as
   await input.fill(batch);
   await main.getByRole("button", { name: "加入队列" }).click();
   await expect(main.getByText(/跳过 1 个重复项/)).toBeVisible();
+  await expect(main.getByText(/正在关联已有归档 1 项/)).toBeVisible();
   await expect(input).toHaveValue("");
   const row = main.getByRole("listitem").filter({ hasText: job.target });
   await expect(row).toContainText("读书笔记");
