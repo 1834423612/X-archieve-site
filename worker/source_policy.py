@@ -12,12 +12,20 @@ ROUTE_FAMILY = {route: family for family, routes in _FAMILIES.items() for route 
 _REFUSALS = frozenset(
     {
         "protected",
+        "private",
+        "login_required",
+        "requires_login",
+        "authentication_required",
+        "post_protected",
+        "post_restricted",
+        "post_login_required",
+        "profile_protected",
+        "profile_restricted",
+        "profile_login_required",
         "denied",
         "restricted",
         "unauthorized",
         "forbidden",
-        "rate",
-        "rate_limited",
         "suspended",
         "blocked",
         "session",
@@ -26,6 +34,20 @@ _REFUSALS = frozenset(
         "timeline_owner_mismatch",
     }
 )
+
+
+def access_refused(reason):
+    """An explicit refusal wins over a generic retryable HTTP status."""
+    return isinstance(reason, str) and reason.lower() in _REFUSALS
+
+
+def private_retry_stop(*, failures=0, next_round=0):
+    """A page failure and an exhausted set of equivalent routes have separate budgets."""
+    if failures >= 5:
+        return "同一页连续失败 5 次，已停止自动重试。保留已有进度，可手动继续。"
+    if next_round > 3:
+        return "已补查 3 轮，仍有内容无法核对。已停止自动重试，保留已有进度。"
+    return None
 
 
 def timeline_routes(private=False):
@@ -52,7 +74,7 @@ def can_switch(*, status, reason=None, retry_after=None, private=False):
     None is a transport/validation failure already classified as retryable.
     A missing private object is *not* evidence of a missing operation.
     """
-    if retry_after or reason in _REFUSALS:
+    if retry_after or access_refused(reason) or reason in ("rate", "rate_limited"):
         return False
     if status == 404:
         return not private or reason == "route_not_found"

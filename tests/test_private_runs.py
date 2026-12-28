@@ -350,7 +350,7 @@ class AccountRuns(TestCase):
 
     def test_repeated_reply_failures_back_off_and_finish_under_the_original_grant(self):
         self.recover_posts()
-        for index, seconds in enumerate((300, 900, 3600, 21600, 21600), 1):
+        for index, seconds in enumerate((300, 900), 1):
             run = self.summary()["run"]
             self.assertEqual(run["state"], "retry")
             self.assertTrue(run["partial"])
@@ -378,20 +378,20 @@ class AccountRuns(TestCase):
         self.respond({"code": 200, "results": [post("12")]})
         self.assertEqual(self.summary()["run"]["state"], "done")
 
-    def test_three_consistently_blank_rounds_stop_but_an_outage_is_not_an_empty_round(self):
+    def test_three_consistently_blank_rounds_stop(self):
         self.recover_posts()
         empty = {"code": 200, "results": [], "pageState": "end"}
-        for cycle in range(6):
-            self.respond({"code": 500} if cycle == 2 else empty)
+        for cycle in range(3):
+            self.respond(empty)
             self.respond(empty)
             run = self.summary()["run"]
-            self.assertEqual(run["state"], "failed" if cycle == 5 else "retry")
+            self.assertEqual(run["state"], "failed" if cycle == 2 else "retry")
             self.assertTrue(run["partial"])
         self.assertIn("空", self.summary()["run"]["message"])
         self.assertEqual(self.summary()["saved"], 1)
         self.advance()
         runs.tick()
-        self.assertEqual(self.launch.call_count, 16)
+        self.assertEqual(self.launch.call_count, 10)
 
     def test_failing_lists_followed_by_empty_article_are_not_a_complete_scan(self):
         self.start()
@@ -625,6 +625,78 @@ class AccountRuns(TestCase):
         self.assertEqual(self.launch.call_args.args[0], {"kind": "timeline", "target": "id:42"})
         self.assertEqual(self.summary()["run"]["retries"], 2)
 
+    def test_private_page_stops_after_five_failures_and_manual_restart_keeps_cursor(self):
+        self.start()
+        runs.tick()
+        self.respond({"code": 200, "results": [post()], "cursor": {"bottom": "p2"}})
+        for _ in range(5):
+            self.respond({"code": 502, "reason": "transport"})
+        run = self.summary()["run"]
+        self.assertEqual((run["state"], run["retries"], run["nextAt"]), ("failed", 5, None))
+        self.assertTrue(run["partial"])
+        self.assertIn("停止", run["message"])
+        self.advance()
+        runs.tick()
+        self.assertEqual(self.launch.call_count, 7)
+        self.assertEqual(self.summary()["saved"], 1)
+        self.assertEqual(self.send("run", id=self.jid, action="next", confirm=True).status_code, 202)
+        self.assertEqual(self.respond({"code": 200, "results": [post("12")]})["cursor"], "p2")
+        self.assertEqual(self.summary()["run"]["state"], "done")
+
+    def test_successful_pages_with_provider_wait_do_not_consume_failure_budget(self):
+        self.start()
+        runs.tick()
+        for index in range(6):
+            self.respond({"code": 200, "results": [post(str(20 + index))],
+                          "cursor": {"bottom": f"p{index}"}, "retryAfter": 360})
+            self.db.execute("UPDATE private_fx_requests SET pause_until=NULL")
+        self.respond({"code": 200, "results": [post("26")]})
+        self.assertEqual(self.summary()["saved"], 7)
+        self.assertEqual(self.summary()["run"]["state"], "done")
+
+    def test_delayed_recovery_from_legacy_run_cannot_start_a_fourth_round(self):
+        self.recover_posts()
+        self.db.execute("UPDATE private_fx_runs SET recovery_round=4")
+        runs.tick()
+        run = self.summary()["run"]
+        self.assertEqual((run["state"], run["nextAt"]), ("failed", None))
+        self.assertEqual(self.summary()["saved"], 1)
+        self.assertEqual(self.launch.call_count, 4)
+
+    def test_old_over_budget_run_stops_even_before_delayed_retry_is_due(self):
+        self.start()
+        self.db.execute("""UPDATE private_fx_runs SET state='retry',retries=6,requests=6,
+                           due_at=now()+interval '6 hours'""")
+        runs.tick()
+        run = self.summary()["run"]
+        self.assertEqual((run["state"], run["nextAt"]), ("failed", None))
+        self.assertEqual(run["requests"], 6)
+        self.advance()
+        runs.tick()
+        self.launch.assert_not_called()
+
+    def test_denial_stops_even_if_wrapped_in_a_retryable_response(self):
+        self.start()
+        runs.tick()
+        self.respond({"code": 404, "reason": "protected"})
+        self.assertEqual(self.summary()["run"]["state"], "failed")
+        self.advance()
+        runs.tick()
+        self.assertEqual(self.launch.call_count, 2)
+
+    def test_failing_reply_lists_do_not_restart_after_three_recovery_rounds(self):
+        self.recover_posts()
+        for _ in range(3):
+            self.respond({"code": 500})
+            self.respond({"code": 503})
+        run = self.summary()["run"]
+        self.assertEqual((run["state"], run["nextAt"]), ("failed", None))
+        self.assertTrue(run["partial"])
+        self.assertEqual(self.summary()["saved"], 1)
+        self.advance()
+        runs.tick()
+        self.assertEqual(self.launch.call_count, 10)
+
     def test_retry_preserves_author_and_cursor_past_login_expiry(self):
         self.start()
         runs.tick()
@@ -633,7 +705,7 @@ class AccountRuns(TestCase):
         runs.tick()
         self.db.execute("update private_fx_admin set expires_at=now()-interval '1 minute'")
         self.launch.side_effect = TimeoutError
-        for attempt in range(1, 8):
+        for attempt in range(1, 5):
             self.advance()
             runs.tick()
             runs.tick()

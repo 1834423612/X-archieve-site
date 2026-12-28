@@ -4,7 +4,12 @@ from psycopg.types.json import Jsonb
 
 from . import private_fx as fx
 from .ingest import guard
-from .source_policy import ROUTE_FAMILY, status_routes, timeline_routes
+from .source_policy import (
+    ROUTE_FAMILY,
+    private_retry_stop,
+    status_routes,
+    timeline_routes,
+)
 
 LISTINGS = timeline_routes(private=True)
 SINGLE = status_routes(private=True)
@@ -150,6 +155,9 @@ def transition(db, run, *, accepted=False, complete=False, blank=False, retry_af
         empty = True
         retries = run["retries"] + 1
         message = "当前可用接口均未能返回数据，保留各自的断点，稍后再试。"
+    if state == "retry" and (stop := private_retry_stop(next_round=recovery)):
+        state, message = "failed", stop
+        recovery = run["recovery_round"]  # No new round was actually scheduled.
     quota = None
     if state != "failed":
         if retry_after:

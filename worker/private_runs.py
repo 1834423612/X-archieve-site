@@ -11,7 +11,7 @@ from . import private_fx as fx
 from . import private_routing as routing
 from . import supervisor
 from .ingest import guard
-from .source_policy import can_switch
+from .source_policy import access_refused, can_switch, private_retry_stop
 
 admin = Blueprint("fx_admin", __name__, url_prefix="/api/private-fx")
 admin.register_error_handler(fx.Refused, fx.refused)
@@ -186,9 +186,24 @@ def _quota(db, run, until):
     )
 
 
+def _stop_if_exhausted(db, run, *, increment=False):
+    failures = run["retries"] + int(increment)
+    reason = private_retry_stop(failures=failures, next_round=run["recovery_round"])
+    if not reason:
+        return False
+    db.execute(
+        """UPDATE private_fx_runs SET state='failed',message=%s,retries=%s,due_at=NULL,
+               changed_at=clock_timestamp() WHERE run_id=%s AND state=%s AND changed_at=%s""",
+        (reason, failures, run["run_id"], run["state"], run["changed_at"]),
+    )
+    return True
+
+
 def _retry(db, run, message, seconds=0, *, switch_profile=False):
     # An interrupted request stays charged. Only the still-current run can be
     # deferred. Neither a late failure nor a worker restart can undo a stop.
+    if _stop_if_exhausted(db, run, increment=True):
+        return
     quota = fx._budget(db, run["session_tag"])["quotaAt"]
     if quota:
         _quota(db, run, quota)
@@ -280,6 +295,7 @@ def _advance(db, run, payload, response, uid, more):
         state, message = "retry", "连续多页没有符合条件的帖子，稍后继续翻页。"
     elif cycle or (not empty and not filtered and repeat >= 2 and more):
         state, message = "retry", "来源反复返回相同页面，稍后从断点继续。"
+    stalled = state == "retry"
     if response.get("retryAfter") and state != "done":
         state, message = "retry", "来源要求暂停，已保存当前进度。"
     if timeline:
@@ -304,18 +320,23 @@ def _advance(db, run, payload, response, uid, more):
         if run["listing"] not in routing.REPLIES and state == "done":
             routing.transition(db, run, accepted=True, complete=True, retry_after=wait)
             return
-    retries = run["retries"] + 1 if state == "retry" else 0
+    # A saved page with an explicit wait made progress. Counting that wait
+    # as a failure can otherwise abort a healthy, rate-limited scan.
+    retries = run["retries"] + 1 if stalled else 0
+    if stop := private_retry_stop(failures=retries):
+        state, message = "failed", stop
     delay = fx.INTERVAL
     quota = None
-    if state != "done":
+    if state not in ("done", "failed"):
         budget = fx._budget(db, run["session_tag"])
         quota = budget["quotaAt"]
         if quota:
             state, message = "quota", fx.QUOTA_MESSAGE
         elif state == "retry":
-            delay = RETRY_DELAYS[min(retries - 1, len(RETRY_DELAYS) - 1)]
             if response.get("retryAfter"):
                 delay = max(fx.INTERVAL, min(int(response["retryAfter"]), 2147483647))
+            else:
+                delay = RETRY_DELAYS[min(retries - 1, len(RETRY_DELAYS) - 1)]
     if not db.execute(
         """UPDATE private_fx_runs SET state=%s, target_uid=coalesce(target_uid,%s),alternate_profile=false,
         pages=pages+%s, page_tag=%s,repeats=%s, message=%s,retries=%s,
@@ -417,6 +438,8 @@ def _request(run, prepared):
     try:
         fx._finish(seq, target, tag, payload, response, on_success=progress)
     except fx.Refused as exc:
+        if access_refused(response.get("reason")):
+            raise
         if response.get("reason") != "transport" and can_switch(
             private=True,
             status=response.get("code"),
@@ -470,6 +493,10 @@ def tick():
                         (run["job_id"],),
                     ).fetchone():
                         return 5
+                # Older workers could leave a six-hour retry pending indefinitely.
+                # End it before waiting for the deadline or reserving another call.
+                if _stop_if_exhausted(db, run):
+                    return 0.1
                 if run["wait"] and run["wait"] > 0:
                     if run["wait"] > 5:
                         _revalidate(db, run)

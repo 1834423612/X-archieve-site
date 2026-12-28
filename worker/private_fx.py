@@ -462,7 +462,7 @@ def dashboard(db):
            recovery_round AS "recoveryRound",
            (kind='timeline' AND CASE WHEN state='done'
                 THEN listing NOT IN ('replies','profile_replies')
-                ELSE fallback_listing IS NOT NULL OR recovery_round>0 OR empty_rounds>0 END) AS partial
+                ELSE state='failed' OR fallback_listing IS NOT NULL OR recovery_round>0 OR empty_rounds>0 END) AS partial
         FROM private_fx_runs
         WHERE job_id=ANY(%s::bigint[]) OR state IN ('running','queued','waiting')
     """,
