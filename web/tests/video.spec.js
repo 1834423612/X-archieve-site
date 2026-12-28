@@ -224,11 +224,25 @@ test.describe("触屏自动播放", () => {
       12,
       0,
     );
-    await sound.tap();
-    await expect(video).toHaveJSProperty("muted", false);
-    await expect(badge).toBeVisible();
-    await sound.tap();
-    await expect(video).toHaveJSProperty("muted", true);
+    // Retrying locator.tap during the pressed animation can scroll the
+    // button behind the sticky header. Tap the same visible point twice.
+    const point = {
+      x: circle.x + circle.width / 2,
+      y: circle.y + circle.height / 2,
+    };
+    const scroll = await page.evaluate(() => window.scrollY);
+    for (const muted of [false, true]) {
+      await expect(badge).toBeVisible();
+      expect(
+        await sound.evaluate(
+          (button, { x, y }) => button.contains(document.elementFromPoint(x, y)),
+          point,
+        ),
+      ).toBe(true);
+      await page.touchscreen.tap(point.x, point.y);
+      await expect(video).toHaveJSProperty("muted", muted);
+      expect(await page.evaluate(() => window.scrollY)).toBe(scroll);
+    }
     await video.dispatchEvent("pointerdown", {
       pointerType: "touch",
       pointerId: 5,
