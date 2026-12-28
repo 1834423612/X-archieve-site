@@ -3,6 +3,8 @@
 import Link from "next/link";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import Icon from "./Icon";
+import AuthorCleanupButton from "./AuthorCleanupButton";
+import { useInlineCleanup } from "./InlineCleanup";
 import { AuthorName, Avatar } from "./Shared";
 import { mutate } from "./client";
 import { button, iconButton, primary } from "./styles";
@@ -28,6 +30,7 @@ export function PostPopover({
   const [mode, setMode] = useState(null);
   const close = () => {
     clearTimeout(timer.current);
+    if (panel.current?.querySelector("dialog[open]")) return;
     panel.current?.close();
     setMode(null);
   };
@@ -225,6 +228,7 @@ export function AuthorCard({ author }) {
             >
               搜索此作者
             </Link>
+            <AuthorCleanupButton author={author} />
           </div>
         </div>
       )}
@@ -278,7 +282,9 @@ function Recapture({ id }) {
   );
 }
 
-export function PostMenu({ id, detail }) {
+export function PostMenu({ post, detail }) {
+  const { id } = post;
+  const cleanup = useInlineCleanup();
   const target = "/posts/" + encodeURIComponent(id);
   return (
     <PostPopover
@@ -310,6 +316,38 @@ export function PostMenu({ id, detail }) {
             查看历史版本
           </Link>
           {/^\d+$/.test(id) && <Recapture id={id} />}
+          {cleanup && (
+            <>
+              <button
+                type="button"
+                className={menuItem}
+                onClick={() => {
+                  close();
+                  cleanup.toggle(post);
+                }}
+              >
+                <Icon icon="lucide:list-checks" />
+                {cleanup.active
+                  ? cleanup.has(id)
+                    ? "移出多选"
+                    : "加入多选"
+                  : "多选帖子"}
+              </button>
+              {!cleanup.active && (
+                <button
+                  type="button"
+                  className={menuItem + " text-danger"}
+                  onClick={() => {
+                    close();
+                    cleanup.review(post);
+                  }}
+                >
+                  <Icon icon="lucide:trash-2" />
+                  删除这条帖子
+                </button>
+              )}
+            </>
+          )}
         </>
       )}
     </PostPopover>

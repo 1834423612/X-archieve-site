@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useLayoutEffect, useRef, useState } from "react";
+import { useInlineCleanup } from "./InlineCleanup";
 import Icon from "./Icon";
 import { mutate } from "./client";
 import { iconButton, primary } from "./styles";
@@ -142,6 +143,7 @@ function Links({ section, open, close, drawer = false, bottom = false }) {
 }
 
 export function Navigation({ section, open }) {
+  const selecting = useInlineCleanup()?.active;
   return (
     <>
       <aside
@@ -187,7 +189,7 @@ export function Navigation({ section, open }) {
       </aside>
       <div className="fixed inset-x-4 bottom-[calc(4px+env(safe-area-inset-bottom))] z-30 min-[680px]:hidden">
         <Links section={section} bottom />
-        {!["crawl", "exports", "manage", "posts"].includes(section) && (
+        {!selecting && !["crawl", "exports", "manage", "posts"].includes(section) && (
           <button
             aria-label="备份帖子"
             className="absolute right-0 bottom-[calc(100%+12px)] grid size-14 place-items-center rounded-full bg-accent text-white shadow-lg motion-safe:transition-transform motion-safe:duration-150 motion-safe:active:scale-95"

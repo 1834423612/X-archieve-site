@@ -7,7 +7,14 @@ import Icon from "./Icon";
 import { previewText, textParts } from "./post-text.mjs";
 import Share from "./Share";
 import { actionIcon, AuthorCard, PostMenu } from "./PostMenus";
-import { readFeed, rememberPostMarks, saveFeed } from "./reading-position";
+import {
+  readFeed,
+  rememberPostMarks,
+  saveFeed,
+  forgetPosts,
+  prunePages,
+} from "./reading-position";
+import { PostCleanupButton, useInlineCleanup } from "./InlineCleanup";
 import { useViewState } from "./useViewMemory";
 import {
   button,
@@ -378,6 +385,7 @@ function PostSource({ post, tile = false }) {
 }
 
 function Quote({ id, known }) {
+  const removed = useInlineCleanup()?.isRemoved(id);
   const ref = useRef(null);
   const [visible, setVisible] = useState(false);
   useEffect(() => {
@@ -394,20 +402,22 @@ function Quote({ id, known }) {
     return () => observer.disconnect();
   }, [known]);
   const { data, error } = useResource(
-    visible && known === undefined ? postUrl(id) : null,
+    visible && !removed && known === undefined ? postUrl(id) : null,
   );
-  const quoted = known === undefined ? data?.post : known;
-  const unavailable = error || known === null;
+  const quoted = removed ? null : known === undefined ? data?.post : known;
+  const unavailable = removed || error || known === null;
   const text = quoted?.text || quoted?.article || "";
   const summary = previewText(text);
   return (
     <div
       ref={ref}
-      className="mt-3 overflow-hidden rounded-2xl border border-outline transition-[background-color,box-shadow] duration-200 hover:bg-content/[0.03] focus-within:bg-content/[0.03]"
+      className="relative mt-3 overflow-hidden rounded-2xl border border-outline transition-[background-color,box-shadow] duration-200 hover:bg-content/[0.03] focus-within:bg-content/[0.03]"
     >
       {unavailable ? (
         <p className="bg-surface p-3 text-[15px] leading-5 text-secondary">
-          {known === null ? "引用的帖子不可用" : "暂时无法读取引用的帖子"}
+          {removed || known === null
+            ? "引用的帖子不可用"
+            : "暂时无法读取引用的帖子"}
         </p>
       ) : (
         <Link
@@ -418,7 +428,7 @@ function Quote({ id, known }) {
         >
           {quoted ? (
             <>
-              <div className="flex h-6 items-center gap-1 text-secondary">
+              <div className="flex h-6 items-center gap-1 pr-8 text-secondary">
                 <span className="shrink-0 [&>span]:size-6! [&>span]:text-xs!">
                   <Avatar author={quoted.author} small />
                 </span>
@@ -431,7 +441,7 @@ function Quote({ id, known }) {
                   </span>
                 )}
                 <time
-                  className="shrink-0"
+                  className="shrink-0 max-[390px]:hidden"
                   dateTime={quoted.createdAt || undefined}
                   title={dateLabel(quoted.createdAt, true)}
                 >
@@ -465,6 +475,7 @@ function Quote({ id, known }) {
           )}
         </Link>
       )}
+      {quoted && <PostCleanupButton post={quoted} quoted />}
       {!!quoted?.media?.length && (
         <div className="[&>div]:mt-0! [&>div>button]:rounded-none! [&>div>[role=group]]:rounded-none!">
           <MediaGrid
@@ -700,6 +711,9 @@ function PostCard({
 }) {
   const router = useRouter();
   const author = post.author;
+  const cleanup = useInlineCleanup();
+  const selected = cleanup?.has(post.id);
+  if (cleanup?.isRemoved(post.replyTo)) parent = null;
   const href = postUrl(post.id);
   const metrics = post.metrics || {};
   const { renderActions, error, bookmark, share } = usePostActions({
@@ -735,12 +749,19 @@ function PostCard({
           "flex min-w-0 flex-1 gap-x-1 text-[15px] leading-5 " +
           (detail
             ? "flex-col items-start [&>span]:max-w-full [&>button]:max-w-full"
-            : "items-baseline")
+            : "items-baseline max-[420px]:flex-wrap max-[420px]:[&>button]:max-w-[calc(100%-4.25rem)]")
         }
       >
         <AuthorCard author={author} />
         {author.handle && (
-          <span className="min-w-0 truncate text-secondary">
+          <span
+            className={
+              "min-w-0 truncate text-secondary " +
+              (!detail
+                ? "max-[420px]:order-last max-[420px]:w-full max-[420px]:text-[13px]"
+                : "")
+            }
+          >
             @{author.handle}
           </span>
         )}
@@ -759,7 +780,8 @@ function PostCard({
           </>
         )}
       </div>
-      <PostMenu id={post.id} detail={detail} />
+      <PostCleanupButton post={post} />
+      <PostMenu post={post} detail={detail} />
     </header>
   );
   const actions = renderActions("feed");
@@ -860,23 +882,25 @@ function PostCard({
   return (
     <article
       id={detail ? "focused-post" : undefined}
+      data-post-id={post.id}
+      data-selected={!!selected}
       data-reading-item={"post-" + (post.eventId || post.id)}
       className={
         tile
           ? "group/tile relative aspect-square min-w-0 bg-surface"
-          : "relative min-w-0 bg-canvas px-4 pt-3 " +
+          : "relative min-w-0 bg-canvas px-4 pt-3 data-[selected=true]:bg-accent/[.07] data-[selected=true]:shadow-[inset_3px_0_var(--color-accent)] " +
             (detail
               ? "scroll-mt-[53px] border-b border-line"
               : "cursor-pointer pb-3 transition-colors duration-200 hover:bg-hover")
       }
       onClick={(e) => {
         if (
-          detail ||
           e.target.closest("a,button,input,dialog,video,label,summary") ||
           window.getSelection()?.toString()
         )
           return;
-        router.push(href);
+        if (cleanup?.active) cleanup.toggle(post);
+        else if (!detail) router.push(href);
       }}
     >
       {linkedAbove && parent && (
@@ -899,18 +923,20 @@ function PostCard({
             tile
           />
           <PostSource post={post} tile />
-          <div className="absolute inset-x-0 bottom-0 flex h-9 items-center justify-between bg-gradient-to-t from-black/75 to-transparent px-1 text-white transition-opacity group-focus-within/tile:opacity-100 group-hover/tile:opacity-100 pointer-fine:opacity-0">
-            <Link
-              className={actionIcon}
-              aria-label="打开帖子"
-              title={post.text}
-              href={href}
-            >
-              <Icon icon="lucide:arrow-up-right" size={18} />
-            </Link>
-            {bookmark}
-            <div className="mr-2 flex">{share}</div>
-          </div>
+          {!cleanup?.active && (
+            <div className="absolute inset-x-0 bottom-0 flex h-9 items-center justify-between bg-gradient-to-t from-black/75 to-transparent px-1 text-white transition-opacity group-focus-within/tile:opacity-100 group-hover/tile:opacity-100 pointer-fine:opacity-0">
+              <Link
+                className={actionIcon}
+                aria-label="打开帖子"
+                title={post.text}
+                href={href}
+              >
+                <Icon icon="lucide:arrow-up-right" size={18} />
+              </Link>
+              {bookmark}
+              <div className="mr-2 flex">{share}</div>
+            </div>
+          )}
           {error && <ErrorBox text={error} />}
         </>
       ) : (
@@ -1010,12 +1036,17 @@ function FeedResults({
   first,
 }) {
   const [extra, setExtra] = useState(() => readFeed(endpoint));
+  const cleanup = useInlineCleanup();
   const [busy, setBusy] = useState(false);
   const [moreError, setMoreError] = useState("");
   const [marks, setMarks] = useState({});
   useLayoutEffect(() => {
-    saveFeed(endpoint, extra, marks);
-  }, [endpoint, extra, marks]);
+    saveFeed(
+      endpoint,
+      cleanup?.deleted.size ? prunePages(extra, cleanup.deleted) : extra,
+      marks,
+    );
+  }, [endpoint, extra, marks, cleanup?.deleted]);
   if (first.error) return <ErrorBox text={first.error} retry={retry} />;
   if (!first.data) return <Loading />;
   const combined = new Map(
@@ -1024,12 +1055,14 @@ function FeedResults({
       { ...p, ...marks[p.id] },
     ]),
   );
-  const posts = [...combined.values()].filter((p) =>
-    section === "likes"
-      ? p.liked
-      : section === "bookmarks"
-        ? p.bookmarked
-        : true,
+  const posts = [...combined.values()].filter(
+    (p) =>
+      !cleanup?.isRemoved(p.id) &&
+      (section === "likes"
+        ? p.liked
+        : section === "bookmarks"
+          ? p.bookmarked
+          : true),
   );
   const byId = new Map(posts.map((post) => [post.id, post]));
   const cursor = extra ? extra.nextCursor : first.data.nextCursor;
@@ -1065,7 +1098,7 @@ function FeedResults({
         ];
   return (
     <>
-      {!posts.length && (
+      {!posts.length && !cursor && (
         <Empty
           title={title}
           info={info}
@@ -1145,7 +1178,9 @@ export function Feed({ section, id, filters, revision, retry }) {
           : filters.kind,
     collection: { likes: "liked", bookmarks: "bookmarked" }[section],
   });
-  const first = useResource(endpoint, revision);
+  const cleanup = useInlineCleanup();
+  const currentRevision = revision + (cleanup?.deleted.size ?? 0);
+  const first = useResource(endpoint, currentRevision, true);
   const [count, setCount] = useState(null);
   const media =
     section === "media" || (section === "authors" && filters.kind === "media");
@@ -1159,7 +1194,7 @@ export function Feed({ section, id, filters, revision, retry }) {
       const data = await api(endpoint);
       setCount({
         endpoint,
-        revision,
+        revision: currentRevision,
         total: data.total ?? (!data.nextCursor ? data.posts.length : null),
       });
     } catch {
@@ -1176,7 +1211,7 @@ export function Feed({ section, id, filters, revision, retry }) {
         filters={filters}
         key={JSON.stringify(filters)}
         total={
-          (count?.endpoint === endpoint && count.revision === revision
+          (count?.endpoint === endpoint && count.revision === currentRevision
             ? count.total
             : null) ??
           first.data?.total ??
@@ -1202,16 +1237,24 @@ export function Feed({ section, id, filters, revision, retry }) {
 }
 
 export function PostDetail({ id, revision, retry }) {
-  const { data, error } = useResource(postUrl(id), revision);
+  const cleanup = useInlineCleanup();
+  const { data: original, error } = useResource(postUrl(id), revision);
+  const data =
+    original && !cleanup?.isRemoved(id)
+      ? {
+          ...original,
+          replies: original.replies.filter((p) => !cleanup?.isRemoved(p.id)),
+        }
+      : null;
   useEffect(() => {
-    if (!data) return;
+    if (!original) return;
     const anchor = window.location.hash.slice(1);
     if (anchor !== "versions" && anchor !== "replies") return;
     const el = document.getElementById(anchor);
     if (!el) return;
     if (anchor === "versions") el.open = true;
     el.scrollIntoView();
-  }, [data]);
+  }, [original]);
   const [marks, setMarks] = useState({});
   const onMarks = (id, value) =>
     setMarks((old) => ({ ...old, [id]: { ...old[id], ...value } }));
@@ -1220,7 +1263,9 @@ export function PostDetail({ id, revision, retry }) {
     parentId && data.parent === undefined ? postUrl(parentId) : null,
     revision,
   );
-  const parent = data?.parent ?? fallback.data?.post;
+  const parent = cleanup?.isRemoved(parentId)
+    ? null
+    : (data?.parent ?? fallback.data?.post);
   const positioned = useRef(false);
   useLayoutEffect(() => {
     if (!parent || positioned.current || window.location.hash) return;
@@ -1244,6 +1289,7 @@ export function PostDetail({ id, revision, retry }) {
     setRemoveError("");
     try {
       await mutate(postUrl(id), "DELETE");
+      forgetPosts([id]);
       router.replace("/");
     } catch (e) {
       setRemoveError(e.message);

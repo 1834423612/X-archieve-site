@@ -38,7 +38,7 @@ export function mutate(path, method, value) {
   });
 }
 
-export function useResource(path, revision = 0) {
+export function useResource(path, revision = 0, keepVisible = false) {
   const [result, set] = useState(null);
   const key = JSON.stringify([path, revision]);
   useEffect(() => {
@@ -46,7 +46,7 @@ export function useResource(path, revision = 0) {
     const controller = new AbortController();
     api(path, { signal: controller.signal }).then(
       (data) => {
-        if (!controller.signal.aborted) set({ key, data });
+        if (!controller.signal.aborted) set({ key, path, data });
       },
       (error) => {
         if (!controller.signal.aborted) set({ key, error: error.message });
@@ -54,7 +54,9 @@ export function useResource(path, revision = 0) {
     );
     return () => controller.abort();
   }, [path, key]);
-  return result?.key === key ? result : {};
+  return result?.key === key || (keepVisible && path && result?.path === path)
+    ? result
+    : {};
 }
 
 export function localMedia(url) {

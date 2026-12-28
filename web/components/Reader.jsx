@@ -15,6 +15,7 @@ import { Feed, PostDetail } from "./Timeline";
 import { Crawl } from "./Crawl";
 import Exports from "./Exports";
 import { Manage } from "./Manage";
+import { InlineCleanupProvider } from "./InlineCleanup";
 import StorageUsage from "./StorageUsage";
 import { useResource, queryPath } from "./client";
 import { hasPreviousView } from "./reading-position";
@@ -197,6 +198,7 @@ export default function Reader({ section, id, filters }) {
   useReadingHistory(JSON.stringify([section, id, filters]));
   const [revision, setRevision] = useState(0);
   const [statusRevision, setStatusRevision] = useState(0);
+  const [cleanupRevision, setCleanupRevision] = useState(0);
   const [dialog, setDialog] = useState(null);
   // Each opening owns its close callback, even if a pending capture finishes later.
   const trigger = useRef(null);
@@ -222,14 +224,19 @@ export default function Reader({ section, id, filters }) {
   );
   const [message, notify] = useState("");
   const refresh = useCallback(() => setRevision((x) => x + 1), []);
-  const status = useResource("/status", revision + statusRevision);
+  const status = useResource(
+    "/status",
+    revision + statusRevision + cleanupRevision,
+  );
   const accounts = useResource(
     section === "authors" && !id ? "/accounts" : "/accounts?limit=5",
-    revision,
+    revision + cleanupRevision,
+    true,
   );
   const profile = useResource(
     section === "authors" && id ? "/accounts/" + encodeURIComponent(id) : null,
-    revision,
+    revision + cleanupRevision,
+    true,
   );
   const actions = { refresh, status, notify };
   const gesture = useRef(null);
@@ -320,104 +327,116 @@ export default function Reader({ section, id, filters }) {
     }
   }
   return (
-    <div className="mx-auto flex min-h-dvh w-full justify-center min-[1070px]:pr-2.5">
-      <a
-        className="fixed -top-16 z-50 rounded bg-content px-3 py-2 text-canvas focus:top-2"
-        href="#reading"
-      >
-        跳到正文
-      </a>
-      <Navigation section={section} open={open} />
-      <div
-        className="min-h-dvh w-full min-w-0 max-w-[600px] border-line pb-[calc(80px+env(safe-area-inset-bottom))] min-[600px]:border-x min-[680px]:pb-16"
-        onTouchStart={(e) => {
-          gesture.current =
-            !section &&
-            e.touches.length === 1 &&
-            !e.target.closest(
-              "dialog,button,input,video,textarea,select,[data-count],[contenteditable=true]",
-            )
-              ? e.touches[0]
-              : null;
-        }}
-        onTouchMove={(e) => {
-          const start = gesture.current;
-          if (
-            start &&
-            (e.touches.length !== 1 ||
-              Math.abs(e.touches[0].clientY - start.clientY) > 50)
-          )
-            gesture.current = null;
-        }}
-        onTouchEnd={swipe}
-        onTouchCancel={() => {
-          gesture.current = null;
-        }}
-      >
-        <TopBar
-          {...{ section, id, filters, profile, accounts, open }}
-          drawerButton={drawerButton}
-          drawerOpen={dialog?.name === "drawer"}
-        />
-        <main id="reading" className="min-w-0 focus:outline-none" tabIndex={-1}>
-          {!section && <Composer done={done} />}
-          {section === "media" && <StorageUsage revision={revision} />}
-          {section === "crawl" ? (
-            <Crawl onChange={() => setStatusRevision((r) => r + 1)} />
-          ) : section === "exports" ? (
-            <Exports />
-          ) : section === "manage" ? (
-            <Manage status={status} refresh={refresh} />
-          ) : section === "authors" ? (
-            id ? (
-              <Profile {...{ profile, filters, revision, actions }} />
-            ) : (
-              <Authors {...{ accounts, actions, filters }} />
-            )
-          ) : section === "posts" ? (
-            <PostDetail id={id} revision={revision} retry={refresh} />
-          ) : (
-            <Feed
-              section={section}
-              filters={filters}
-              revision={revision}
-              retry={refresh}
-            />
-          )}
-        </main>
-      </div>
-      <Sidebar {...{ section, id, filters, actions, accounts, open }} />
-      {dialog?.name === "drawer" && <Drawer {...{ section, open, close }} />}
-      {dialog?.name === "capture" && (
-        <ArchiveDialog name="备份帖子" close={close}>
-          <Composer
-            modal
-            done={(text) => {
-              close();
-              done(text);
-            }}
-          />
-        </ArchiveDialog>
-      )}
-      {dialog?.name === "settings" && <Settings close={close} />}
-      {dialog?.name === "stats" && (
-        <Summary status={status} retry={refresh} close={close} />
-      )}
-      {message && (
-        <div
-          role="status"
-          className="archive-toast fixed bottom-24 left-1/2 z-50 flex w-max max-w-[94vw] -translate-x-1/2 items-center gap-4 rounded-lg bg-[#0076bc] px-4 py-3 text-white shadow-lg min-[680px]:bottom-10"
+    <InlineCleanupProvider
+      key={JSON.stringify([section, id, filters])}
+      focusedId={section === "posts" ? id : null}
+      onRemoved={() => setCleanupRevision((n) => n + 1)}
+    >
+      <div className="mx-auto flex min-h-dvh w-full justify-center min-[1070px]:pr-2.5">
+        <a
+          className="fixed -top-16 z-50 rounded bg-content px-3 py-2 text-canvas focus:top-2"
+          href="#reading"
         >
-          <span className="wrap-anywhere">{message}</span>
-          <Link
-            className="shrink-0 font-bold hover:underline"
-            onClick={() => notify("")}
-            href="/crawl"
+          跳到正文
+        </a>
+        <Navigation section={section} open={open} />
+        <div
+          className="min-h-dvh w-full min-w-0 max-w-[600px] border-line pb-[calc(80px+env(safe-area-inset-bottom))] min-[600px]:border-x min-[680px]:pb-16"
+          onTouchStart={(e) => {
+            gesture.current =
+              !section &&
+              e.touches.length === 1 &&
+              !e.target.closest(
+                "dialog,button,input,video,textarea,select,[data-count],[contenteditable=true]",
+              )
+                ? e.touches[0]
+                : null;
+          }}
+          onTouchMove={(e) => {
+            const start = gesture.current;
+            if (
+              start &&
+              (e.touches.length !== 1 ||
+                Math.abs(e.touches[0].clientY - start.clientY) > 50)
+            )
+              gesture.current = null;
+          }}
+          onTouchEnd={swipe}
+          onTouchCancel={() => {
+            gesture.current = null;
+          }}
+        >
+          <TopBar
+            {...{ section, id, filters, profile, accounts, open }}
+            drawerButton={drawerButton}
+            drawerOpen={dialog?.name === "drawer"}
+          />
+          <main
+            id="reading"
+            className="min-w-0 focus:outline-none"
+            tabIndex={-1}
           >
-            查看队列
-          </Link>
+            {!section && <Composer done={done} />}
+            {section === "media" && (
+              <StorageUsage revision={revision + cleanupRevision} />
+            )}
+            {section === "crawl" ? (
+              <Crawl onChange={() => setStatusRevision((r) => r + 1)} />
+            ) : section === "exports" ? (
+              <Exports />
+            ) : section === "manage" ? (
+              <Manage status={status} refresh={refresh} />
+            ) : section === "authors" ? (
+              id ? (
+                <Profile {...{ profile, filters, revision, actions }} />
+              ) : (
+                <Authors {...{ accounts, actions, filters }} />
+              )
+            ) : section === "posts" ? (
+              <PostDetail id={id} revision={revision} retry={refresh} />
+            ) : (
+              <Feed
+                section={section}
+                filters={filters}
+                revision={revision}
+                retry={refresh}
+              />
+            )}
+          </main>
         </div>
-      )}
-    </div>
+        <Sidebar {...{ section, id, filters, actions, accounts, open }} />
+        {dialog?.name === "drawer" && <Drawer {...{ section, open, close }} />}
+        {dialog?.name === "capture" && (
+          <ArchiveDialog name="备份帖子" close={close}>
+            <Composer
+              modal
+              done={(text) => {
+                close();
+                done(text);
+              }}
+            />
+          </ArchiveDialog>
+        )}
+        {dialog?.name === "settings" && <Settings close={close} />}
+        {dialog?.name === "stats" && (
+          <Summary status={status} retry={refresh} close={close} />
+        )}
+        {message && (
+          <div
+            role="status"
+            className="archive-toast fixed bottom-24 left-1/2 z-50 flex w-max max-w-[94vw] -translate-x-1/2 items-center gap-4 rounded-lg bg-[#0076bc] px-4 py-3 text-white shadow-lg min-[680px]:bottom-10"
+          >
+            <span className="wrap-anywhere">{message}</span>
+            <Link
+              className="shrink-0 font-bold hover:underline"
+              onClick={() => notify("")}
+              href="/crawl"
+            >
+              查看队列
+            </Link>
+          </div>
+        )}
+      </div>
+    </InlineCleanupProvider>
   );
 }
