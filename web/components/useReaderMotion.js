@@ -23,7 +23,7 @@ export function useReaderMotion(scope, canGoBack) {
     const returning = from?.previous === view.key;
     const nativeEdge = /iPhone|iPad|iPod/.test(navigator.userAgent) ||
       (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
-    let animation, start, committing = false;
+    let animation, start, committing = 0;
     function settle(distance, duration, opacity = 1) {
       animation?.cancel();
       if (reduced.matches || !el.animate) return;
@@ -81,7 +81,7 @@ export function useReaderMotion(scope, canGoBack) {
       if ((!quick && dx < el.clientWidth * .32) || !dx || event.touches.length ||
           !canGoBack() || document.querySelector("dialog[open]")) return cancel();
       if (event.cancelable) event.preventDefault();
-      committing = true;
+      committing = dx;
       start = null;
       router.back();
     }
@@ -91,6 +91,14 @@ export function useReaderMotion(scope, canGoBack) {
     el.addEventListener("touchmove", move, { passive: false, signal });
     el.addEventListener("touchend", end, { signal });
     el.addEventListener("touchcancel", cancel, { signal });
+    // Local filters pop without unmounting the column. Release the drag in
+    // that case as well, so the next gesture can leave the activity.
+    window.addEventListener("popstate", (event) => {
+      if (!committing || event.state?.archiveView !== view.key) return;
+      reset();
+      settle(committing, 160);
+      committing = 0;
+    }, { signal });
     window.addEventListener("blur", cancel, { signal });
     return () => {
       controller.abort();

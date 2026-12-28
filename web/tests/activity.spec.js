@@ -100,3 +100,32 @@ test("抓取分类与离线包分类也只留一层，前进可重新看到最�
   await page.goBack();
   await expect(tabs.first()).toHaveAttribute("aria-current", "page");
 });
+
+test("主页切换底栏入口，队列边缘手势先退到全部，再回原时间线", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 780 });
+  await page.goto("/");
+  const nav = page.getByRole("navigation", { name: "底部导航" });
+  await page.evaluate(() => scrollTo(0, 840));
+  await nav.getByRole("link", { name: "归档作者" }).click();
+  await expect(page).toHaveURL(/\/authors$/);
+  await nav.getByRole("link", { name: "抓取管理" }).click();
+  await expect(page).toHaveURL(/\/crawl$/);
+  const queue = page.getByRole("group", { name: "筛选抓取任务" });
+  await queue.getByRole("button", { name: "已完成" }).click();
+  const layer = page.locator("[data-reading-layer]");
+  async function slide() {
+    await layer.evaluate(el => {
+      for (const [type, x] of [["touchstart", 7], ["touchmove", 180], ["touchend", 180]]) {
+        const touch = new Touch({ target: el, identifier: 1, clientX: x, clientY: 480 });
+        el.dispatchEvent(new TouchEvent(type, { cancelable: true, bubbles: true,
+          touches: type === "touchend" ? [] : [touch], changedTouches: [touch] }));
+      }
+    });
+  }
+  await slide();
+  await expect(queue.getByRole("button", { name: "全部" })).toHaveAttribute("aria-pressed", "true");
+  await expect.poll(async () => (await layer.boundingBox()).x).toBe(0);
+  await slide();
+  await expect(page).toHaveURL(/\/\?collection=all$/);
+  await expect.poll(() => page.evaluate(() => scrollY)).toBe(840);
+});
