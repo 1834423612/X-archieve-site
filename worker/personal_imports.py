@@ -1,16 +1,26 @@
 """Private, user-supplied X exports. No reads or writes to the shared crawler."""
 
+import os
 import re
+import secrets
+import stat
+import struct
 from datetime import UTC, datetime
 
-from flask import Blueprint, abort, g, request
+from flask import Blueprint, abort, g, request, send_file
+from PIL import Image, ImageSequence
 from psycopg.types.json import Jsonb
 
-from .database import connect
+from .database import ROOT, connect
+from .video import probe_video
 
 imports = Blueprint("personal_imports", __name__, url_prefix="/api/personal")
 KINDS = ("post", "like", "bookmark")
 PAGE_SIZE = 30
+MAX_CHUNK = 4 * 1024**2
+MAX_FILE = 512 * 1024**2
+MAX_USER_BYTES = 10 * 1024**3
+IMAGE_FORMATS = {"JPEG": "image/jpeg", "PNG": "image/png", "GIF": "image/gif", "WEBP": "image/webp"}
 
 
 @imports.before_request
@@ -36,7 +46,8 @@ def _timestamp(value):
     if value is None:
         return None
     if not isinstance(value, str) or not re.fullmatch(
-        r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?(?:Z|[+-][0-9]{2}:[0-9]{2})",
+        r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"
+        r"(?:\.[0-9]{1,6})?(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])",
         value,
     ):
         abort(400)
@@ -136,5 +147,178 @@ def library():
             stamp = entry.pop("published_at")
             entry["createdAt"] = stamp.isoformat().replace("+00:00", "Z") if stamp else None
             entry["media"] = []
+        if kind == "post" and entries:
+            by_id = {entry["id"]: entry for entry in entries}
+            for row in db.execute(
+                """SELECT post_id,slot,mime FROM site_import_media
+                   WHERE owner_id=%s AND uid=%s AND post_id=ANY(%s) AND object_id IS NOT NULL
+                   ORDER BY slot""",
+                (owner, uid, list(by_id)),
+            ):
+                pid = row["post_id"]
+                by_id[pid]["media"].append(
+                    {
+                        "kind": row["mime"].split("/")[0],
+                        "url": f"/api/personal/media/{uid}/{pid}/{row['slot']}",
+                    }
+                )
         result["entries"] = entries
         return result
+
+
+def _verified_mime(path):
+    with path.open("rb") as file:
+        header = file.read(12)
+    if header[4:8] == b"ftyp":
+        # The existing MP4 decoder validates local streams and rejects external references.
+        probe_video(path)
+        return "video/mp4"
+    with Image.open(path, formats=list(IMAGE_FORMATS)) as image:
+        mime = IMAGE_FORMATS[image.format]
+        image.verify()
+    # verify() alone does not decode JPEG pixels or subsequent animation frames.
+    with Image.open(path, formats=list(IMAGE_FORMATS)) as image:
+        pixels = 0
+        for index, frame in enumerate(ImageSequence.Iterator(image)):
+            area = frame.width * frame.height
+            pixels += area
+            if area > 34_000_000 or pixels > 150_000_000 or index >= 1000:
+                raise ValueError("Image too large")
+            frame.load()
+    return mime
+
+
+def _folder(owner, *, create=False):
+    folder = ROOT
+    for part in (".state", "site-imports", str(owner)):
+        folder = folder / part
+        if create:
+            folder.mkdir(mode=0o700, exist_ok=True)
+        if folder.is_symlink():
+            abort(404)
+    return folder
+
+
+_SLOT = "owner_id=%s AND uid=%s AND post_id=%s AND slot=%s"
+
+
+def _download(key):
+    with connect() as db:
+        row = db.execute(
+            "SELECT object_id,mime,size_bytes FROM site_import_media WHERE " + _SLOT + " FOR SHARE", key
+        ).fetchone()
+        if not row or not row["object_id"]:
+            abort(404)
+        path = _folder(key[0]) / row["object_id"]
+        # Open before the row lock is released. A concurrent replacement may
+        # then retire the old name without interrupting this reader's stream.
+        if path.is_symlink() or not path.is_file() or path.stat().st_size != row["size_bytes"]:
+            abort(404)
+        response = send_file(path, mimetype=row["mime"], conditional=True, etag=False)
+        response.headers.update(
+            {
+                "Cache-Control": "private, no-store",
+                "X-Content-Type-Options": "nosniff",
+                "Cross-Origin-Resource-Policy": "same-origin",
+                "Content-Security-Policy": "default-src 'none'; sandbox",
+                "Accept-Ranges": "bytes",
+            }
+        )
+        return response
+
+
+def _chunk():
+    if request.mimetype != "application/octet-stream":
+        abort(415)
+    params = _query(("offset", "total"))
+    if not all(re.fullmatch("0|[1-9][0-9]{0,15}", params.get(k, "")) for k in ("offset", "total")):
+        abort(400)
+    offset, total = int(params["offset"]), int(params["total"])
+    if total > MAX_FILE or (request.content_length or 0) > MAX_CHUNK:
+        abort(413)
+    body = request.stream.read(MAX_CHUNK + 1)
+    if len(body) > MAX_CHUNK:
+        abort(413)
+    if not body or offset + len(body) > total:
+        abort(400)
+    return offset, total, body
+
+
+def _reserve(db, key, offset, total):
+    owner, uid, pid, _ = key
+    # Serialize quota reservations and same-slot writes for this member only.
+    db.execute("SELECT id FROM site_users WHERE id=%s FOR NO KEY UPDATE", (owner,))
+    if not db.execute(
+        """SELECT 1 FROM site_import_entries WHERE owner_id=%s AND uid=%s
+           AND kind='post' AND post_id=%s""",
+        (owner, uid, pid),
+    ).fetchone():
+        abort(404)
+    row = db.execute(
+        "SELECT object_id,pending_size,pending_total FROM site_import_media WHERE " + _SLOT, key
+    ).fetchone()
+    if offset:
+        if not row or row["pending_size"] != offset or row["pending_total"] != total:
+            abort(409)
+    else:
+        usage = db.execute(
+            """SELECT coalesce(sum(size_bytes+pending_total),0) AS used, count(*) AS slots
+               FROM site_import_media WHERE owner_id=%s""",
+            (owner,),
+        ).fetchone()
+        if usage["used"] - (row["pending_total"] if row else 0) + total > MAX_USER_BYTES:
+            abort(413)
+        if not row and usage["slots"] >= 100_000:
+            abort(413)
+    if not row:
+        db.execute("INSERT INTO site_import_media(owner_id,uid,post_id,slot) VALUES (%s,%s,%s,%s)", key)
+    return row and row["object_id"]
+
+
+@imports.route("/media/<uid>/<pid>/<slot>", methods=["GET", "POST"])
+def media(uid, pid, slot):
+    if slot not in ("0", "1", "2", "3"):
+        abort(400)
+    key = g.site_user["id"], _identifier(uid), _identifier(pid), int(slot)
+    if request.method != "POST":
+        return _download(key)
+    offset, total, body = _chunk()
+    with connect() as db:
+        old = _reserve(db, key, offset, total)
+        folder = _folder(key[0], create=True)
+        part = folder / f"{uid}-{pid}-{slot}.part"
+        if part.is_symlink() or (offset and not part.is_file()):
+            abort(409)
+        with os.fdopen(os.open(part, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600), "wb") as file:
+            info = os.fstat(file.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or (offset and info.st_size != offset):
+                abort(409)
+            file.truncate(offset)
+            file.seek(offset)
+            file.write(body)
+        received = offset + len(body)
+        if received < total:
+            db.execute(
+                "UPDATE site_import_media SET pending_size=%s,pending_total=%s WHERE " + _SLOT,
+                (received, total, *key),
+            )
+            return {"complete": False}
+        try:
+            mime = _verified_mime(part)
+        except (ValueError, OSError, SyntaxError, EOFError, struct.error, Image.DecompressionBombError):
+            part.unlink(missing_ok=True)
+            if old:
+                db.execute("UPDATE site_import_media SET pending_size=0,pending_total=0 WHERE " + _SLOT, key)
+            else:
+                db.execute("DELETE FROM site_import_media WHERE " + _SLOT, key)
+            return {"error": "文件损坏或媒体格式不受支持。"}, 400
+        token = secrets.token_hex(16)
+        db.execute(
+            "UPDATE site_import_media SET object_id=%s,mime=%s,size_bytes=%s,pending_size=0,pending_total=0 WHERE "
+            + _SLOT,
+            (token, mime, total, *key),
+        )
+        part.replace(folder / token)
+    if old:
+        (folder / old).unlink(missing_ok=True)
+    return {"complete": True}
