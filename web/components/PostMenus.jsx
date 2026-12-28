@@ -3,6 +3,8 @@
 import Link from "next/link";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import Icon from "./Icon";
+import { useSession } from "./SessionGate";
+import PersonalDelete from "./PersonalDelete";
 import AuthorCleanupButton from "./AuthorCleanupButton";
 import { useInlineCleanup } from "./InlineCleanup";
 import { AuthorName, Avatar } from "./Shared";
@@ -283,6 +285,7 @@ function Recapture({ id }) {
 }
 
 export function PostMenu({ post, detail }) {
+  const { admin } = useSession();
   const { id } = post;
   const cleanup = useInlineCleanup();
   const target = "/posts/" + encodeURIComponent(id);
@@ -315,7 +318,8 @@ export function PostMenu({ post, detail }) {
             <Icon icon="lucide:history" />
             查看历史版本
           </Link>
-          {/^\d+$/.test(id) && <Recapture id={id} />}
+          {admin && /^\d+$/.test(id) && <Recapture id={id} />}
+          {!admin && <PersonalDelete post={post} className={menuItem + " text-danger"} />}
           {cleanup && (
             <>
               <button

@@ -12,6 +12,7 @@ import { useRouter } from "next/navigation";
 import { forgetPosts, hasPreviousView } from "./reading-position";
 import DeletionReview from "./DeletionReview";
 import Icon from "./Icon";
+import { useSession } from "./SessionGate";
 
 const Context = createContext(null);
 const LIMIT = 100;
@@ -34,7 +35,12 @@ function upcomingPosition(ids) {
   return { el: next, top: next === rows[first] ? top : Math.max(54, top) };
 }
 
-export function InlineCleanupProvider({ children, focusedId, onRemoved }) {
+export function InlineCleanupProvider(props) {
+  const { admin } = useSession();
+  return admin ? <AdminCleanup {...props} /> : props.children;
+}
+
+function AdminCleanup({ children, focusedId, onRemoved }) {
   const [selected, select] = useState(new Map());
   const [deleted, setDeleted] = useState(new Set());
   const [reviewing, setReview] = useState(null);

@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { useState } from "react";
 import Icon from "./Icon";
+import { useSession } from "./SessionGate";
 import { button, primary, textButton } from "./styles";
 import { localMedia } from "./client";
 
@@ -191,14 +192,15 @@ export function ErrorBox({ text, retry }) {
 }
 
 export function Empty({ title, info, manage = false, clear }) {
+  const { admin } = useSession();
   return (
     <div className="mx-auto max-w-[384px] px-8 py-10 [&>h2]:text-[30px] [&>h2]:leading-9 [&>h2]:font-extrabold [&>p]:mt-2 [&>p]:mb-6 [&>p]:text-secondary">
       <h2>{title}</h2>
       <p>{info}</p>
       {manage && (
-        <Link href="/manage" className={primary}>
+        <Link href={admin ? "/manage" : "/account-import"} className={primary}>
           <Icon icon="lucide:plus" size={16} />
-          添加归档
+          {admin ? "添加归档" : "X 绑定与导入"}
         </Link>
       )}
       {clear && (

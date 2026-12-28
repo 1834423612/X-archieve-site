@@ -17,6 +17,7 @@ import { queryPath, mutate, localMedia, dateLabel } from "./client";
 import Icon from "./Icon";
 import { primary, button, iconButton } from "./styles";
 import AuthorExport from "./AuthorExport";
+import { useSession } from "./SessionGate";
 import AuthorCleanupButton from "./AuthorCleanupButton";
 import { Feed } from "./Timeline";
 import { useViewState } from "./useViewMemory";
@@ -244,7 +245,7 @@ function SyncControl({ author: a, status, refresh, notify, dock }) {
         notify(
           "@" +
             a.handle +
-            (result.added ? " 已加入定期同步" : " 已在同步列表中"),
+            (result.linked ? " 正在关联已有归档" : result.added ? " 已加入定期同步" : " 已在同步列表中"),
         );
       }
       refresh();
@@ -428,6 +429,7 @@ export function Authors({ accounts, actions, filters }) {
 }
 
 export function Profile({ profile, filters, revision, actions }) {
+  const { admin } = useSession();
   const router = useRouter();
   const { profile: region, dock } = useProfileDock(profile.data?.account?.id);
   if (profile.error)
@@ -478,7 +480,7 @@ export function Profile({ profile, filters, revision, actions }) {
               >
                 <Icon icon="lucide:search" size={18} />
               </button>
-              <SyncControl author={a} {...actions} dock={dock} />
+              {admin && <SyncControl author={a} {...actions} dock={dock} />}
             </div>
           </div>
           <h1 className="mt-3 text-xl leading-6 font-extrabold wrap-anywhere">
@@ -489,7 +491,7 @@ export function Profile({ profile, filters, revision, actions }) {
           {a.bio && (
             <p className="mt-3 whitespace-pre-wrap wrap-anywhere">{a.bio}</p>
           )}
-          <AuthorExport key={a.id} accountId={a.id} />
+          {admin && <AuthorExport key={a.id} accountId={a.id} />}
         </div>
       </section>
       <div className="border-b border-line max-[679px]:sticky max-[679px]:top-[calc(56px+env(safe-area-inset-top))] max-[679px]:z-20 max-[679px]:bg-canvas/95 max-[679px]:backdrop-blur-md max-[679px]:[&_a[aria-current]]:flex-[1.7] max-[679px]:[&_.tab-line]:bg-content">
@@ -522,7 +524,8 @@ const syncLabels = {
 };
 
 export function Sidebar({ section, filters, actions, accounts, open }) {
-  const data = actions.status.data;
+  const { admin, user } = useSession();
+  const data = admin ? actions.status.data : null;
   const targets = data?.targets;
   const latest = targets
     ?.map((t) => t.lastSuccess)
@@ -596,7 +599,13 @@ export function Sidebar({ section, filters, actions, accounts, open }) {
           </Link>
         </section>
       )}
-      {section === "crawl" ? (
+      {!admin ? (
+        <section className={container}>
+          <h2 className={heading}>我的归档</h2>
+          <p className="px-4 pb-3 break-all text-secondary">{user.username}</p>
+          <Link className="block px-4 py-3 text-link hover:bg-hover" href="/account-import">X 绑定与导入</Link>
+        </section>
+      ) : section === "crawl" ? (
         <div id="crawl-performance" className={container + " empty:hidden"} />
       ) : data && (
         <section className={container}>
@@ -649,11 +658,11 @@ export function Sidebar({ section, filters, actions, accounts, open }) {
         </section>
       )}
       <footer className="flex flex-wrap gap-x-3 gap-y-1 px-4 text-[13px] leading-4 text-secondary">
-        <Link className="hover:underline" href="/manage" prefetch={false}>
+        {admin && <Link className="hover:underline" href="/manage" prefetch={false}>
           导入与整理
-        </Link>
+        </Link>}
         <Link className="hover:underline" href="/crawl" prefetch={false}>
-          抓取队列
+          {admin ? "抓取队列" : "我的抓取"}
         </Link>
         <button className="hover:underline" onClick={() => open("settings")}>
           外观与快捷键

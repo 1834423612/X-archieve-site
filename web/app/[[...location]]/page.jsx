@@ -13,6 +13,8 @@ const titles = {
   crawl: "抓取管理",
   exports: "离线包",
   posts: "帖子详情",
+  users: "用户权限",
+  "account-import": "X 绑定与导入",
 };
 
 export async function generateMetadata({ params }) {

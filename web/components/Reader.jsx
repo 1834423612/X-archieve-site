@@ -28,6 +28,9 @@ import { Settings, Summary, ArchiveDialog } from "./ArchiveDialog";
 import { Navigation, Drawer, Composer, Logo, home } from "./Navigation";
 import { Authors, Profile, SearchBox, Sidebar, Tabs } from "./Discover";
 import MobileProfileBar from "./MobileProfileBar";
+import { useSession } from "./SessionGate";
+import { Users, MyCaptures, Restricted } from "./Accounts";
+import AccountImport from "./AccountImport";
 
 const titles = {
   authors: "归档作者",
@@ -39,6 +42,8 @@ const titles = {
   bookmarks: "书签",
   media: "媒体库",
   search: "探索",
+  users: "用户权限",
+  "account-import": "X 绑定与导入",
 };
 // A document referrer says nothing about the previous client-side route.
 function hasReaderHistory() {
@@ -69,6 +74,7 @@ function TopBar({
 }) {
   const router = useRouter();
   const author = profile.data?.account;
+  const { admin } = useSession();
   const mobileButton = iconButton + " text-content min-[680px]:hidden";
   const search = section === "search";
   const back = (
@@ -173,7 +179,7 @@ function TopBar({
                   {author?.name ? (
                     <AuthorName author={author} />
                   ) : (
-                    titles[section]
+                    !admin && section === "crawl" ? "我的抓取" : titles[section]
                   )}
                 </div>
                 {typeof author?.count === "number" && (
@@ -249,6 +255,7 @@ function BookmarkNotice() {
 }
 
 export default function Reader({ section, id, filters }) {
+  const { user, admin, capture } = useSession();
   const router = useRouter();
   const scope = JSON.stringify([section, id, filters]);
   useReadingHistory(scope);
@@ -282,7 +289,7 @@ export default function Reader({ section, id, filters }) {
   const [message, notify] = useState("");
   const refresh = useCallback(() => setRevision((x) => x + 1), []);
   const status = useResource(
-    "/status",
+    admin ? "/status" : null,
     revision + statusRevision + cleanupRevision,
   );
   const accounts = useReadingResource(
@@ -332,7 +339,7 @@ export default function Reader({ section, id, filters }) {
         if (box) box.focus();
         else router.push("/search");
       }
-      if (e.key === "n") {
+      if (e.key === "n" && capture) {
         e.preventDefault();
         open("capture");
       }
@@ -355,7 +362,7 @@ export default function Reader({ section, id, filters }) {
       window.removeEventListener("popstate", restoreDrawer);
       window.removeEventListener("keydown", shortcut);
     };
-  }, [section, router, open]);
+  }, [section, router, open, capture]);
   function done(text) {
     notify(text);
     setStatusRevision((r) => r + 1);
@@ -436,12 +443,20 @@ export default function Reader({ section, id, filters }) {
             className="min-w-0 focus:outline-none"
             tabIndex={-1}
           >
-            {!section && <Composer done={done} />}
-            {section === "media" && (
+            {!section && capture && <Composer done={done} />}
+            {admin && section === "media" && (
               <StorageUsage revision={revision + cleanupRevision} />
             )}
-            {section === "crawl" ? (
-              <Crawl onChange={() => setStatusRevision((r) => r + 1)} />
+            {!admin && ["manage", "exports", "users"].includes(section) ? (
+              <Restricted />
+            ) : section === "users" ? (
+              <Users />
+            ) : section === "account-import" ? (
+              <AccountImport user={user} onChange={refresh} />
+            ) : section === "crawl" ? (
+              admin
+                ? <Crawl onChange={() => setStatusRevision((r) => r + 1)} />
+                : <MyCaptures revision={statusRevision} done={done} />
             ) : section === "exports" ? (
               <Exports />
             ) : section === "manage" ? (
@@ -469,7 +484,7 @@ export default function Reader({ section, id, filters }) {
         </div>
         <Sidebar {...{ section, id, filters, actions, accounts, open }} />
         {dialog?.name === "drawer" && <Drawer {...{ section, open, close }} />}
-        {dialog?.name === "capture" && (
+        {capture && dialog?.name === "capture" && (
           <ArchiveDialog name="备份帖子" close={close}>
             <Composer
               modal
@@ -481,7 +496,7 @@ export default function Reader({ section, id, filters }) {
           </ArchiveDialog>
         )}
         {dialog?.name === "settings" && <Settings close={close} />}
-        {dialog?.name === "stats" && (
+        {admin && dialog?.name === "stats" && (
           <Summary status={status} retry={refresh} close={close} />
         )}
         {message && (
@@ -495,7 +510,7 @@ export default function Reader({ section, id, filters }) {
               onClick={() => notify("")}
               href="/crawl"
             >
-              查看队列
+              {admin ? "查看队列" : "我的抓取"}
             </Link>
           </div>
         )}

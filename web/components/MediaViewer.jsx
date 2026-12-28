@@ -14,6 +14,8 @@ import {
 } from "./Shared";
 import useClipNavigation from "./useClipNavigation";
 import { useMarkSnapshot } from "./usePostMarks";
+import { useSession } from "./SessionGate";
+import PersonalDelete from "./PersonalDelete";
 import { mediaStatusLabel } from "./useMediaAvailability";
 import { useInlineCleanup } from "./InlineCleanup";
 import { menuItem, PostPopover } from "./PostMenus";
@@ -750,6 +752,7 @@ function PostDock({ post, hidden, onRemoved, children }) {
 }
 
 export default function MediaViewer(view) {
+  const { admin } = useSession();
   const router = useRouter();
   const { initial, close, post: origin } = view;
   const cleanup = useInlineCleanup();
@@ -1002,9 +1005,12 @@ export default function MediaViewer(view) {
           {(desktop || !actions) && (
             <MediaPostActions post={post} onRemoved={afterRemoval} />
           )}
+          {!admin && !!url && (desktop || more) && (
+            <PersonalDelete key={item.id} media={item} className={control} />
+          )}
           {!!url && (desktop || more || !single || zoom) && (
             <>
-              {!video && canBlock && (desktop || more) && (
+              {admin && !video && canBlock && (desktop || more) && (
                 <ImageRule key={item.id} item={item} />
               )}
               {!video && (

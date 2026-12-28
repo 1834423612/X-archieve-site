@@ -4,6 +4,7 @@ import { useLayoutEffect, useRef, useState } from "react";
 import { AuthorPosts } from "./AuthorCleanup";
 import { useInlineCleanup } from "./InlineCleanup";
 import Icon from "./Icon";
+import { useSession } from "./SessionGate";
 import { AuthorIdentity } from "./Shared";
 import { iconButton } from "./styles";
 
@@ -80,8 +81,9 @@ function AuthorDialog({ author, label, close }) {
 }
 
 export default function AuthorCleanupButton({ author }) {
+  const { admin } = useSession();
   const [open, setOpen] = useState(false);
-  if (!author?.id) return null;
+  if (!admin || !author?.id) return null;
   const name = author.handle
     ? "@" + author.handle.replace(/^@/, "")
     : author.name || author.id;

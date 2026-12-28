@@ -15,6 +15,7 @@ import {
   switchTab,
 } from "./reading-position";
 import { useConfirmedMarks, usePostMarks } from "./usePostMarks";
+import { useSession } from "./SessionGate";
 import { PostCleanupButton, useInlineCleanup } from "./InlineCleanup";
 import { useViewState } from "./useViewMemory";
 import { useReadingResource } from "./useReadingResource";
@@ -1242,6 +1243,7 @@ export function Feed({ section, id, filters, revision, retry }) {
 }
 
 export function PostDetail({ id, revision, retry }) {
+  const { admin } = useSession();
   const cleanup = useInlineCleanup();
   const resource = useReadingResource(postUrl(id), revision);
   const { data: original, error, restored } = resource;
@@ -1437,7 +1439,7 @@ export function PostDetail({ id, revision, retry }) {
                 <p className={muted + " px-4 pb-4"}>尚无历史版本。</p>
               )}
             </details>
-            <div className="mx-4 my-6">
+            {admin && <div className="mx-4 my-6">
               {confirm ? (
                 <div className="rounded-lg border border-danger/35 bg-canvas p-3.5 [&>p]:mb-2 [&>button+button]:ml-2">
                   <p>确定从本地归档删除这条帖子？</p>
@@ -1474,7 +1476,7 @@ export function PostDetail({ id, revision, retry }) {
                 </button>
               )}
               {removeError && <ErrorBox text={removeError} />}
-            </div>
+            </div>}
           </div>
         </>
       )}
