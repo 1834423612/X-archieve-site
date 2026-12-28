@@ -1,4 +1,4 @@
-"""Lease one public first page per stage without moving any other source's cursor."""
+"""Lease public reads and pool-only continuations without moving another source's cursor."""
 
 from psycopg import sql
 
@@ -21,6 +21,8 @@ JOINS = sql.SQL(""" LEFT JOIN targets pt ON jobs.job_type='timeline' AND pt.hand
     LEFT JOIN source_progress pc ON jobs.job_type='status'
         AND pc.scope=coalesce(jobs.payload->>'scope',jobs.job_id::text)||':fxembed'
     CROSS JOIN LATERAL (SELECT
+        jobs.payload->'pool' AS saved,
+        coalesce(jobs.payload->>'profileRoute','replies') AS route,
         CASE WHEN jobs.job_type='status' THEN 'status'
              WHEN pt.user_id IS NULL THEN 'profile' ELSE 'listing' END AS stage,
         CASE WHEN jobs.job_type='timeline' THEN pt.user_id
@@ -34,8 +36,10 @@ JOINS = sql.SQL(""" LEFT JOIN targets pt ON jobs.job_type='timeline' AND pt.hand
                                j.payload->>'handle') END AS subject_key,
             bool_or(j.payload->'pool' ? 'status') AS did_status,
             bool_or(j.payload->'pool' ? 'profile') AS did_profile,
-            array_agg(coalesce(j.payload->>'profileRoute',j.payload->>'recoveryRoute','replies'))
-                FILTER (WHERE j.payload->'pool' ? 'listing') AS checked_tabs
+            array_agg(coalesce(j.payload->'pool'->>'route',j.payload->>'profileRoute','replies'))
+                FILTER (WHERE j.payload->'pool' ?| ARRAY['listing','next']) AS checked_tabs,
+            array_agg(coalesce(j.payload->'pool'->>'route',j.payload->>'profileRoute','replies'))
+                FILTER (WHERE j.payload->'pool' ?| ARRAY['paged','next']) AS paged_tabs
         FROM jobs j LEFT JOIN targets rt ON j.job_type='timeline' AND rt.handle=j.payload->>'handle'
         WHERE j.job_type IN ('timeline','status') AND j.payload->>'source'='fxembed'
             AND j.updated_at>now()-interval '10 minutes' AND j.payload ? 'pool'
@@ -50,10 +54,28 @@ JOINS = sql.SQL(""" LEFT JOIN targets pt ON jobs.job_type='timeline' AND pt.hand
 # handles once. A first lookup can have only a handle, or just a post ID.
 ELIGIBLE = sql.SQL(""" AND (jobs.state='ready' OR jobs.lease_until<now())
     AND (jobs.run_after<=now() OR jobs.last_error_code ~ '^http_5[0-9]{2}$'
-        OR jobs.last_error_code IN ('http_408','ReadTimeoutError','TimeoutError','ConnectTimeoutError',
+        OR jobs.last_error_code IN ('route_cooling','http_408','ReadTimeoutError','TimeoutError','ConnectTimeoutError',
             'ConnectionResetError','ConnectionError','NewConnectionError','NameResolutionError',
             'ProtocolError','URLError'))
-    AND NOT coalesce(jobs.payload->'pool' ? subject.stage,false)
+    AND CASE
+        WHEN subject.saved ? 'next' THEN
+            subject.stage='listing' AND NOT subject.saved ? 'listing'
+            AND subject.saved->>'route'=subject.route AND subject.saved->'uid'=to_jsonb(pt.user_id)
+            AND jsonb_typeof(subject.saved->'next')='string'
+            AND length(subject.saved->>'next') BETWEEN 51 AND 6003
+            AND CASE WHEN subject.saved->>'retryAt' ~ '^[0-9]{1,12}([.][0-9]{1,9})?$'
+                     THEN (subject.saved->>'retryAt')::numeric<=extract(epoch FROM now()) ELSE true END
+            AND subject.saved->>'next' ~ '^p1[.][A-Za-z0-9_-]+$'
+        WHEN subject.stage='listing' AND subject.saved ? 'listing' THEN
+            -- One transition probe for a recent successful pool head on a stalled anonymous job.
+            jobs.last_error_code ~ '^http_5[0-9]{2}$' AND jobs.updated_at>now()-interval '15 minutes'
+            AND subject.saved->'listing'='true'::jsonb AND subject.saved ? 'added'
+            AND NOT subject.saved ? 'paged' AND (subject.route=ANY(recent.paged_tabs)) IS NOT TRUE
+        WHEN subject.stage='listing' THEN
+            NOT coalesce(subject.saved ? 'paged',false)
+            AND (subject.route=ANY(recent.checked_tabs)) IS NOT TRUE
+        ELSE NOT coalesce(subject.saved ? subject.stage,false)
+    END
     AND (subject.uid IN (SELECT user_id FROM protected_authors
         UNION ALL SELECT user_id FROM remote_accounts WHERE resolved_at IS NULL AND user_id IS NOT NULL)) IS NOT TRUE
     AND (subject.handle IN (SELECT handle FROM protected_authors
@@ -65,9 +87,7 @@ ELIGIBLE = sql.SQL(""" AND (jobs.state='ready' OR jobs.lease_until<now())
         (jobs.job_type='timeline' AND pt.source='fxembed' AND pt.state IN ('syncing','waiting','ready')
          AND pt.handle ~ '^[a-z0-9_]{1,15}$'
          AND ((pt.user_id IS NULL AND recent.did_profile IS NOT TRUE)
-              OR (pt.user_id ~ '^[1-9][0-9]{0,31}$'
-                  AND (coalesce(jobs.payload->>'profileRoute',jobs.payload->>'recoveryRoute','replies')
-                      = ANY(recent.checked_tabs)) IS NOT TRUE)))
+              OR pt.user_id ~ '^[1-9][0-9]{0,31}$'))
         OR (jobs.job_type='status' AND jobs.payload->>'id' ~ '^[1-9][0-9]{0,31}$'
          AND recent.did_status IS NOT TRUE AND pc.cursor IS NULL AND coalesce(pc.pages,0)=0
          AND pc.endpoint IS NULL AND jobs.payload->>'mirrorCursor' IS DISTINCT FROM 'true'
@@ -85,7 +105,12 @@ ELIGIBLE = sql.SQL(""" AND (jobs.state='ready' OR jobs.lease_until<now())
              AND NOT pp.is_stub AND pp.author_user_id=jobs.payload->>'replyOwnerId')))
     )""")
 
-# An old retry stays ahead of newly enqueued jobs at the same priority.
-RANK = sql.SQL(
-    """least(jobs.run_after,jobs.updated_at), CASE WHEN subject.stage='profile' THEN 0 ELSE 1 END,"""
-)
+# Continue an active pool lease first, rotating among leases by the last update.
+# Without a lease, due heads have a short lead over pages and future local retries.
+RANK = sql.SQL("""CASE WHEN subject.saved ? 'next' AND
+                       CASE WHEN subject.saved->>'holdUntil' ~ '^[0-9]{1,12}([.][0-9]{1,9})?$'
+                            THEN (subject.saved->>'holdUntil')::numeric>extract(epoch FROM now())
+                            ELSE false END THEN 0 ELSE 1 END,
+                  CASE WHEN subject.saved ? 'next' THEN jobs.updated_at+interval '1 minute'
+                       ELSE least(jobs.run_after,jobs.updated_at+interval '2 minutes') END,
+                  CASE WHEN subject.stage='profile' THEN 0 ELSE 1 END,""")

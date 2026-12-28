@@ -258,3 +258,155 @@ class PoolClaimTests(TestCase):
         )
         self.db.execute("UPDATE jobs SET state='succeeded' WHERE dedupe_key='old'")
         self.assertIsNone(self.take())
+
+    def test_pool_continuation_ignores_a_recent_head_and_preserves_anonymous_progress(
+        self,
+    ):
+        saved = {
+            "next": "p1." + "a" * 48,
+            "route": "replies",
+            "uid": "9",
+            "paged": True,
+        }
+        self.timeline(pool=saved)
+        queue(
+            self.db,
+            "timeline",
+            "sibling",
+            {"source": "fxembed", "handle": "reader", "pool": {"listing": True}},
+        )
+        self.db.execute("""INSERT INTO source_progress(scope,cursor,state,pages)
+            VALUES ('reader:fxembed','official','in_progress',3)""")
+        job = self.take()
+        self.assertEqual(job["payload"]["pool"], saved)
+        self.assertEqual(job["attempts"], 0)
+        self.assertEqual(
+            self.db.execute("SELECT cursor FROM source_progress").fetchone()["cursor"],
+            "official",
+        )
+
+    def test_pool_ticket_cannot_cross_an_owner_tab_or_task(self):
+        saved = {"next": "p1." + "a" * 48, "route": "media", "uid": "9", "paged": True}
+        self.timeline(profileRoute="media")
+        self.status(pool=saved)
+        for override in (
+            {"uid": "12"},
+            {"uid": 9},
+            {"route": "statuses"},
+            {"listing": True},
+            {"next": "official"},
+            {"next": "p1." + "a" * 47},
+            {"next": "p1." + "x" * 6001},
+            {"next": "p1." + "*" * 60},
+            {"next": None},
+            {"next": 42},
+        ):
+            self.db.execute(
+                """UPDATE jobs SET payload=payload||%s WHERE job_type='timeline'""",
+                (Jsonb({"pool": {**saved, **override}}),),
+            )
+            self.assertIsNone(self.take(), override)
+
+    def test_only_a_recent_legacy_success_is_probed_once_after_anonymous_5xx(self):
+        self.timeline(pool={"listing": True, "added": 0})
+        self.db.execute("""INSERT INTO source_progress(scope,cursor,state,pages)
+            VALUES ('reader:fxembed','official','in_progress',3)""")
+        self.assertIsNone(self.take())
+        self.db.execute(
+            "UPDATE jobs SET last_error_code='http_500',updated_at=now()-interval '16 minutes'"
+        )
+        self.assertIsNone(self.take())
+        self.db.execute(
+            "UPDATE jobs SET updated_at=now(),payload=payload #- '{pool,added}'"
+        )
+        self.assertIsNone(self.take())
+        self.db.execute(
+            """UPDATE jobs SET payload=jsonb_set(payload,'{pool,added}','0')"""
+        )
+        job = self.take()
+        self.assertIsNotNone(job)
+        jobs.release(self.db, job, "ready", error="http_500")
+        self.db.execute(
+            """UPDATE jobs SET payload=jsonb_set(payload,'{pool,paged}','true')"""
+        )
+        self.assertIsNone(self.take())
+
+    def test_fresh_head_gets_a_short_lead_but_does_not_starve_an_older_page(self):
+        saved = {
+            "next": "p1." + "z" * 6000,
+            "route": "statuses",
+            "uid": "9",
+            "paged": True,
+        }
+        self.timeline(profileRoute="statuses", pool=saved)
+        self.timeline("fresh", "10")
+        self.assertEqual(self.take()["dedupe_key"], "fresh")
+        self.db.execute(
+            "UPDATE jobs SET updated_at=now()-interval '2 minutes' WHERE dedupe_key='reader'"
+        )
+        self.timeline("later", "11")
+        self.assertEqual(self.take()["dedupe_key"], "reader")
+
+    def test_live_pool_lease_keeps_its_turn_before_a_fresh_head(self):
+        until = self.db.execute(
+            "SELECT extract(epoch FROM now())::float8 + 300 AS deadline"
+        ).fetchone()["deadline"]
+        self.timeline("first", "8")
+        self.timeline(
+            pool={
+                "next": "p1." + "a" * 48,
+                "route": "replies",
+                "uid": "9",
+                "paged": True,
+                "holdUntil": until,
+            }
+        )
+        self.assertEqual(self.take()["dedupe_key"], "reader")
+        self.assertEqual(self.take()["dedupe_key"], "first")
+
+    def test_unleased_page_precedes_new_local_cooldown_and_keeps_provider_hold(self):
+        self.timeline("delayed", "8")
+        self.db.execute(
+            "UPDATE jobs SET last_error_code='route_cooling',run_after=now()+interval '10 minutes'"
+        )
+        self.timeline(
+            pool={
+                "next": "p1." + "b" * 48,
+                "route": "replies",
+                "uid": "9",
+                "paged": True,
+                "holdUntil": "invalid",
+            }
+        )
+        self.assertEqual(self.take()["dedupe_key"], "reader")
+        self.db.execute(
+            "INSERT INTO provider_cooldowns VALUES ('fxembed_mirror',now()+interval '1 hour')"
+        )
+        self.db.execute(
+            "INSERT INTO public_target_holds VALUES ('fxembed_mirror','uid:8',now()+interval '1 hour')"
+        )
+        self.assertIsNone(self.take())
+        self.db.execute("DELETE FROM public_target_holds")
+        self.assertEqual(self.take()["dedupe_key"], "delayed")
+
+    def test_retry_deadline_defers_only_the_pool_continuation(self):
+        until = self.db.execute(
+            "SELECT extract(epoch FROM now())::float8 + 120 AS deadline"
+        ).fetchone()["deadline"]
+        self.timeline(
+            pool={
+                "next": "p1." + "a" * 48,
+                "route": "replies",
+                "uid": "9",
+                "paged": True,
+                "retryAt": until,
+            }
+        )
+        self.assertIsNone(self.take())
+        other = jobs.claim(self.db, lane="source")
+        self.assertEqual(other["payload"]["handle"], "reader")
+        jobs.release(self.db, other, "ready", error="http_500")
+        self.assertIsNone(self.take())
+        self.db.execute("""UPDATE jobs SET payload=jsonb_set(payload,'{pool,retryAt}',
+                         to_jsonb(extract(epoch FROM now())-1))""")
+        self.assertEqual(self.take()["payload"]["handle"], "reader")
