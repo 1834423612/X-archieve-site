@@ -38,7 +38,7 @@ class ProductionLauncherTests(unittest.TestCase):
 
     def test_server_startup_fails_closed_without_installing_dependencies(self):
         for values in (
-            {"DATABASE_URL": ""}, {"ARCHIVE_PASSWORD": "short"},
+            {"DATABASE_URL": ""},
             {"ARCHIVE_PUBLIC_ORIGIN": "http://archive.example.org"},
             {"ARCHIVE_PUBLIC_ORIGIN": "https://user@archive.example.org"},
             {"ARCHIVE_PUBLIC_ORIGIN": "https://archive.example.org/path"},
@@ -47,6 +47,26 @@ class ProductionLauncherTests(unittest.TestCase):
             self.assertEqual(result.returncode, 2)
             self.assertIn(next(iter(values)), result.stderr)
             self.assertNotIn("example#pass", result.stderr)
+
+    def test_production_uses_site_login_without_a_basic_password(self):
+        result = self.launch("--production-backend", ARCHIVE_PASSWORD="", ARCHIVE_REQUIRE_LOGIN="0")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        _, env = json.loads(result.stdout)
+        self.assertEqual(env["ARCHIVE_REQUIRE_LOGIN"], "1")
+
+    def test_development_also_enforces_site_login(self):
+        (self.root / "requirements.txt").touch()
+        (self.root / ".venv/.archive-requirements").touch()
+        result = self.launch("--backend-only", ARCHIVE_REQUIRE_LOGIN="0")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)[1]["ARCHIVE_REQUIRE_LOGIN"], "1")
+
+    def test_activated_panel_venv_is_supported_without_local_venv(self):
+        panel = self.root / "panel-venv"
+        (self.root / ".venv").rename(panel)
+        result = self.launch("--production-backend", VIRTUAL_ENV=str(panel))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)[0], ["-m", "worker.dev"])
 
     def test_build_and_backend_use_same_socket_and_keep_secrets_out_of_node(self):
         result = self.launch("--production-backend")
@@ -65,3 +85,4 @@ class ProductionLauncherTests(unittest.TestCase):
         for key in ("DATABASE_URL", "ARCHIVE_PASSWORD", "R2_SECRET_ACCESS_KEY"):
             self.assertNotIn(key, build)
         self.assertFalse(build.get("ARCHIVE_TAILSCALE_HOSTS"))
+        self.assertEqual(build["ARCHIVE_REQUIRE_LOGIN"], "1")
