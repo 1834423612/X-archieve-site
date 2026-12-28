@@ -9,6 +9,17 @@ from worker.ingest import ingest_page
 
 
 class Membership(TestCase):
+    def test_exclusion_only_fails_the_post_with_the_same_number_as_a_handle(self):
+        self.use("alice", canCaptureAccount=True, canCapturePost=True)
+        result = self.submit("@1764\nhttps://x.com/alpha/status/1764")
+        self.assertEqual(result.status_code, 202)
+        self.db.execute("INSERT INTO exclusions(post_id) VALUES ('1764')")
+        items = self.client.get("/api/mine").json["items"]
+        self.assertEqual(
+            {r["kind"]: r["state"] for r in items},
+            {"handle": "pending", "status": "failed"},
+        )
+
     def test_unresolved_target_state_tracks_shared_failures_and_recovery(self):
         for name in ("alice", "bob"):
             self.use(name, canCaptureAccount=True)
