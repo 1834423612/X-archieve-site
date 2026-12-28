@@ -554,8 +554,18 @@ def capture_replies(
     repeated = bool(cursor and cursor in (progress.get("seen") or []))
     if not incomplete and (repeated or (progress.get("cursor") and not advancing)):
         cursor = None
-    # Keep the first observation of each reply and the original focal post.
+    # Keep the first observation of each reply. A pool head may have handed
+    # back an incomplete focal post for a fresh, cursor-free public request.
     seen = previous | ({target} if progress.get("endpoint") else set())
+    if target in seen and not progress.get("cursor"):
+        root = next((item for item in items if item["id"] == target and not item.get("_context")), None)
+        if root and root.get("complete", True) and db.execute(
+            """SELECT FROM posts p LEFT JOIN post_versions v ON v.version_id=p.selected_version_id
+               WHERE p.post_id=%s AND p.author_user_id=%s
+                 AND (v.is_text_complete IS NOT TRUE OR jsonb_array_length(v.raw_post->'media')<%s)""",
+            (target, (root.get("author") or {}).get("id"), len(root.get("media") or [])),
+        ).fetchone() is not None:
+            seen.discard(target)
     unique = []
     for item in items:
         if item["id"] not in seen:
@@ -573,13 +583,14 @@ def capture_replies(
     reported = progress.get("reported_replies")
     if reported is None:
         reported = conversation.reported
-    if not conversation.has_replies:
-        state = "status_only"
-    elif (
-        conversation.pool_supplement or cursor or incomplete or repeated
-        or (reported is not None and len(direct) < reported)
-    ):
+    if conversation.pool_supplement or cursor or incomplete:
         state = "partial"
+    elif repeated or conversation.unavailable or (reported is not None and len(direct) < reported):
+        # A public reply counter does not promise a readable post per unit.
+        # Preserve the count and IDs, without manufacturing more work.
+        state = "visible_only"
+    elif not conversation.has_replies:
+        state = "status_only" if reported == 0 else "visible_only"
     else:
         state = "endpoint_exhausted"
     db.execute(
@@ -594,17 +605,7 @@ def capture_replies(
             scope,
         ),
     )
-    supplement = bool(
-        (conversation.has_replies or conversation.endpoint == "fxembed-v2-conversation")
-        and conversation.ranking == "likes"
-        and not conversation.pool_supplement
-        and not cursor
-        and not incomplete
-        and (repeated or (reported is not None and len(direct) < reported))
-    )
-    # A repeated token after the alternate ranking is a partial checkpoint,
-    # not evidence that the conversation ended.
-    return (progress.get("cursor") if repeated and not supplement else cursor), supplement
+    return cursor
 
 
 def mark_reply_context(items, uid):
@@ -803,8 +804,7 @@ def collect_page(db, j, *, early_profile=False):
     conversation = (
         Conversation(
             p.get("ranking", "likes"),
-            # A fresh count from the conversation overrides this hint. An
-            # omitted count must not suppress the single recency supplement.
+            # Keep the timeline count for history if the conversation omits it.
             reported=p.get("replyExpected") if p.get("replyQueue") else None,
             previous=set(progress.get("reply_ids") or []),
             mirror=bool(progress.get("cursor") and p.get("mirrorCursor")),
@@ -1004,13 +1004,11 @@ def collect_page(db, j, *, early_profile=False):
             (scope,),
         )
         traversed = set(p.pop("replyTraversal", [])) if p.get("replyRechecks") else None
-        cursor, supplement = capture_replies(
+        cursor = capture_replies(
             db, scope, target, conversation, progress, items, cursor, profile_ids=profile_ids,
             traversed=traversed,
         )
-        if supplement:
-            p = {**p, "ranking": "recency"}
-        elif traversed is not None and cursor:
+        if traversed is not None and cursor:
             p["replyTraversal"] = sorted(traversed)
         if conversation.pool_supplement or j.get("_poolLease"):
             # A pool head can cover a small conversation. If it omitted a

@@ -12,9 +12,7 @@ from psycopg.types.json import Jsonb
 from . import (
     pool_client,
     private_targets,
-    public_recovery,
     queue_metrics,
-    reply_queue,
     source_diagnostics,
 )
 from .ingest import guard, handle, queue
@@ -576,15 +574,6 @@ def dashboard(db, args, *, private=None):
     total = activity[partial_tabs[selected]] if selected in partial_tabs else counts[selected]
     pages = max(1, (total + PAGE_SIZE - 1) // PAGE_SIZE)
     page = min(int(page), pages)
-    # Keep the eligibility lookups out of the full queue count and the other
-    # tabs. CASE preserves NULL once the final attempt has already run.
-    recheck = sql.SQL("NULL::timestamptz")
-    if selected in ("all", "partial") and counts["partial"] and reply_queue.limit():
-        recheck = sql.SQL("""
-            CASE WHEN r.bucket='partial' AND {eligible} AND {due} IS NOT NULL
-                 THEN greatest({due}, {wait}, public_hold_until(j.payload)) END
-        """).format(eligible=public_recovery.RECHECK_ELIGIBLE, due=public_recovery.RECHECK_AT,
-                    wait=public_recovery.conversation_wait())
     jobs = db.execute(
         sql.SQL("{visible}"
         + f""", recent AS (SELECT * FROM visible
@@ -624,7 +613,7 @@ def dashboard(db, args, *, private=None):
              CASE WHEN r.bucket='partial' AND t.state='waiting' THEN t.next_sync END AS "nextSync",
              j.payload->'replyRechecks' AS "replyRechecks",
              j.payload->>'coverageCheck' AS "coverageCheck",
-             {{recheck}} AS "recheckAfter",
+             NULL::timestamptz AS "recheckAfter",
              j.payload ? 'replyQueue' AS "replyQueue", j.payload->'replyExpected' AS "replyExpected",
              h.retry_at AS "routeCoolingUntil",
              r.updated_at AS "updatedAt",{run_after} AS "runAfter",j.attempts,j.max_attempts AS "maxAttempts",
@@ -649,7 +638,7 @@ def dashboard(db, args, *, private=None):
       LEFT JOIN targets t ON r.mode<>'status' AND t.handle=r.target
       LEFT JOIN current_authors a ON a.id=CASE WHEN r.mode='status' THEN root.author_user_id
           ELSE coalesce(j.payload->>'anchorUserId',j.payload->>'userId',t.user_id) END
-      ORDER BY r.updated_at DESC,r.job_id DESC""").format(visible=sql.SQL(visible), recheck=recheck),
+      ORDER BY r.updated_at DESC,r.job_id DESC""").format(visible=sql.SQL(visible)),
         (
             *hidden,
             selected == "all",

@@ -174,8 +174,11 @@ class DedupTest(TestCase):
         jobs.schedule(self.db)
         self.finish({"status": row(replies=3), "replies": []})
         self.db.execute("UPDATE jobs SET run_after=now() WHERE job_type='status'")
-        self.finish({"status": row(replies=3), "replies": []})
         jobs.schedule(self.db)
+        self.assertIsNone(jobs.claim(self.db, lane="source"))
+        self.assertEqual(self.db.execute(
+            "SELECT reply_state FROM source_progress WHERE mode='status' AND target='901'"
+        ).fetchone()["reply_state"], "visible_only")
         self.assertEqual(
             self.db.execute("SELECT count(*) AS n FROM jobs WHERE job_type='status'").fetchone()[
                 "n"

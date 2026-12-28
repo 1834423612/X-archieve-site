@@ -269,13 +269,13 @@ class PaginationRecovery(unittest.TestCase):
         self.assertEqual(self.target()["state"], "waiting")
         self.assertEqual(len(self.recoveries()), 2)
 
-    def test_repeating_conversation_switches_to_recency_only_once_and_keeps_its_checkpoint(self):
+    def test_repeating_conversation_keeps_visible_rows_without_replaying_rankings(self):
         self.db.execute("UPDATE jobs SET state='paused'")
         queue(self.db, "status", "thread", {"id": "20", "source": "fxembed", "scope": "thread"})
         self.main = self.db.execute("SELECT job_id FROM jobs WHERE dedupe_key='thread'").fetchone()[
             "job_id"
         ]
-        for index in range(4):
+        for index in range(2):
             params = self.read(
                 {
                     "status": post("20", replies=9),
@@ -283,12 +283,12 @@ class PaginationRecovery(unittest.TestCase):
                     "cursor": {"bottom": "reused"},
                 }
             )[1]
-            self.assertEqual(params["ranking_mode"], "likes" if index < 2 else "recency")
+            self.assertEqual(params["ranking_mode"], "likes")
             self.assertEqual(params["cursor"], "reused" if index % 2 else None)
-        self.assertEqual(self.job()["state"], "paused")
-        self.assertEqual(self.progress()["cursor"], "reused")
-        self.assertEqual(self.progress()["reply_state"], "partial")
-        self.assertEqual(self.progress()["reply_count"], 4)
+        self.assertEqual(self.job()["state"], "succeeded")
+        self.assertIsNone(self.progress()["cursor"])
+        self.assertEqual(self.progress()["reply_state"], "visible_only")
+        self.assertEqual(self.progress()["reply_count"], 2)
 
     def test_author_assets_are_not_queued_for_automatic_enrichment(self):
         self.db.execute("UPDATE jobs SET state='paused'")

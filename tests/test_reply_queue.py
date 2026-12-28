@@ -253,34 +253,41 @@ class ReplyQueueTest(TestCase):
         self.assertFalse(self.db.execute("SELECT FROM posts WHERE post_id='11'").fetchone())
         self.assertEqual(self.children()[0]["state"], "paused")
 
-    def test_missing_replies_field_on_a_conversation_still_tries_recency_once(self):
+    def test_missing_comment_list_ends_the_job_without_another_ranking(self):
         self.publish(row(count=1))
         self.http.return_value = {"status": row(count=1)}
         jobs.process(self.db, self.lease())
-        self.assertEqual(self.children()[0]["payload"].get("ranking"), "recency")
-        self.db.execute("UPDATE jobs SET run_after=now() WHERE job_type='status'")
-        self.http.return_value = {
-            "status": row(count=1),
-            "replies": [row("12", author="8", replying_to={"status": "10"})],
-        }
-        jobs.process(self.db, self.lease())
-        self.assertEqual(self.http.call_args.args[1]["ranking_mode"], "recency")
+        self.assertNotIn("ranking", self.children()[0]["payload"])
         self.assertEqual(self.children()[0]["state"], "succeeded")
-        self.assertEqual(self.http.call_count, 2)
+        self.assertEqual(self.http.call_count, 1)
+        self.assertEqual(self.db.execute(
+            "SELECT reply_state FROM source_progress WHERE mode='status'"
+        ).fetchone()["reply_state"], "visible_only")
 
-    def test_timeline_count_triggers_one_recency_supplement_when_status_omits_count(self):
+    def test_closed_gap_blocks_later_automatic_hints_but_not_new_posts(self):
         self.publish(row(count=2))
         self.http.return_value = {"status": row(count=None), "replies": []}
         jobs.process(self.db, self.lease())
-        self.assertEqual(self.children()[0]["payload"].get("ranking"), "recency")
-        self.db.execute("UPDATE jobs SET run_after=now() WHERE job_type='status'")
-        jobs.process(self.db, self.lease())
-        self.assertEqual(self.http.call_args.args[1]["ranking_mode"], "recency")
         self.assertEqual(self.children()[0]["state"], "succeeded")
+        self.assertEqual(self.http.call_count, 1)
         progress = self.db.execute(
             "SELECT reply_state,reported_replies FROM source_progress WHERE mode='status'"
         ).fetchone()
-        self.assertEqual(progress, {"reply_state": "partial", "reported_replies": 2})
+        self.assertEqual(progress, {"reply_state": "visible_only", "reported_replies": 2})
+        self.db.execute("UPDATE jobs SET run_after=now() WHERE job_type='timeline'")
+        self.publish(row(count=4), row("20"))
+        jobs.schedule(self.db)
+        self.assertEqual([task["payload"]["id"] for task in self.children()], ["10", "20"])
+
+    def test_progress_without_a_completed_job_blocks_an_existing_candidate_after_restore(self):
+        self.publish(row(count=2))
+        self.db.execute("DELETE FROM jobs WHERE job_type='status'")
+        self.db.execute("UPDATE reply_candidates SET requested=0")
+        self.db.execute("""INSERT INTO source_progress(scope,provider,mode,target,state,reply_state,reported_replies)
+                           VALUES ('restored:fxembed','fxembed','status','10','endpoint_exhausted','visible_only',1)""")
+        jobs.schedule(self.db)
+        self.assertEqual(self.children(), [])
+        self.assertIsNone(jobs.claim(self.db, lane="source"))
 
     def test_personally_archived_post_is_not_used_for_a_public_supplement(self):
         parent = self.publish(row(count=0))

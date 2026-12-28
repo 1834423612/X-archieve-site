@@ -52,6 +52,8 @@ def observe(db, job, uid, items):
                FROM unnest(%s::text[],%s::bigint[]) seen(id,n)
                JOIN public_reply_targets t ON t.post_id=seen.id
                WHERE t.user_id=%s AND t.handle=%s
+                 AND NOT EXISTS (SELECT FROM source_progress s WHERE s.target=seen.id
+                       AND s.mode='status' AND s.provider='fxembed' AND s.reply_state='visible_only')
                ON CONFLICT(post_id) DO UPDATE SET
                  reported=excluded.reported,handle=excluded.handle,parent_job_id=excluded.parent_job_id,
                  observed_at=clock_timestamp()
@@ -66,7 +68,6 @@ def dispatch(db):
     maximum = limit()
     if not maximum or public_recovery.resume_reply_scope(db, maximum):
         return
-    public_recovery.recheck_conversation(db, maximum)
     db.execute(
         sql.SQL("""WITH next AS (
             SELECT c.post_id FROM reply_candidates c
@@ -88,7 +89,8 @@ def dispatch(db):
                         AND (p.reported_replies>=c.reported OR j.updated_at>=c.observed_at)
                     )))
               AND NOT EXISTS (SELECT FROM source_progress s WHERE s.target=c.post_id
-                    AND s.mode='status' AND s.provider='fxembed' AND s.direct_reply_count>=c.reported)
+                    AND s.mode='status' AND s.provider='fxembed'
+                    AND (s.reply_state='visible_only' OR s.direct_reply_count>=c.reported))
             ORDER BY c.observed_at,c.post_id LIMIT 1 FOR UPDATE OF c SKIP LOCKED
         ), chosen AS (
             UPDATE reply_candidates c SET requested=reported
