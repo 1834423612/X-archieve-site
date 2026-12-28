@@ -77,6 +77,8 @@ class SourceReview(TestCase):
             jobs.process(self.db, old)
         jobs.handle_failure(self.db, old, failure.exception)
         self.assertEqual(self.row()["state"], "paused")
+        self.assertEqual(self.row()["last_error_code"], "post_protected")
+        self.assertEqual(self.row()["payload"].get("privateUid"), "9")
         self.assertFalse(self.db.execute("SELECT FROM posts").fetchone())
 
     def test_three_distinct_403s_are_required_before_stopping(self):
@@ -150,6 +152,38 @@ class SourceReview(TestCase):
         jobs.handle_failure(self.db, self.take("mirror"), ambiguous())
         jobs.handle_failure(self.db, self.take("pool"), UpstreamError(500))
         self.assertEqual(self.row()["state"], "dead_letter")
+
+    def test_expired_last_review_cannot_renew_itself_forever(self):
+        queue(self.db, "status", "review", {"source": "fxembed", "id": "21"})
+        self.db.execute("UPDATE jobs SET attempts=max_attempts-1")
+        jobs.handle_failure(self.db, self.take("source"), ambiguous())
+        self.db.execute("""UPDATE jobs SET payload=jsonb_set(payload,'{publicReview,until}','0')""")
+        jobs.handle_failure(self.db, self.take("source"), ambiguous())
+        self.assertEqual(self.row()["state"], "dead_letter")
+        self.assertEqual(self.row()["last_error_code"], "source_unconfirmed")
+
+    def test_review_precedes_fresh_work_and_does_not_lease_the_denied_provider(self):
+        first = self.start("pool")
+        self.db.execute("UPDATE jobs SET priority=150 WHERE job_id=%s", (first["job_id"],))
+        jobs.handle_failure(self.db, first, ambiguous())
+        queue(self.db, "status", "new", {"source": "fxembed", "id": "23"})
+        self.assertEqual(self.take("source")["job_id"], first["job_id"])
+
+    def test_review_success_on_pool_lets_its_own_second_page_continue_immediately(self):
+        self.db.execute("INSERT INTO targets(handle,user_id,source,state) VALUES ('folio','9','fxembed','syncing')")
+        queue(self.db, "timeline", "review", {
+            "source": "fxembed", "anchorUserId": "9", "handle": "folio", "profileRoute": "statuses",
+        })
+        first = self.take("source")
+        jobs.handle_failure(self.db, first, ambiguous())
+        task = self.take("pool")
+        ticket = "p1." + "q" * 66
+        with patch("worker.sources.request_json", return_value={
+            "code": 200, "results": [POST], "poolPage": ticket,
+        }), jobs.pool_scope(task):
+            jobs.process_mirror(self.db, task, pool=True)
+        self.assertIsNone(jobs.claim(self.db, lane="source"))
+        self.assertEqual(self.take("pool")["payload"]["pool"]["next"], ticket)
 
     def test_mixed_conversation_is_minimized_before_public_and_pool_conversion(self):
         private = {

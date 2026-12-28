@@ -165,7 +165,14 @@ def claim(db, *, lane="all"):
         SELECT jobs.job_id FROM jobs {} WHERE {} AND attempts<max_attempts AND {}
           AND NOT EXISTS (SELECT FROM provider_cooldowns WHERE provider={}
                           AND retry_at>now())
-        ORDER BY CASE WHEN job_type IN ('download','gc') THEN 0 ELSE 1 END,priority,{} run_after,job_id
+        ORDER BY CASE WHEN job_type IN ('download','gc') THEN 0 ELSE 1 END,
+          CASE
+            WHEN jobs.last_error_code='source_check' THEN least(priority,90)
+            -- A steady stream of account syncs must not starve the bounded
+            -- comment queue. Only age due work, never relax admission gates.
+            WHEN jobs.job_type='status' AND jobs.payload ?| ARRAY['replyQueue','replyRechecks']
+              AND jobs.run_after<=now()-interval '5 minutes' THEN least(priority,99)
+            ELSE priority END,{} run_after,job_id
         FOR UPDATE OF jobs SKIP LOCKED LIMIT 1)
         UPDATE jobs j SET state='leased',lease_token=lease_token+1,lease_until=now()+interval '15 minutes',
           lease_owner=%s,attempts=attempts+CASE WHEN %s AND j.job_type='timeline' THEN 0 ELSE 1 END,updated_at=now()
@@ -1307,7 +1314,10 @@ def process_mirror(db, j, *, pool=False):
         # An independent list can disprove a blanket denial without closing
         # the original checkpoint. Keep advancing that list while it has pages.
         review = p.pop("publicReview")
-        delay = 60 if state == "supplement" and provider_limit.OFFICIAL in review["denied"] else 0
+        continuing = pool and p.get("pool", {}).get("next")
+        delay = 60 if (
+            state == "supplement" and not continuing and provider_limit.OFFICIAL in review["denied"]
+        ) else 0
         db.execute("""UPDATE jobs SET last_error_code=NULL,run_after=now()+make_interval(secs=>%s)
                       WHERE job_id=%s""", (delay, j["job_id"]))
     # The primary still owns the retry budget, timestamps, error and cursor.

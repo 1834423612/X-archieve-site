@@ -493,6 +493,20 @@ def _read_pool(path, params, *, page=None):
     if not pool_client.public_result(data):
         data = _minimize_context(data, path)
     if not pool_client.public_result(data):
+        if _pool_mode.get() == "primary" and not page and pool_client.focal_refusal(data):
+            check_visibility(path, data)
+            # Only an exact subject can supply the identity for a later
+            # user-confirmed lookup. Never accept one from a nested author.
+            row = data.get("status")
+            if (
+                isinstance(row, dict) and not is_recommendation(row)
+                and re.fullmatch(r"/2/(?:conversation|status)/[1-9][0-9]{0,31}", path)
+                and row.get("id") == path.rsplit("/", 1)[1]
+                and isinstance(author := row.get("author"), dict)
+                and not is_recommendation(author)
+                and (reason := _access_reason(row) or _access_reason(author))
+            ):
+                raise _access_error("post", reason, author.get("id"))
         # Never ingest a mixed page. A private quote, reply or unrelated
         # list entry does not establish the visibility of the focal subject.
         code = "pool_restricted" if pool_client.focal_refusal(data) else "pool_mixed"

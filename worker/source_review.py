@@ -84,10 +84,17 @@ def review_failure(db, job, exc, release):
         return False
 
     now = int(time())
-    paid = not (job["job_type"] == "timeline" and (job.get("_poolLease") or job.get("_mirrorLease")))
+    charged = not (job["job_type"] == "timeline" and (job.get("_poolLease") or job.get("_mirrorLease")))
+    expired = p.get("publicReview") or {}
+    if (
+        not previous and job.get("last_error_code") == "source_check"
+        and expired.get("job") == job["job_id"] and expired.get("attempt", 0) >= job["max_attempts"]
+    ):
+        release(db, job, "dead_letter", WINDOW, "source_unconfirmed")
+        return True
     review = previous or {
         "job": job["job_id"], "until": now + WINDOW, "tried": [], "denied": [],
-        "attempt": job["attempts"] + int(not paid),
+        "attempt": job["attempts"] + int(not charged),
     }
     if issuer not in review["tried"]:
         review["tried"].append(issuer)
