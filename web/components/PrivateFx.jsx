@@ -29,7 +29,12 @@ const blocks = {
 };
 const name = (item) =>
   item.kind === "status" ? "帖子 " + item.target : "@" + item.target;
-const reason = (item) => (item.reason === "protected" ? "受保护" : "需登录");
+const needsReview = (item) => item.reason === "sources_forbidden";
+function reason(item) {
+  if (needsReview(item)) return "多源 403 · 待核实";
+  const subject = item.kind === "status" ? "原帖" : "账号";
+  return subject + (item.reason === "protected" ? "受保护" : "需登录");
+}
 
 const runLabels = {
   queued: "已排队",
@@ -418,6 +423,8 @@ export function matchPrivate(items, open) {
   const ids = new Map();
   const targets = new Map();
   for (const item of items ?? []) {
+    // An inconclusive review cannot label other rows for the same handle.
+    if (needsReview(item)) continue;
     ids.set(item.id, item);
     const key = item.kind + ":" + item.target.toLowerCase();
     if (!targets.has(key)) targets.set(key, item);
@@ -567,6 +574,8 @@ function quotaLabel(session, providerUntil) {
 }
 
 export function PrivateFilter({ session, providerUntil, selected, toggle }) {
+  const review = session.targets.filter(needsReview).length;
+  const login = session.targets.length - review;
   return (
     <button
       type="button"
@@ -574,9 +583,10 @@ export function PrivateFilter({ session, providerUntil, selected, toggle }) {
       onClick={toggle}
       className="flex min-h-11 w-full items-center gap-2 border-b border-line px-4 py-1.5 text-sm text-link hover:bg-hover aria-pressed:bg-accent/10"
     >
-      <Icon icon="lucide:lock-keyhole" size={16} />
-      <span className="shrink-0 font-medium">
-        需登录 {session.targets.length} 项
+      <Icon icon={review ? "lucide:circle-help" : "lucide:lock-keyhole"} size={16} />
+      <span className="flex min-w-0 flex-wrap gap-x-2 font-medium tabular-nums">
+        {(login > 0 || !review) && <span>需登录 {login} 项</span>}
+        {review > 0 && <span>待核实 {review} 项</span>}
       </span>
       <span className="ml-auto min-w-0 truncate text-[13px] text-secondary">
         {selected ? "显示全部" : quotaLabel(session, providerUntil)}
@@ -602,7 +612,7 @@ function ArchiveLink({ item }) {
   );
 }
 
-export function PrivateList({ session, providerUntil, open, auth }) {
+export function PrivateList({ session, providerUntil, open, auth, busy, retryPublic }) {
   return (
     <>
       <div className="border-b border-line px-4 py-3">
@@ -611,6 +621,11 @@ export function PrivateList({ session, providerUntil, open, auth }) {
         <p className="mt-1 text-[13px] leading-5 text-secondary">
           每个账号确认一次。临时失败会自动重试，额度用尽后停止并保留进度。所有能访问本站的人都可查看归档。
         </p>
+        {session.targets.some(needsReview) && (
+          <p className="mt-1 text-[13px] leading-5 text-secondary">
+            多个公开来源返回 403 时，暂时无法判断原因。公开重试不会调用个人会话。
+          </p>
+        )}
         <Manager auth={auth} />
       </div>
       {session.targets.length === 0 ? (
@@ -633,6 +648,7 @@ export function PrivateList({ session, providerUntil, open, auth }) {
                   [
                     item.author?.name,
                     item.author?.protected && "受保护账号",
+                    reason(item),
                     item.run && runLabels[item.run.state],
                   ]
                     .filter(Boolean)
@@ -642,11 +658,12 @@ export function PrivateList({ session, providerUntil, open, auth }) {
                 onClick={() => open(item.id)}
               >
                 <TargetIdentity item={item}>
-                  {!item.run && (
-                    <span>
-                      {!item.author && reason(item) + " · "}已存 {item.saved} 条
+                  <span className="block">
+                    <span className={needsReview(item) ? "font-medium text-amber-700 dark:text-amber-400" : ""}>
+                      {reason(item)}
                     </span>
-                  )}
+                    {!item.run && <> · 已存 {item.saved} 条</>}
+                  </span>
                   {firstBinding(item) && (
                     <span className="block text-link">首次绑定不计入额度</span>
                   )}
@@ -668,8 +685,19 @@ export function PrivateList({ session, providerUntil, open, auth }) {
                   <Icon icon="lucide:chevron-right" size={16} />
                 </span>
               </button>
-              <div className="ml-[68px] empty:h-2">
+              <div className="ml-[68px] flex flex-wrap gap-x-4 empty:h-2">
                 <ArchiveLink item={item} />
+                {needsReview(item) && item.canRetryPublic && !isActive(item) && (
+                  <button
+                    type="button"
+                    className="min-h-10 text-sm font-medium text-link hover:underline disabled:opacity-50"
+                    disabled={busy || !!auth?.pending}
+                    aria-label={"公开重试 " + name(item)}
+                    onClick={() => retryPublic(item.id)}
+                  >
+                    公开重试
+                  </button>
+                )}
               </div>
             </li>
           ))}
@@ -750,6 +778,7 @@ function RunReview({ session, item, auth, providerUntil }) {
               id: item.id,
               action: item.action,
               confirm: true,
+              ...(needsReview(item) ? { reviewedAt: item.observedAt } : {}),
               ...(binding ? { freeBinding: true } : {}),
             })
           }
@@ -767,8 +796,13 @@ export function PrivateDialog({ item, session, providerUntil, close, auth }) {
     <ArchiveDialog name="个人会话" close={close}>
       <div className="mb-3">
         <TargetIdentity item={item}>
-          {!item.author && <span>{reason(item)}</span>}
+          <span>{reason(item)}</span>
         </TargetIdentity>
+        {needsReview(item) && (
+          <p className="mt-2 text-sm leading-5 text-secondary">
+            多个公开来源都返回了 403，无法判断是否需要登录。经你授权后，个人会话仍可能无法读取。
+          </p>
+        )}
       </div>
       <Budget session={session} providerUntil={providerUntil} item={item} />
       <div role="status" className="mt-3 border-t border-line pt-3 text-sm">

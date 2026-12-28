@@ -80,6 +80,55 @@ class AccountRuns(TestCase):
     def summary(self):
         return next(t for t in self.dashboard()["targets"] if t["id"] == self.jid)
 
+    def denied_subject(self):
+        self.db.execute(
+            """UPDATE jobs SET last_error_code='sources_forbidden',payload=payload||
+                jsonb_build_object('publicReview',jsonb_build_object(
+                   'job',job_id,'tried',array['fxembed','fxembed_pool'],
+                   'denied',array['fxembed','fxembed_pool']))
+               WHERE job_id=%s""",
+            (self.jid,),
+        )
+
+    def test_consensus_is_a_manual_review_not_a_protected_account_or_automatic_grant(self):
+        self.denied_subject()
+        report = self.client.get("/api/crawl?filter=paused").json
+        self.assertNotIn(self.jid, [job["id"] for job in report["jobs"]])
+        item = self.summary()
+        self.assertEqual(item["reason"], "sources_forbidden")
+        self.assertTrue(item["canRetryPublic"])
+        self.assertIsNone(item["run"])
+        self.login()
+        runs.tick()
+        request = {"id": self.jid, "action": "profile", "confirm": True, "freeBinding": True}
+        for extra in ({}, {"reviewedAt": "2020-01-01"}):
+            self.assertEqual(self.send("run", **request, **extra).status_code, 409)
+        self.launch.assert_not_called()
+        self.assertEqual(self.dashboard()["used"], 0)
+        response = self.send("run", **request, reviewedAt=item["observedAt"])
+        self.assertEqual(response.status_code, 202, response.json)
+        self.assertFalse(self.summary()["canRetryPublic"])
+        self.launch.return_value = {"code": 200, "user": {"id": "42", "screen_name": "example"}}
+        runs.tick()
+        self.launch.assert_called_once()
+        self.assertFalse(self.summary()["author"]["protected"])
+        self.assertEqual(self.send("stop", id=self.jid).status_code, 200)
+        self.assertFalse(self.summary()["canRetryPublic"])
+
+    def test_disabling_a_reviewed_account_stops_a_queued_grant(self):
+        self.denied_subject()
+        self.login()
+        item = self.summary()
+        response = self.send(
+            "run", id=self.jid, action="profile", confirm=True,
+            freeBinding=True, reviewedAt=item["observedAt"],
+        )
+        self.assertEqual(response.status_code, 202)
+        self.db.execute("UPDATE targets SET state='disabled' WHERE handle='example'")
+        runs.tick()
+        self.launch.assert_not_called()
+        self.assertNotIn(self.jid, [t["id"] for t in self.dashboard()["targets"]])
+
     def advance(self):
         self.db.execute("""update private_fx_requests set started_at=started_at-interval '1 minute',
                      finished_at=finished_at-interval '1 minute'""")

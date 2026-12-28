@@ -1,8 +1,9 @@
-"""Current, explicitly evidenced subjects for a user-initiated private lookup."""
+"""Manual subjects with an explicit restriction or a public review awaiting consent."""
 
 import re
 
 from .evidence import is_recommendation
+from .provider_limit import MIRROR, OFFICIAL, POOL
 
 # Rank all manual jobs before filtering errors. A later public success, pause,
 # deletion or ambiguous failure supersedes an older private observation.
@@ -31,13 +32,29 @@ LEFT JOIN source_progress s ON s.scope=coalesce(j.payload->>'scope',j.job_id::te
 WHERE j.state='paused' AND (%(id)s::text IS NULL OR j.job_id::text=%(id)s)
   AND NOT EXISTS(SELECT FROM exclusions e WHERE e.post_id IN
       (j.payload->>'id',j.payload->>'anchorPostId'))
+  AND NOT j.payload ?| ARRAY['replyRechecks','replyHandle','replyOwnerId']
+  AND (j.last_error_code<>'sources_forbidden' OR (
+      NOT j.payload ?| ARRAY['anchorPostId','privateUid','loginRequired','requiresLogin',
+                             'cursor','mirrorIssuer','replyTraversal','checkpointOwner']
+      AND j.payload->>'mirrorCursor' IS DISTINCT FROM 'true'
+      AND s.endpoint IS NULL AND s.cursor IS NULL AND coalesce(s.pages,0)=0
+      AND public_hold_until(j.payload) IS NULL
+      AND a.handle IS NULL AND r.post_id IS NULL
+      AND (p.post_id IS NULL OR p.availability IN ('unknown','available'))
+      AND NOT EXISTS (SELECT FROM private_fx_items i
+                      WHERE i.post_id=j.payload->>'id' AND i.job_id<>j.job_id)
+      AND NOT EXISTS (SELECT FROM targets d WHERE d.state='disabled'
+                      AND d.user_id=public_job_owner(j.payload))
+      AND NOT EXISTS (SELECT FROM remote_accounts b WHERE b.resolved_at IS NULL
+                      AND b.user_id=public_job_owner(j.payload))
+  ))
   AND (
     (j.job_type='timeline' AND t.source='fxembed' AND t.state<>'disabled'
-      AND j.last_error_code IN ('profile_protected','profile_login_required')
+      AND j.last_error_code IN ('profile_protected','profile_login_required','sources_forbidden')
       AND j.target ~ '^[a-z0-9_]{1,15}$'
       AND (a.handle IS NULL OR (a.reason='protected' AND a.resolved_at IS NULL)))
     OR
-    (j.job_type='status' AND j.last_error_code IN ('post_protected','post_login_required')
+    (j.job_type='status' AND j.last_error_code IN ('post_protected','post_login_required','sources_forbidden')
       AND j.target ~ '^[1-9][0-9]{0,31}$'
       AND s.endpoint IS NULL AND s.cursor IS NULL AND coalesce(s.pages,0)=0
       AND (r.post_id IS NULL OR (r.reason='restricted' AND r.resolved_at IS NULL))
@@ -50,10 +67,31 @@ ORDER BY j.updated_at DESC,j.job_id DESC
 """
 
 
+def _consistent_review(job_id, review):
+    """An HTTP code alone cannot authorize a lookup or prove an account is private."""
+    if not isinstance(review, dict) or type(review.get("job")) is not int or review["job"] != job_id:
+        return False
+    tried, denied = review.get("tried"), review.get("denied")
+    if not isinstance(tried, list) or not isinstance(denied, list):
+        return False
+    if not all(isinstance(source, str) for source in tried + denied):
+        return False
+    agreed = set(denied)
+    return (
+        OFFICIAL in agreed
+        and agreed <= {OFFICIAL, MIRROR, POOL}
+        and 2 <= len(agreed) == len(denied) == len(tried)
+        and agreed == set(tried)
+    )
+
+
 def _candidates(db, job_id=None):
     for row in db.execute(_CANDIDATES, {"id": job_id}):
         payload = row["payload"]
         if is_recommendation(payload):
+            continue
+        review = row["last_error_code"] == "sources_forbidden"
+        if review and not _consistent_review(row["job_id"], payload.get("publicReview")):
             continue
         ids = [
             row["tracked_uid"],
@@ -61,7 +99,7 @@ def _candidates(db, job_id=None):
             row["author_uid"],
             payload.get("privateUid"),
         ]
-        if row["job_type"] == "timeline":
+        if row["job_type"] == "timeline" or review:
             ids.extend([payload.get("anchorUserId"), payload.get("userId")])
         known = [value for value in ids if value is not None]
         if (
@@ -77,7 +115,7 @@ def _candidates(db, job_id=None):
             "kind": row["job_type"],
             "target": row["target"],
             "uid": known[0] if known else None,
-            "reason": row["last_error_code"].split("_", 1)[1],
+            "reason": "sources_forbidden" if review else row["last_error_code"].split("_", 1)[1],
             "observedAt": row["updated_at"].isoformat(),
         }
 

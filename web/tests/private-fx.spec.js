@@ -244,7 +244,7 @@ async function dashboard(page, options = {}, control = {}) {
   });
   await page.goto("/crawl");
   const main = page.getByRole("main");
-  const filter = main.getByRole("button", { name: /需登录 2 项/ });
+  const filter = main.getByRole("button", { name: /需登录 2 项|待核实 1 项/ });
   await expect(filter).toBeVisible();
   return {
     main,
@@ -256,6 +256,59 @@ async function dashboard(page, options = {}, control = {}) {
     dialog: page.getByRole("dialog", { name: "个人会话" }),
   };
 }
+
+test("多源 403 仅为待核实，查看不授权，确认时绑定该次观察", async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 740 });
+  const { main, filter, calls, dialog } = await dashboard(
+    page,
+    {
+      targets: [
+        { ...first, reason: "sources_forbidden", canRetryPublic: true },
+        { ...post, author: { ...boundAuthor, protected: false }, run },
+      ],
+    },
+    { signedIn: true },
+  );
+  await expect(filter).toContainText("需登录 1 项");
+  await expect(filter).toContainText("待核实 1 项");
+  await filter.click();
+  const row = account(main);
+  await expect(row).toContainText("多源 403 · 待核实");
+  await expect(row).not.toContainText("受保护");
+  await expect(status(main)).toContainText("原帖需登录");
+  await row.click();
+  await expect(dialog).toContainText("多源 403 · 待核实");
+  await expect(dialog).toContainText("无法判断");
+  await expect(dialog).toContainText("仍可能无法读取");
+  expect(calls).toEqual([]);
+  await dialog.getByRole("button", { name: "确定", exact: true }).click();
+  await expect(dialog.getByRole("button", { name: "停止任务" })).toBeVisible();
+  expect(calls).toEqual([["POST", "/api/private-fx/run", {
+    id: first.id, action: "profile", confirm: true, freeBinding: true, reviewedAt: first.observedAt,
+  }]]);
+  await page.keyboard.press("Escape");
+  await expect(main.getByRole("button", { name: /公开重试/ })).toHaveCount(0);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(320);
+});
+
+test("未启用个人会话时可单独公开重试多源 403 的原帖", async ({ page }) => {
+  const { main, filter, calls } = await dashboard(page, {
+    enabled: false,
+    targets: [
+      first,
+      { ...post, saved: 0, lastResult: null, reason: "sources_forbidden", canRetryPublic: true },
+    ],
+  }, {
+    respond: (route, session) => {
+      session.targets = [first];
+      return route.fulfill({ json: { queued: post.id } });
+    },
+  });
+  await filter.click();
+  await main.getByRole("button", { name: /公开重试/ }).click();
+  await expect(status(main)).toHaveCount(0);
+  expect(calls).toEqual([["POST", "/api/jobs/" + post.id + "/retry", {}]]);
+});
 
 test("需登录筛选跨越队列分页，按账号和精确单帖标记，不推断普通受限错误", async ({
   page,

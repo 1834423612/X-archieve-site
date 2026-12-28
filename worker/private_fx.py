@@ -540,6 +540,12 @@ def dashboard(db):
             {k: v for k, v in t.items() if k != "uid"}
             | {
                 "run": runs.get(t["id"]),
+                "canRetryPublic": (
+                    t["reason"] == "sources_forbidden"
+                    and not uid
+                    and result != "running"
+                    and runs.get(t["id"], {}).get("state") not in ("running", "queued", "waiting", "retry")
+                ),
                 "lastResult": result,
                 "lastAt": row["started_at"].isoformat() if row else None,
                 "authorId": author["id"] if author else uid,
@@ -569,6 +575,8 @@ def _body():
 
 def _validate_request(data, *, login):
     fields = {"id", "action", "confirm"}
+    if isinstance(data, dict) and isinstance(data.get("reviewedAt"), str):
+        fields.add("reviewedAt")
     if login:
         fields.add("accessCode")
     if (
@@ -615,7 +623,7 @@ def _auth():
 def _eligible(db, jid):
     target = lookup(db, jid)
     if not target:
-        raise Refused("没有可用的明确登录要求，或目标已停用、移除。", 404)
+        raise Refused("任务已变更、停用或移除，请刷新后查看。", 404)
     return target
 
 
@@ -634,6 +642,12 @@ def _exclusive():
 def authorize_page(db, data, *, auto=False, preview=False):
     """With the session and ingest locks held, validate one page before reserving it."""
     target = _eligible(db, data["id"])
+    # A refreshed public review of the same job must not inherit an older
+    # confirmation. Background pages already revalidate the stored observed_at.
+    if not auto:
+        expected = target["observedAt"] if target["reason"] == "sources_forbidden" else None
+        if data.get("reviewedAt") != expected:
+            raise Refused("公开查询结果已变化，请刷新后核对本次结果。")
     tag = session_tag()
     if not tag:
         raise Refused("本机私有 FxEmbed 未就绪。", 503)

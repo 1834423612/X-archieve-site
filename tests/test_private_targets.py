@@ -1,6 +1,8 @@
 from unittest import TestCase
 from unittest.mock import patch
 
+from psycopg.types.json import Jsonb
+
 from worker import jobs, sources
 from worker.database import connect
 from worker.ingest import exclude, queue
@@ -174,6 +176,58 @@ class PrivateTargets(TestCase):
         )
         self.assertIsNone(self.targets.lookup(self.db, jid)["uid"])
         self.db.execute("UPDATE targets SET state='disabled'")
+        self.assertIsNone(self.targets.lookup(self.db, jid))
+
+    def test_only_complete_consensus_for_the_same_manual_subject_is_reviewable(self):
+        job = self.start("status", "81", "subject")
+        jid = str(job["job_id"])
+        sources = ["fxembed", "fxembed_mirror"]
+        review = {"job": job["job_id"], "tried": sources, "denied": sources}
+        jobs.release(self.db, job, "paused", error="sources_forbidden")
+
+        def replace(**extra):
+            self.db.execute(
+                "UPDATE jobs SET payload=%s WHERE job_id=%s",
+                (Jsonb({**job["payload"], "publicReview": review, **extra}), jid),
+            )
+            return self.targets.lookup(self.db, jid)
+
+        self.assertIsNone(self.targets.lookup(self.db, jid))
+        self.assertEqual(replace()["reason"], "sources_forbidden")
+        for override in (
+            {"job": 0},
+            {"tried": sources + ["fxembed_pool"]},
+            {"denied": ["fxembed", "fxembed"]},
+            {"denied": ["fxembed"]},
+            {"denied": ["fxembed", {}]},
+            {"tried": ["other", "fxembed"], "denied": ["other", "fxembed"]},
+        ):
+            with self.subTest(override=override):
+                self.assertIsNone(replace(publicReview={**review, **override}))
+        for extra in (
+            {"replyQueue": True},
+            {"replyRechecks": 1},
+            {"privateUid": "11"},
+            {"cursor": "opaque"},
+            {"recommended": True},
+            {"mark": "bookmark"},
+            {"recoveryRoute": "media"},
+            {"replyHandle": "commenter"},
+        ):
+            with self.subTest(extra=extra):
+                self.assertIsNone(replace(**extra))
+        self.assertEqual(replace()["kind"], "status")
+        self.db.execute("INSERT INTO posts(post_id) VALUES ('81')")
+        self.db.execute("INSERT INTO remote_posts(post_id,reason) VALUES ('81','deleted')")
+        self.assertIsNone(self.targets.lookup(self.db, jid))
+        self.db.execute("UPDATE remote_posts SET reason='restricted' WHERE post_id='81'")
+        self.assertIsNone(self.targets.lookup(self.db, jid))
+        self.db.execute("DELETE FROM remote_posts WHERE post_id='81'")
+        self.assertIsNotNone(self.targets.lookup(self.db, jid))
+        self.db.execute(
+            """INSERT INTO source_progress(scope,state,pages,cursor)
+               VALUES('subject:fxembed','partial',1,'opaque')"""
+        )
         self.assertIsNone(self.targets.lookup(self.db, jid))
 
     def test_new_login_evidence_supersedes_a_previously_resolved_incident(self):
