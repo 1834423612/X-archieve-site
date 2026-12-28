@@ -112,7 +112,7 @@ export async function forward(request, socketPath, signMedia = false) {
   const cookie = selected.filter(Boolean).join("; ");
   if (cookie) headers.cookie = cookie;
   const siteAction = !url.search && method === "POST" &&
-    /^\/api\/auth\/(login|register|logout)$/.exec(url.pathname)?.[1];
+    /^\/api\/auth\/(login|register|logout|password)$/.exec(url.pathname)?.[1];
   // Node does not select chunked framing automatically for DELETE uploads.
   if (request.body && !headers["content-length"])
     headers["transfer-encoding"] = "chunked";
@@ -144,7 +144,8 @@ export async function forward(request, socketPath, signMedia = false) {
       if (value !== undefined) outgoing.set(field, value);
     }
     const update = siteAction
-      ? sessionUpdate(incoming.headers["set-cookie"], siteAction === "register" ? "login" : siteAction,
+      ? sessionUpdate(incoming.headers["set-cookie"],
+          siteAction === "register" || siteAction === "login" ? "login" : "logout",
           true, (request.headers.get("x-forwarded-proto") || url.protocol.slice(0, -1)) === "https")
       : sessionUpdate(incoming.headers["set-cookie"], action);
     if (update) outgoing.set("set-cookie", update);

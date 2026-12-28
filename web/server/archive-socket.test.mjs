@@ -68,6 +68,7 @@ test("site sessions are narrowly forwarded and only auth endpoints can set them"
   assert.equal(await (await call("feed", token + "; " + token)).text(), "");
   for (const name of ["login","register"])
     assert.equal((await call("auth/" + name)).headers.get("set-cookie"), loginCookie);
+  assert.equal((await call("auth/password")).headers.get("set-cookie"), null);
   for (const unsafe of [loginCookie + "; Domain=example.org", loginCookie.replace("HttpOnly",""),
     loginCookie.replace("Lax","None"), [loginCookie,loginCookie]]) {
     update = unsafe;
@@ -75,6 +76,8 @@ test("site sessions are narrowly forwarded and only auth endpoints can set them"
   }
   update = expired;
   assert.equal((await call("auth/logout")).headers.get("set-cookie"), expired);
+  assert.equal((await call("auth/password")).headers.get("set-cookie"), expired);
+  assert.equal((await call("auth/password?other=1")).headers.get("set-cookie"), null);
 });
 
 test("stuck dashboard reads release the socket before the next polling cycle", async (t) => {
