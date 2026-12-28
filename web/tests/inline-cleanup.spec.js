@@ -1,4 +1,4 @@
-import { expect, test } from "@playwright/test";
+import { expect, test } from "./reader-fixture";
 const make = (n) => ({
   id: String(2100000000000000000n + BigInt(n)),
   eventId: String(n),

@@ -1,5 +1,6 @@
 import "./reader.css";
 import { cookies } from "next/headers";
+import SessionGate from "../components/SessionGate";
 
 export const metadata = {
   title: { default: "备份站", template: "%s · 备份站" },
@@ -19,7 +20,7 @@ export default async function Layout({ children }) {
     >
       {/* Browser extensions can add attributes before hydration. Only the
           static body wrapper is exempt, descendants keep normal checks. */}
-      <body suppressHydrationWarning>{children}</body>
+      <body suppressHydrationWarning><SessionGate>{children}</SessionGate></body>
     </html>
   );
 }

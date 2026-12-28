@@ -1,4 +1,4 @@
-import { expect, test } from "@playwright/test";
+import { expect, test } from "./reader-fixture";
 import { clip } from "./clip";
 
 async function feed(page) {

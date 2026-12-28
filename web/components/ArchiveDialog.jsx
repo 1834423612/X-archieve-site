@@ -5,6 +5,7 @@ import { useRef, useState } from "react";
 import { button, dialogStyle, iconButton } from "./styles";
 import { ErrorBox, Loading } from "./Shared";
 import Icon from "./Icon";
+import { useSession } from "./SessionGate";
 
 export function ArchiveDialog({ name, close, children }) {
   const ref = useRef(null);
@@ -51,6 +52,9 @@ export function ArchiveDialog({ name, close, children }) {
 }
 
 export function Settings({ close }) {
+  const { user, admin, capture, logout } = useSession();
+  const [signingOut, setSigningOut] = useState(false);
+  const [logoutError, setLogoutError] = useState(false);
   const [autoplay, setAutoplay] = useState(
     () => document.documentElement.dataset.autoplay !== "0",
   );
@@ -65,6 +69,24 @@ export function Settings({ close }) {
   }
   return (
     <ArchiveDialog name="设置" close={close}>
+      <div className="mb-4 flex items-center justify-between gap-3 border-b border-line pb-4">
+        <div className="min-w-0">
+          <b className="block truncate">{user.username}</b>
+          <p className="text-sm text-secondary">{admin ? "管理员" : "个人归档"}</p>
+        </div>
+        <button type="button" className={button + " shrink-0"} disabled={signingOut}
+          onClick={async () => {
+            setSigningOut(true);
+            try {
+              await logout();
+            } catch {
+              setSigningOut(false);
+              setLogoutError(true);
+            }
+          }}
+        >退出登录</button>
+      </div>
+      {logoutError && <ErrorBox text="退出尚未确认，请检查连接后重试。" />}
       <fieldset>
         <legend className="font-bold">外观</legend>
         <div className="my-3 flex gap-2">
@@ -117,8 +139,12 @@ export function Settings({ close }) {
       >
         {[
           ["/authors", "归档作者", "lucide:users"],
-          ["/crawl", "抓取管理", "lucide:cloud-download"],
-          ["/manage", "管理归档", "lucide:database"],
+          ["/crawl", admin ? "抓取管理" : "我的抓取", "lucide:cloud-download"],
+          ["/account-import", "X 绑定与导入", "lucide:folder-input"],
+          ...(admin ? [
+            ["/users", "用户权限", "lucide:users-round"],
+            ["/manage", "管理归档", "lucide:database"],
+          ] : []),
           ["/", "返回首页", "lucide:archive"],
         ].map(([url, label, icon]) => (
           <Link
@@ -133,7 +159,7 @@ export function Settings({ close }) {
           </Link>
         ))}
       </nav>
-      <p className="mt-5 text-sm">按 N 快捷备份，按 / 搜索，按 ? 打开设置。</p>
+      <p className="mt-5 text-sm">{capture && "按 N 快捷备份，"}按 / 搜索，按 ? 打开设置。</p>
       <p className="mt-2 text-sm text-secondary">
         备份站独立运行。此处的喜欢、书签和关注仅影响本地归档。
       </p>

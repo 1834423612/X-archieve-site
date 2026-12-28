@@ -1,4 +1,4 @@
-import { expect, test } from "@playwright/test";
+import { expect, test } from "./reader-fixture";
 
 test("接口冷却按来源和翻页范围显示，任务保留原错误和独立执行时间", async ({
   page,

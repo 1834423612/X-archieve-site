@@ -1,4 +1,4 @@
-import { expect, test } from "@playwright/test";
+import { expect, test } from "./reader-fixture";
 
 const authors = Array.from({ length: 39 }, (_, i) => ({
   id: String(i + 1),

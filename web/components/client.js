@@ -11,6 +11,9 @@ export async function api(path, options = {}) {
       ...options.headers,
     },
   });
+  if (response.status === 401 && !/^\/auth\/(login|register|session|logout)$/.test(path) && !path.startsWith("/private-fx/")) {
+    window.dispatchEvent(new Event("archive-session-expired"));
+  }
   let data;
   try {
     data = await response.json();

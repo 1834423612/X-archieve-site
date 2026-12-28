@@ -1,4 +1,4 @@
-import { expect, test } from "@playwright/test";
+import { expect, test } from "./reader-fixture";
 
 test("抓取时的互动计数与本站喜欢互相独立", async ({ page }) => {
   const post = {

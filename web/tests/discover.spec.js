@@ -1,4 +1,4 @@
-import { expect, test } from "@playwright/test";
+import { expect, test } from "./reader-fixture";
 
 async function archive(page, targets, overrides = {}) {
   const requests = [];

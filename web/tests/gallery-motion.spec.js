@@ -1,4 +1,4 @@
-import { expect, test } from "@playwright/test";
+import { expect, test } from "./reader-fixture";
 
 async function mount(page, path = "/") {
   const author = { id: "7", handle: "reader", name: "读者" };

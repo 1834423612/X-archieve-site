@@ -1,4 +1,4 @@
-import { expect, test } from "@playwright/test";
+import { expect, signedIn, test } from "./reader-fixture";
 
 const jane = { id: "11", handle: "jane", name: "小简" };
 const sky = { id: "22", handle: "sky", name: "蓝天" };
@@ -237,6 +237,7 @@ test("触屏窄屏筛选只重置当前多选，关闭时返回作者按钮", as
     hasTouch: true,
     viewport: { width: 320, height: 480 },
   });
+  await signedIn(page);
   const { reads, writes } = await archive(page);
   await page.route("**/api/cleanup/authors/33", (route) =>
     route.fulfill({

@@ -1,4 +1,4 @@
-import { expect, test } from "@playwright/test";
+import { expect, test } from "./reader-fixture";
 
 test("历史搜索在指定日期和明确确认后提交，展示覆盖边界", async ({ page }) => {
   const submitted = [];

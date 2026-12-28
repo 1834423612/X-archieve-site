@@ -1,4 +1,4 @@
-import { expect, test } from "@playwright/test";
+import { expect, test } from "./reader-fixture";
 
 const author = { id: "7", name: "读书人", handle: "reader", bio: "周末读书" };
 const original = {

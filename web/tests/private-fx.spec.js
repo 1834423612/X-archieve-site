@@ -1,4 +1,4 @@
-import { expect, test } from "@playwright/test";
+import { expect, test } from "./reader-fixture";
 
 const code = "fixture-admin";
 const postId = "2136454419889946890";

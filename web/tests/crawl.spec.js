@@ -1,4 +1,4 @@
-import { expect, test } from "@playwright/test";
+import { expect, test } from "./reader-fixture";
 
 test("手机批量提交，查看回复范围，暂停并恢复同一任务", async ({ page }) => {
   await page.setViewportSize({ width: 360, height: 780 });

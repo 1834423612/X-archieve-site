@@ -1,4 +1,4 @@
-import { expect, test } from "@playwright/test";
+import { expect, test } from "./reader-fixture";
 
 test("自动重试可单独筛选，保留上游提示、时间和暂停操作", async ({ page }) => {
   await page.setViewportSize({ width: 320, height: 760 });

@@ -1,4 +1,4 @@
-import { expect, test } from "@playwright/test";
+import { expect, test } from "./reader-fixture";
 
 const now = "2026-01-15T11:30:00Z";
 const soon = "2026-01-15T11:33:14Z";
