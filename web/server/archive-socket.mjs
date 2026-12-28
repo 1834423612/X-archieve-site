@@ -4,8 +4,7 @@ import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { tailnetHosts } from "./tailnet.mjs";
 
-// Cookies never enter the generic header lists. The local admin session is
-// filtered separately in both directions.
+// Only the site session cookie is accepted, via a separate allowlist.
 const requestFields = [
   "accept", "authorization", "content-length", "content-type", "host",
   "idempotency-key", "if-modified-since", "if-none-match", "if-range",
@@ -18,32 +17,29 @@ const responseFields = [
   "retry-after", "www-authenticate", "x-content-type-options",
 ];
 
-const adminName = /^xarchive_fx_admin(?:\s*=|$)/;
-const adminPair = /^xarchive_fx_admin=[A-Za-z0-9_-]{43}$/;
 const siteName = /^xarchive_session(?:\s*=|$)/;
 const sitePair = /^xarchive_session=[A-Za-z0-9_-]{43}$/;
 
-function selectedCookie(header, name, format) {
+function selectedCookie(header) {
   if (!header || header.includes(",")) return;
-  const matches = header.split(";").map((part) => part.trim()).filter((pair) => name.test(pair));
-  if (matches.length === 1 && format.test(matches[0])) return matches[0];
+  const matches = header.split(";").map((part) => part.trim()).filter((pair) => siteName.test(pair));
+  if (matches.length === 1 && sitePair.test(matches[0])) return matches[0];
 }
 
-function sessionUpdate(cookies = [], action, site = false, secure = false) {
+function sessionUpdate(cookies = [], action, secure) {
   if (action !== "login" && action !== "logout") return;
   // Node keeps Set-Cookie lines separate, including the comma in Expires.
-  const matches = cookies.filter((line) => (site ? siteName : adminName).test(line));
+  const matches = cookies.filter((line) => siteName.test(line));
   if (matches.length !== 1) return;
   const [pair, ...attributes] = matches[0].split(";").map((part) => part.trim());
-  const empty = site ? "xarchive_session=" : "xarchive_fx_admin=";
-  if (action === "login" ? !(site ? sitePair : adminPair).test(pair) : pair !== empty) return;
+  if (action === "login" ? !sitePair.test(pair) : pair !== "xarchive_session=") return;
 
   const required = new Set([
-    "HttpOnly", site ? "Path=/" : "Path=/api/private-fx", site ? "SameSite=Lax" : "SameSite=Strict",
-    action === "login" ? (site ? "Max-Age=2592000" : "Max-Age=86400") : "Max-Age=0",
+    "HttpOnly", "Path=/", "SameSite=Lax",
+    action === "login" ? "Max-Age=2592000" : "Max-Age=0",
   ]);
   const optional = new Set(["Secure", "Expires"]);
-  if (site && secure) {
+  if (secure) {
     required.add("Secure");
     optional.delete("Secure");
   }
@@ -70,7 +66,9 @@ function allowed(headers, protocol, privatePath, method) {
   if (!["GET", "HEAD", "OPTIONS"].includes(method) && headers.has("sec-fetch-site")
       && headers.get("sec-fetch-site") !== "same-origin") return false;
   if (privatePath) {
-    if (!local && !tailnet) return false;
+    const production = process.env.ARCHIVE_PRODUCTION === "1" && scheme === "https"
+      && origin === process.env.ARCHIVE_PUBLIC_ORIGIN;
+    if (!local && !tailnet && !production) return false;
     if (headers.has("sec-fetch-site") && headers.get("sec-fetch-site") !== "same-origin") return false;
     if (method === "POST" && !headers.has("origin")) return false;
   }
@@ -104,12 +102,7 @@ export async function forward(request, socketPath, signMedia = false) {
   for (const field of requestFields) {
     if (request.headers.has(field)) headers[field] = request.headers.get(field);
   }
-  const match = !url.search && /^\/api\/private-fx\/(login|logout|run|stop|session)$/.exec(url.pathname);
-  const action = match && method === (match[1] === "session" ? "GET" : "POST") ? match[1] : null;
-  const cookies = request.headers.get("cookie");
-  const selected = [selectedCookie(cookies, siteName, sitePair)];
-  if (action) selected.push(selectedCookie(cookies, adminName, adminPair));
-  const cookie = selected.filter(Boolean).join("; ");
+  const cookie = selectedCookie(request.headers.get("cookie"));
   if (cookie) headers.cookie = cookie;
   const siteAction = !url.search && method === "POST" &&
     /^\/api\/auth\/(login|register|logout|password|add|switch)$/.exec(url.pathname)?.[1];
@@ -126,7 +119,7 @@ export async function forward(request, socketPath, signMedia = false) {
       upstream.on("error", reject);
       // Socket idle time excludes connection setup and restarts on every byte.
       // Bound only short dashboard reads, including an incomplete JSON body.
-      if (method === "GET" && ["/api/crawl", "/api/status", "/api/private-fx/session"].includes(url.pathname)) {
+      if (method === "GET" && ["/api/crawl", "/api/status"].includes(url.pathname)) {
         const deadline = setTimeout(() => {
           expired = true;
           upstream.destroy(new Error("Dashboard timeout"));
@@ -148,11 +141,9 @@ export async function forward(request, socketPath, signMedia = false) {
     if (siteAction) {
       const secure = (request.headers.get("x-forwarded-proto") || url.protocol.slice(0, -1)) === "https";
       // Signing out may select another account on this device, or clear the last one.
-      if (siteAction !== "password") update = sessionUpdate(updates, "login", true, secure);
+      if (siteAction !== "password") update = sessionUpdate(updates, "login", secure);
       if (!update && (siteAction === "logout" || siteAction === "password"))
-        update = sessionUpdate(updates, "logout", true, secure);
-    } else {
-      update = sessionUpdate(updates, action);
+        update = sessionUpdate(updates, "logout", secure);
     }
     if (update) outgoing.set("set-cookie", update);
     if (method === "HEAD" || [204, 205, 304].includes(status)) {
