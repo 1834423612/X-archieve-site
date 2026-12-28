@@ -58,20 +58,14 @@ fi
 mkdir -p -m 700 .runtime
 export ARCHIVE_API_SOCKET="$PWD/.runtime/archive-api.sock"
 if (( frontend )); then
+  # An unrelated listener may use our preferred port. A second copy of this
+  # checkout must never start another Next instance on the same build files.
+  command -v flock >/dev/null || fail '找不到 flock，请安装 util-linux。'
+  exec 9>>.runtime/web.lock
+  flock -n 9 || fail '当前目录的前端或构建已在运行。可查看 .runtime/web.port。'
   if ! command -v node >/dev/null && [[ -s "$HOME/.nvm/nvm.sh" ]]; then
     source "$HOME/.nvm/nvm.sh"
     nvm use --silent 24 >/dev/null
-  fi
-  if [[ $web_mode != build ]]; then
-    python3 - <<'PY'
-import socket
-with socket.socket() as sock:
-    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    try:
-        sock.bind(("127.0.0.1", 3000))
-    except OSError:
-        raise SystemExit("localhost:3000 已被占用。未启动第二个站点或更换端口。")
-PY
   fi
   if [[ ! -x web/node_modules/.bin/next ]]; then
     (( ! production )) || fail '请先运行 npm --prefix web ci。'
@@ -109,12 +103,62 @@ PY
   fi
 fi
 
+if (( frontend )) && [[ $web_mode != build ]]; then
+  ARCHIVE_WEB_PORT=$(python3 - "$web_mode" "${ARCHIVE_WEB_PORT:-3000}" <<'PY'
+import errno
+import os
+import socket
+import sys
+from pathlib import Path
+
+mode, preferred = sys.argv[1:]
+if not (preferred.isdecimal() and len(preferred) <= 5 and 1024 <= int(preferred) <= 65535):
+    raise SystemExit("ARCHIVE_WEB_PORT 需为 1024 到 65535 的端口号。")
+base = int(preferred)
+ports = range(base, min(base + 100, 65536))
+saved = Path(".runtime/production-web.port")
+previous = saved.read_bytes().strip() if mode == "start" and saved.is_file() else b""
+candidates = list(ports)
+if previous.isdigit() and len(previous) <= 5 and int(previous) in ports:
+    candidates.remove(int(previous))
+    candidates.insert(0, int(previous))
+for port in candidates:
+    with socket.socket() as probe:
+        probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            probe.bind(("127.0.0.1", port))
+            probe.listen()
+        except OSError as exc:
+            if exc.errno == errno.EADDRINUSE:
+                continue
+            raise
+        paths = [Path(".runtime/web.port")]
+        if mode == "start":
+            paths.append(saved)
+        for path in paths:
+            tmp = path.with_suffix(f".{os.getpid()}.tmp")
+            tmp.write_text(f"{port}\n")
+            tmp.replace(path)
+        print(port)
+        break
+else:
+    raise SystemExit(f"本机 {ports[0]}–{ports[-1]} 端口均已占用。请调整 ARCHIVE_WEB_PORT。")
+PY
+  )
+  export ARCHIVE_WEB_PORT
+  echo "备份站  http://127.0.0.1:$ARCHIVE_WEB_PORT  （.runtime/web.port）" >&2
+  if [[ $ARCHIVE_WEB_PORT != 3000 && -n ${ARCHIVE_TAILSCALE_HOSTS:-} ]]; then
+    echo '原有 Tailscale 3000 转发未更改，不会自动指向新端口。' >&2
+  fi
+fi
+
 start_web() {
   cd web
   local args=("$web_mode")
-  if [[ $web_mode != build ]]; then args+=(--hostname 127.0.0.1 --port 3000); fi
+  if [[ $web_mode != build ]]; then args+=(--hostname 127.0.0.1 --port "$ARCHIVE_WEB_PORT"); fi
   exec env -i HOME="$HOME" PATH="$PATH" LANG="${LANG:-C.UTF-8}" \
     NEXT_TELEMETRY_DISABLED=1 ARCHIVE_REQUIRE_LOGIN=1 ARCHIVE_API_SOCKET="$ARCHIVE_API_SOCKET" \
+    ARCHIVE_WEB_PORT="${ARCHIVE_WEB_PORT:-}" \
     ARCHIVE_TAILSCALE_HOSTS="${ARCHIVE_TAILSCALE_HOSTS:-}" \
     ARCHIVE_PUBLIC_ORIGIN="${ARCHIVE_PUBLIC_ORIGIN:-}" R2_SIGNED_ORIGIN="${R2_SIGNED_ORIGIN:-}" \
     node node_modules/next/dist/bin/next "${args[@]}"
@@ -132,7 +176,6 @@ stop_all() {
 }
 trap stop_all EXIT
 trap 'exit 130' INT TERM HUP
-.venv/bin/python -m worker.dev & pids+=("$!")
+.venv/bin/python -m worker.dev 9>&- & pids+=("$!")
 start_web & pids+=("$!")
-echo "备份站  http://localhost:3000"
 wait -n "${pids[@]}"
