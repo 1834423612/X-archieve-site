@@ -214,6 +214,9 @@ def heartbeat(job):
 
 
 def release(db, j, state, delay=0, error=None, reset=False, *, partial=False):
+    check_reply = error == "reply_scope_changed" and j["payload"].get("replyQueue")
+    if check_reply:
+        guard(db)
     fence(db, j)
     if "publicReview" in j["payload"] and (not error or error == "page_budget"):
         db.execute("UPDATE jobs SET payload=payload-'publicReview' WHERE job_id=%s", (j["job_id"],))
@@ -224,6 +227,8 @@ def release(db, j, state, delay=0, error=None, reset=False, *, partial=False):
                   WHERE job_id=%s""",
         (state, delay, reset, error, j["job_id"]),
     )
+    if check_reply:
+        public_recovery.finish_unavailable_replies(db, j["job_id"])
     handle = j["payload"].get("handle")
     if handle and j["job_type"] == "timeline" and not j["payload"].get("backlog"):
         target_state = {"ready": "syncing", "succeeded": "waiting"}.get(state, state)

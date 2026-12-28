@@ -3,7 +3,7 @@
 from unittest import TestCase
 from unittest.mock import patch
 
-from worker import crawl, jobs
+from worker import crawl, jobs, public_recovery
 from worker.database import connect
 from worker.ingest import exclude
 from worker.media import UpstreamError
@@ -205,6 +205,51 @@ class ReplyQueueTest(TestCase):
         self.db.execute("UPDATE posts SET availability='unavailable' WHERE post_id='10'")
         jobs.schedule(self.db)
         self.assertEqual(self.children()[0]["state"], "paused")
+
+    def test_missing_remote_replies_close_only_the_automatic_task_and_keep_public_refresh(self):
+        self.publish(row(count=3))
+        job = self.lease()
+        self.db.execute("INSERT INTO remote_posts(post_id,reason) VALUES ('10','unavailable')")
+        jobs.process(self.db, job)
+        self.http.assert_not_called()
+        result = self.children()[0]
+        self.assertEqual(result["state"], "succeeded")
+        self.assertEqual(result["payload"]["replyClosedReason"], "remote_unavailable")
+        self.assertIsNone(result["last_error_code"])
+        progress = self.db.execute("SELECT * FROM source_progress WHERE mode='status'").fetchone()
+        self.assertEqual((progress["reply_state"], progress["reported_replies"]), ("visible_only", 3))
+        self.assertEqual((progress["pages"], progress["endpoint"]), (0, None))
+        self.assertTrue(self.db.execute("SELECT FROM remote_posts WHERE resolved_at IS NULL").fetchall())
+        self.assertEqual(public_recovery.finish_unavailable_replies(self.db), 0)
+        self.db.execute("UPDATE jobs SET run_after=now() WHERE job_type='timeline'")
+        self.publish(row(count=5))
+        self.assertEqual(len(self.children()), 1)
+        self.assertEqual(crawl.enqueue(self.db, [("status", "10")], refresh=True)["queued"], 1)
+
+    def test_unavailable_reply_cleanup_preserves_unsafe_scopes_and_unfinished_pages(self):
+        self.publish(*(row(str(i)) for i in range(10, 16)))
+        for _ in range(5):
+            jobs.schedule(self.db)
+        self.db.execute("""UPDATE jobs SET state='paused',last_error_code='reply_scope_changed'
+                           WHERE job_type='status'""")
+        self.db.execute("""INSERT INTO remote_posts(post_id,reason)
+                           SELECT post_id,CASE WHEN post_id='11' THEN 'restricted' ELSE 'unavailable' END
+                           FROM posts""")
+        self.db.execute("UPDATE jobs SET last_error_code='manual_pause' WHERE payload->>'id'='12'")
+        self.db.execute("""INSERT INTO source_progress(scope,provider,target,mode,state,reply_state)
+                           SELECT (payload->>'scope')||':fxembed','fxembed','10','status','http_404','unavailable'
+                           FROM jobs WHERE payload->>'id'='10'""")
+        self.db.execute("""INSERT INTO source_progress(scope,provider,target,mode,state,cursor,pages)
+                           SELECT (payload->>'scope')||':fxembed','fxembed','13','status','in_progress','cursor',1
+                           FROM jobs WHERE payload->>'id'='13'""")
+        self.db.execute("UPDATE jobs SET payload=payload-'replyQueue' WHERE payload->>'id'='14'")
+        exclude(self.db, "15")
+        self.assertEqual(public_recovery.finish_unavailable_replies(self.db), 1)
+        self.assertEqual(self.children()[0]["payload"]["replySourceState"], "http_404")
+        self.assertEqual(self.db.execute("""SELECT payload->>'id' AS id FROM jobs
+                          WHERE job_type='status' AND state='succeeded'""").fetchall(), [{"id": "10"}])
+        self.assertEqual(self.db.execute("SELECT cursor FROM source_progress WHERE target='13'").fetchone()["cursor"],
+                         "cursor")
 
     def test_private_evidence_before_dispatch_or_after_lease_blocks_request(self):
         self.publish(row(), row("20"))

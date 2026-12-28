@@ -199,6 +199,61 @@ def still_public(db, job_id, *, timeline=False):
 
 
 
+def finish_unavailable_replies(db, job_id=None):
+    """Close only an automatic first-page lookup whose complete root is saved.
+
+    An unavailable remote post is not a deletion instruction. Keep the source
+    observation, the error in the job history and the option to request a new
+    public snapshot. Never consume a real conversation checkpoint.
+    """
+    guard(db)
+    return db.execute(
+        """WITH candidates AS (
+            SELECT j.job_id, root.post_id, coalesce(j.payload->>'scope',j.job_id::text)||':fxembed' AS scope,
+                   p.state AS previous_state,
+                   CASE WHEN j.payload->>'replyExpected' ~ '^[0-9]{1,18}$'
+                        THEN (j.payload->>'replyExpected')::bigint END AS reported
+              FROM jobs j JOIN posts root ON root.post_id=j.payload->>'id'
+              JOIN post_versions v ON v.version_id=root.selected_version_id AND v.is_text_complete
+              JOIN remote_posts r ON r.post_id=root.post_id AND r.reason='unavailable' AND r.resolved_at IS NULL
+              JOIN targets t ON t.handle=j.payload->>'replyHandle' AND t.user_id=root.author_user_id
+              LEFT JOIN source_progress p ON p.scope=coalesce(j.payload->>'scope',j.job_id::text)||':fxembed'
+             WHERE (%s::bigint IS NULL OR j.job_id=%s) AND j.job_type='status' AND j.state='paused'
+               AND j.last_error_code='reply_scope_changed' AND j.payload->>'replyQueue'='true'
+               AND j.payload->>'source'='fxembed' AND j.payload->>'userId'=root.author_user_id
+               AND NOT root.is_stub AND root.availability IN ('available','unknown')
+               AND t.source='fxembed' AND t.state IN ('waiting','syncing','ready')
+               AND (NOT j.payload ? 'checkpointOwner' OR j.payload->>'checkpointOwner'=root.author_user_id)
+               AND NOT j.payload ?| ARRAY['mark','privateUid','requiresLogin','loginRequired','replyRechecks',
+                                           'cursor','mirrorIssuer','replyTraversal']
+               AND NOT EXISTS (SELECT FROM exclusions WHERE post_id=root.post_id)
+               AND NOT EXISTS (SELECT FROM private_fx_items WHERE post_id=root.post_id)
+               AND NOT EXISTS (SELECT FROM private_fx_progress WHERE job_id=j.job_id)
+               AND NOT EXISTS (SELECT FROM private_fx_runs WHERE job_id=j.job_id)
+               AND NOT EXISTS (SELECT FROM protected_authors WHERE user_id=t.user_id OR handle=t.handle)
+               AND NOT EXISTS (SELECT FROM remote_accounts WHERE resolved_at IS NULL
+                               AND (user_id=t.user_id OR handle=t.handle))
+               AND NOT EXISTS (SELECT FROM jobs n WHERE n.job_type='status' AND n.payload->>'id'=root.post_id
+                    AND n.job_id<>j.job_id AND (n.state IN ('ready','leased') OR n.job_id>j.job_id))
+             FOR UPDATE OF j
+        ), closed AS (
+            INSERT INTO source_progress AS p(scope,provider,mode,target,state,reply_state,reported_replies)
+            SELECT scope,'fxembed','status',post_id,'endpoint_exhausted','visible_only',reported FROM candidates
+            ON CONFLICT(scope) DO UPDATE SET state='endpoint_exhausted',reply_state='visible_only',
+                reported_replies=coalesce(p.reported_replies,excluded.reported_replies),updated_at=clock_timestamp()
+            WHERE p.provider='fxembed' AND p.mode='status' AND p.target=excluded.target
+              AND p.cursor IS NULL AND p.pages=0 AND p.endpoint IS NULL
+              AND p.state IN ('http_404','http_410','post_unavailable') AND p.reply_state='unavailable'
+            RETURNING scope
+        )
+        UPDATE jobs j SET state='succeeded',last_error_code=NULL,updated_at=clock_timestamp(),
+              payload=j.payload||jsonb_strip_nulls(jsonb_build_object('replyClosedReason','remote_unavailable',
+                       'replyClosedFrom',j.last_error_code,'replySourceState',c.previous_state))
+          FROM candidates c JOIN closed USING(scope) WHERE j.job_id=c.job_id""",
+        (job_id, job_id),
+    ).rowcount
+
+
 def resume_reply_scope(db, maximum):
     """A parent may recover from a temporary pause after its replies stopped.
 
