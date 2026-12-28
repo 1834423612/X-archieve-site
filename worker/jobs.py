@@ -21,6 +21,7 @@ from . import (
     pool_transfer,
     provider_limit,
     public_recovery,
+    queue_metrics,
     reply_queue,
     route_health,
     sources,
@@ -1224,6 +1225,7 @@ def process_mirror(db, j, *, pool=False):
                 if type(count) is int and 0 <= count < 2**63:
                     p[key] = count
         elif uid:
+            before = added
             if items:
                 # Don't overwrite a better snapshot or revive an exclusion.
                 known = {
@@ -1254,6 +1256,7 @@ def process_mirror(db, j, *, pool=False):
                     reply_queue.observe(db, j, uid, fresh)
             if items is not None:
                 state = "supplement"
+                queue_metrics.saved_listing(added - before)
             if not pool:
                 mirror_progress.save(
                     db, uid, variant, saved, items, next_token, added, retry=retry, limited=limited,
@@ -1667,9 +1670,17 @@ def tick(*, lane="all", stopped=None):
                 db.rollback()
                 return False
         if not job:
+            if lane in ("mirror", "source", "pool", "archive", "all"):
+                queue_metrics.flush()
             return False
         try:
-            with connect() as db, route_health.monitor(), provider_limit.monitor(), pool_scope(job, db):
+            with (
+                queue_metrics.track(job),
+                connect() as db,
+                route_health.monitor(),
+                provider_limit.monitor(),
+                pool_scope(job, db),
+            ):
                 if job.get("_poolLease") and job["job_type"] == "timeline":
                     process_mirror(db, job, pool=True)
                 elif job.get("_mirrorLease"):
@@ -1771,6 +1782,8 @@ def _run_queue(lane, stopped):
                 delay = min(30, delay * 2)
     finally:
         stopped.set()
+        if lane in ("mirror", "source", "pool", "archive", "all"):
+            queue_metrics.flush(force=True)
 
 
 def queue_lanes():

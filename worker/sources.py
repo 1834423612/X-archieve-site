@@ -15,7 +15,13 @@ from urllib.parse import urlencode, urlsplit
 
 import urllib3
 
-from . import pool_client, provider_limit, route_health, source_diagnostics
+from . import (
+    pool_client,
+    provider_limit,
+    queue_metrics,
+    route_health,
+    source_diagnostics,
+)
 from .evidence import is_recommendation, sanitize
 from .ingest import digest, handle, identifier, normalize
 from .media import UpstreamError
@@ -123,8 +129,10 @@ def _public_origin(origin):
     """Carry quota and issuer through validation of a successful HTTP body."""
     attempt = provider_limit.Request(origin == OFFICIAL, pool=origin == pool_client.ORIGIN)
     token = _attempt.set(attempt)
+    ok = False
     try:
         yield attempt
+        ok = True
     except (UpstreamError, SourceError, OSError, urllib3.exceptions.HTTPError) as exc:
         exc.provider = attempt.provider
         if attempt.pool_blocked or attempt.status in (401, 402, 403, 429):
@@ -135,6 +143,7 @@ def _public_origin(origin):
         raise
     finally:
         _attempt.reset(token)
+        queue_metrics.finished(attempt, ok)
 
 
 def secondary_origin():
@@ -384,6 +393,7 @@ def _request_json(endpoint, params, headers, attempt=None):
     )
     with client as pool:
         started = time.perf_counter()
+        queue_metrics.dispatched(attempt, endpoint, params)
         with pool.request(
             "GET",
             url,
@@ -738,6 +748,7 @@ def public_profile(name, *, secondary_only=False, official_only=False, prior_uid
                     try:
                         return _parse_profile(supplement, path, name, prior_uid)
                     except PARSE_ERRORS:
+                        queue_metrics.reject_supplement()
                         raise exc from None
             if isinstance(exc, SourceError) and exc.code == "profile_unconfirmed":
                 # A mirror-only worker must not bypass the official lane.
@@ -835,6 +846,7 @@ def _pool_status(exc, path, key, target, params):
         try:
             return _parse_status(data, pool_client.ORIGIN, path, key, target, params)
         except PARSE_ERRORS:
+            queue_metrics.reject_supplement()
             return None
     return None
 
@@ -1263,6 +1275,7 @@ def fetch_page(
             try:
                 rows = _pool_rows(data, target)
             except SourceError:
+                queue_metrics.reject_supplement()
                 raise exc from None
             if not rows:
                 raise

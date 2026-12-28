@@ -1,0 +1,333 @@
+"""Only synthetic public HTTP and an isolated PostgreSQL transaction."""
+
+import json
+from contextlib import nullcontext
+from datetime import UTC, datetime
+from unittest import TestCase
+from unittest.mock import Mock, patch
+
+from psycopg.types.json import Jsonb
+
+from worker import jobs, provider_limit, queue_metrics, sources
+from worker.database import connect
+from worker.ingest import queue
+from worker.media import UpstreamError
+
+
+def response(status=200, data=None, headers=None):
+    reply = Mock(status=status, headers=headers or {})
+    reply.read.return_value = json.dumps(data or {}).encode()
+    return nullcontext(reply)
+
+
+class QueueMetrics(TestCase):
+    def setUp(self):
+        self.db = connect()
+        self.addCleanup(self.db.close)
+        self.addCleanup(self.db.rollback)
+        self.enterContext(
+            patch.dict(
+                "os.environ",
+                {
+                    "FXEMBED_SECONDARY_ORIGIN": "https://mirror.example.org",
+                    "FXEMBED_POOL_ORIGIN": "",
+                },
+            )
+        )
+        self.enterContext(
+            patch("worker.queue_metrics.connect", return_value=nullcontext(self.db))
+        )
+        self.enterContext(
+            patch("worker.queue_metrics._pending", queue_metrics.buffer())
+        )
+        self.enterContext(
+            patch("worker.provider_limit.official_gate")
+        ).enter.return_value = 0
+        self.enterContext(patch("worker.sources.pace"))
+        self.enterContext(patch("worker.sources._pause_until", {}))
+        pool = self.enterContext(patch("worker.sources.urllib3.PoolManager"))
+        self.transport = pool.return_value.__enter__.return_value.request
+        self.db.execute(
+            "INSERT INTO targets(handle,user_id,source,state) VALUES ('fixture','9','fxembed','syncing')"
+        )
+        queue(
+            self.db,
+            "timeline",
+            "fixture",
+            {
+                "handle": "fixture",
+                "userId": "9",
+                "scope": "fixture",
+                "source": "fxembed",
+            },
+        )
+        self.job = jobs.claim(self.db, lane="source")
+        self.rows = [{"id": str(self.job["job_id"])}]
+
+    def read(self):
+        queue_metrics.flush(force=True)
+        return queue_metrics.dashboard(self.db, self.rows)
+
+    def test_real_attempts_follow_the_issuer_across_fallback_and_failure(self):
+        self.transport.side_effect = [
+            response(500, {"message": "DO-NOT-LOG"}),
+            response(data={"user": {"screen_name": "fixture", "id": "9"}}),
+            TimeoutError("DO-NOT-LOG"),
+        ]
+        with queue_metrics.track(self.job):
+            sources.public_profile("fixture")
+        with self.assertRaises(TimeoutError), queue_metrics.track(self.job):
+            sources.fetch_page(
+                "fxembed", "timeline", "id:9", "SECRET-CURSOR", profile="media"
+            )
+        data = self.read()
+        self.assertEqual(
+            (data["requests"], data["succeeded"], data["failed"]), (3, 1, 2)
+        )
+        self.assertEqual(data["sources"]["official"]["failed"], 2)
+        self.assertEqual(data["sources"]["mirror"]["succeeded"], 1)
+        self.assertEqual(data["sources"]["pool"]["requests"], 0)
+        self.assertEqual((data["created"], data["completed"]), (1, 0))
+        self.assertEqual(len(data["trend"]), 15)
+        self.assertEqual(sum(i["requests"] for i in data["trend"]), 3)
+        stats = self.rows[0]["requestStats"]
+        self.assertEqual(stats["lastSource"], "official")
+        self.assertEqual(stats["lastRoute"], "media")
+        self.assertEqual(stats["requests"], 3)
+        self.assertFalse(stats["lastOk"])
+        self.assertIsNone(stats["lastStatus"])
+        self.assertIsNotNone(stats["lastAt"])
+        for value in ("DO-NOT-LOG", "SECRET-CURSOR", "fixture", "mirror.example.org"):
+            self.assertNotIn(value, json.dumps([data, self.rows]))
+
+    def test_body_errors_are_counted_but_configuration_preflight_and_cooldowns_are_not(
+        self,
+    ):
+        self.transport.side_effect = [
+            response(data={"code": 500}),
+            response(data={"code": 429, "retryAfter": 99}),
+        ]
+        for _ in range(3):
+            with self.assertRaises(UpstreamError), queue_metrics.track(self.job):
+                sources.public_profile("fixture", official_only=True)
+        with (
+            self.assertRaises(sources.SourceError),
+            queue_metrics.track(self.job),
+            sources.pool_primary(),
+        ):
+            sources.public_profile("fixture")
+        with (
+            patch(
+                "worker.sources.pace",
+                side_effect=provider_limit.Waiting(datetime.now(UTC)),
+            ),
+            self.assertRaises(provider_limit.Waiting),
+            queue_metrics.track(self.job),
+        ):
+            sources.public_profile("fixture")
+        data = self.read()
+        self.assertEqual(self.transport.call_count, 2)
+        self.assertEqual((data["requests"], data["failed"], data["limited"]), (2, 2, 1))
+        self.assertEqual(self.rows[0]["requestStats"]["lastStatus"], 429)
+
+    def test_private_paid_and_untracked_requests_are_absent(self):
+        self.transport.side_effect = [response(data={"results": []}) for _ in range(5)]
+        for kind, payload in (
+            ("download", {"source": "fxembed"}),
+            ("timeline", {"source": "fxembed", "privateUid": "9"}),
+            ("timeline", {"source": "twitterapi"}),
+            ("status", {"source": "fxembed", "requiresLogin": True}),
+        ):
+            with queue_metrics.track(
+                {**self.job, "job_type": kind, "payload": payload}
+            ):
+                sources.fetch_page("fxembed", "timeline", "id:9", None)
+        sources.fetch_page("fxembed", "timeline", "id:9", None)
+        data = self.read()
+        self.assertEqual(data["requests"], 0)
+        self.assertIsNone(self.rows[0]["requestStats"]["lastAt"])
+
+    def test_numeric_profile_confirmation_and_invalid_http_success_are_tracked(self):
+        self.transport.side_effect = [
+            response(404),
+            response(data={"user": {"id": "9", "screen_name": "fixture"}}),
+            response(data={"unexpected": True}),
+        ]
+        with queue_metrics.track(self.job):
+            sources.public_profile("fixture", prior_uid="9")
+        with self.assertRaises(sources.SourceError), queue_metrics.track(self.job):
+            sources.public_profile("fixture", official_only=True)
+        data = self.read()
+        self.assertEqual((data["requests"], data["failed"]), (3, 2))
+        self.assertEqual((data["lastStatus"], data["lastOk"]), (200, False))
+        self.assertEqual(data["lastRoute"], "profile")
+
+    def test_access_changes_hide_even_previous_job_activity(self):
+        self.transport.return_value = response(data={"results": []})
+        with queue_metrics.track(self.job):
+            sources.fetch_page("fxembed", "timeline", "id:9", None)
+        self.read()
+        self.assertEqual(self.rows[0]["requestStats"]["requests"], 1)
+        self.db.execute(
+            "INSERT INTO remote_accounts(handle,user_id,reason) VALUES ('fixture', '9', 'protected')"
+        )
+        data = self.read()
+        self.assertEqual(data["created"], 0)
+        self.assertEqual(self.rows[0]["requestStats"]["requests"], 0)
+        # The anonymous traffic total stays stable, with no link back to a target.
+        self.assertEqual(data["requests"], 1)
+        self.assertNotIn("fixture", json.dumps(data))
+
+    def test_optional_pool_mismatch_preserves_primary_failure_and_does_not_count_as_success(
+        self,
+    ):
+        self.enterContext(
+            patch(
+                "worker.pool_client._headers", return_value={"Authorization": "fixture"}
+            )
+        )
+        self.transport.side_effect = [
+            response(500),
+            response(502),
+            response(data={"user": {"id": "121", "screen_name": "wrong"}}),
+        ]
+        with self.assertRaises(UpstreamError) as raised, queue_metrics.track(self.job):
+            sources.public_profile("fixture")
+        self.assertEqual(raised.exception.status, 502)
+        data = self.read()
+        self.assertEqual((data["requests"], data["failed"]), (3, 3))
+        self.assertEqual(
+            (data["lastSource"], data["lastStatus"], data["lastOk"]),
+            ("pool", 200, False),
+        )
+
+    def test_valid_conversation_is_a_successful_request_not_a_completed_job(self):
+        self.transport.return_value = response(
+            data={
+                "status": {
+                    "id": "100",
+                    "text": "first",
+                    "author": {"id": "9", "screen_name": "fixture"},
+                },
+                "replies": [],
+            },
+        )
+        with queue_metrics.track({**self.job, "job_type": "status"}):
+            sources.public_status("100", None, sources.Conversation())
+        data = self.read()
+        self.assertEqual(
+            (data["requests"], data["succeeded"], data["completed"]), (1, 1, 0)
+        )
+        self.assertEqual((data["lastRoute"], data["lastStatus"]), ("conversation", 200))
+
+    def test_late_worker_flush_does_not_overwrite_a_more_recent_result(self):
+        self.transport.side_effect = [response(500), response(data={"results": []})]
+        with patch("worker.queue_metrics._next_flush", float("inf")):
+            with self.assertRaises(UpstreamError), queue_metrics.track(self.job):
+                sources.public_profile("fixture", official_only=True)
+            delayed = queue_metrics._pending.pop()
+            with queue_metrics.track(self.job):
+                sources.fetch_page("fxembed", "timeline", "id:9", None)
+        self.read()
+        queue_metrics._pending.append(delayed)
+        data = self.read()
+        for total in (data, self.rows[0]["requestStats"]):
+            self.assertEqual((total["requests"], total["failed"]), (2, 1))
+            self.assertEqual(
+                (total["lastRoute"], total["lastStatus"], total["lastOk"]),
+                ("replies", 200, True),
+            )
+
+    def test_real_pool_pages_count_new_top_level_records_once(self):
+        self.enterContext(
+            patch(
+                "worker.pool_client._headers",
+                return_value={"Authorization": "SECRET-HEADER"},
+            )
+        )
+        self.enterContext(patch("worker.pool_client.enabled", return_value=True))
+        post = {
+            "id": "100",
+            "text": "first",
+            "author": {"id": "9", "screen_name": "fixture"},
+        }
+        self.transport.side_effect = [
+            response(data={"results": [post], "poolPage": "p1." + "z" * 48}),
+            response(data={"results": [post, {**post, "id": "101"}]}),
+        ]
+        with queue_metrics.track(self.job), sources.pool_primary():
+            jobs.process_mirror(self.db, self.job, pool=True)
+        next_job = jobs.claim(self.db, lane="pool")
+        self.assertIsNotNone(next_job)
+        with queue_metrics.track(next_job), sources.pool_primary():
+            jobs.process_mirror(self.db, next_job, pool=True)
+        data = self.read()
+        pool = data["sources"]["pool"]
+        self.assertEqual(
+            (pool["requests"], pool["savedPages"], pool["added"]), (2, 2, 2)
+        )
+        self.assertEqual(data["completed"], 0)
+        self.assertEqual(self.rows[0]["requestStats"]["sources"]["pool"]["added"], 2)
+        for value in ("SECRET-HEADER", "p1." + "z" * 48):
+            self.assertNotIn(value, json.dumps([data, self.rows]))
+
+    def test_rolled_back_pool_writes_and_expired_windows_never_inflate_saved_counts(
+        self,
+    ):
+        self.enterContext(
+            patch(
+                "worker.pool_client._headers", return_value={"Authorization": "fixture"}
+            )
+        )
+        self.transport.side_effect = [response(data={"results": []})]
+        with (
+            self.assertRaises(RuntimeError),
+            queue_metrics.track(self.job),
+            sources.pool_primary(),
+        ):
+            sources.fetch_page(
+                "fxembed", "timeline", "id:9", None, profile="media", secondary=True
+            )
+            queue_metrics.saved_listing(12)
+            raise RuntimeError("rolled back")
+        data = self.read()
+        pool = data["sources"]["pool"]
+        self.assertEqual(
+            (pool["requests"], pool["savedPages"], pool["added"]), (1, 0, 0)
+        )
+        self.db.execute(
+            "UPDATE queue_source_minutes SET minute=minute-interval '16 minutes'"
+        )
+        self.assertEqual(self.read()["requests"], 0)
+        self.assertEqual(self.rows[0]["requestStats"]["requests"], 1)
+
+    def test_only_final_public_jobs_contribute_to_completion_trend(self):
+        self.db.execute(
+            "UPDATE jobs SET state='succeeded',lease_owner=NULL,lease_until=NULL"
+        )
+        for kind, payload in (
+            ("download", {"source": "fxembed"}),
+            ("timeline", {"source": "fxembed", "privateUid": "9"}),
+            ("status", {"source": "fxembed", "scope": "partial", "id": "21"}),
+            (
+                "status",
+                {"source": "fxembed", "scope": "private", "id": "22", "userId": "88"},
+            ),
+            ("status", {"source": "fxembed", "scope": "old", "id": "23"}),
+        ):
+            self.db.execute(
+                """INSERT INTO jobs(job_type,dedupe_key,payload,state) VALUES (%s,%s,%s,'succeeded')""",
+                (kind, payload.get("scope", kind), Jsonb(payload)),
+            )
+        self.db.execute(
+            "INSERT INTO protected_authors(user_id,handle) VALUES ('88','private')"
+        )
+        self.db.execute("""INSERT INTO source_progress(scope,state,reply_state,reported_replies)
+            VALUES ('partial:fxembed','complete','status_only',2)""")
+        self.db.execute(
+            "UPDATE jobs SET created_at=now()-interval '1 day',updated_at=now()-interval '1 day' WHERE dedupe_key='old'"
+        )
+        data = self.read()
+        self.assertEqual((data["created"], data["completed"]), (2, 1))
+        self.assertEqual(sum(row["completed"] for row in data["trend"]), 1)
+        self.assertEqual(sum(row["created"] for row in data["trend"]), 2)
