@@ -23,7 +23,11 @@ async function archive(page) {
       if (searchParams.has("cursor")) return ok({ posts: [post(80)] });
       state.reads++;
       if (state.fail) return route.fulfill({ status: 503, json: {} });
-      return ok({ posts: state.posts, nextCursor: "opaque", total: state.posts.length + 1 });
+      return ok({
+        posts: state.posts,
+        nextCursor: "opaque",
+        total: state.posts.length + 1,
+      });
     }
     if (pathname === "/api/accounts") return ok({ accounts: [] });
     if (pathname.startsWith("/api/accounts/"))
@@ -37,36 +41,65 @@ async function archive(page) {
 }
 
 for (const width of [390, 1280]) {
-  test(width + " 返回时保留已展开的原帖、页尾和阅读位置，点击头像条才显示新帖", async ({ page }) => {
-    await page.setViewportSize({ width, height: 720 });
-    const state = await archive(page);
-    await page.goto("/");
-    await page.getByRole("button", { name: "加载更多" }).click();
-    const card = row(page, 11);
-    await card.getByRole("button", { name: "显示更多" }).click();
-    const link = card.getByRole("link", { name: "查看作者主页" });
-    await link.evaluate((el) => el.scrollIntoView({ block: "center" }));
-    const before = await y(page);
-    await link.click();
-    await expect(page).toHaveURL(/authors\/11$/);
-    state.posts = [post(23), post(22), post(21), ...original];
-    await page.goBack();
-    const pill = page.getByRole("button", { name: "显示 3 条帖子" });
-    await expect(pill).toBeVisible();
-    await expect(pill.locator("[data-new-author]")).toHaveCount(3);
-    await expect(pill).toBeInViewport();
-    await expect(card.getByRole("button", { name: "收起" })).toBeVisible();
-    await expect(row(page, 80)).toHaveCount(1);
-    await expect(row(page, 23)).toHaveCount(0);
-    await expect.poll(() => y(page)).toBe(before);
-    expect(await page.evaluate(() => JSON.stringify(history.state))).not.toContain("opaque");
-    await pill.click();
-    await expect(row(page, 23)).toBeInViewport();
-    await expect(pill).toHaveCount(0);
-    await expect.poll(() => y(page)).toBe(0);
-    await expect(row(page, 20)).toHaveCount(1);
-  });
+  test(
+    width + " 返回时保留已展开的原帖、页尾和阅读位置，点击头像条才显示新帖",
+    async ({ page }) => {
+      await page.setViewportSize({ width, height: 720 });
+      const state = await archive(page);
+      await page.goto("/");
+      await page.getByRole("button", { name: "加载更多" }).click();
+      const card = row(page, 11);
+      await card.getByRole("button", { name: "显示更多" }).click();
+      const link = card.getByRole("link", { name: "查看作者主页" });
+      await link.evaluate((el) => el.scrollIntoView({ block: "center" }));
+      const before = await y(page);
+      await link.click();
+      await expect(page).toHaveURL(/authors\/11$/);
+      state.posts = [post(23), post(22), post(21), ...original];
+      await page.goBack();
+      const pill = page.getByRole("button", { name: "显示 3 条帖子" });
+      await expect(pill).toBeVisible();
+      await expect(pill.locator("[data-new-author]")).toHaveCount(3);
+      await expect(pill).toBeInViewport();
+      await expect(card.getByRole("button", { name: "收起" })).toBeVisible();
+      await expect(row(page, 80)).toHaveCount(1);
+      await expect(row(page, 23)).toHaveCount(0);
+      await expect.poll(() => y(page)).toBe(before);
+      expect(
+        await page.evaluate(() => JSON.stringify(history.state)),
+      ).not.toContain("opaque");
+      await pill.click();
+      await expect(row(page, 23)).toBeInViewport();
+      await expect(pill).toHaveCount(0);
+      await expect.poll(() => y(page)).toBe(0);
+      await expect(row(page, 20)).toHaveCount(1);
+    },
+  );
 }
+
+test("恢复到首批帖子末尾不会自动请求下一页，真正滚动后才续读", async ({
+  page,
+}) => {
+  await archive(page);
+  let nextPages = 0;
+  page.on("request", (req) => {
+    if (new URL(req.url()).searchParams.has("cursor")) nextPages++;
+  });
+  await page.goto("/search?q=feed");
+  const link = row(page, 1).getByRole("link", { name: "查看作者主页" });
+  await link.evaluate((el) => el.scrollIntoView({ block: "center" }));
+  await link.click();
+  await expect(page).toHaveURL(/authors\/1$/);
+  await page.goBack();
+  await expect(link).toBeInViewport();
+  // The UA may emit the restoration scroll after React attached the pager.
+  await page.evaluate(() => window.dispatchEvent(new Event("scroll")));
+  await page.waitForTimeout(350);
+  expect(nextPages).toBe(0);
+  await page.mouse.move(550, 400);
+  await page.mouse.wheel(0, -50);
+  await expect(row(page, 80)).toHaveCount(1);
+});
 
 test("后台读取失败仍可原位阅读，重新聚焦后发现新帖不跳动", async ({ page }) => {
   const state = await archive(page);
@@ -83,7 +116,9 @@ test("后台读取失败仍可原位阅读，重新聚焦后发现新帖不跳�
   state.fail = false;
   state.posts = [post(21), ...original];
   await page.evaluate(() => window.dispatchEvent(new Event("focus")));
-  await expect(page.getByRole("button", { name: "显示 1 条帖子" })).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "显示 1 条帖子" }),
+  ).toBeVisible();
   await expect.poll(() => y(page)).toBe(before);
 });
 
@@ -97,13 +132,17 @@ test("从回复作者返回不再次跳到回复区开头", async ({ page }) => 
   await expect(page).toHaveURL(/authors\/8$/);
   state.replies = [post(31), ...original];
   await page.goBack();
-  await expect(page.getByRole("button", { name: "显示 1 条回复" })).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "显示 1 条回复" }),
+  ).toBeVisible();
   await expect(link).toBeInViewport();
   await expect.poll(() => y(page)).toBe(before);
   await expect(row(page, 31)).toHaveCount(0);
 });
 
-test("手机书签反馈只在保存成功后出现且不挤动正在阅读的帖子", async ({ page }) => {
+test("手机书签反馈只在保存成功后出现且不挤动正在阅读的帖子", async ({
+  page,
+}) => {
   await page.setViewportSize({ width: 390, height: 740 });
   await archive(page);
   await page.goto("/");
@@ -112,7 +151,10 @@ test("手机书签反馈只在保存成功后出现且不挤动正在阅读的�
   const before = await y(page);
   await card.getByRole("button", { name: "加入书签" }).click();
   await expect(page.getByText("帖子已添加到你的书签")).toBeInViewport();
-  await expect(page.getByRole("link", { name: "查看书签" })).toHaveAttribute("href", "/bookmarks");
+  await expect(page.getByRole("link", { name: "查看书签" })).toHaveAttribute(
+    "href",
+    "/bookmarks",
+  );
   await card.getByRole("button", { name: "移除书签" }).click();
   await expect(page.getByText("帖子已从你的书签中移除")).toBeInViewport();
   await expect.poll(() => y(page)).toBe(before);
@@ -121,13 +163,24 @@ test("手机书签反馈只在保存成功后出现且不挤动正在阅读的�
 test("从帖子返回时多图预览仍停在刚才的图", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 740 });
   const state = await archive(page);
-  state.posts = [{ ...post(20), media: [1, 2, 3].map(id => ({
-    id: String(id), kind: "image", width: 600, height: 650, status: "unavailable",
-  })) }];
+  state.posts = [
+    {
+      ...post(20),
+      media: [1, 2, 3].map((id) => ({
+        id: String(id),
+        kind: "image",
+        width: 600,
+        height: 650,
+        status: "unavailable",
+      })),
+    },
+  ];
   await page.goto("/");
   const rail = page.getByRole("group", { name: "帖子媒体" });
-  const offset = () => rail.evaluate(el => el.scrollLeft);
-  await rail.evaluate(el => el.scrollTo({ left: el.scrollWidth, behavior: "instant" }));
+  const offset = () => rail.evaluate((el) => el.scrollLeft);
+  await rail.evaluate((el) =>
+    el.scrollTo({ left: el.scrollWidth, behavior: "instant" }),
+  );
   await expect.poll(offset).toBeGreaterThan(180);
   const left = await offset();
   await row(page, 20).click({ position: { x: 6, y: 15 } });
@@ -153,7 +206,8 @@ test.describe("移动端返回", () => {
       const cdp = await page.context().newCDPSession(page);
       const touch = (type, ...points) =>
         cdp.send("Input.dispatchTouchEvent", {
-          type, touchPoints: points.map(([x, y = 315], id) => ({ x, y, id })),
+          type,
+          touchPoints: points.map(([x, y = 315], id) => ({ x, y, id })),
         });
       const x = async () => (await layer.boundingBox()).x;
       await expect.poll(x).toBe(0);

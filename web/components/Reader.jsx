@@ -113,91 +113,95 @@ function TopBar({
   return (
     <>
       {onProfile && <MobileProfileBar {...{ author, back, drawer }} />}
-    <header className={"sticky top-0 z-30 bg-canvas/85 backdrop-blur-md" +
-      (onProfile ? " max-[679px]:hidden" : "")}>
-      {!section ? (
-        <>
-          <div className="flex h-[53px] items-center justify-between px-3 min-[680px]:hidden">
-            {drawer}
-            <Logo small />
-            {settings}
-          </div>
-          <div className="flex items-center border-b border-line">
-            <Tabs
-              label="归档集合"
-              active={following ? "following" : "all"}
-              tabs={[
-                ["all", "为你推荐", home],
-                ["following", "正在关注", "/?following=1"],
-              ]}
-            />
-            <button
-              className="grid size-[53px] place-items-center text-secondary transition-colors hover:bg-content/10"
-              aria-label="筛选条件"
-              aria-haspopup="dialog"
-              title="筛选和排列顺序"
-              onClick={() =>
-                document.getElementById("feed-filters")?.showModal()
-              }
-            >
-              <Icon icon="lucide:plus" size={18} strokeWidth={1.6} />
-            </button>
-          </div>
-        </>
-      ) : (
-        <div
-          className={
-            "flex h-[53px] items-center gap-1 px-2 " +
-            (id && section === "authors" ? "" : "border-b border-line")
-          }
-        >
-          {back}
-          {search ? (
-            <SearchBox
-              key={JSON.stringify(filters)}
-              filters={filters}
-              scoped
-              accounts={accounts}
-            />
-          ) : (
-            <div className="min-w-0 flex-1">
-              <div
-                role={author ? undefined : "heading"}
-                aria-level={author ? undefined : 1}
-                className="truncate text-xl leading-6 font-extrabold"
+      <header
+        className={
+          "sticky top-0 z-30 bg-canvas/85 backdrop-blur-md" +
+          (onProfile ? " max-[679px]:hidden" : "")
+        }
+      >
+        {!section ? (
+          <>
+            <div className="flex h-[53px] items-center justify-between px-3 min-[680px]:hidden">
+              {drawer}
+              <Logo small />
+              {settings}
+            </div>
+            <div className="flex items-center border-b border-line">
+              <Tabs
+                label="归档集合"
+                active={following ? "following" : "all"}
+                tabs={[
+                  ["all", "为你推荐", home],
+                  ["following", "正在关注", "/?following=1"],
+                ]}
+              />
+              <button
+                className="grid size-[53px] place-items-center text-secondary transition-colors hover:bg-content/10"
+                aria-label="筛选条件"
+                aria-haspopup="dialog"
+                title="筛选和排列顺序"
+                onClick={() =>
+                  document.getElementById("feed-filters")?.showModal()
+                }
               >
-                {author?.name ? (
-                  <AuthorName author={author} />
-                ) : (
-                  titles[section]
+                <Icon icon="lucide:plus" size={18} strokeWidth={1.6} />
+              </button>
+            </div>
+          </>
+        ) : (
+          <div
+            className={
+              "flex h-[53px] items-center gap-1 px-2 " +
+              (id && section === "authors" ? "" : "border-b border-line")
+            }
+          >
+            {back}
+            {search ? (
+              <SearchBox
+                key={JSON.stringify(filters)}
+                filters={filters}
+                scoped
+                accounts={accounts}
+              />
+            ) : (
+              <div className="min-w-0 flex-1">
+                <div
+                  role={author ? undefined : "heading"}
+                  aria-level={author ? undefined : 1}
+                  className="truncate text-xl leading-6 font-extrabold"
+                >
+                  {author?.name ? (
+                    <AuthorName author={author} />
+                  ) : (
+                    titles[section]
+                  )}
+                </div>
+                {typeof author?.count === "number" && (
+                  <div className="text-[13px] leading-4 text-secondary">
+                    {author.count.toLocaleString()} 帖子
+                  </div>
                 )}
               </div>
-              {typeof author?.count === "number" && (
-                <div className="text-[13px] leading-4 text-secondary">
-                  {author.count.toLocaleString()} 帖子
-                </div>
-              )}
-            </div>
-          )}
-          {search ? (
-            settings
-          ) : (
-            <>
-              {!["manage", "crawl", "exports"].includes(section) && (
-                <Link
-                  aria-label="搜索归档"
-                  className={iconButton + " text-content"}
-                  href={queryPath("/search", { author: author?.handle })}
-                >
-                  <Icon icon="lucide:search" size={19} />
-                </Link>
-              )}
-              {!onProfile && drawer}
-            </>
-          )}
-        </div>
-      )}
-    </header>
+            )}
+            {search ? (
+              settings
+            ) : (
+              <>
+                {!["manage", "crawl", "exports"].includes(section) && (
+                  <Link
+                    aria-label="搜索归档"
+                    className={iconButton + " text-content"}
+                    href={queryPath("/search", { author: author?.handle })}
+                  >
+                    <Icon icon="lucide:search" size={19} />
+                  </Link>
+                )}
+                {!onProfile && drawer}
+              </>
+            )}
+          </div>
+        )}
+      </header>
     </>
   );
 }
@@ -225,7 +229,10 @@ function BookmarkNotice() {
       className="archive-toast pointer-events-none fixed top-[calc(14px+env(safe-area-inset-top))] left-1/2 z-50 w-max max-w-[calc(100vw-32px)] -translate-x-1/2 rounded-2xl bg-[#39424c]/85 p-2 text-white shadow-[0_6px_24px_#0003] backdrop-blur-xl min-[680px]:top-auto min-[680px]:bottom-9 min-[680px]:flex min-[680px]:items-center min-[680px]:rounded-xl min-[680px]:bg-[#067bbe]"
     >
       <span className="flex items-center gap-2 px-2 py-1.5 font-medium">
-        <Icon icon={notice.added ? "lucide:circle-check" : "lucide:bookmark-x"} size={19} />
+        <Icon
+          icon={notice.added ? "lucide:circle-check" : "lucide:bookmark-x"}
+          size={19}
+        />
         {notice.added ? "帖子已添加到你的书签" : "帖子已从你的书签中移除"}
       </span>
       {notice.added && (
@@ -369,7 +376,8 @@ export default function Reader({ section, id, filters }) {
       Math.abs(dx) > 70 &&
       Math.abs(dx) > 2 * Math.abs(end.clientY - start.clientY)
     ) {
-      if (dx < 0 && filters.following !== "1") switchTab(router, "/?following=1");
+      if (dx < 0 && filters.following !== "1")
+        switchTab(router, "/?following=1");
       if (dx > 0 && filters.following === "1") switchTab(router, home, true);
       else if (dx > 0 && start.clientX >= 20 && start.clientX <= 72)
         open("drawer");

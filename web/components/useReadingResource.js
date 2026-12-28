@@ -19,8 +19,12 @@ function changes(current, next) {
   if (!before || !after) return;
   const known = new Set(before.map(identity));
   const added = after.filter((item) => !known.has(identity(item)));
-  if (!added.length && before.length === after.length &&
-      before.every((item, i) => identity(item) === identity(after[i]))) return;
+  if (
+    !added.length &&
+    before.length === after.length &&
+    before.every((item, i) => identity(item) === identity(after[i]))
+  )
+    return;
   const authors = new Map();
   for (const item of added) {
     const author = item.author || (next.accounts && item);
@@ -30,7 +34,11 @@ function changes(current, next) {
   const unit = next.posts ? "条帖子" : next.accounts ? "位作者" : "条回复";
   return {
     label: added.length
-      ? "显示 " + added.length + (added.length === after.length && next.nextCursor ? "+" : "") + " " + unit
+      ? "显示 " +
+        added.length +
+        (added.length === after.length && next.nextCursor ? "+" : "") +
+        " " +
+        unit
       : "查看最新内容",
     authors: [...authors.values()],
   };
@@ -45,7 +53,10 @@ export function useReadingResource(path, revision, watch = false) {
     if (!path) return;
     const view = enterView();
     const prior = binding.current;
-    const manual = prior?.view === view && prior.path === path && prior.revision !== revision;
+    const manual =
+      prior?.view === view &&
+      prior.path === path &&
+      prior.revision !== revision;
     const record = view.resources.get(path) ?? { generation: 0 };
     view.resources.set(path, record);
     const restored = Boolean(record.data) && !manual;
@@ -56,7 +67,10 @@ export function useReadingResource(path, revision, watch = false) {
     const publish = () => {
       if (signal.aborted) return;
       setResult({
-        ...record, path, view, restored,
+        ...record,
+        path,
+        view,
+        restored,
         accept() {
           if (!record.pending || signal.aborted) return;
           record.data = record.pending;

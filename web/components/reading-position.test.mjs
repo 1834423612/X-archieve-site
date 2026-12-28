@@ -3,6 +3,7 @@ import test from "node:test";
 import {
   enterView,
   readFeed,
+  forgetPosts,
   rememberPostMarks,
   saveFeed,
   hasPreviousView,
@@ -61,7 +62,6 @@ test("安全上下文保留浏览器生成的历史标识", (t) => {
 });
 
 test("删除同步清除所有访问记录缓存的原帖、转帖副本与嵌入引用，同时保留游标", async (t) => {
-  const { forgetPosts } = await import("./reading-position.js");
   const history = browser(t, {});
   const older = enterView();
   saveFeed("/feed", {
@@ -82,4 +82,27 @@ test("删除同步清除所有访问记录缓存的原帖、转帖副本与嵌�
     nextCursor: "later",
   });
   assert.deepEqual(readFeed("/feed?owner=5").posts, [{ id: "14" }]);
+});
+
+test("新动态、首屏、详情的标记同步，删除时清除嵌入数据并保留其他行", (t) => {
+  const history = browser(t, {});
+  const view = enterView();
+  const page = { posts: [{ id: "1" }, { id: "2", quote: { id: "1" } }] };
+  const snapshot = { data: page, pending: page };
+  view.resources.set("/feed", snapshot);
+  const thread = { data: { post: { id: "1" }, replies: [{ id: "2" }] } };
+  view.resources.set("/posts/1", thread);
+  history.state = {};
+  enterView();
+  rememberPostMarks("1", { bookmarked: true });
+  expectMarked(snapshot.data.posts[0]);
+  expectMarked(snapshot.pending.posts[0]);
+  expectMarked(thread.data.post);
+  forgetPosts(["1"]);
+  for (const page of [snapshot.data, snapshot.pending])
+    assert.deepEqual(page.posts, [{ id: "2", quote: null }]);
+  assert.equal(view.resources.has("/posts/1"), false);
+  function expectMarked(post) {
+    assert.equal(post.bookmarked, true);
+  }
 });

@@ -17,13 +17,25 @@ export function enterView() {
   if (!view) {
     const key =
       globalThis.crypto?.randomUUID?.() ?? `view-${Date.now()}-${++sequence}`;
-    const tab = nextTab?.href === window.location?.pathname + window.location?.search &&
-      nextTab.from === active?.key ? nextTab : null;
+    const tab =
+      nextTab &&
+      nextTab.href === window.location.pathname + window.location.search &&
+      nextTab.from === active?.key
+        ? nextTab
+        : null;
     nextTab = null;
     view = {
-      key, previous: tab?.parent ?? active?.key, tabGroup: tab?.group,
-      fields: new Map(), resources: new Map(), y: 0,
+      key,
+      previous: tab?.parent ?? active?.key,
+      tabGroup: tab?.group,
+      route: window.location?.pathname,
+      fields: new Map(),
+      resources: new Map(),
+      y: 0,
     };
+    // A replaced sibling has no entry left to return to. Do not let repeated
+    // tab switches evict the primary page from the bounded memory cache.
+    if (tab && tab.from !== tab.parent) views.delete(tab.from);
     history.replaceState({ ...history.state, archiveView: key }, "");
   }
   views.delete(view.key);
@@ -34,13 +46,21 @@ export function enterView() {
 }
 
 export function hasPreviousView() {
-  return views.has(current()?.previous) || Boolean(current() && history.state?.archivePanel);
+  return (
+    views.has(current()?.previous) ||
+    Boolean(current() && history.state?.archivePanel)
+  );
 }
 
 // One depth per tab group. A detail link still pushes its own activity.
 // Keep the intent in memory until Next commits that exact URL. Back and
 // Forward restore the original entry, including its own filters and cursor.
-export function switchTab(router, href, primary = false, group = location.pathname) {
+export function switchTab(
+  router,
+  href,
+  primary = false,
+  group = location.pathname,
+) {
   const here = location.pathname + location.search;
   const view = current();
   if (!view) return router.push(href);
@@ -55,7 +75,12 @@ export function switchTab(router, href, primary = false, group = location.pathna
   // Preserve an explicit home address under its secondary tabs.
   if (here === "/")
     history.replaceState({ ...history.state }, "", "/?collection=all");
-  nextTab = { group, href, from: view.key, parent: sibling ? view.previous : view.key };
+  nextTab = {
+    group,
+    href,
+    from: view.key,
+    parent: sibling ? view.previous : view.key,
+  };
   if (sibling) router.replace(href);
   else router.push(href);
 }
@@ -63,7 +88,12 @@ export function switchTab(router, href, primary = false, group = location.pathna
 export function switchSection(router, href) {
   if (location.pathname !== "/" && current()?.tabGroup !== "navigation")
     return router.push(href);
-  return switchTab(router, href, href.startsWith("/?collection=all"), "navigation");
+  return switchTab(
+    router,
+    href,
+    href.startsWith("/?collection=all"),
+    "navigation",
+  );
 }
 
 export function readFeed(endpoint, view = current()) {
@@ -89,7 +119,7 @@ export function rememberPostMarks(id, values) {
   for (const view of views.values()) {
     if (view.extra?.posts.some((p) => p.id === id))
       view.extra = markedPages(view.extra, { [id]: values });
-    const update = (post) => post?.id === id ? { ...post, ...values } : post;
+    const update = (post) => (post?.id === id ? { ...post, ...values } : post);
     for (const resource of view.resources.values()) {
       for (const key of ["data", "pending"]) {
         const page = resource[key];

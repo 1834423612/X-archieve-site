@@ -186,7 +186,7 @@ export function Tabs({ label, tabs, active }) {
           }}
           className="group flex min-w-0 flex-1 items-center justify-center font-medium text-secondary transition-colors duration-200 hover:bg-content/10 aria-[current=page]:font-bold aria-[current=page]:text-content"
         >
-          <span className="relative flex h-full items-center whitespace-nowrap">
+          <span className="relative flex h-full w-full items-center justify-center whitespace-nowrap">
             {name}
             {active === id && (
               <span className="tab-line absolute inset-x-0 bottom-0 h-[3px] min-w-8 rounded-full bg-content" />

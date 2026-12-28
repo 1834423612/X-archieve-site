@@ -1011,12 +1011,14 @@ function PostCard({
 }
 // Wait for a deliberate scroll. Short feeds and restored history keep a manual
 // pager, so a stalled or empty cursor cannot trigger a loop of requests.
-function MorePosts({ load, busy, error }) {
+function MorePosts({ load, busy, error, restored }) {
   const end = useRef(null);
+  const waitingForInput = useRef(restored);
   useEffect(() => {
     if (busy || error) return;
     let timer;
     const nearEnd = () => {
+      if (waitingForInput.current) return;
       if (end.current?.getBoundingClientRect().top > window.innerHeight + 300) {
         clearTimeout(timer);
         timer = null;
@@ -1024,8 +1026,19 @@ function MorePosts({ load, busy, error }) {
         timer = setTimeout(load, 130);
       }
     };
+    const intent = (event) => {
+      if (event.type === "keydown" && !["ArrowDown", "PageDown", "End", " "].includes(event.key)) return;
+      waitingForInput.current = false;
+      // At the physical end a downward wheel event need not scroll at all.
+      if (event.type === "wheel" && event.deltaY > 0) nearEnd();
+    };
+    const controller = new AbortController();
+    if (waitingForInput.current)
+      for (const type of ["wheel", "touchmove", "keydown", "pointerdown"])
+        window.addEventListener(type, intent, { passive: true, signal: controller.signal });
     window.addEventListener("scroll", nearEnd, { passive: true });
     return () => {
+      controller.abort();
       window.removeEventListener("scroll", nearEnd);
       clearTimeout(timer);
     };
@@ -1177,7 +1190,7 @@ function FeedResults({
         ))}
       </div>
       {cursor && (
-        <MorePosts key={cursor} load={loadMore} busy={busy} error={moreError} />
+        <MorePosts key={cursor} load={loadMore} busy={busy} error={moreError} restored={first.restored} />
       )}
     </>
   );

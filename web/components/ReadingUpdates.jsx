@@ -4,7 +4,11 @@ import { useEffect, useState } from "react";
 import Icon from "./Icon";
 import { Avatar } from "./Shared";
 
-export default function ReadingUpdates({ resource: { notice, accept }, home, profile }) {
+export default function ReadingUpdates({
+  resource: { notice, accept },
+  home,
+  profile,
+}) {
   const [scrolled, setScrolled] = useState(false);
   useEffect(() => {
     if (!notice) return;
@@ -19,8 +23,11 @@ export default function ReadingUpdates({ resource: { notice, accept }, home, pro
     <div
       className={
         "pointer-events-none sticky z-20 flex h-0 justify-center " +
-        (home ? "top-[119px] min-[680px]:top-[68px]" :
-          profile ? "top-[calc(114px+env(safe-area-inset-top))]" : "top-[65px]")
+        (home
+          ? "top-[119px] min-[680px]:top-[68px]"
+          : profile
+            ? "top-[calc(114px+env(safe-area-inset-top))]"
+            : "top-[65px]")
       }
       role="status"
     >
@@ -31,9 +38,19 @@ export default function ReadingUpdates({ resource: { notice, accept }, home, pro
         title={label}
         onClick={accept}
       >
-        <span className={scrolled ? "flex text-white min-[680px]:text-secondary" : "flex min-[680px]:hidden"}>
-          <span className="min-[680px]:hidden"><Icon icon="lucide:arrow-up" size={17} strokeWidth={2.5} /></span>
-          <span className="max-[679px]:hidden"><Icon icon="lucide:chevron-up" size={19} /></span>
+        <span
+          className={
+            scrolled
+              ? "flex text-white min-[680px]:text-secondary"
+              : "flex min-[680px]:hidden"
+          }
+        >
+          <span className="min-[680px]:hidden">
+            <Icon icon="lucide:arrow-up" size={17} strokeWidth={2.5} />
+          </span>
+          <span className="max-[679px]:hidden">
+            <Icon icon="lucide:chevron-up" size={19} />
+          </span>
         </span>
         {authors.length > 0 && (
           <span className="isolate flex -space-x-2.5" aria-hidden="true">
@@ -49,7 +66,9 @@ export default function ReadingUpdates({ resource: { notice, accept }, home, pro
             ))}
           </span>
         )}
-        <span className={authors.length ? "max-[679px]:sr-only" : ""}>{label}</span>
+        <span className={authors.length ? "max-[679px]:sr-only" : ""}>
+          {label}
+        </span>
       </button>
     </div>
   );

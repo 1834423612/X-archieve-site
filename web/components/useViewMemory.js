@@ -46,7 +46,9 @@ export function useViewState(
 export function usePanelTabs(active, select) {
   const callback = useRef(select);
   const previous = useRef(null);
-  useLayoutEffect(() => { callback.current = select; });
+  useLayoutEffect(() => {
+    callback.current = select;
+  });
   useLayoutEffect(() => {
     const key = enterView().key;
     previous.current = history.state?.archivePanel;
@@ -68,7 +70,8 @@ export function usePanelTabs(active, select) {
     }
     if (next !== active && (panel || active === "all")) {
       history[panel ? "replaceState" : "pushState"](
-        { ...history.state, archivePanel: next }, "",
+        { ...history.state, archivePanel: next },
+        "",
       );
       previous.current = next;
     }
@@ -91,9 +94,11 @@ export function useReadingHistory(scope) {
     }
     function restore() {
       if (!restoring) return;
-      const row = view.anchor && main?.querySelector(
-        '[data-reading-item="' + CSS.escape(view.anchor.id) + '"]',
-      );
+      const row =
+        view.anchor &&
+        main?.querySelector(
+          '[data-reading-item="' + CSS.escape(view.anchor.id) + '"]',
+        );
       // New entries may have appeared above the item while reading its profile.
       const position = row
         ? window.scrollY + row.getBoundingClientRect().top - view.anchor.offset
@@ -108,7 +113,10 @@ export function useReadingHistory(scope) {
       if (event.type !== "click") return;
       const row = event.target.closest?.("[data-reading-item]");
       view.anchor = row
-        ? { id: row.dataset.readingItem, offset: row.getBoundingClientRect().top }
+        ? {
+            id: row.dataset.readingItem,
+            offset: row.getBoundingClientRect().top,
+          }
         : null;
     }
     // The browser may try to restore before the asynchronous list exists.

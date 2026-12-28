@@ -5,7 +5,8 @@ import { useRouter } from "next/navigation";
 import { enterView } from "./reading-position";
 
 const ease = "cubic-bezier(.2,.78,.26,1)";
-const ignore = "dialog,button,input,select,textarea,video,[role=slider],[contenteditable=true],[data-count],[aria-label=帖子媒体]";
+const ignore =
+  "dialog,button,input,select,textarea,video,[role=slider],[contenteditable=true],[data-count],[aria-label=帖子媒体]";
 let lastView;
 
 // Keep the bottom navigation still. Only the reading column moves, and its
@@ -21,22 +22,30 @@ export function useReaderMotion(scope, canGoBack) {
     const from = lastView;
     lastView = view;
     const returning = from?.previous === view.key;
-    const nativeEdge = /iPhone|iPad|iPod/.test(navigator.userAgent) ||
+    const nativeEdge =
+      /iPhone|iPad|iPod/.test(navigator.userAgent) ||
       (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
-    let animation, start, committing = 0;
+    let animation,
+      start,
+      committing = 0;
     function settle(distance, duration, opacity = 1) {
       animation?.cancel();
       if (reduced.matches || !el.animate) return;
-      animation = el.animate([
-        { transform: "translateX(" + distance + "px)", opacity },
-        { transform: "translateX(0)", opacity: 1 },
-      ], { duration, easing: ease });
+      animation = el.animate(
+        [
+          { transform: "translateX(" + distance + "px)", opacity },
+          { transform: "translateX(0)", opacity: 1 },
+        ],
+        { duration, easing: ease },
+      );
     }
     if (from && from !== view && !(nativeEdge && returning)) {
-      const slide = mobile.matches && !view.tabGroup && !from.tabGroup;
-      if (slide) settle(returning ? -27 : 50, 225, .86);
+      const slide = mobile.matches && from.route !== view.route;
+      if (slide) settle(returning ? -27 : 50, 225, 0.86);
       else if (!reduced.matches)
-        animation = el.animate?.([{ opacity: .86 }, { opacity: 1 }], { duration: 135 });
+        animation = el.animate?.([{ opacity: 0.86 }, { opacity: 1 }], {
+          duration: 135,
+        });
     }
     // Safari already owns its interactive history gesture. Never navigate a
     // second time after WebKit has started popping the previous entry.
@@ -55,9 +64,17 @@ export function useReaderMotion(scope, canGoBack) {
     function begin(event) {
       if (start || event.touches.length !== 1) return cancel();
       const { clientX: x, clientY: y } = event.touches[0];
-      if (committing || x > 30 || !mobile.matches || event.defaultPrevented ||
-          !canGoBack() || document.querySelector("dialog[open]") ||
-          event.target.closest(ignore) || window.getSelection()?.toString()) return;
+      if (
+        committing ||
+        x > 30 ||
+        !mobile.matches ||
+        event.defaultPrevented ||
+        !canGoBack() ||
+        document.querySelector("dialog[open]") ||
+        event.target.closest(ignore) ||
+        window.getSelection()?.toString()
+      )
+        return;
       start = { x, y, time: event.timeStamp, distance: 0 };
     }
     function move(event) {
@@ -66,7 +83,8 @@ export function useReaderMotion(scope, canGoBack) {
       const dx = event.touches[0].clientX - start.x;
       const dy = Math.abs(event.touches[0].clientY - start.y);
       if (!start.distance && Math.max(Math.abs(dx), dy) < 8) return;
-      if (dx <= 0 || dy * 1.4 > dx || window.getSelection()?.toString()) return cancel();
+      if (dx <= 0 || dy * 1.4 > dx || window.getSelection()?.toString())
+        return cancel();
       event.preventDefault();
       animation?.cancel();
       start.distance = Math.min(dx, el.clientWidth);
@@ -77,9 +95,16 @@ export function useReaderMotion(scope, canGoBack) {
     function end(event) {
       if (!start) return;
       const dx = start.distance;
-      const quick = dx >= 68 && dx / Math.max(1, event.timeStamp - start.time) > .6;
-      if ((!quick && dx < el.clientWidth * .32) || !dx || event.touches.length ||
-          !canGoBack() || document.querySelector("dialog[open]")) return cancel();
+      const quick =
+        dx >= 68 && dx / Math.max(1, event.timeStamp - start.time) > 0.6;
+      if (
+        (!quick && dx < el.clientWidth * 0.32) ||
+        !dx ||
+        event.touches.length ||
+        !canGoBack() ||
+        document.querySelector("dialog[open]")
+      )
+        return cancel();
       if (event.cancelable) event.preventDefault();
       committing = dx;
       start = null;
@@ -93,12 +118,16 @@ export function useReaderMotion(scope, canGoBack) {
     el.addEventListener("touchcancel", cancel, { signal });
     // Local filters pop without unmounting the column. Release the drag in
     // that case as well, so the next gesture can leave the activity.
-    window.addEventListener("popstate", (event) => {
-      if (!committing || event.state?.archiveView !== view.key) return;
-      reset();
-      settle(committing, 160);
-      committing = 0;
-    }, { signal });
+    window.addEventListener(
+      "popstate",
+      (event) => {
+        if (!committing || event.state?.archiveView !== view.key) return;
+        reset();
+        settle(committing, 160);
+        committing = 0;
+      },
+      { signal },
+    );
     window.addEventListener("blur", cancel, { signal });
     return () => {
       controller.abort();
