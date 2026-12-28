@@ -1,24 +1,19 @@
-"""A browser signs in once. A separate, explicit grant is scoped to one job."""
+"""Each explicit administrator grant is scoped to one job, independently of browser sessions."""
 
 import hashlib
-import hmac
-import os
-import secrets
 import threading
 import time
 
-from flask import Blueprint, jsonify, request
+from flask import Blueprint
 
 from . import private_fx as fx
 from . import private_routing as routing
-from . import site_auth, supervisor
+from . import supervisor
 from .ingest import guard
 from .source_policy import access_refused, can_switch, private_retry_stop
 
 admin = Blueprint("fx_admin", __name__, url_prefix="/api/private-fx")
 admin.register_error_handler(fx.Refused, fx.refused)
-COOKIE = "xarchive_fx_admin"
-PATH = "/api/private-fx"
 WAKE = threading.Event()
 OCCUPIED = "state IN ('queued','running','waiting')"
 ACTIVE = "state IN ('queued','running','waiting','retry')"
@@ -29,110 +24,17 @@ def _digest(value):
     return hashlib.sha256(value.encode()).hexdigest()
 
 
-def _admin_digest(db, token):
-    """Tie the local management cookie to one active archive login."""
-    if os.getenv("ARCHIVE_REQUIRE_LOGIN", "1") == "0":
-        return _digest(token)
-    actor = site_auth.current_user()
-    session = site_auth._cookie_digest()
-    if not actor or not session:
-        raise fx.Refused("请先登录备份站。", 401)
-    if request.method == "POST" and (denied := site_auth.lock_admin(db, actor)):
-        raise fx.Refused(denied[0]["error"], denied[1])
-    # Account switches rotate the site session. Explicit job grants remain
-    # independent and the worker does not need either browser credential.
-    return hmac.digest(session, b"private-fx-admin\0" + token.encode(), "sha256").hex()
-
-
-def _session(db):
-    token = request.cookies.get(COOKIE, "")
-    if len(token) != 43 or not (fx.STATE / "access-code.txt").is_file():
-        return None
-    return db.execute(
-        """SELECT token_hash,code_tag,expires_at FROM private_fx_admin
-        WHERE token_hash=%s AND origin=%s AND code_tag=%s AND expires_at>clock_timestamp()""",
-        (_admin_digest(db, token), request.host_url.rstrip("/"), _digest(fx._code().decode())),
-    ).fetchone()
-
-
-def _identity(db):
-    user = _session(db)
-    if not user:
-        raise fx.Refused("管理登录已过期，请重新登录。", 401)
-    return user
-
-
-def _view(session):
-    return jsonify(
-        authenticated=bool(session),
-        expiresAt=session["expires_at"].isoformat() if session else None,
-    )
-
-
-@admin.get("/session")
-def session():
-    with fx.connect() as db:
-        return _view(_session(db))
-
-
-@admin.post("/login")
-def login():
-    data = fx._body()
-    if set(data) != {"accessCode"}:
-        raise fx.Refused("请填写管理码。", 400)
-    tag = fx.verify_code(data["accessCode"])
-    token = secrets.token_urlsafe(32)
-    with fx.connect() as db:
-        db.execute("DELETE FROM private_fx_admin WHERE expires_at<=clock_timestamp()")
-        s = db.execute(
-            """INSERT INTO private_fx_admin(token_hash,code_tag,origin) VALUES (%s,%s,%s)
-            RETURNING expires_at""",
-            (_admin_digest(db, token), tag, request.host_url.rstrip("/")),
-        ).fetchone()
-    response = _view(s)
-    response.set_cookie(
-        COOKIE,
-        token,
-        max_age=86400,
-        httponly=True,
-        secure=request.is_secure,
-        samesite="Strict",
-        path=PATH,
-    )
-    return response
-
-
 def _lock(db):
     db.execute("SELECT pg_advisory_xact_lock(%s)", (fx.LOCK,))
-
-
-@admin.post("/logout")
-def logout():
-    if fx._body():
-        raise fx.Refused("请求格式错误。", 400)
-    with fx.connect() as db:
-        _lock(db)
-        token = _admin_digest(db, request.cookies.get(COOKIE, ""))
-        db.execute("DELETE FROM private_fx_admin WHERE token_hash=%s", (token,))
-        db.execute(
-            f"""UPDATE private_fx_runs SET state='stopped',due_at=NULL,
-            message='已退出管理登录。',changed_at=clock_timestamp() WHERE owner_hash=%s AND {ACTIVE}""",
-            (token,),
-        )
-    response = _view(None)
-    response.delete_cookie(
-        COOKIE, httponly=True, secure=request.is_secure, samesite="Strict", path=PATH
-    )
-    return response
 
 
 @admin.post("/run")
 def start():
     data = fx._body()
-    fx._validate_request(data, login=False)
+    fx._validate_request(data)
     with fx.connect() as db:
         _lock(db)
-        user = _identity(db)
+        actor_id = fx.require_admin(db)
         if db.execute(f"SELECT 1 FROM private_fx_runs WHERE {OCCUPIED}").fetchone():
             raise fx.Refused("已有账号正在处理。")
         guard(db)
@@ -144,16 +46,16 @@ def start():
             raise fx.Refused("该任务已获授权，将自动重试。")
         route = routing.begin(db, target, tag, payload)
         db.execute("DELETE FROM private_fx_runs WHERE job_id=%s", (jid,))
-        db.execute(
+        row = db.execute(
             """INSERT INTO private_fx_runs
-            (job_id,owner_hash,code_tag,session_tag,kind,subject,target_uid,observed_at,
+            (job_id,authorized_by,session_tag,kind,subject,target_uid,observed_at,
              state,due_at,listing,rechecking,fallback_listing,alternate_profile,recovery_round,
              empty_rounds,round_empty)
-            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,'queued',%s,%s,%s,%s,%s,%s,%s,%s)""",
+            VALUES (%s,%s,%s,%s,%s,%s,%s,'queued',%s,%s,%s,%s,%s,%s,%s,%s)
+            RETURNING run_id""",
             (
                 jid,
-                user["token_hash"],
-                user["code_tag"],
+                actor_id,
                 tag,
                 target["kind"],
                 target["target"],
@@ -162,9 +64,9 @@ def start():
                 due,
                 *route,
             ),
-        )
+        ).fetchone()
     WAKE.set()
-    return {"id": target["id"], "state": "queued"}, 202
+    return {"id": target["id"], "runId": str(row["run_id"]), "state": "queued"}, 202
 
 
 @admin.post("/stop")
@@ -174,7 +76,7 @@ def stop():
         raise fx.Refused("请选择正在处理的任务。", 400)
     with fx.connect() as db:
         _lock(db)
-        _identity(db)
+        fx.require_admin(db)
         if not db.execute(
             f"""UPDATE private_fx_runs SET state='stopped',due_at=NULL,
             changed_at=clock_timestamp(),message='已停止，已保存的进度保留。'
@@ -236,8 +138,7 @@ def _retry(db, run, message, seconds=0, *, switch_profile=False):
 
 
 def _advance(db, run, payload, response, uid, more):
-    # This update and the shared archive commit atomically. A stop or logout
-    # during the request invalidates the grant and rolls back the page.
+    # A stop during the request also rolls back the archived page.
     profile = payload["kind"] == "profile"
     timeline = payload["kind"] == "timeline"
     repeat = 0
@@ -386,8 +287,9 @@ def _advance(db, run, payload, response, uid, more):
 
 
 def _revalidate(db, run):
-    if run["code_tag"] != _digest(fx._code().decode()) or run["session_tag"] != fx.session_tag():
-        raise fx.Refused("管理码或个人会话已变化，请重新确认。")
+    fx.check_authority(db, run["authorized_by"])
+    if run["session_tag"] != fx.session_tag():
+        raise fx.Refused("个人会话已变化，请重新确认。")
     target = fx._eligible(db, str(run["job_id"]))
     if (
         target["kind"] != run["kind"]
@@ -458,7 +360,9 @@ def _request(run, prepared):
         _advance(db, run, payload, response, uid, more)
 
     try:
-        fx._finish(seq, target, tag, payload, response, on_success=progress)
+        fx._finish(
+            seq, target, tag, payload, response, actor_id=run["authorized_by"], on_success=progress
+        )
     except fx.Refused as exc:
         if access_refused(response.get("reason")):
             raise
@@ -545,7 +449,7 @@ def loop(stopped):
         supervisor.pulse()
         WAKE.clear()
         try:
-            delay = tick() if (fx.STATE / "access-code.txt").exists() else 60
+            delay = tick() if fx.STATE.is_dir() else 60
         except Exception:
             delay = 15
         until = time.monotonic() + delay

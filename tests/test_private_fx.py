@@ -2,6 +2,7 @@
 
 import json
 import os
+import secrets
 import tempfile
 import threading
 import uuid
@@ -12,12 +13,30 @@ from unittest import TestCase
 from unittest.mock import patch
 
 from worker import private_fx as fx
+from worker import site_auth
 from worker.api import app
 from worker.database import connect
 from worker.ingest import exclude
 
 ORIGIN = {"Origin": "http://localhost"}
-CODE = "a" * 32
+
+
+def site_admin(db, client):
+    token = secrets.token_urlsafe(32)
+    admin = db.execute(
+        """INSERT INTO site_users(username,role,password_hash) VALUES (%s,'admin','test')
+           RETURNING id""",
+        ("test_fx_" + uuid.uuid4().hex[:16],),
+    ).fetchone()["id"]
+    db.execute(
+        """INSERT INTO site_sessions(token_hash,user_id,expires_at)
+           VALUES (%s,%s,now()+interval '1 day')""",
+        (site_auth._digest(token), admin),
+    )
+    client.set_cookie("xarchive_session", token)
+    return admin
+
+
 TARGET = {
     "kind": "timeline",
     "target": "example",
@@ -42,7 +61,9 @@ class PrivateFxTest(TestCase):
     def setUp(self):
         self.dir = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(patch.object(fx, "STATE", self.dir))
-        self.enterContext(patch.dict(os.environ, {"ARCHIVE_PASSWORD": ""}))
+        self.enterContext(
+            patch.dict(os.environ, ARCHIVE_PASSWORD="", ARCHIVE_REQUIRE_LOGIN="1", ARCHIVE_API_SOCKET="")
+        )
         self.tag = self.enterContext(patch.object(fx, "session_tag", return_value="b" * 64))
         self.launch = self.enterContext(patch.object(fx, "launch"))
         self.launch.return_value = {
@@ -55,9 +76,10 @@ class PrivateFxTest(TestCase):
         self.lookup = self.enterContext(patch.object(fx, "lookup", return_value=self.target))
         self.enterContext(patch.object(fx, "list_targets", return_value=[self.target]))
         fx.initialize()
-        (self.dir / "access-code.txt").write_text(CODE + "\n")
         self.client = app.test_client()
         if "simultaneous" in self._testMethodName:
+            with connect() as db:
+                self.admin_id = site_admin(db, self.client)
             self.addCleanup(self.cleanup)
             return
         self.db = connect()
@@ -74,16 +96,37 @@ class PrivateFxTest(TestCase):
 
         self.enterContext(patch("worker.api.connect", transaction))
         self.enterContext(patch.object(fx, "connect", transaction))
+        self.enterContext(patch.object(site_auth, "connect", transaction))
+        self.admin_id = site_admin(self.db, self.client)
 
     def cleanup(self):
         with connect() as db:
             db.execute("delete from private_fx_requests where job_id=%s", (self.jid,))
+            db.execute("DELETE FROM site_users WHERE id=%s", (self.admin_id,))
 
     def request(self, op="query", headers=ORIGIN, **kw):
-        data = {"id": self.jid, "accessCode": CODE}
+        data = {"id": self.jid}
         if op == "query":
             data.update(action="timeline", confirm=True)
-        return app.test_client().post("/api/private-fx/" + op, json={**data, **kw}, headers=headers)
+        return self.client.post(
+            "/api/private-fx/" + op,
+            json={**data, **kw},
+            headers={"X-Archive-User": str(self.admin_id), **headers},
+        )
+
+    def test_strict_site_admin_controls_even_if_general_login_is_disabled(self):
+        self.assertFalse((self.dir / "access-code.txt").exists())
+        request = {"id": self.jid, "action": "timeline", "confirm": True}
+        path = "/api/private-fx/query"
+        visitor = app.test_client()
+        for enabled in ("0", "1"):
+            with patch.dict(os.environ, ARCHIVE_REQUIRE_LOGIN=enabled):
+                self.assertEqual(visitor.post(path, json=request, headers=ORIGIN).status_code, 401)
+        self.assertEqual(self.client.post(path, json=request, headers=ORIGIN).status_code, 400)
+        self.assertEqual(self.request(headers={**ORIGIN, "X-Archive-User": "0"}).status_code, 409)
+        self.db.execute("UPDATE site_users SET role='user' WHERE id=%s", (self.admin_id,))
+        self.assertEqual(self.request().status_code, 403)
+        self.launch.assert_not_called()
 
     def summary(self):
         return self.client.get("/api/crawl").json["privateFx"]
@@ -184,6 +227,17 @@ class PrivateFxTest(TestCase):
         self.launch.return_value = {"code": 200, "results": [post()]}
         self.assertEqual(self.request().status_code, 200)
         self.assertEqual(self.summary()["used"], 1)
+
+    def test_dashboard_uses_checkpoint_even_when_request_history_was_pruned(self):
+        self.assertEqual(self.request().status_code, 200)
+        self.db.execute("DELETE FROM private_fx_requests WHERE job_id=%s", (self.jid,))
+        self.target["uid"] = None
+        item = self.summary()["targets"][0]
+        self.assertEqual(item["action"], "next")
+        self.assertEqual(item["authorId"], "42")
+        self.assertIsNone(item["lastAt"])
+        self.assertEqual(self.request(action=item["action"]).status_code, 200)
+        self.launch.assert_called_with({"kind": "timeline", "target": "id:42", "cursor": "opaque"})
 
     def test_first_binding_is_free_even_at_quota_but_retries_count_across_jobs(self):
         self.target["uid"] = None

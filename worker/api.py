@@ -75,9 +75,15 @@ def safe_origin(value):
 def private():
     origin = request.headers.get("Origin")
     forwarded = request.headers.get("X-Forwarded-Host")
-    if request.blueprint in ("private_fx", "fx_admin") and not (
+    fx_action = request.blueprint in ("private_fx", "fx_admin")
+    if fx_action and not (
         urlsplit(request.host_url).hostname in ("127.0.0.1", "localhost", "::1")
         or tailnet_origin(request.host_url)
+        or (
+            os.getenv("ARCHIVE_PRODUCTION") == "1"
+            and request.is_secure
+            and request.host_url.removesuffix("/") == os.getenv("ARCHIVE_PUBLIC_ORIGIN")
+        )
     ):
         abort(403)
     if (
@@ -110,7 +116,7 @@ def private():
             )
     g.site_user = None
     g.member = None
-    if os.getenv("ARCHIVE_REQUIRE_LOGIN", "1") != "0":
+    if fx_action or os.getenv("ARCHIVE_REQUIRE_LOGIN", "1") != "0":
         if origin and origin != request.host_url.removesuffix("/"):
             abort(403)
         if request.method not in ("GET", "HEAD", "OPTIONS") and request.headers.get(
@@ -123,6 +129,8 @@ def private():
             g.site_user = site_auth.current_user()
             if not g.site_user:
                 return jsonify(error="请先登录备份站。"), 401
+            if fx_action and not request.headers.get("X-Archive-User"):
+                return jsonify(error="请从当前管理员的归档页面操作。"), 400
             if g.site_user["role"] != "admin":
                 g.member = g.site_user
                 if request.blueprint != "personal_imports":

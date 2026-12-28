@@ -2,12 +2,10 @@
 
 import fcntl
 import hashlib
-import hmac
 import json
 import math
 import os
 import re
-import secrets
 import shutil
 import stat
 import subprocess
@@ -16,7 +14,7 @@ from datetime import datetime, timedelta
 
 from flask import Blueprint, jsonify, request
 
-from . import remote_state
+from . import remote_state, site_auth
 from .database import ROOT, connect
 from .evidence import is_recommendation
 from .ingest import (
@@ -67,13 +65,6 @@ def secure(path, directory=False):
 def initialize():
     STATE.mkdir(parents=True, exist_ok=True, mode=0o700)
     secure(STATE, True)
-    dest = STATE / "access-code.txt"
-    if not dest.exists():
-        with os.fdopen(os.open(dest, os.O_CREAT | os.O_WRONLY | os.O_EXCL, 0o600), "wb") as out:
-            out.write((secrets.token_urlsafe(24) + "\n").encode())
-    secure(dest)
-    if len(dest.read_bytes().strip()) != 32:
-        raise OSError("Invalid access code")
 
 
 def session_tag():
@@ -81,8 +72,7 @@ def session_tag():
         if not os.environ.get("ARCHIVE_API_SOCKET") or not (STATE / "enabled").is_file():
             return None
         secure(STATE, True)
-        for name in ("access-code.txt", "enabled"):
-            secure(STATE / name)
+        secure(STATE / "enabled")
         secure(FX / "private-x", True)
         bundle = FX / "private-x" / "credentials.enc.json"
         secure(bundle)
@@ -457,7 +447,7 @@ def dashboard(db):
         str(r["job_id"]): r
         for r in db.execute(
             """
-        SELECT job_id,state,requests,pages,retries,due_at AS "nextAt",message,
+        SELECT job_id,run_id::text AS "runId",state,requests,pages,retries,due_at AS "nextAt",message,
            CASE WHEN alternate_profile THEN 'profile_result' ELSE listing END AS listing,rechecking,
            recovery_round AS "recoveryRound",
            (kind='timeline' AND CASE WHEN state='done'
@@ -481,16 +471,21 @@ def dashboard(db):
     last = {
         str(r["job_id"]): r
         for r in db.execute(
-            """SELECT j.job_id,j.started_at,j.result,p.author_uid,p.kind,p.subject,p.cursor IS NOT NULL AS more,
-           j.started_at<clock_timestamp()-interval '2 minutes' AS expired,
+            """SELECT j.job_id,req.started_at,req.result,p.author_uid,p.kind,p.subject,
+           nullif(p.cursor,'') IS NOT NULL AS more,
+           req.started_at<clock_timestamp()-interval '2 minutes' AS expired,
            (SELECT count(*) FROM private_fx_items i JOIN posts USING(post_id)
              WHERE i.job_id=j.job_id AND NOT is_stub) AS saved,
            (SELECT count(DISTINCT i.post_id) FROM private_fx_items i
              JOIN post_relations rel ON rel.source_post_id=i.post_id AND rel.relation_type='reply_to'
              WHERE i.job_id=j.job_id) AS "savedReplies"
-           FROM (SELECT DISTINCT ON (job_id) job_id,started_at,result FROM private_fx_requests
-                 WHERE job_id=ANY(%s::bigint[]) ORDER BY job_id,seq DESC) j
-           LEFT JOIN private_fx_progress p ON p.job_id=j.job_id""",
+           FROM unnest(%s::bigint[]) AS j(job_id)
+           LEFT JOIN LATERAL (
+             SELECT started_at,result FROM private_fx_requests q
+             WHERE q.job_id=j.job_id ORDER BY seq DESC LIMIT 1
+           ) req ON true
+           LEFT JOIN private_fx_progress p ON p.job_id=j.job_id
+           WHERE req.started_at IS NOT NULL OR p.job_id IS NOT NULL""",
             ([int(t["id"]) for t in items],),
         )
     }
@@ -528,7 +523,7 @@ def dashboard(db):
         result = row.get("result")
         if result == "running" and row["expired"]:
             result = "failed"
-        action = _action(t, t["uid"] or uid, row.get("more"))
+        action = _action(t, uid or t["uid"], row.get("more"))
         author = authors.get(uid or t["uid"])
         if (
             author
@@ -547,8 +542,8 @@ def dashboard(db):
                     and runs.get(t["id"], {}).get("state") not in ("running", "queued", "waiting", "retry")
                 ),
                 "lastResult": result,
-                "lastAt": row["started_at"].isoformat() if row else None,
-                "authorId": author["id"] if author else uid,
+                "lastAt": row["started_at"].isoformat() if row.get("started_at") else None,
+                "authorId": author["id"] if author else uid or t["uid"],
                 "author": author,
                 "postId": t["target"] if t["kind"] == "status" and row.get("saved") else None,
                 "saved": row.get("saved", 0),
@@ -573,12 +568,10 @@ def _body():
     return data
 
 
-def _validate_request(data, *, login):
+def _validate_request(data):
     fields = {"id", "action", "confirm"}
     if isinstance(data, dict) and isinstance(data.get("reviewedAt"), str):
         fields.add("reviewedAt")
-    if login:
-        fields.add("accessCode")
     if (
         isinstance(data, dict)
         and data.get("action") == "profile"
@@ -591,33 +584,22 @@ def _validate_request(data, *, login):
         raise Refused("请先确认本次手动查询。", 400)
 
 
-def _code():
-    try:
-        secure(STATE, True)
-        codefile = STATE / "access-code.txt"
-        secure(codefile)
-        expected = codefile.read_bytes().strip()
-    except OSError:
-        raise Refused("本机管理码不可用。", 403) from None
-    return expected
+def require_admin(db):
+    """Recheck the active site administrator under the write transaction."""
+    actor = site_auth.current_user()
+    if not actor:
+        raise Refused("请先登录。", 401)
+    if denied := site_auth.lock_admin(db, actor):
+        raise Refused(denied[0]["error"], denied[1])
+    return actor["id"]
 
 
-def verify_code(code):
-    expected = _code()
-    if (
-        not isinstance(code, str)
-        or len(expected) != 32
-        or not hmac.compare_digest(code.encode(), expected)
-    ):
-        raise Refused("管理码不正确。", 403)
-    return hashlib.sha256(expected).hexdigest()
-
-
-def _auth():
-    data = _body()
-    _validate_request(data, login=True)
-    verify_code(data.pop("accessCode"))
-    return data
+def check_authority(db, actor_id):
+    # Older runs carry an explicit job grant but predate site accounts.
+    if actor_id is not None and not db.execute(
+        "SELECT 1 FROM site_users WHERE id=%s AND role='admin' FOR SHARE", (actor_id,)
+    ).fetchone():
+        raise Refused("原授权账号已无管理员权限，请重新确认。", 403)
 
 
 def _eligible(db, jid):
@@ -631,12 +613,19 @@ def _eligible(db, jid):
 def _exclusive():
     # Keep a local cross-process lock over the actual request, even if a
     # database connection is recycled or a response exceeds the interval.
-    with (STATE / "access-code.txt").open("rb") as f:
+    try:
+        secure(STATE, True)
+        descriptor = os.open(STATE, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError:
+        raise Refused("本机私有 FxEmbed 未就绪。", 503) from None
+    try:
         try:
-            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise Refused("已有个人会话查询，请等待完成。", 429, math.ceil(INTERVAL)) from None
         yield
+    finally:
+        os.close(descriptor)
 
 
 def authorize_page(db, data, *, auto=False, preview=False):
@@ -711,6 +700,7 @@ def _reserve(data):
     # The legacy single-page endpoint may not interleave with an authorized run.
     with connect() as db:
         db.execute("SELECT pg_advisory_xact_lock(%s)", (LOCK,))
+        actor_id = require_admin(db)
         guard(db)
         if db.execute(
             """SELECT 1 FROM private_fx_runs WHERE state IN ('queued','waiting','running')
@@ -719,7 +709,7 @@ def _reserve(data):
         ).fetchone():
             raise Refused("已有账号正在归档，请等待完成。")
         seq, target, tag, payload, _ = authorize_page(db, data)
-    return seq, target, tag, payload
+    return seq, target, tag, payload, actor_id
 
 
 MESSAGES = {
@@ -732,7 +722,7 @@ MESSAGES = {
 }
 
 
-def _finish(seq, target, tag, payload, data, *, on_success=None):
+def _finish(seq, target, tag, payload, data, *, actor_id, on_success=None):
     code = data.get("code")
     result = {401: "session", 403: "denied", 404: "missing", 410: "missing", 429: "rate"}.get(
         code, "failed"
@@ -757,6 +747,7 @@ def _finish(seq, target, tag, payload, data, *, on_success=None):
         raise Refused(MESSAGES[result], 429 if result == "rate" else 409, delay)
     try:
         with connect() as db:
+            check_authority(db, actor_id)
             guard(db)
             if lookup(db, target["id"]) != target or tag != session_tag():
                 raise Refused(MESSAGES["mismatch"])
@@ -799,15 +790,16 @@ def refused(exc):
 
 @private_fx.post("/query")
 def query():
-    data = _auth()
+    data = _body()
+    _validate_request(data)
     try:
         with _exclusive():
-            seq, target, tag, payload = _reserve(data)
+            seq, target, tag, payload, actor_id = _reserve(data)
             try:
                 response = launch(payload)
             except Exception:
                 response = {"code": 502}
-            return _finish(seq, target, tag, payload, response)
+            return _finish(seq, target, tag, payload, response, actor_id=actor_id)
     except Refused:
         raise
     except Exception:
@@ -828,6 +820,6 @@ if __name__ == "__main__":
         if not marker.exists():
             marker.touch(mode=0o600, exist_ok=False)
         secure(marker)
-        print("已启用手动入口。管理码位于 .state/private-fx/access-code.txt。")
+        print("已启用手动查询，请使用站内管理员账号授权。")
     else:
         raise SystemExit("用法为 python -m worker.private_fx enable 或 disable")

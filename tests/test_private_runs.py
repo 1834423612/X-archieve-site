@@ -7,7 +7,7 @@ from pathlib import Path
 from unittest import TestCase
 from unittest.mock import patch
 
-from test_private_fx import CODE, ORIGIN, post
+from test_private_fx import ORIGIN, post, site_admin
 
 from worker import private_fx as fx
 from worker import private_runs as runs
@@ -44,12 +44,14 @@ class AccountRuns(TestCase):
 
         self.enterContext(patch("worker.api.connect", transaction))
         self.enterContext(patch.object(fx, "connect", transaction))
-        self.enterContext(patch.dict(os.environ, {"ARCHIVE_PASSWORD": ""}))
+        self.enterContext(patch.object(site_auth, "connect", transaction))
+        self.enterContext(
+            patch.dict(os.environ, ARCHIVE_PASSWORD="", ARCHIVE_REQUIRE_LOGIN="1", ARCHIVE_API_SOCKET="")
+        )
         self.enterContext(
             patch.object(fx, "STATE", Path(self.enterContext(tempfile.TemporaryDirectory())))
         )
         fx.initialize()
-        (fx.STATE / "access-code.txt").write_text(CODE)
         self.tag = self.enterContext(patch.object(fx, "session_tag", return_value="offline"))
         self.launch = self.enterContext(patch.object(fx, "launch"))
         self.launch.return_value = {
@@ -57,23 +59,22 @@ class AccountRuns(TestCase):
             "user": {"id": "42", "screen_name": "example", "protected": True},
         }
         self.client = app.test_client()
+        self.admin_id = site_admin(self.db, self.client)
 
     def send(self, path, **body):
-        return self.client.post("/api/private-fx/" + path, headers=ORIGIN, json=body)
-
-    def login(self):
-        r = self.send("login", accessCode=CODE)
-        self.assertEqual(r.status_code, 200, r.json)
-        self.assertTrue(r.json["authenticated"])
-        self.assertNotIn(CODE, r.text)
-        for flag in ["HttpOnly", "SameSite=Strict", "Path=/api/private-fx", "Max-Age=86400"]:
-            self.assertIn(flag, r.headers["Set-Cookie"])
+        return self.client.post(
+            "/api/private-fx/" + path,
+            headers={**ORIGIN, "X-Archive-User": str(self.admin_id)},
+            json=body,
+        )
 
     def start(self):
-        self.login()
         r = self.send("run", id=self.jid, action="profile", confirm=True, freeBinding=True)
         self.assertEqual(r.status_code, 202, r.json)
         self.launch.assert_not_called()
+        self.assertIsInstance(r.json["runId"], str)
+        self.assertEqual(r.json["runId"], self.summary()["run"]["runId"])
+        return r.json["runId"]
 
     def dashboard(self):
         return self.client.get("/api/crawl").json["privateFx"]
@@ -99,7 +100,6 @@ class AccountRuns(TestCase):
         self.assertEqual(item["reason"], "sources_forbidden")
         self.assertTrue(item["canRetryPublic"])
         self.assertIsNone(item["run"])
-        self.login()
         runs.tick()
         request = {"id": self.jid, "action": "profile", "confirm": True, "freeBinding": True}
         for extra in ({}, {"reviewedAt": "2020-01-01"}):
@@ -118,7 +118,6 @@ class AccountRuns(TestCase):
 
     def test_disabling_a_reviewed_account_stops_a_queued_grant(self):
         self.denied_subject()
-        self.login()
         item = self.summary()
         response = self.send(
             "run", id=self.jid, action="profile", confirm=True,
@@ -137,7 +136,6 @@ class AccountRuns(TestCase):
 
     def test_one_login_one_confirmation_and_all_pages_without_browser(self):
         self.start()
-        self.assertTrue(self.client.get("/api/private-fx/session").json["authenticated"])
         self.assertEqual(self.dashboard()["activeId"], self.jid)
         self.assertEqual(
             self.send("run", id=self.ids[1], action="profile", confirm=True).status_code, 409
@@ -163,77 +161,62 @@ class AccountRuns(TestCase):
         runs.tick()
         self.assertEqual(self.launch.call_count, 3)
 
-    def test_switching_site_admins_requires_fresh_fx_login_and_preserves_grants(self):
-        self.enterContext(patch.dict(os.environ, ARCHIVE_REQUIRE_LOGIN="1", ARCHIVE_API_SOCKET=""))
-        self.enterContext(patch.object(site_auth, "connect", fx.connect))
-        second = {"username": "second_admin", "password": "offline password B"}
-        first = self.client.post(
-            "/api/auth/register",
-            json={
-                "username": "first_admin",
-                "password": "offline password A",
-            },
-        ).json["user"]["id"]
-        other = app.test_client().post("/api/auth/register", json=second).json["user"]["id"]
-        self.db.execute("UPDATE site_users SET role='admin' WHERE id IN (%s,%s)", (first, other))
-
-        self.start()
-        self.assertTrue(self.client.get("/api/private-fx/session").json["authenticated"])
-        added = self.client.post("/api/auth/add", json=second, headers={"X-Archive-User": str(first)})
-        self.assertEqual(added.json["user"]["id"], other)
-        self.assertFalse(self.client.get("/api/private-fx/session").json["authenticated"])
-        self.assertEqual(self.send("stop", id=self.jid).status_code, 401)
-        self.assertEqual(
-            self.send("run", id=self.ids[1], action="profile", confirm=True).status_code, 401
-        )
-        self.assertEqual(self.send("logout").status_code, 200)
-        self.assertEqual(self.dashboard()["activeId"], self.jid)
-        runs.tick()
-        self.launch.assert_called_once()
-        self.assertEqual(self.summary()["authorId"], "42")
-
-        self.login()
-        for current, target in ((other, first), (first, other)):
-            switched = self.client.post(
-                "/api/auth/switch", json={"id": target}, headers={"X-Archive-User": str(current)}
-            )
-            self.assertEqual(switched.json["user"]["id"], target)
-            self.assertFalse(self.client.get("/api/private-fx/session").json["authenticated"])
-        self.login()
-        self.assertEqual(self.send("stop", id=self.jid).status_code, 200)
-
-    def test_invalid_session_expiry_and_confirmation(self):
-        self.assertEqual(self.send("login", accessCode="bad").status_code, 403)
-        self.assertEqual(
-            self.send("run", id=self.jid, action="profile", confirm=True).status_code, 401
-        )
-        self.login()
-        self.assertEqual(
-            self.send("run", id=self.jid, action="profile", confirm=False).status_code, 400
-        )
-        self.assertEqual(
-            self.send("run", id=self.jid, action="profile", cursor="bad", confirm=True).status_code,
-            400,
-        )
-        self.db.execute("update private_fx_admin set expires_at=now()-interval '1 minute'")
-        self.assertFalse(self.client.get("/api/private-fx/session").json["authenticated"])
-        self.assertEqual(
-            self.send("run", id=self.jid, action="profile", confirm=True).status_code, 401
-        )
+    def test_site_login_is_required_and_legacy_code_cannot_authorize(self):
+        for path in ("login", "logout"):
+            self.assertEqual(self.send(path, accessCode="obsolete").status_code, 404)
+        self.assertEqual(self.client.get("/api/private-fx/session").status_code, 404)
+        body = {"id": self.jid, "action": "profile", "confirm": True}
+        for extra in ({"confirm": False}, {"cursor": "bad"}, {"accessCode": "obsolete"}):
+            self.assertEqual(self.send("run", **(body | extra)).status_code, 400)
+        self.db.execute("UPDATE site_users SET role='user' WHERE id=%s", (self.admin_id,))
+        self.assertEqual(self.send("run", **body).status_code, 403)
+        self.db.execute("UPDATE site_sessions SET expires_at=now()-interval '1 minute'")
+        self.assertEqual(self.send("run", **body).status_code, 401)
         self.launch.assert_not_called()
 
-    def test_stop_and_logout_do_not_resume(self):
-        self.start()
+    def test_site_logout_preserves_explicit_grant_and_old_tab_cannot_stop(self):
+        first = self.start()
         self.assertEqual(self.send("stop", id=self.jid).status_code, 200)
         runs.tick()
-        self.assertEqual(self.summary()["run"]["state"], "stopped")
-        self.assertEqual(
-            self.send("run", id=self.jid, action="profile", confirm=True).status_code, 202
-        )
-        self.send("logout")
-        self.assertFalse(self.client.get("/api/private-fx/session").json["authenticated"])
+        self.launch.assert_not_called()
+        second = self.start()
+        self.assertNotEqual(first, second)
+        self.assertEqual(self.client.post("/api/auth/logout", json={}, headers=ORIGIN).status_code, 200)
+        self.assertEqual(self.send("stop", id=self.jid).status_code, 401)
         runs.tick()
-        self.assertIsNone(self.dashboard()["activeId"])
+        self.launch.assert_called_once()
+        other = site_admin(self.db, self.client)
+        self.assertEqual(self.send("stop", id=self.jid).status_code, 409)
+        self.admin_id = other
+        self.assertEqual(self.summary()["run"]["runId"], second)
+        self.assertEqual(self.send("stop", id=self.jid).status_code, 200)
+
+    def test_production_grant_requires_the_configured_https_origin(self):
+        origin = "https://archive.example.test"
+        self.enterContext(patch.dict(os.environ, ARCHIVE_PUBLIC_ORIGIN=origin, ARCHIVE_PRODUCTION="1"))
+        self.client.set_cookie(
+            "xarchive_session",
+            self.client.get_cookie("xarchive_session").value,
+            domain="archive.example.test",
+            secure=True,
+        )
+
+        def request(base, source):
+            return self.client.post(
+                "/api/private-fx/run",
+                base_url=base,
+                headers={"Origin": source, "X-Archive-User": str(self.admin_id)},
+                json={"id": self.jid, "action": "profile", "confirm": True},
+            )
+
+        self.assertEqual(request(origin, "https://other.test").status_code, 403)
+        self.assertEqual(request(origin, "http://localhost").status_code, 403)
+        self.assertEqual(request("http://archive.example.test", origin).status_code, 403)
+        with patch.dict(os.environ, ARCHIVE_PRODUCTION="0"):
+            self.assertEqual(request(origin, origin).status_code, 403)
+        accepted = request(origin, origin)
+        self.assertEqual(accepted.status_code, 202, accepted.json)
+        self.assertEqual(accepted.json["runId"], self.summary()["run"]["runId"])
         self.launch.assert_not_called()
 
     def test_cancel_during_response_does_not_save_or_continue(self):
@@ -338,7 +321,8 @@ class AccountRuns(TestCase):
     def test_blank_heads_finish_without_claiming_no_posts_ever_existed(self):
         self.start()
         runs.tick()
-        for _ in range(7):
+        self.respond({"code": 404, "reason": "route_not_found"})
+        for _ in range(6):
             self.respond({"code": 200, "results": [], "pageState": "end"})
         self.assertEqual(self.summary()["run"]["state"], "done")
         self.assertFalse(self.summary()["run"]["partial"])
@@ -674,7 +658,6 @@ class AccountRuns(TestCase):
         self.assertEqual(self.launch.call_args.args[0]["target"], "id:42")
 
     def test_single_post_grant_never_becomes_a_timeline(self):
-        self.login()
         self.jid = str(
             self.db.execute("""insert into jobs(job_type,dedupe_key,payload,state,last_error_code)
             values ('status','one','{"id":"11","source":"fxembed"}','paused','post_protected')
@@ -691,7 +674,6 @@ class AccountRuns(TestCase):
         self.assertEqual(self.summary()["run"]["state"], "done")
 
     def test_single_post_handoffs_keep_the_granted_id(self):
-        self.login()
         self.jid = str(
             self.db.execute("""insert into jobs(job_type,dedupe_key,payload,state,last_error_code)
             values ('status','special','{"id":"11","source":"fxembed"}','paused','post_protected')
@@ -810,7 +792,8 @@ class AccountRuns(TestCase):
         self.advance()
         self.launch.return_value = {"code": 200, "results": [post()], "cursor": {"bottom": "p2"}}
         runs.tick()
-        self.db.execute("update private_fx_admin set expires_at=now()-interval '1 minute'")
+        self.db.execute("UPDATE site_sessions SET expires_at=now()-interval '1 minute'")
+        self.admin_id = site_admin(self.db, self.client)
         self.launch.side_effect = TimeoutError
         for attempt in range(1, 5):
             self.advance()
@@ -833,7 +816,7 @@ class AccountRuns(TestCase):
         self.assertEqual(self.summary()["run"]["retries"], 0)
         self.assertEqual(self.summary()["saved"], 2)
 
-    def test_retry_releases_slot_stop_and_logout_cancel_pending_work(self):
+    def test_retry_releases_slot_and_explicit_stops_cancel_pending_work(self):
         self.start()
         self.launch.return_value = {"code": 500}
         runs.tick()
@@ -847,7 +830,7 @@ class AccountRuns(TestCase):
         runs.tick()
         self.assertEqual(self.launch.call_args.args[0]["target"], "second")
         self.assertEqual(self.send("stop", id=self.jid).status_code, 200)
-        self.send("logout")
+        self.assertEqual(self.send("stop", id=self.ids[1]).status_code, 200)
         self.advance()
         runs.tick()
         self.assertEqual(self.launch.call_count, 2)
@@ -1131,13 +1114,34 @@ class AccountRuns(TestCase):
             self.assertEqual(self.dashboard()["used"], 1)
         self.launch.assert_called_once()
 
-    def test_initial_login_is_bound_to_origin_and_management_code(self):
-        self.login()
-        self.assertFalse(
-            self.client.get("/api/private-fx/session", base_url="http://localhost:3000").json[
-                "authenticated"
-            ]
-        )
-        (fx.STATE / "access-code.txt").write_text("x" * 32)
-        self.assertFalse(self.client.get("/api/private-fx/session").json["authenticated"])
+    def test_demotion_invalidates_pending_grant_without_sending(self):
+        self.start()
+        self.db.execute("UPDATE site_users SET role='user' WHERE id=%s", (self.admin_id,))
+        runs.tick()
         self.launch.assert_not_called()
+        self.admin_id = site_admin(self.db, self.client)
+        self.assertEqual(self.summary()["run"]["state"], "failed")
+        self.assertIn("管理员", self.summary()["run"]["message"])
+
+    def test_demotion_during_request_rolls_back_the_response(self):
+        self.start()
+
+        def demote(payload):
+            self.db.execute("UPDATE site_users SET role='user' WHERE id=%s", (self.admin_id,))
+            return {"code": 200, "user": {"id": "42", "screen_name": "example"}}
+
+        self.launch.side_effect = demote
+        runs.tick()
+        self.admin_id = site_admin(self.db, self.client)
+        self.assertIsNone(self.summary()["authorId"])
+        self.assertEqual(self.summary()["run"]["state"], "failed")
+        self.launch.assert_called_once()
+
+    def test_pre_migration_grants_keep_their_original_target(self):
+        self.start()
+        self.db.execute(
+            "UPDATE private_fx_runs SET authorized_by=NULL,owner_hash='legacy',code_tag='legacy'"
+        )
+        runs.tick()
+        self.launch.assert_called_once_with({"kind": "profile", "target": "example"})
+        self.assertEqual(self.summary()["authorId"], "42")
