@@ -42,7 +42,10 @@ async function stage(body, env) {
     const tail = new Uint8Array(12)
     let riffLength
     const hash = createHash('sha256')
-    const block = new Uint8Array(Math.min(8 * MiB, declared ?? max, max))
+    // Leave room for concurrent requests in the same isolate. Most images
+    // without Content-Length fit the small buffer. Grow only on demand.
+    const capacity = Math.min(5 * MiB, declared ?? max, max)
+    let block = new Uint8Array(declared === null ? Math.min(256 * 1024, capacity) : capacity)
     const parts = []
     let bytes = 0,
       used = 0,
@@ -51,6 +54,17 @@ async function stage(body, env) {
       const dimensions = picture(block.subarray(0, used), mime)
       if (mime === 'image/webp') riffLength = new DataView(block.buffer).getUint32(4, true) + 8
       return dimensions
+    }
+    function inspectBlock() {
+      const part = block.subarray(0, used)
+      hash.update(part)
+      movie?.push(part)
+      if (jpeg) jpeg.push(part)
+      else if (!movie) {
+        const n = Math.min(tail.length, used)
+        tail.copyWithin(0, n)
+        tail.set(part.subarray(used - n), tail.length - n)
+      }
     }
     async function flush() {
       if (!movie) metadata ??= inspectPicture()
@@ -68,16 +82,17 @@ async function stage(body, env) {
       bytes += part.length
       if (bytes > max) throw new Fault('TOO_LARGE', 422)
       if (declared !== null && bytes > declared) throw new Fault('INCOMPLETE', 422, true)
-      movie?.push(part)
-      if (jpeg) jpeg.push(part)
-      else if (!movie) {
-        const n = Math.min(tail.length, part.length)
-        tail.copyWithin(0, n)
-        tail.set(part.subarray(part.length - n), tail.length - n)
-      }
-      hash.update(part)
       for (let i = 0; i < part.length; ) {
-        if (used === block.length) await flush()
+        if (used === block.length) {
+          if (used < capacity) {
+            const next = new Uint8Array(Math.min(capacity, used * 4))
+            next.set(block)
+            block = next
+          } else {
+            inspectBlock()
+            await flush()
+          }
+        }
         const n = Math.min(part.length - i, block.length - used)
         block.set(part.subarray(i, i + n), used)
         used += n
@@ -85,6 +100,7 @@ async function stage(body, env) {
       }
     }
     if (!bytes || (declared !== null && bytes !== declared)) throw new Fault('INCOMPLETE', 422, true)
+    inspectBlock()
     metadata ??= movie ? movie.finish() : inspectPicture()
     if (jpeg) jpeg.finish()
     else if (!movie) checkEnd(mime, tail, bytes, riffLength)
@@ -152,9 +168,9 @@ async function publish({ key, stage, bytes, mime, sha256 }, env) {
     await stored.body.cancel()
     throw new Fault('PATH_CONFLICT', 409)
   }
-  const hash = createHash('sha256')
-  for await (const chunk of stored.body) hash.update(chunk)
-  if (hash.digest('hex') !== sha256) throw new Fault('HASH_MISMATCH', 409)
+  const hash = new crypto.DigestStream('SHA-256')
+  await stored.body.pipeTo(hash)
+  if (hex(await hash.digest) !== sha256) throw new Fault('HASH_MISMATCH', 409)
   await bucket.delete(temp).catch(() => console.warn({ event: 'stage_cleanup_pending' }))
   return { key, bytes, sha256, mime, etag: stored.etag }
 }
