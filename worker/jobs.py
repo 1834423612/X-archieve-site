@@ -26,6 +26,7 @@ from . import (
     route_health,
     source_review,
     sources,
+    supervisor,
 )
 from .database import ROOT, connect, migrate
 from .export_jobs import build_export, reap_exports, wait_for_export
@@ -196,6 +197,7 @@ def renew(db, j):
 @contextmanager
 def heartbeat(job):
     stop = threading.Event()
+    lane = threading.current_thread()
 
     def keep_alive():
         while not stop.wait(60):
@@ -203,6 +205,8 @@ def heartbeat(job):
                 with connect() as conn:
                     if not renew(conn, job):
                         return
+                if isinstance(lane, supervisor.Lane) and job["job_type"] in ("download", "reading_export"):
+                    lane.progress()
             except Exception:
                 # A transient disconnect can recover on the next beat. Final
                 # attachment still checks the token and lease in PostgreSQL.
@@ -1823,6 +1827,7 @@ def _run_queue(lane, stopped):
     pending = None
     try:
         while not stopped.is_set():
+            supervisor.pulse()
             try:
                 if pending:
                     recover_lease(*pending)

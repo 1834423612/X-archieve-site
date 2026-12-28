@@ -9,6 +9,7 @@ from flask import Blueprint, jsonify, request
 
 from . import private_fx as fx
 from . import private_routing as routing
+from . import supervisor
 from .ingest import guard
 from .source_policy import can_switch
 
@@ -492,6 +493,7 @@ def loop(stopped):
     # The event lets a new confirmation wake an idle worker immediately.
     # Check the drain signal even when waiting for a long rolling window.
     while not stopped.is_set():
+        supervisor.pulse()
         WAKE.clear()
         try:
             delay = tick() if (fx.STATE / "access-code.txt").exists() else 60

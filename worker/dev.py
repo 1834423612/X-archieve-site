@@ -1,6 +1,7 @@
 """Local Waitress and archive workers sharing one reloadable process."""
 
 import errno
+import logging
 import os
 import signal
 import socket
@@ -13,7 +14,7 @@ from pathlib import Path
 
 from waitress import create_server, wasyncore
 
-from . import jobs, private_runs
+from . import jobs, private_runs, supervisor
 from .api import app
 from .backup import recover_exclusions
 from .database import ROOT, migrate, service_connections
@@ -63,35 +64,63 @@ def listener(path):
                     path.unlink()
 
 
-def serve(path, shutdown, *, root=ROOT):
-    original = snapshot(root)
+def serve(path, shutdown, *, root=ROOT, parent=None):
+    production = os.getenv("ARCHIVE_PRODUCTION") == "1"
+    original = None if production else snapshot(root)
     stopped = threading.Event()
     workers = []
     channels = {}
     reloading = False
+    stalled = set()
     with listener(path) as sock:
         migrate()
         recover_exclusions()
-        server = create_server(app, sockets=[sock], map=channels, clear_untrusted_proxy_headers=False)
+        def application(environ, start_response):
+            failed = stopped.is_set() and not reloading and not shutdown.is_set()
+            if environ.get("PATH_INFO") == "/api/health" and (stalled or failed):
+                start_response("503 Service Unavailable", [
+                    ("Content-Length", "0"), ("Cache-Control", "no-store"), ("Retry-After", "5"),
+                ])
+                return [b""]
+            return app(environ, start_response)
+
+        server = create_server(
+            application, sockets=[sock], map=channels, clear_untrusted_proxy_headers=False,
+            url_scheme="https" if production else "http",
+        )
         try:
             # A dedicated serial lane persists per-account approvals across
             # browser disconnects and drains a single page on code reload.
-            personal = threading.Thread(
+            personal = supervisor.Lane(
                 target=private_runs.loop, args=(stopped,), name="fx-manual"
             )
             personal.start()
             workers.append(personal)
             for lane in jobs.queue_lanes():
-                worker = threading.Thread(target=jobs.run_queue, args=(lane, stopped), name=lane)
+                worker = supervisor.Lane(target=jobs.run_queue, args=(lane, stopped), name=lane)
                 worker.start()
                 workers.append(worker)
             check_at = time.monotonic()
+            last_check = time.time()
+            resumed = None
             while True:
+                if parent is not None and os.getppid() != parent:
+                    shutdown.set()
                 if shutdown.is_set():
                     stopped.set()
-                elif not stopped.is_set() and time.monotonic() >= check_at:
+                elif time.monotonic() >= check_at:
                     check_at = time.monotonic() + 0.5
-                    if snapshot(root) != original:
+                    wall = time.time()
+                    if wall - last_check > 45:
+                        resumed = time.monotonic()
+                    last_check = wall
+                    stale = {w for w in workers if w.stalled(resumed)}
+                    for worker in stale - stalled:
+                        logging.getLogger(__name__).warning("Archive queue stalled: %s", worker.name)
+                    stalled = stale
+                    if not all(worker.is_alive() for worker in workers):
+                        stopped.set()
+                    elif not stopped.is_set() and original is not None and snapshot(root) != original:
                         reloading = True
                         stopped.set()
                         print("Archive code changed. Draining active jobs before reload.", flush=True)
@@ -119,18 +148,26 @@ def serve(path, shutdown, *, root=ROOT):
     return reloading and not shutdown.is_set()
 
 
-def main():
+def main(parent=None):
     path = Path(os.environ.get("ARCHIVE_API_SOCKET", ""))
     if not path.is_absolute():
         raise SystemExit("ARCHIVE_API_SOCKET must be an absolute Unix socket path")
     shutdown = threading.Event()
-    for sig in (signal.SIGINT, signal.SIGTERM):
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, lambda *_: shutdown.set())
+    if parent is None:
+        return supervisor.run(path, shutdown)
+    if os.getppid() != parent:
+        return
     with service_connections():
-        reload_requested = serve(path, shutdown)
+        reload_requested = serve(path, shutdown, parent=parent)
     if reload_requested:
-        os.execv(sys.executable, [sys.executable, "-m", "worker.dev"])
+        return supervisor.RELOAD
 
 
 if __name__ == "__main__":
-    main()
+    if len(sys.argv) == 1:
+        sys.exit(main())
+    if len(sys.argv) == 3 and sys.argv[1] == "--serve":
+        sys.exit(main(int(sys.argv[2])))
+    raise SystemExit("Use scripts/run to launch the archive backend")

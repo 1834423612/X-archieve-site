@@ -132,6 +132,15 @@ def body():
     return data
 
 
+@app.get("/api/health")
+def health():
+    # A probe of Waitress must not compete with the queue for a DB slot.
+    if request.method != "HEAD":
+        with connect() as db:
+            db.execute("SELECT 1")
+    return jsonify(status="ok")
+
+
 @app.get("/api/feed")
 def feed():
     with connect() as db:
