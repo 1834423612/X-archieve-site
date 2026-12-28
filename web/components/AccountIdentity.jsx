@@ -43,7 +43,7 @@ export function AccountName({ account }) {
     >
       <span className="min-w-0 truncate">{account.username}</span>
       {name && (
-        <span className="inline-flex max-w-[60%] min-w-0 text-[14px] font-normal">
+        <span className="inline-flex min-w-0 shrink-[2] text-[14px] font-normal">
           （<bdi className="truncate">{name}</bdi>）
         </span>
       )}

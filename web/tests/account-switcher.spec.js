@@ -114,6 +114,10 @@ test("绑定昵称与头像按本站账号显示，可改来源、隐藏并记�
   };
   const bar = button(page, "账号菜单");
   await expect(bar).toContainText("keeper（山间来信）");
+  await expect(bar.locator("bdi")).toBeVisible();
+  expect(
+    await bar.locator("bdi").evaluate((el) => el.scrollWidth <= el.clientWidth),
+  ).toBe(true);
   await expect(bar.locator("img")).toHaveAttribute(
     "src",
     "/api/media/91?viewer=7",

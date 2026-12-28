@@ -633,7 +633,7 @@ function Review({
           type="button"
           disabled={pending}
           onClick={() => setIncludeReposts(!includeReposts)}
-          className="flex w-full items-center gap-3 rounded-xl py-2 text-left disabled:opacity-60"
+          className="flex w-full items-start gap-3 rounded-xl py-2 text-left disabled:opacity-60"
         >
           <Icon icon="lucide:repeat-2" size={20} />
           <span className="min-w-0 flex-1">
