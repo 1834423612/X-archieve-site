@@ -1,11 +1,144 @@
 import unittest
 
 from worker.database import connect
-from worker.ingest import ingest_page
+from worker.ingest import exclude, ingest_page
 from worker.reader import accounts, detail, feed
 
 
 class ThreadReaderTest(unittest.TestCase):
+    def test_unavailable_replies_keep_only_the_thread_edge_and_safe_reason(self):
+        with connect() as db:
+            counts = """SELECT (SELECT count(*) FROM media_variants) AS media,
+                               (SELECT count(*) FROM jobs) AS jobs"""
+            before = db.execute(counts).fetchone()
+            parent = {"id": "100", "text": "public"}
+            restricted = {
+                "id": "102",
+                "replyTo": "100",
+                "_unavailable": True,
+                "_unavailableReason": "protected",
+                "author": {"id": "999", "handle": "hidden"},
+                "text": "hidden",
+                "article": "hidden",
+                "_evidence": {"text": "hidden"},
+                "media": [{"kind": "image", "url": "https://example.org/hidden"}],
+            }
+            ingest_page(
+                db,
+                {
+                    "posts": [
+                        restricted,
+                        parent,
+                        dict(restricted, id="103", _unavailableReason="hidden"),
+                        {
+                            "id": "104",
+                            "replyTo": "102",
+                            "kind": "reply",
+                            "text": "public child",
+                        },
+                    ]
+                },
+                "fxembed",
+            )
+            replies = detail(db, "100")["replies"]
+            self.assertEqual(
+                replies[:2],
+                [
+                    {
+                        "id": "103",
+                        "replyTo": "100",
+                        "depth": 1,
+                        "unavailable": "unavailable",
+                    },
+                    {
+                        "id": "102",
+                        "replyTo": "100",
+                        "depth": 1,
+                        "unavailable": "protected",
+                    },
+                ],
+            )
+            self.assertEqual(
+                (replies[2]["depth"], replies[2]["text"]), (2, "public child")
+            )
+            self.assertIsNone(replies[2]["parentAuthor"])
+            self.assertIsNone(detail(db, "102"))
+            self.assertEqual(feed(db, {})["total"], 2)
+            self.assertIsNone(
+                db.execute("SELECT FROM users WHERE user_id='999'").fetchone()
+            )
+            self.assertEqual(db.execute(counts).fetchone(), before)
+            for table in ("post_versions", "source_records", "marks"):
+                query = f"SELECT FROM {table} WHERE post_id IN ('102','103')"
+                self.assertIsNone(db.execute(query).fetchone(), table)
+            self.assertNotIn(
+                "hidden", str(db.execute("SELECT body FROM captured_items").fetchall())
+            )
+            db.rollback()
+
+    def test_stub_can_upgrade_without_downgrading_or_reviving_an_exclusion(self):
+        with connect() as db:
+            marker = {
+                "id": "202",
+                "replyTo": "200",
+                "_unavailable": True,
+                "_unavailableReason": "deleted",
+            }
+            ingest_page(
+                db, {"posts": [{"id": "200", "text": "root"}, marker]}, "fxembed"
+            )
+            self.assertEqual(detail(db, "200")["replies"][0]["unavailable"], "deleted")
+            public = {"id": "202", "replyTo": "200", "kind": "reply", "text": "saved"}
+            ingest_page(db, {"posts": [public]}, "fxembed")
+            ingest_page(
+                db,
+                {"posts": [marker, dict(marker, id="203", replyTo="404")]},
+                "fxembed",
+            )
+            self.assertEqual(
+                [r["text"] for r in detail(db, "200")["replies"]], ["saved"]
+            )
+            self.assertIsNone(
+                db.execute("SELECT FROM posts WHERE post_id='203'").fetchone()
+            )
+            exclude(db, "202")
+            ingest_page(db, {"posts": [marker]}, "fxembed")
+            self.assertFalse(detail(db, "200")["replies"])
+            db.rollback()
+
+    def test_incomplete_marker_does_not_block_other_replies_or_link_an_unrelated_post(
+        self,
+    ):
+        with connect() as db:
+            marker = {"id": "302", "_unavailable": True, "text": "hidden"}
+            ingest_page(
+                db,
+                {
+                    "posts": [
+                        {"id": "300", "text": "root"},
+                        marker,
+                        dict(marker, id="303", replyTo="303"),
+                        dict(marker, id="304", replyTo="300"),
+                        {"id": "304", "text": "elsewhere"},
+                        {
+                            "id": "305",
+                            "replyTo": "300",
+                            "text": "valid",
+                            "kind": "reply",
+                        },
+                    ]
+                },
+                "fxembed",
+            )
+            self.assertEqual([r["id"] for r in detail(db, "300")["replies"]], ["305"])
+            self.assertIsNone(
+                db.execute(
+                    "SELECT FROM posts WHERE post_id IN ('302','303')"
+                ).fetchone()
+            )
+            self.assertEqual(detail(db, "304")["post"]["text"], "elsewhere")
+            db.rollback()
+
     def test_nested_replies_and_older_attachments_survive_edits(self):
         with connect() as db:
             author = {"id": "99223", "handle": "writer"}

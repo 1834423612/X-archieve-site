@@ -293,10 +293,34 @@ def _thread(db, pid):
     ).fetchall()
     if not ids:
         return [], False
-    rows = db.execute(RELATED_POSTS + ORDER, ([r["id"] for r in ids[:500]],)).fetchall()
+    page = [r["id"] for r in ids[:500]]
+    rows = db.execute(RELATED_POSTS + ORDER, (page,)).fetchall()
     children = {}
     for row in rows:
         children.setdefault(row["replyTo"], []).append(iso(row))
+    if len(rows) < len(page):
+        # Explicit conversation markers only. An ordinary missing parent,
+        # excluded post or protected preview must not become a reply.
+        markers = db.execute(
+            """SELECT p.post_id AS id,r.target_post_id AS "replyTo",
+                      c.body->>'_unavailableReason' AS unavailable
+               FROM posts p JOIN post_relations r ON r.source_post_id=p.post_id
+               JOIN captured_items c ON c.post_id=p.post_id
+                   AND c.response_id=p.availability_evidence_response_id
+               WHERE p.post_id=ANY(%s) AND p.is_stub AND p.availability='unavailable'
+                 AND r.relation_type='reply_to' AND r.target_post_id=c.body->>'replyTo'
+                 AND c.body->'_unavailable'='true'::jsonb
+                 AND NOT EXISTS (SELECT FROM exclusions WHERE post_id=p.post_id)""",
+            (page,),
+        )
+        affected = set()
+        for marker in markers:
+            children.setdefault(marker["replyTo"], []).append(marker)
+            affected.add(marker["replyTo"])
+        # A marker has no publication time. Use numeric status order only
+        # for sibling groups containing one, retaining the normal order elsewhere.
+        for parent in affected:
+            children[parent].sort(key=lambda child: int(child["id"]), reverse=True)
     replies = []
     stack = [(p, 1) for p in reversed(children.get(pid, []))]
     while stack:
@@ -316,7 +340,8 @@ def detail(db, pid):
     if linked:
         full = {r["id"]: iso(r) for r in db.execute(RELATED_POSTS, (linked,))}
     parent = full.get(post["replyTo"])
-    _attach_context(db, [parent, *replies] if parent else replies)
+    visible = [reply for reply in replies if "unavailable" not in reply]
+    _attach_context(db, [parent, *visible] if parent else visible)
     versions = db.execute(
         """SELECT v.version_id::text id, v.full_text AS text,v.rich_text->>'article' article,
            v.observed_at AS "observedAt", v.version_id=p.selected_version_id AS selected,"""

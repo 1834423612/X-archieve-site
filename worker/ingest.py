@@ -257,6 +257,8 @@ def save_post(db, p, rid, authors, selected, profile_ids):
     db.execute(
         """INSERT INTO posts(post_id,author_user_id,source_created_at,source_created_at_provenance,is_stub,availability)
                   VALUES (%s,%s,%s,%s,false,'available') ON CONFLICT(post_id) DO UPDATE SET is_stub=false,availability='available',
+                  availability_checked_at=CASE WHEN NOT posts.is_stub THEN posts.availability_checked_at END,
+                  availability_evidence_response_id=CASE WHEN NOT posts.is_stub THEN posts.availability_evidence_response_id END,
                   author_user_id=coalesce(posts.author_user_id,excluded.author_user_id),last_observed_at=now(),
                   source_created_at=coalesce(posts.source_created_at,excluded.source_created_at),
                   source_created_at_provenance=CASE WHEN posts.source_created_at IS NULL THEN excluded.source_created_at_provenance ELSE posts.source_created_at_provenance END""",
@@ -377,6 +379,59 @@ def observation(db, source, endpoint, purpose):
     ).fetchone()["response_id"]
 
 
+def _reply_marker(item):
+    # Never pass a restricted row through normalize, save_post or source_records,
+    # even when a partial response includes extra fields or lacks an ID.
+    if item["_unavailable"] is not True:
+        return None
+    try:
+        pid, parent = identifier(item.get("id")), identifier(item.get("replyTo"))
+    except ValueError:
+        return None
+    if parent == pid:
+        return None
+    reason = item.get("_unavailableReason")
+    return {
+        "id": pid,
+        "replyTo": parent,
+        "_unavailable": True,
+        "_unavailableReason": reason if reason in ("protected", "deleted", "suspended") else "unavailable",
+    }
+
+
+def _save_unavailable_replies(db, markers, rid, offset):
+    # Only a verified reply edge survives. Store the small, allowlisted record
+    # after ordinary posts so an archive restore sees its parent first.
+    db.execute(
+        """WITH candidates AS (
+             SELECT body,ordinal,body->>'id' AS pid,body->>'replyTo' AS parent
+             FROM jsonb_array_elements(%s) WITH ORDINALITY AS m(body,ordinal)
+             JOIN posts root ON root.post_id=body->>'replyTo'
+             WHERE NOT root.is_stub AND root.selected_version_id IS NOT NULL
+               AND root.availability='available'
+               AND NOT EXISTS (SELECT FROM exclusions WHERE post_id IN (root.post_id,body->>'id'))
+               AND NOT EXISTS (SELECT FROM post_relations r WHERE r.source_post_id=body->>'id'
+                               AND r.relation_type='reply_to' AND r.target_post_id<>root.post_id)
+           ), stubs AS (
+             INSERT INTO posts(post_id,availability,availability_checked_at,availability_evidence_response_id)
+             SELECT pid,'unavailable',clock_timestamp(),%s FROM candidates
+             ON CONFLICT(post_id) DO UPDATE SET availability='unavailable',
+                 availability_checked_at=excluded.availability_checked_at,
+                 availability_evidence_response_id=excluded.availability_evidence_response_id
+             WHERE posts.is_stub AND posts.selected_version_id IS NULL
+               AND posts.author_user_id IS NULL AND posts.availability IN ('unknown','unavailable')
+             RETURNING post_id
+           ), edges AS (
+             INSERT INTO post_relations
+             SELECT pid,parent,'reply_to',%s,now() FROM candidates JOIN stubs ON post_id=pid
+             ON CONFLICT DO NOTHING
+           )
+           INSERT INTO captured_items
+           SELECT %s,ordinal+%s,pid,body FROM candidates JOIN stubs ON post_id=pid""",
+        (Jsonb(list(markers.values())), rid, rid, rid, offset),
+    )
+
+
 def ingest_page(db, page, source="import", *, endpoint=None, profile_ids=None):
     if (
         not isinstance(page, dict)
@@ -386,11 +441,17 @@ def ingest_page(db, page, source="import", *, endpoint=None, profile_ids=None):
         raise ValueError("Expected an object with up to 5000 posts")
     guard(db)
     rid = observation(db, source, endpoint, "import")
-    ids = []
+    ids, items, markers = [], [], {}
     for item in page["posts"]:
         if not isinstance(item, dict):
             raise ValueError("Expected a post object")
+        if "_unavailable" in item:
+            marker = _reply_marker(item)
+            if marker:
+                markers[marker["id"]] = marker
+            continue
         ids.append(identifier(item.get("id")))
+        items.append(item)
     excluded = {
         row["post_id"]
         for row in db.execute("SELECT post_id FROM exclusions WHERE post_id=ANY(%s)", (ids,))
@@ -415,7 +476,7 @@ def ingest_page(db, page, source="import", *, endpoint=None, profile_ids=None):
             for ordinal, pid in enumerate(batch, start):
                 if pid in excluded:
                     continue
-                item = page["posts"][ordinal]
+                item = items[ordinal]
                 p = normalize(item)
                 # Keep attribution for replies, quotes and reposts without scheduling
                 # their authors' profile images. Existing snapshots remain untouched.
@@ -440,6 +501,8 @@ def ingest_page(db, page, source="import", *, endpoint=None, profile_ids=None):
                         (rid, ordinal, pid, source, Jsonb(raw), digest(raw)),
                     )
                 saved += 1
+    if markers:
+        _save_unavailable_replies(db, markers, rid, len(ids))
     return {"saved": saved, "excluded": len(ids) - saved}
 
 
