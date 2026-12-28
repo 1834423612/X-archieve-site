@@ -4,6 +4,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { enterView } from "./reading-position";
 import { localMedia } from "./client";
 import { mediaStatusLabel } from "./useMediaAvailability";
+import { rememberMuted, viewerMuted } from "./viewerPreferences";
 import Icon from "./Icon";
 
 const clamp = (n, max = 1) => Math.min(max, Math.max(0, n));
@@ -36,13 +37,21 @@ function play(video, manual = false) {
   if (active !== video) active?.pause();
   active = video;
   if (!video) return;
-  players.get(video).manual = manual;
+  const state = players.get(video);
+  state.manual = manual;
   // Let the media element wrap without requesting playback again on ended.
   // A manual pause or losing the viewport must always win over replay.
   video.loop = autoplayEnabled();
-  if (!manual) video.muted = true;
-  // Autoplay may be blocked. Leave the visible play button usable.
-  video.play().catch(() => players.get(video)?.ready());
+  if (!manual && !state.full) video.muted = true;
+  video.play().catch((error) => {
+    if (players.get(video) !== state || active !== video || state.paused) return;
+    // Some browsers require another user gesture for each audible video.
+    // Fall back for this element only, without changing the saved choice.
+    if (state.full && !video.muted && error.name === "NotAllowedError") {
+      video.muted = true;
+      video.play().catch(() => players.get(video)?.ready());
+    } else state.ready();
+  });
 }
 
 function choosePlayer() {
@@ -406,13 +415,14 @@ function Player({ src, item, full, compact, onExpand, suspended, playback }) {
       v.playbackRate = saved.rate;
       choosePlayer();
     }
+    const initialMute = saved?.muted ?? true;
+    v.muted = full ? viewerMuted(initialMute) : initialMute;
+    v.volume = saved && (v.muted || saved.volume) ? saved.volume : 1;
+    setMuted(v.muted);
+    setVolume(v.volume);
     if (saved) {
       pausedByUser.current = saved.paused;
       setHeld(saved.paused);
-      v.muted = saved.muted;
-      v.volume = saved.volume;
-      setMuted(saved.muted);
-      setVolume(saved.volume);
       setTime(saved.time);
       setRate(saved.rate);
       if (v.readyState) restorePosition();
@@ -437,7 +447,8 @@ function Player({ src, item, full, compact, onExpand, suspended, playback }) {
                 paused: state.paused || v.ended,
                 playing: !v.paused || !!state.resume,
                 rate: v.playbackRate,
-                muted: v.muted,
+                // Resuming a muted feed must never start playing it aloud.
+                muted: v.muted || (full && initialMute),
                 volume: v.volume,
               };
         // A new visit should never resume with sound or force autoplay.
@@ -509,6 +520,7 @@ function Player({ src, item, full, compact, onExpand, suspended, playback }) {
     const v = video.current;
     if (!v.volume) v.volume = 1;
     v.muted = !silent;
+    if (full) rememberMuted(v.muted);
   }
 
   function seek(seconds) {
@@ -521,6 +533,7 @@ function Player({ src, item, full, compact, onExpand, suspended, playback }) {
   function changeVolume(value) {
     video.current.volume = clamp(value);
     video.current.muted = value <= 0;
+    if (full) rememberMuted(video.current.muted);
   }
 
   async function display(mode) {
