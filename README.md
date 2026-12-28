@@ -14,7 +14,11 @@ cp -n .env.example .env
 ./scripts/run
 ```
 
-开发时只打开 [localhost:3000](http://localhost:3000)。`./scripts/run` 同时启动 Next.js 开发服务器及一个包含 API 和抓取队列的 Python 后端。两者通过私有 Unix 套接字 `.runtime/archive-api.sock` 通信。3000 已占用时会提示并退出，不自动改端口。按 Ctrl+C 停止本次应用，等正在处理的任务写完后退出。
+开发时打开启动日志显示的地址，默认是 [localhost:3000](http://localhost:3000)。`./scripts/run` 同时启动 Next.js 开发服务器及一个包含 API 和抓取队列的 Python 后端，两者通过私有 Unix 套接字 `.runtime/archive-api.sock` 通信。按 Ctrl+C 停止本次应用，等正在处理的任务写完后退出。
+
+- 如果 3000 已被其他程序占用，前端会尝试 3001、3002 等后续端口。可在 `.env` 设置 `ARCHIVE_WEB_PORT` 指定起点，最多尝试 100 个端口。最近启动端口保存在 `.runtime/web.port`，生产重启优先复用 `.runtime/production-web.port` 中的可用端口。本文本机链接以 3000 为例，换端口时请同步替换。
+- 同一目录只允许一个前端或构建任务，使用 Linux `flock`（`util-linux`）加锁。若提示前端已在运行，使用原站点即可，更新前先停止旧前端。
+- 开发与生产启动器均强制启用站内登录。首次创建管理员时，在服务器本机查看 `.state/admin-setup.txt`，将一次性初始化码填入网页「创建管理员」。普通用户自行注册后，管理员从「用户权限」授权。
 
 也可以分两个终端启动。在项目根目录运行 `./scripts/run --backend-only`，在 `web` 目录运行 `npm run dev`。前端保存后自动刷新。后端监视 `worker/*.py` 和 `db/*.sql`，修改后会先停止接新任务，等在途任务落库再重载。新增迁移请使用新文件名。调整 `.env` 后重新启动。使用独立的本机 PostgreSQL 时，可另用 `scripts/local-db stop` 停止该数据库。
 
@@ -30,13 +34,13 @@ DATABASE_URL='postgresql://user:password@db.example.com:5432/archive?sslmode=ver
 
 后台由一个轻量守护进程管理，API 和队列仍在同一个工作进程中。守护进程每 10 秒通过私有套接字检查响应。已启动的服务连续约 90 秒无响应时先请求正常退出，最多再等 60 秒才强制回收。初次启动单独留出 15 分钟给迁移。异常退出按 1 至 30 秒退避重启。手动停止时给在途工作最多 15 分钟收尾。
 
-服务会分别观察每个队列的轮询进度和下载、离线包续约。检测到休眠后先给工作线程恢复时间。用 `curl -fsS http://127.0.0.1:3000/api/health` 检查本机 API 和数据库，启用密码时加 `-u xarchive` 后按提示输入。返回 `{"status":"ok"}` 表明此时可读，外部来源冷却、已有任务租约或对象存储故障仍可能影响抓取。
+服务会分别观察每个队列的轮询进度和下载、离线包续约。检测到休眠后先给工作线程恢复时间。在项目根目录运行 `curl -fsS "http://127.0.0.1:$(cat .runtime/web.port)/api/health"` 检查本机 API 和数据库。状态检查无需登录。返回 `{"status":"ok"}` 表明此时可读，外部来源冷却、已有任务租约或对象存储故障仍可能影响抓取。
 
 ### 手机通过 Tailscale 访问
 
 如果电脑已有仅限 tailnet 的 TCP 3000 转发到 `127.0.0.1:3000`，在根目录 `.env` 设置 `ARCHIVE_TAILSCALE_HOSTS`，值为这台电脑的 Tailscale IP 和完整的 MagicDNS 名称，用英文逗号隔开。不要填写协议、端口、通配符或手机的 IP。IPv6 地址需要方括号。重启 `./scripts/run` 后，手机连入同一 tailnet，用 `http://电脑的Tailscale地址:3000` 打开。网页、API 和媒体入口共用同一个端口。
 
-默认不启用额外地址。此配置只校验主机名与请求来源，访问权限仍由 Tailscale 网络规则控制。可访问该端口的设备也能使用归档管理功能。不要把开发服务器转发到公网。
+默认不启用额外地址。请使用 Tailscale 网络访问规则限制来源，并通过站内账号登录。**启动器不修改 Tailscale 规则。** 如果前端已自动换端口，原来的 TCP 3000 转发仍指向本机 3000，可能会连到占用该端口的其他程序。确认本地端口和转发目标一致后再从手机访问。不要把开发服务器转发到公网。
 
 ## 浏览和更新快照
 
