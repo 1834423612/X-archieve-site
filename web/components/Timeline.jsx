@@ -13,6 +13,7 @@ import {
   saveFeed,
   forgetPosts,
   prunePages,
+  switchTab,
 } from "./reading-position";
 import { PostCleanupButton, useInlineCleanup } from "./InlineCleanup";
 import { useViewState } from "./useViewMemory";
@@ -78,7 +79,7 @@ function Filters({ section, id, filters, total, loading, grid, setGrid }) {
           "; Path=/; Max-Age=31536000; SameSite=Strict";
     }
     dialog.current.close();
-    router.push(queryPath(path, next));
+    switchTab(router, queryPath(path, next));
   }
   const active = hasFilters(section, filters);
   const showBar = Boolean(section || active);

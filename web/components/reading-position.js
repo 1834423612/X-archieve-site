@@ -4,6 +4,7 @@ const views = new Map();
 const capacity = 16;
 let active = null;
 let sequence = 0;
+let nextTab;
 
 function current() {
   return typeof window !== "undefined" && views.get(history.state?.archiveView);
@@ -16,7 +17,13 @@ export function enterView() {
   if (!view) {
     const key =
       globalThis.crypto?.randomUUID?.() ?? `view-${Date.now()}-${++sequence}`;
-    view = { key, previous: active?.key, fields: new Map(), resources: new Map(), y: 0 };
+    const tab = nextTab?.href === window.location?.pathname + window.location?.search &&
+      nextTab.from === active?.key ? nextTab : null;
+    nextTab = null;
+    view = {
+      key, previous: tab?.parent ?? active?.key, tabGroup: tab?.group,
+      fields: new Map(), resources: new Map(), y: 0,
+    };
     history.replaceState({ ...history.state, archiveView: key }, "");
   }
   views.delete(view.key);
@@ -27,7 +34,36 @@ export function enterView() {
 }
 
 export function hasPreviousView() {
-  return views.has(current()?.previous);
+  return views.has(current()?.previous) || Boolean(current() && history.state?.archivePanel);
+}
+
+// One depth per tab group. A detail link still pushes its own activity.
+// Keep the intent in memory until Next commits that exact URL. Back and
+// Forward restore the original entry, including its own filters and cursor.
+export function switchTab(router, href, primary = false, group = location.pathname) {
+  const here = location.pathname + location.search;
+  const view = current();
+  if (!view) return router.push(href);
+  const sibling = view.tabGroup === group;
+  if (sibling && primary) {
+    nextTab = null;
+    return router.back();
+  }
+  if (href === here) return;
+  if (primary) return router.replace(href);
+  // "/" can redirect to the most recently opened collection after a reload.
+  // Preserve an explicit home address under its secondary tabs.
+  if (here === "/")
+    history.replaceState({ ...history.state }, "", "/?collection=all");
+  nextTab = { group, href, from: view.key, parent: sibling ? view.previous : view.key };
+  if (sibling) router.replace(href);
+  else router.push(href);
+}
+
+export function switchSection(router, href) {
+  if (location.pathname !== "/" && current()?.tabGroup !== "navigation")
+    return router.push(href);
+  return switchTab(router, href, href.startsWith("/?collection=all"), "navigation");
 }
 
 export function readFeed(endpoint, view = current()) {

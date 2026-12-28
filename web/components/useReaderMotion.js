@@ -33,8 +33,10 @@ export function useReaderMotion(scope, canGoBack) {
       ], { duration, easing: ease });
     }
     if (from && from !== view && !(nativeEdge && returning)) {
-      const distance = mobile.matches ? (returning ? -27 : 50) : (returning ? -6 : 9);
-      settle(distance, mobile.matches ? 225 : 145, .86);
+      const slide = mobile.matches && !view.tabGroup && !from.tabGroup;
+      if (slide) settle(returning ? -27 : 50, 225, .86);
+      else if (!reduced.matches)
+        animation = el.animate?.([{ opacity: .86 }, { opacity: 1 }], { duration: 135 });
     }
     // Safari already owns its interactive history gesture. Never navigate a
     // second time after WebKit has started popping the previous entry.

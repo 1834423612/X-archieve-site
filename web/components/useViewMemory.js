@@ -1,6 +1,6 @@
 "use client";
 
-import { useLayoutEffect, useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import { enterView } from "./reading-position";
 
 // Only harmless UI preferences are persisted. An in-memory field on the
@@ -39,6 +39,41 @@ export function useViewState(
     }
   }, [key, bound, value, validate]);
   return [value, setValue, bound?.key === key];
+}
+
+// A local panel is not a new route. Keep a single same-document entry for
+// all secondary filters. Pagination and refreshes never push history.
+export function usePanelTabs(active, select) {
+  const callback = useRef(select);
+  const previous = useRef(null);
+  useLayoutEffect(() => { callback.current = select; });
+  useLayoutEffect(() => {
+    const key = enterView().key;
+    previous.current = history.state?.archivePanel;
+    const restore = (event) => {
+      if (event.state?.archiveView !== key) return;
+      const next = event.state?.archivePanel;
+      if (next === previous.current) return;
+      previous.current = next;
+      callback.current(next || "all");
+    };
+    window.addEventListener("popstate", restore);
+    return () => window.removeEventListener("popstate", restore);
+  }, []);
+  return (next, ...args) => {
+    const panel = history.state?.archivePanel;
+    if (panel && next === "all") {
+      history.back();
+      return;
+    }
+    if (next !== active && (panel || active === "all")) {
+      history[panel ? "replaceState" : "pushState"](
+        { ...history.state, archivePanel: next }, "",
+      );
+      previous.current = next;
+    }
+    select(next, ...args);
+  };
 }
 
 export function useReadingHistory(scope) {

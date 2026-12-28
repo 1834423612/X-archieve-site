@@ -20,6 +20,7 @@ import AuthorExport from "./AuthorExport";
 import AuthorCleanupButton from "./AuthorCleanupButton";
 import { Feed } from "./Timeline";
 import { useViewState } from "./useViewMemory";
+import { switchTab } from "./reading-position";
 
 const authorPath = (a) =>
   a.id ? "/authors/" + encodeURIComponent(a.id) : "/crawl";
@@ -46,7 +47,8 @@ export function SearchBox({ filters, accounts, scoped = false }) {
         e.preventDefault();
         setOpen(false);
         input.current.blur();
-        router.push(destination);
+        if (scoped) switchTab(router, destination);
+        else router.push(destination);
       }}
       onKeyDown={(e) => {
         if (e.nativeEvent.isComposing) return;
@@ -120,6 +122,11 @@ export function SearchBox({ filters, accounts, scoped = false }) {
           {query ? (
             <Link
               href={destination}
+              onNavigate={(event) => {
+                if (!scoped) return;
+                event.preventDefault();
+                switchTab(router, destination);
+              }}
               prefetch={false}
               onClick={() => setOpen(false)}
               className="block truncate p-4 hover:bg-surface focus-visible:bg-surface focus-visible:-outline-offset-2"
@@ -150,6 +157,7 @@ export function SearchBox({ filters, accounts, scoped = false }) {
 }
 
 export function Tabs({ label, tabs, active }) {
+  const router = useRouter();
   return (
     <nav aria-label={label} className="flex h-[53px] min-w-0 flex-1">
       {tabs.map(([id, name, url], i) => (
@@ -157,6 +165,11 @@ export function Tabs({ label, tabs, active }) {
           key={id}
           prefetch={false}
           href={url}
+          onNavigate={(event) => {
+            event.preventDefault();
+            if (active === id) return;
+            switchTab(router, url, i === 0);
+          }}
           aria-current={active === id ? "page" : undefined}
           onKeyDown={(e) => {
             if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(e.key))

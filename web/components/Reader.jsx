@@ -18,7 +18,7 @@ import { Manage } from "./Manage";
 import { InlineCleanupProvider } from "./InlineCleanup";
 import StorageUsage from "./StorageUsage";
 import { useResource, queryPath } from "./client";
-import { hasPreviousView } from "./reading-position";
+import { hasPreviousView, switchTab } from "./reading-position";
 import { useReadingHistory } from "./useViewMemory";
 import { useReaderMotion } from "./useReaderMotion";
 import { useReadingResource } from "./useReadingResource";
@@ -330,8 +330,8 @@ export default function Reader({ section, id, filters }) {
       Math.abs(dx) > 70 &&
       Math.abs(dx) > 2 * Math.abs(end.clientY - start.clientY)
     ) {
-      if (dx < 0 && filters.following !== "1") router.push("/?following=1");
-      if (dx > 0 && filters.following === "1") router.push(home);
+      if (dx < 0 && filters.following !== "1") switchTab(router, "/?following=1");
+      if (dx > 0 && filters.following === "1") switchTab(router, home, true);
       else if (dx > 0 && start.clientX >= 20 && start.clientX <= 72)
         open("drawer");
     }
@@ -342,7 +342,7 @@ export default function Reader({ section, id, filters }) {
       focusedId={section === "posts" ? id : null}
       onRemoved={() => setCleanupRevision((n) => n + 1)}
     >
-      <div className="mx-auto flex min-h-dvh w-full justify-center min-[1070px]:pr-2.5">
+      <div className="mx-auto flex min-h-dvh w-full justify-center overflow-x-clip min-[1070px]:pr-2.5">
         <a
           className="fixed -top-16 z-50 rounded bg-content px-3 py-2 text-canvas focus:top-2"
           href="#reading"

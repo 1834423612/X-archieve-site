@@ -4,11 +4,13 @@ import Link from "next/link";
 import Icon from "./Icon";
 import { useState } from "react";
 import { dateLabel, mutate, useResource } from "./client";
+import { forgetPosts } from "./reading-position";
+import { useViewState } from "./useViewMemory";
 import { ErrorBox, Loading } from "./Shared";
 import { button, muted, smallHeading } from "./styles";
 
 export default function Organize({ refresh }) {
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useViewState("organize-open", false);
   const [revision, setRevision] = useState(0);
   const [selected, setSelected] = useState([]);
   const [confirm, setConfirm] = useState(false);
@@ -44,6 +46,7 @@ export default function Organize({ refresh }) {
     setFeedback("");
     try {
       await mutate("/organize/delete", "POST", { ids: selected });
+      forgetPosts(selected);
       setFeedback(`已删除选中的 ${selected.length} 条本地帖子。`);
       setSelected([]);
       setConfirm(false);
@@ -57,6 +60,7 @@ export default function Organize({ refresh }) {
   }
   return (
     <details
+      open={open}
       className="group/organize mt-4 border-y border-line pb-3 not-open:pb-0"
       onToggle={(e) => setOpen(e.currentTarget.open)}
     >

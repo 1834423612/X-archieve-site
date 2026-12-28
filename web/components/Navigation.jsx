@@ -6,6 +6,7 @@ import { useLayoutEffect, useRef, useState } from "react";
 import { useInlineCleanup } from "./InlineCleanup";
 import Icon from "./Icon";
 import { mutate } from "./client";
+import { switchSection } from "./reading-position";
 import { iconButton, primary } from "./styles";
 
 const destinations = [
@@ -108,10 +109,9 @@ function Links({ section, open, close, drawer = false, bottom = false }) {
             onNavigate={(e) => {
               const href = path ? "/" + path : home;
               const here = location.pathname + location.search === href;
-              if (!here && !close) return;
               e.preventDefault();
               const follow = () => {
-                if (!here) return router.push(href);
+                if (!here) return switchSection(router, href);
                 window.scrollTo({
                   top: 0,
                   behavior: matchMedia("(prefers-reduced-motion: reduce)")

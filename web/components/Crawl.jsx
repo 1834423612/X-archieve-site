@@ -6,7 +6,7 @@ import { Cooldowns, QueueActivity, TimelineRequests } from "./QueueActivity";
 import { useQueueData } from "./useQueueData";
 import { QueuePerformance } from "./QueuePerformance";
 import { mutate } from "./client";
-import { useViewState } from "./useViewMemory";
+import { usePanelTabs, useViewState } from "./useViewMemory";
 import { JobRow, TargetRow } from "./CrawlRows";
 import {
   matchPrivate,
@@ -315,7 +315,7 @@ export function Crawl({ onChange }) {
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState(null);
   const toolbar = useRef(null);
-  function switchTo(next, reset = false) {
+  const switchTo = usePanelTabs(filter, (next, reset = false) => {
     const first = reset || next === filter || ["private", "targets", "tracked"].includes(next);
     setView({
       filter: next,
@@ -323,7 +323,7 @@ export function Crawl({ onChange }) {
       pages: { ...view.pages, [filter]: page },
     });
     setNotice(null);
-  }
+  });
   async function act(path, message, body = {}, reportError) {
     if (busy) return false;
     let latest = false;

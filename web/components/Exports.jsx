@@ -4,7 +4,7 @@ import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
 import { downloadZip, labels, working } from "./AuthorExport";
 import { api, dateLabel, mutate, queryPath, useResource } from "./client";
-import { useViewState } from "./useViewMemory";
+import { usePanelTabs, useViewState } from "./useViewMemory";
 import Icon from "./Icon";
 import { AuthorName, Avatar, Empty, ErrorBox, Loading } from "./Shared";
 import {
@@ -295,13 +295,13 @@ export default function Exports() {
       document.removeEventListener("visibilitychange", visibility);
     };
   }, [path, revision, group, ready]);
-  function reset(next) {
+  const reset = usePanelTabs(group, (next) => {
     setGroup(next);
     setPages([]);
     setError("");
     setLoadError("");
     reload((n) => n + 1);
-  }
+  });
   async function submit(id) {
     if (busy) return;
     setBusy(true);
