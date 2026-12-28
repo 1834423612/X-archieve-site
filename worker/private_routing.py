@@ -119,7 +119,7 @@ def begin(db, target, tag, payload):
     first = SINGLE[0] if single else LISTINGS[0]
     previous = db.execute(
         """SELECT listing,state,rechecking,fallback_listing,alternate_profile,
-                  recovery_round,empty_rounds,round_empty FROM private_fx_runs
+                  recovery_round,empty_rounds,round_empty,empty_families FROM private_fx_runs
            WHERE job_id=%s AND kind=%s AND subject=%s AND session_tag=%s AND observed_at=%s""",
         (jid, target["kind"], target["target"], tag, target["observedAt"]),
     ).fetchone()
@@ -132,6 +132,7 @@ def begin(db, target, tag, payload):
             previous["recovery_round"],
             previous["empty_rounds"],
             previous["round_empty"],
+            previous["empty_families"] or [],
         )
     if not single:
         if payload.get("cursor"):
@@ -141,7 +142,7 @@ def begin(db, target, tag, payload):
             if row["listing"] in REPLIES:
                 first = row["listing"]
         _select(db, jid, first)
-    return first, False, None, False, 0, 0, True
+    return first, False, None, False, 0, 0, True, []
 
 
 def transition(db, run, *, accepted=False, complete=False, blank=False, retry_after=0):

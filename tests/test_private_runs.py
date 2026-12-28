@@ -484,6 +484,49 @@ class AccountRuns(TestCase):
             "SELECT parked #>> '{media,cursor}' AS m FROM private_fx_progress"
         ).fetchone()["m"], "m")
 
+    def test_local_validation_error_does_not_consume_the_page_retry_budget(self):
+        self.start()
+        # Simulate the result row produced before migration 071.
+        check = runs.routing.finish_legacy_partial
+
+        def old_row(db, run):
+            return check(db, {k: v for k, v in run.items() if k != "empty_families"})
+
+        with patch.object(runs.routing, "finish_legacy_partial", old_row):
+            runs.tick()
+        run = self.summary()["run"]
+        self.assertEqual((run["state"], run["requests"], run["retries"]), ("failed", 0, 0))
+        self.assertIn("未发送", run["message"])
+        self.assertIsNone(run["nextAt"])
+        self.advance()
+        runs.tick()
+        self.launch.assert_not_called()
+
+    def test_empty_head_does_not_count_as_a_failed_request_for_the_next_round(self):
+        self.start()
+        runs.tick()
+        for _ in range(6):
+            self.respond({"code": 503})
+        self.respond({"code": 200, "results": [], "pageState": "end"})
+        run = self.summary()["run"]
+        self.assertEqual((run["state"], run["recoveryRound"], run["retries"]), ("retry", 1, 0))
+
+    def test_quota_resume_keeps_prior_empty_reply_evidence(self):
+        self.start()
+        runs.tick()
+        empty = {"code": 200, "results": [], "pageState": "end"}
+        self.respond(empty)
+        with patch.object(fx, "DAILY", 2):
+            self.respond(empty)
+        self.assertEqual(self.summary()["run"]["state"], "quota")
+        self.advance()
+        self.assertEqual(self.send("run", id=self.jid, action="timeline", confirm=True).status_code, 202)
+        self.respond({"code": 200, "results": [post()]})
+        run = self.summary()["run"]
+        self.assertEqual(run["state"], "done")
+        self.assertTrue(run["partial"])
+        self.assertIsNone(run["nextAt"])
+
     def test_failing_lists_followed_by_empty_article_are_not_a_complete_scan(self):
         self.start()
         runs.tick()

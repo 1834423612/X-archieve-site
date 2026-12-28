@@ -50,8 +50,8 @@ def start():
             """INSERT INTO private_fx_runs
             (job_id,authorized_by,session_tag,kind,subject,target_uid,observed_at,
              state,due_at,listing,rechecking,fallback_listing,alternate_profile,recovery_round,
-             empty_rounds,round_empty)
-            VALUES (%s,%s,%s,%s,%s,%s,%s,'queued',%s,%s,%s,%s,%s,%s,%s,%s)
+             empty_rounds,round_empty,empty_families)
+            VALUES (%s,%s,%s,%s,%s,%s,%s,'queued',%s,%s,%s,%s,%s,%s,%s,%s,%s)
             RETURNING run_id""",
             (
                 jid,
@@ -399,7 +399,7 @@ def _request(run, prepared):
 
 def tick():
     """Advance at most one page. No long-running transactions during HTTP."""
-    run = None
+    run = prepared = None
     try:
         with fx._exclusive():
             with fx.connect() as db:
@@ -436,7 +436,11 @@ def tick():
             _failed(run, str(exc))
         return 2
     except Exception:
-        if run:
+        if run and not prepared:
+            # Validation failed before any provider request. Charging the
+            # same page here would burn its entire budget on local errors.
+            _failed(run, "本地任务检查异常，未发送新请求。请检查服务及数据库升级后手动继续。")
+        elif run:
             with fx.connect() as db:
                 _retry(db, run, "本次处理意外中断，稍后从断点继续。")
         return 15
