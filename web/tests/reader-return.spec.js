@@ -103,6 +103,39 @@ test("从回复作者返回不再次跳到回复区开头", async ({ page }) => 
   await expect(row(page, 31)).toHaveCount(0);
 });
 
+test("手机书签反馈只在保存成功后出现且不挤动正在阅读的帖子", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 740 });
+  await archive(page);
+  await page.goto("/");
+  const card = row(page, 15);
+  await card.evaluate((el) => el.scrollIntoView({ block: "center" }));
+  const before = await y(page);
+  await card.getByRole("button", { name: "加入书签" }).click();
+  await expect(page.getByText("帖子已添加到你的书签")).toBeInViewport();
+  await expect(page.getByRole("link", { name: "查看书签" })).toHaveAttribute("href", "/bookmarks");
+  await card.getByRole("button", { name: "移除书签" }).click();
+  await expect(page.getByText("帖子已从你的书签中移除")).toBeInViewport();
+  await expect.poll(() => y(page)).toBe(before);
+});
+
+test("从帖子返回时多图预览仍停在刚才的图", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 740 });
+  const state = await archive(page);
+  state.posts = [{ ...post(20), media: [1, 2, 3].map(id => ({
+    id: String(id), kind: "image", width: 600, height: 650, status: "unavailable",
+  })) }];
+  await page.goto("/");
+  const rail = page.getByRole("group", { name: "帖子媒体" });
+  const offset = () => rail.evaluate(el => el.scrollLeft);
+  await rail.evaluate(el => el.scrollTo({ left: el.scrollWidth, behavior: "instant" }));
+  await expect.poll(offset).toBeGreaterThan(180);
+  const left = await offset();
+  await row(page, 20).click({ position: { x: 6, y: 15 } });
+  await expect(page).toHaveURL(/posts\/20$/);
+  await page.goBack();
+  await expect.poll(offset).toBe(left);
+});
+
 test.describe("移动端返回", () => {
   test.use({ viewport: { width: 390, height: 720 }, hasTouch: true });
   for (const motion of ["reduce", "no-preference"]) {

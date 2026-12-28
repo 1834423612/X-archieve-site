@@ -4,11 +4,13 @@ import {
   createRef,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
 } from "react";
 import Icon from "./Icon";
+import { enterView } from "./reading-position";
 import ArchiveVideo from "./ArchiveVideo";
 import MediaViewer, { MediaPostActions } from "./MediaViewer";
 import { useInlineCleanup } from "./InlineCleanup";
@@ -242,6 +244,23 @@ function usePhotoDrag(rail) {
 function Carousel({ items, open, inset, playback, suspended, rail }) {
   usePhotoDrag(rail);
   const [edges, setEdges] = useState({ start: true, end: true });
+  const group = items.map((item) => item.id).join(",");
+  useLayoutEffect(() => {
+    const el = rail.current;
+    const key = "gallery-" + group;
+    const memory = enterView().fields;
+    const index = memory.get(key);
+    if (index > 0) el.scrollTo({ left: stops(el)[index], behavior: "instant" });
+    function save() {
+      const points = stops(el);
+      memory.set(key, points.indexOf(nearest(points, el.scrollLeft)));
+    }
+    el.addEventListener("scrollend", save);
+    return () => {
+      el.removeEventListener("scrollend", save);
+      if (el.clientWidth && el.childElementCount) save();
+    };
+  }, [rail, group]);
   useEffect(() => {
     const el = rail.current;
     const update = () => {

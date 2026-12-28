@@ -513,7 +513,14 @@ function SnapshotCount({ value, label }) {
       title={"抓取时的" + label + "数 " + value.toLocaleString("zh-CN")}
       className="ml-1 whitespace-nowrap text-[13px] tabular-nums max-[375px]:text-xs"
     >
-      {countLabel(value)}
+      {value >= 1000 ? (
+        <>
+          <span className="max-[380px]:hidden">{countLabel(value)}</span>
+          <span className="min-[381px]:hidden">
+            {new Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 1 }).format(value)}
+          </span>
+        </>
+      ) : countLabel(value)}
     </span>
   ) : null;
 }
@@ -568,7 +575,8 @@ function MarkButton({ type, active, busy, toggle, size, count }) {
           strokeWidth={active ? 2 : 1.8}
           fill={active ? "currentColor" : "none"}
           className={
-            active && pulse > 0 ? (like ? "mark-like" : "mark-save") : ""
+            (active ? "[&_path]:fill-current " : "") +
+            (active && pulse > 0 ? (like ? "mark-like" : "mark-save") : "")
           }
         />
       </span>
@@ -594,6 +602,8 @@ function usePostActions({ post, onMarks, detail, replyCount }) {
       await mutate(postUrl(post.id) + "/marks", "PUT", values);
       rememberPostMarks(post.id, values);
       onMarks(post.id, values);
+      if (key === "bookmarked")
+        window.dispatchEvent(new CustomEvent("archive-bookmark", { detail: values.bookmarked }));
       return true;
     } catch (e) {
       setError(e.message);
@@ -668,7 +678,7 @@ function usePostActions({ post, onMarks, detail, replyCount }) {
         />
         {(stage || (!detail && !panel)) && metrics.views != null && (
           <span
-            className="inline-flex h-9 items-center max-[375px]:hidden"
+            className="inline-flex h-9 items-center max-[420px]:hidden"
             title="抓取时的浏览量"
           >
             <Icon icon="lucide:chart-no-axes-column" size={size} />
@@ -759,7 +769,7 @@ function PostCard({
           "flex min-w-0 flex-1 gap-x-1 text-[15px] leading-5 " +
           (detail
             ? "flex-col items-start [&>span]:max-w-full [&>button]:max-w-full"
-            : "items-baseline max-[420px]:flex-wrap max-[420px]:[&>button]:max-w-[calc(100%-4.25rem)]")
+            : "items-baseline max-[359px]:flex-wrap max-[359px]:[&>button]:max-w-[calc(100%-4.25rem)] min-[360px]:[&>button]:max-w-[55%]")
         }
       >
         <AuthorCard author={author} />
@@ -768,7 +778,7 @@ function PostCard({
             className={
               "min-w-0 truncate text-secondary " +
               (!detail
-                ? "max-[420px]:order-last max-[420px]:w-full max-[420px]:text-[13px]"
+                ? "max-[359px]:order-last max-[359px]:w-full max-[420px]:text-[13px]"
                 : "")
             }
           >
@@ -880,7 +890,7 @@ function PostCard({
       )}
       <footer
         className={
-          "flex items-center justify-between text-secondary " +
+          "post-actions flex items-center justify-between gap-1 text-secondary " +
           (detail ? "mt-4 h-12 border-t border-line px-1" : "mt-3 h-5")
         }
       >

@@ -88,7 +88,7 @@ function Links({ section, open, close, drawer = false, bottom = false }) {
       aria-label={bottom ? "底部导航" : drawer ? "所有页面" : "主导航"}
       className={
         bottom
-          ? "flex h-16 w-full rounded-full bg-canvas/90 px-1.5 shadow-[0_2px_16px_rgba(0,0,0,0.13)] ring-1 ring-content/5 backdrop-blur-xl"
+          ? "flex h-16 w-full items-center justify-between"
           : "w-full"
       }
     >
@@ -187,12 +187,12 @@ export function Navigation({ section, open }) {
           </button>
         </div>
       </aside>
-      <div className="fixed inset-x-4 bottom-[calc(4px+env(safe-area-inset-bottom))] z-30 min-[680px]:hidden">
+      <div className="fixed inset-x-0 bottom-0 z-30 border-t border-outline/70 bg-canvas/90 px-4 pb-[calc(4px+env(safe-area-inset-bottom))] backdrop-blur-xl min-[680px]:hidden">
         <Links section={section} bottom />
         {!selecting && !["crawl", "exports", "manage", "posts"].includes(section) && (
           <button
             aria-label="备份帖子"
-            className="absolute right-0 bottom-[calc(100%+12px)] grid size-14 place-items-center rounded-full bg-accent text-white shadow-lg motion-safe:transition-transform motion-safe:duration-150 motion-safe:active:scale-95"
+            className="absolute right-4 bottom-[calc(100%+12px)] grid size-14 place-items-center rounded-full bg-accent text-white shadow-[0_5px_15px_#0003] motion-safe:transition-transform motion-safe:duration-150 motion-safe:active:scale-95"
             onClick={() => open("capture")}
           >
             <Icon icon="lucide:plus" size={29} />

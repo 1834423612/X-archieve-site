@@ -42,6 +42,23 @@
   [data-back-drag] {
     box-shadow: -6px 0 24px rgb(0 0 0 / .14);
   }
+  @media (max-width: 420px) {
+    .post-actions > :is(a, span, button) { min-width: 0; }
+    .post-actions > :is(a, span, button) [title] {
+      margin-inline-start: 2px;
+      font-size: 12px;
+    }
+  }
+  @media (max-width: 355px) {
+    .post-actions { margin-inline-end: -8px; }
+    .post-actions > button { flex-shrink: 1; }
+    .post-actions > :is(a, span, button) [title] {
+      font-size: 11px;
+      white-space: nowrap;
+      text-overflow: ellipsis;
+      overflow: hidden;
+    }
+  }
   body:has([data-back-drag]) {
     background: var(--color-surface);
   }

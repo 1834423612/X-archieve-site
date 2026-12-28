@@ -189,7 +189,7 @@ export function Tabs({ label, tabs, active }) {
           <span className="relative flex h-full items-center whitespace-nowrap">
             {name}
             {active === id && (
-              <span className="tab-line absolute inset-x-0 bottom-0 h-1 min-w-8 rounded-full bg-accent" />
+              <span className="tab-line absolute inset-x-0 bottom-0 h-[3px] min-w-8 rounded-full bg-content" />
             )}
           </span>
         </Link>
@@ -610,9 +610,10 @@ export function Sidebar({ section, filters, actions, accounts, open }) {
             ],
             [
               "媒体库",
-              data.verifiedMedia + " 个文件已校验",
-              Math.max(0, data.discoveredMedia - data.verifiedMedia) +
-                " 个文件尚未校验",
+              Number.isFinite(data.verifiedMedia) ? data.verifiedMedia + " 个文件已校验" : "查看媒体库",
+              Number.isFinite(data.discoveredMedia - data.verifiedMedia)
+                ? Math.max(0, data.discoveredMedia - data.verifiedMedia) + " 个文件尚未校验"
+                : "查看存储与校验情况",
               "/media",
             ],
             [

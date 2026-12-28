@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { enterView } from "./reading-position";
 import { localMedia } from "./client";
 import { mediaStatusLabel } from "./useMediaAvailability";
 import Icon from "./Icon";
@@ -393,7 +394,9 @@ function Player({ src, item, full, compact, onExpand, suspended, playback }) {
   useLayoutEffect(() => {
     if (suspended) return;
     const v = video.current;
-    const previous = playback?.current;
+    const memory = !full && playback ? enterView().fields : null;
+    const key = "clip-" + src;
+    const previous = playback?.current ?? memory?.get(key);
     const saved = previous?.src === src ? previous : null;
     if (playback) playback.current = null;
     function restorePosition() {
@@ -437,6 +440,9 @@ function Player({ src, item, full, compact, onExpand, suspended, playback }) {
                 muted: v.muted,
                 volume: v.volume,
               };
+        // A new visit should never resume with sound or force autoplay.
+        if (memory && playback.current.time > 0)
+          memory.set(key, { ...playback.current, muted: true, playing: false });
       }
       stop();
     };

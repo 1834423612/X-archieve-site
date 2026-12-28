@@ -202,6 +202,45 @@ function TopBar({
   );
 }
 
+function BookmarkNotice() {
+  const [notice, setNotice] = useState(null);
+  useEffect(() => {
+    let timer;
+    function show(event) {
+      clearTimeout(timer);
+      setNotice({ added: event.detail });
+      timer = setTimeout(() => setNotice(null), event.detail ? 3200 : 2000);
+    }
+    window.addEventListener("archive-bookmark", show);
+    return () => {
+      clearTimeout(timer);
+      window.removeEventListener("archive-bookmark", show);
+    };
+  }, []);
+  if (!notice) return null;
+  return (
+    <div
+      key={String(notice.added)}
+      role="status"
+      className="archive-toast pointer-events-none fixed top-[calc(14px+env(safe-area-inset-top))] left-1/2 z-50 w-max max-w-[calc(100vw-32px)] -translate-x-1/2 rounded-2xl bg-[#39424c]/85 p-2 text-white shadow-[0_6px_24px_#0003] backdrop-blur-xl min-[680px]:top-auto min-[680px]:bottom-9 min-[680px]:flex min-[680px]:items-center min-[680px]:rounded-xl min-[680px]:bg-[#067bbe]"
+    >
+      <span className="flex items-center gap-2 px-2 py-1.5 font-medium">
+        <Icon icon={notice.added ? "lucide:circle-check" : "lucide:bookmark-x"} size={19} />
+        {notice.added ? "帖子已添加到你的书签" : "帖子已从你的书签中移除"}
+      </span>
+      {notice.added && (
+        <Link
+          className="pointer-events-auto mt-1 block rounded-lg bg-white/15 px-2 py-2 text-center text-sm font-bold hover:bg-white/25 min-[680px]:mt-0"
+          href="/bookmarks"
+          onClick={() => setNotice(null)}
+        >
+          查看书签
+        </Link>
+      )}
+    </div>
+  );
+}
+
 export default function Reader({ section, id, filters }) {
   const router = useRouter();
   const scope = JSON.stringify([section, id, filters]);
@@ -350,6 +389,7 @@ export default function Reader({ section, id, filters }) {
           跳到正文
         </a>
         <Navigation section={section} open={open} />
+        <BookmarkNotice />
         <div
           ref={layer}
           data-reading-layer=""
