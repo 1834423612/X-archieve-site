@@ -1,5 +1,5 @@
 // Keep contents and opaque cursors in memory. Browser history only gets an
-// opaque key, and page one is always revalidated against the local archive.
+// opaque key. Revalidating page one never replaces a reader's active list.
 const views = new Map();
 const capacity = 16;
 let active = null;
@@ -16,7 +16,7 @@ export function enterView() {
   if (!view) {
     const key =
       globalThis.crypto?.randomUUID?.() ?? `view-${Date.now()}-${++sequence}`;
-    view = { key, previous: active?.key, fields: new Map(), y: 0 };
+    view = { key, previous: active?.key, fields: new Map(), resources: new Map(), y: 0 };
     history.replaceState({ ...history.state, archiveView: key }, "");
   }
   views.delete(view.key);
@@ -30,8 +30,7 @@ export function hasPreviousView() {
   return views.has(current()?.previous);
 }
 
-export function readFeed(endpoint) {
-  const view = current();
+export function readFeed(endpoint, view = current()) {
   return view?.endpoint === endpoint ? view.extra : null;
 }
 
@@ -45,8 +44,7 @@ function markedPages(extra, changes) {
   };
 }
 
-export function saveFeed(endpoint, extra, marks) {
-  const view = enterView();
+export function saveFeed(endpoint, extra, marks, view = enterView()) {
   view.endpoint = endpoint;
   view.extra = markedPages(extra, marks);
 }
@@ -55,6 +53,20 @@ export function rememberPostMarks(id, values) {
   for (const view of views.values()) {
     if (view.extra?.posts.some((p) => p.id === id))
       view.extra = markedPages(view.extra, { [id]: values });
+    const update = (post) => post?.id === id ? { ...post, ...values } : post;
+    for (const resource of view.resources.values()) {
+      for (const key of ["data", "pending"]) {
+        const page = resource[key];
+        if (page?.posts) resource[key] = markedPages(page, { [id]: values });
+        if (page?.post)
+          resource[key] = {
+            ...page,
+            post: update(page.post),
+            parent: update(page.parent),
+            replies: page.replies.map(update),
+          };
+      }
+    }
   }
 }
 
@@ -74,5 +86,14 @@ export function forgetPosts(ids) {
   const deleted = new Set(ids);
   for (const view of views.values()) {
     if (view.extra) view.extra = prunePages(view.extra, deleted);
+    for (const [path, resource] of view.resources) {
+      for (const key of ["data", "pending"]) {
+        const page = resource[key];
+        if (page?.posts) resource[key] = prunePages(page, deleted);
+        // Detail payloads also contain ancestors, quoted posts and versions.
+        // Discard the whole object so no deleted text can resurface on back.
+        if (page?.post) view.resources.delete(path);
+      }
+    }
   }
 }

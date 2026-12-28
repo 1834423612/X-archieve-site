@@ -1,0 +1,124 @@
+"use client";
+
+import { useLayoutEffect, useRef, useState } from "react";
+import { api } from "./client";
+import { enterView } from "./reading-position";
+
+// The archive sorts events, so a repost and its original are distinct rows.
+function rows(data) {
+  return data?.posts ?? data?.replies ?? data?.accounts;
+}
+
+function identity(item) {
+  return item.eventId || item.id || item.handle;
+}
+
+function changes(current, next) {
+  const before = rows(current);
+  const after = rows(next);
+  if (!before || !after) return;
+  const known = new Set(before.map(identity));
+  const added = after.filter((item) => !known.has(identity(item)));
+  if (!added.length && before.length === after.length &&
+      before.every((item, i) => identity(item) === identity(after[i]))) return;
+  const authors = new Map();
+  for (const item of added) {
+    const author = item.author || (next.accounts && item);
+    if (author) authors.set(identity(author), author);
+    if (authors.size === 3) break;
+  }
+  const unit = next.posts ? "条帖子" : next.accounts ? "位作者" : "条回复";
+  return {
+    label: added.length
+      ? "显示 " + added.length + (added.length === after.length && next.nextCursor ? "+" : "") + " " + unit
+      : "查看最新内容",
+    authors: [...authors.values()],
+  };
+}
+
+// Bind after Next has installed the history entry. Never put archive contents,
+// API cursors or drafts in history.state, storage, or the server render.
+export function useReadingResource(path, revision, watch = false) {
+  const binding = useRef(null);
+  const [result, setResult] = useState(null);
+  useLayoutEffect(() => {
+    if (!path) return;
+    const view = enterView();
+    const prior = binding.current;
+    const manual = prior?.view === view && prior.path === path && prior.revision !== revision;
+    const record = view.resources.get(path) ?? { generation: 0 };
+    view.resources.set(path, record);
+    const restored = Boolean(record.data) && !manual;
+    const controller = new AbortController();
+    const { signal } = controller;
+    let busy = false;
+    let timer;
+    const publish = () => {
+      if (signal.aborted) return;
+      setResult({
+        ...record, path, view, restored,
+        accept() {
+          if (!record.pending || signal.aborted) return;
+          record.data = record.pending;
+          record.pending = record.notice = null;
+          record.generation++;
+          if (view.endpoint === path) view.extra = null;
+          view.y = 0;
+          view.anchor = null;
+          publish();
+          window.scrollTo({ top: 0, behavior: "instant" });
+        },
+      });
+    };
+    binding.current = { view, path, revision };
+    if (record.data) publish();
+
+    async function refresh() {
+      if (signal.aborted || busy) return;
+      busy = true;
+      clearTimeout(timer);
+      try {
+        const data = await api(path, { signal });
+        if (signal.aborted) return;
+        const notice = !force && changes(record.data, data);
+        record.error = null;
+        if (notice) {
+          record.pending = data;
+          record.notice = notice;
+        } else {
+          record.pending = record.notice = null;
+          // Keep the rendered cards (and the cursor used for subsequent pages)
+          // stable on revalidation, even if counters or media states changed.
+          if (!record.data || force || !rows(data)) record.data = data;
+        }
+        publish();
+      } catch (error) {
+        if (!signal.aborted && !record.data) {
+          record.error = error.message;
+          publish();
+        }
+      } finally {
+        busy = force = false;
+        if (watch && !signal.aborted && !document.hidden)
+          timer = setTimeout(refresh, 45000);
+      }
+    }
+    function resume() {
+      if (document.hidden) clearTimeout(timer);
+      else refresh();
+    }
+    let force = manual;
+    refresh();
+    if (watch) {
+      window.addEventListener("focus", resume);
+      document.addEventListener("visibilitychange", resume);
+    }
+    return () => {
+      controller.abort();
+      clearTimeout(timer);
+      window.removeEventListener("focus", resume);
+      document.removeEventListener("visibilitychange", resume);
+    };
+  }, [path, revision, watch]);
+  return path && result?.path === path ? result : {};
+}

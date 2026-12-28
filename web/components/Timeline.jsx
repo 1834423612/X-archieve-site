@@ -16,6 +16,8 @@ import {
 } from "./reading-position";
 import { PostCleanupButton, useInlineCleanup } from "./InlineCleanup";
 import { useViewState } from "./useViewMemory";
+import { useReadingResource } from "./useReadingResource";
+import ReadingUpdates from "./ReadingUpdates";
 import {
   button,
   field,
@@ -318,8 +320,8 @@ function shortDate(value) {
   }).format(d);
 }
 
-function PostText({ text, detail }) {
-  const [expanded, setExpanded] = useState(false);
+function PostText({ text, detail, itemId }) {
+  const [expanded, setExpanded] = useViewState("expanded-" + itemId, false);
   const summary = detail ? text : previewText(text);
   const shown = expanded ? text : summary;
   return (
@@ -823,7 +825,7 @@ function PostCard({
       )}
       {post.text && (
         <div className="pt-0.5">
-          <PostText text={post.text} detail={detail} />
+          <PostText text={post.text} detail={detail} itemId={post.eventId || post.id} />
         </div>
       )}
       {post.article &&
@@ -1042,7 +1044,7 @@ function FeedResults({
   retry,
   first,
 }) {
-  const [extra, setExtra] = useState(() => readFeed(endpoint));
+  const [extra, setExtra] = useState(() => readFeed(endpoint, first.view));
   const cleanup = useInlineCleanup();
   const [busy, setBusy] = useState(false);
   const [moreError, setMoreError] = useState("");
@@ -1052,8 +1054,9 @@ function FeedResults({
       endpoint,
       cleanup?.deleted.size ? prunePages(extra, cleanup.deleted) : extra,
       marks,
+      first.view,
     );
-  }, [endpoint, extra, marks, cleanup?.deleted]);
+  }, [endpoint, extra, marks, cleanup?.deleted, first.view]);
   if (first.error) return <ErrorBox text={first.error} retry={retry} />;
   if (!first.data) return <Loading />;
   const combined = new Map(
@@ -1187,7 +1190,7 @@ export function Feed({ section, id, filters, revision, retry }) {
   });
   const cleanup = useInlineCleanup();
   const currentRevision = revision + (cleanup?.deleted.size ?? 0);
-  const first = useResource(endpoint, currentRevision, true);
+  const first = useReadingResource(endpoint, currentRevision, true);
   const [count, setCount] = useState(null);
   const media =
     section === "media" || (section === "authors" && filters.kind === "media");
@@ -1228,24 +1231,26 @@ export function Feed({ section, id, filters, revision, retry }) {
         }
         loading={!first.data && !first.error}
       />
-      <FeedResults
+      <ReadingUpdates resource={first} home={!section} profile={section === "authors"} />
+      {first.view ? <FeedResults
         grid={media && grid}
         updateCount={updateCount}
         first={first}
-        key={endpoint + ":" + revision}
+        key={first.view.key + ":" + first.generation}
         endpoint={endpoint}
         section={section}
         filters={filters}
         path={path}
         retry={retry}
-      />
+      /> : <Loading />}
     </>
   );
 }
 
 export function PostDetail({ id, revision, retry }) {
   const cleanup = useInlineCleanup();
-  const { data: original, error } = useResource(postUrl(id), revision);
+  const resource = useReadingResource(postUrl(id), revision);
+  const { data: original, error, restored } = resource;
   const data =
     original && !cleanup?.isRemoved(id)
       ? {
@@ -1254,19 +1259,19 @@ export function PostDetail({ id, revision, retry }) {
         }
       : null;
   useEffect(() => {
-    if (!original) return;
+    if (!original || restored) return;
     const anchor = window.location.hash.slice(1);
     if (anchor !== "versions" && anchor !== "replies") return;
     const el = document.getElementById(anchor);
     if (!el) return;
     if (anchor === "versions") el.open = true;
     el.scrollIntoView();
-  }, [original]);
+  }, [original, restored]);
   const [marks, setMarks] = useState({});
   const onMarks = (id, value) =>
     setMarks((old) => ({ ...old, [id]: { ...old[id], ...value } }));
   const parentId = data?.post.replyTo;
-  const fallback = useResource(
+  const fallback = useReadingResource(
     parentId && data.parent === undefined ? postUrl(parentId) : null,
     revision,
   );
@@ -1275,18 +1280,18 @@ export function PostDetail({ id, revision, retry }) {
     : (data?.parent ?? fallback.data?.post);
   const positioned = useRef(false);
   useLayoutEffect(() => {
-    if (!parent || positioned.current || window.location.hash) return;
+    if (!parent || restored || positioned.current || window.location.hash) return;
     positioned.current = true;
     document
       .getElementById("focused-post")
       ?.scrollIntoView({ block: "start", behavior: "instant" });
-  }, [parent]);
+  }, [parent, restored]);
   const thread = new Map(
     data?.replies.filter((p) => !p.unavailable).map((p) => [p.id, p]),
   );
   if (data) thread.set(id, data.post);
   const [confirm, setConfirm] = useState(false);
-  const [historyOpen, setHistoryOpen] = useState(false);
+  const [historyOpen, setHistoryOpen] = useViewState("versions-open", false);
   const [busy, setBusy] = useState(false);
   const [removeError, setRemoveError] = useState("");
   const preview = useResource(
@@ -1313,6 +1318,7 @@ export function PostDetail({ id, revision, retry }) {
         <Loading />
       ) : (
         <>
+          <ReadingUpdates resource={resource} />
           {parent && (
             <PostCard
               post={{ ...parent, ...marks[parent.id] }}
@@ -1388,6 +1394,7 @@ export function PostDetail({ id, revision, retry }) {
             </section>
             <details
               id="versions"
+              open={historyOpen}
               onToggle={(event) => setHistoryOpen(event.currentTarget.open)}
               className="group/history scroll-mt-16 border-b border-line"
             >

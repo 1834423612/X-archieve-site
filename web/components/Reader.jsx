@@ -20,10 +20,14 @@ import StorageUsage from "./StorageUsage";
 import { useResource, queryPath } from "./client";
 import { hasPreviousView } from "./reading-position";
 import { useReadingHistory } from "./useViewMemory";
+import { useReaderMotion } from "./useReaderMotion";
+import { useReadingResource } from "./useReadingResource";
+import ReadingUpdates from "./ReadingUpdates";
 import { iconButton } from "./styles";
 import { Settings, Summary, ArchiveDialog } from "./ArchiveDialog";
 import { Navigation, Drawer, Composer, Logo, home } from "./Navigation";
 import { Authors, Profile, SearchBox, Sidebar, Tabs } from "./Discover";
+import MobileProfileBar from "./MobileProfileBar";
 
 const titles = {
   authors: "归档作者",
@@ -105,8 +109,12 @@ function TopBar({
     </button>
   );
   const following = filters.following === "1";
+  const onProfile = section === "authors" && id && author;
   return (
-    <header className="sticky top-0 z-30 bg-canvas/85 backdrop-blur-md">
+    <>
+      {onProfile && <MobileProfileBar {...{ author, back, drawer }} />}
+    <header className={"sticky top-0 z-30 bg-canvas/85 backdrop-blur-md" +
+      (onProfile ? " max-[679px]:hidden" : "")}>
       {!section ? (
         <>
           <div className="flex h-[53px] items-center justify-between px-3 min-[680px]:hidden">
@@ -184,18 +192,21 @@ function TopBar({
                   <Icon icon="lucide:search" size={19} />
                 </Link>
               )}
-              {drawer}
+              {!onProfile && drawer}
             </>
           )}
         </div>
       )}
     </header>
+    </>
   );
 }
 
 export default function Reader({ section, id, filters }) {
   const router = useRouter();
-  useReadingHistory(JSON.stringify([section, id, filters]));
+  const scope = JSON.stringify([section, id, filters]);
+  useReadingHistory(scope);
+  const layer = useReaderMotion(section && scope, hasReaderHistory);
   const [revision, setRevision] = useState(0);
   const [statusRevision, setStatusRevision] = useState(0);
   const [cleanupRevision, setCleanupRevision] = useState(0);
@@ -228,15 +239,14 @@ export default function Reader({ section, id, filters }) {
     "/status",
     revision + statusRevision + cleanupRevision,
   );
-  const accounts = useResource(
+  const accounts = useReadingResource(
     section === "authors" && !id ? "/accounts" : "/accounts?limit=5",
     revision + cleanupRevision,
-    true,
+    section === "authors" && !id,
   );
-  const profile = useResource(
+  const profile = useReadingResource(
     section === "authors" && id ? "/accounts/" + encodeURIComponent(id) : null,
     revision + cleanupRevision,
-    true,
   );
   const actions = { refresh, status, notify };
   const gesture = useRef(null);
@@ -341,7 +351,9 @@ export default function Reader({ section, id, filters }) {
         </a>
         <Navigation section={section} open={open} />
         <div
-          className="min-h-dvh w-full min-w-0 max-w-[600px] border-line pb-[calc(80px+env(safe-area-inset-bottom))] min-[600px]:border-x min-[680px]:pb-16"
+          ref={layer}
+          data-reading-layer=""
+          className="min-h-dvh w-full min-w-0 max-w-[600px] border-line bg-canvas pb-[calc(80px+env(safe-area-inset-bottom))] min-[600px]:border-x min-[680px]:pb-16"
           onTouchStart={(e) => {
             gesture.current =
               !section &&
@@ -390,7 +402,10 @@ export default function Reader({ section, id, filters }) {
               id ? (
                 <Profile {...{ profile, filters, revision, actions }} />
               ) : (
-                <Authors {...{ accounts, actions, filters }} />
+                <>
+                  <ReadingUpdates resource={accounts} />
+                  <Authors {...{ accounts, actions, filters }} />
+                </>
               )
             ) : section === "posts" ? (
               <PostDetail id={id} revision={revision} retry={refresh} />

@@ -1,0 +1,100 @@
+"use client";
+
+import { useLayoutEffect, useRef } from "react";
+import { useRouter } from "next/navigation";
+import { enterView } from "./reading-position";
+
+const ease = "cubic-bezier(.2,.78,.26,1)";
+const ignore = "dialog,button,input,select,textarea,video,[role=slider],[contenteditable=true],[data-count],[aria-label=帖子媒体]";
+let lastView;
+
+// Keep the bottom navigation still. Only the reading column moves, and its
+// transform is released after each animation so sticky menus remain usable.
+export function useReaderMotion(scope, canGoBack) {
+  const layer = useRef(null);
+  const router = useRouter();
+  useLayoutEffect(() => {
+    const el = layer.current;
+    const mobile = matchMedia("(max-width: 679px)");
+    const reduced = matchMedia("(prefers-reduced-motion: reduce)");
+    const view = enterView();
+    const from = lastView;
+    lastView = view;
+    const returning = from?.previous === view.key;
+    const nativeEdge = /iPhone|iPad|iPod/.test(navigator.userAgent) ||
+      (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+    let animation, start, committing = false;
+    function settle(distance, duration, opacity = 1) {
+      animation?.cancel();
+      if (reduced.matches || !el.animate) return;
+      animation = el.animate([
+        { transform: "translateX(" + distance + "px)", opacity },
+        { transform: "translateX(0)", opacity: 1 },
+      ], { duration, easing: ease });
+    }
+    if (from && from !== view && !(nativeEdge && returning)) {
+      const distance = mobile.matches ? (returning ? -27 : 50) : (returning ? -6 : 9);
+      settle(distance, mobile.matches ? 225 : 145, .86);
+    }
+    // Safari already owns its interactive history gesture. Never navigate a
+    // second time after WebKit has started popping the previous entry.
+    if (!scope || nativeEdge) return () => animation?.cancel();
+
+    function reset() {
+      delete el.dataset.backDrag;
+      el.style.removeProperty("transform");
+    }
+    function cancel() {
+      const dx = start?.distance;
+      start = null;
+      reset();
+      if (dx) settle(dx, 165);
+    }
+    function begin(event) {
+      if (start || event.touches.length !== 1) return cancel();
+      const { clientX: x, clientY: y } = event.touches[0];
+      if (committing || x > 30 || !mobile.matches || event.defaultPrevented ||
+          !canGoBack() || document.querySelector("dialog[open]") ||
+          event.target.closest(ignore) || window.getSelection()?.toString()) return;
+      start = { x, y, time: event.timeStamp, distance: 0 };
+    }
+    function move(event) {
+      if (!start) return;
+      if (event.touches.length !== 1 || !event.cancelable) return cancel();
+      const dx = event.touches[0].clientX - start.x;
+      const dy = Math.abs(event.touches[0].clientY - start.y);
+      if (!start.distance && Math.max(Math.abs(dx), dy) < 8) return;
+      if (dx <= 0 || dy * 1.4 > dx || window.getSelection()?.toString()) return cancel();
+      event.preventDefault();
+      animation?.cancel();
+      start.distance = Math.min(dx, el.clientWidth);
+      if (reduced.matches) return;
+      el.dataset.backDrag = "";
+      el.style.transform = "translateX(" + start.distance + "px)";
+    }
+    function end(event) {
+      if (!start) return;
+      const dx = start.distance;
+      const quick = dx >= 68 && dx / Math.max(1, event.timeStamp - start.time) > .6;
+      if ((!quick && dx < el.clientWidth * .32) || !dx || event.touches.length ||
+          !canGoBack() || document.querySelector("dialog[open]")) return cancel();
+      if (event.cancelable) event.preventDefault();
+      committing = true;
+      start = null;
+      router.back();
+    }
+    const controller = new AbortController();
+    const { signal } = controller;
+    el.addEventListener("touchstart", begin, { passive: true, signal });
+    el.addEventListener("touchmove", move, { passive: false, signal });
+    el.addEventListener("touchend", end, { signal });
+    el.addEventListener("touchcancel", cancel, { signal });
+    window.addEventListener("blur", cancel, { signal });
+    return () => {
+      controller.abort();
+      animation?.cancel();
+      reset();
+    };
+  }, [scope, canGoBack, router]);
+  return layer;
+}

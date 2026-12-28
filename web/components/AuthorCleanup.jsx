@@ -2,6 +2,8 @@
 
 import { useEffect, useRef, useState } from "react";
 import { dateLabel, kinds, localMedia, queryPath, useResource } from "./client";
+import { forgetPosts } from "./reading-position";
+import { useViewState } from "./useViewMemory";
 import {
   button,
   field,
@@ -126,6 +128,7 @@ function Selection({ path, author, filters, refresh, inline }) {
   }
   function done(result) {
     if (inline) return inline.done(result);
+    forgetPosts(result.excluded);
     setReview(false);
     setSelection(new Map());
     setCursors([]);
@@ -334,9 +337,9 @@ export function AuthorPosts({ author, change, refresh, inline }) {
 }
 
 function Picker({ initialId, refresh }) {
-  const [id, setId] = useState(initialId);
-  const [term, setTerm] = useState("");
-  const [shown, setShown] = useState(authorPageSize);
+  const [id, setId] = useViewState("cleanup-author-" + initialId, initialId);
+  const [term, setTerm] = useViewState("cleanup-search", "");
+  const [shown, setShown] = useViewState("cleanup-shown", authorPageSize);
   const [revision, reload] = useState(0);
   const { error, data } = useResource("/accounts", revision);
   if (error)
@@ -423,7 +426,7 @@ function Picker({ initialId, refresh }) {
 
 export default function AuthorCleanup({ refresh }) {
   const detail = useRef(null);
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useViewState("cleanup-open", false);
   const [initialId, setInitialId] = useState(null);
   useEffect(() => {
     function followHash() {
@@ -440,6 +443,7 @@ export default function AuthorCleanup({ refresh }) {
   return (
     <details
       id="cleanup"
+      open={open}
       ref={detail}
       onToggle={(e) => setOpen(e.currentTarget.open)}
       className="group/cleanup scroll-mt-14 border-b border-line"

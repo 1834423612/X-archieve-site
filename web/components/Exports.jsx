@@ -251,7 +251,7 @@ export default function Exports() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [loadError, setLoadError] = useState("");
-  const [result, setResult] = useState(null);
+  const [result, setResult] = useViewState("export-list", null);
   const [revision, reload] = useState(0);
   const path = queryPath("/exports", { group, cursor: pages.at(-1) });
   const data = result?.path === path ? result.data : null;
