@@ -472,7 +472,10 @@ def _read_pool(path, params, *, page=None):
     if code != 200 or is_recommendation(data):
         raise SourceError("Invalid pool response", "invalid_response", retryable=True)
     if not pool_client.public_result(data):
-        raise SourceError("Nonpublic pool response", "pool_restricted")
+        # Never ingest a mixed page. A private quote, reply or unrelated
+        # list entry does not establish the visibility of the focal subject.
+        code = "pool_restricted" if pool_client.focal_refusal(data) else "pool_mixed"
+        raise SourceError("Nonpublic pool response", code)
     if _pool_mode.get() != "primary" or not path.endswith(("/statuses", "/media")):
         data = {k: v for k, v in data.items() if k != "poolPage"}
     return data

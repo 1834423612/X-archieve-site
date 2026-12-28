@@ -1413,6 +1413,7 @@ def return_pool_lease(db, j, exc):
         p["pool"] = pool_transfer.interrupted(
             p.get("pool", {}), phase, transient, status == 429 or delay > 0,
         )
+    handoff.carry_unused(j, exc)
     db.execute(
         """UPDATE jobs SET payload=%s, attempts=greatest(0,attempts-%s),
                   lease_owner=NULL,lease_until=NULL,state='ready',updated_at=clock_timestamp()
@@ -1445,6 +1446,9 @@ def handle_failure(db, j, exc):
     if isinstance(exc, provider_limit.Waiting):
         # No page was requested. Keep the previous error and all checkpoints,
         # and refund exactly the attempt taken by the primary lease.
+        if handoff.carry_unused(j, exc):
+            db.execute("UPDATE jobs SET payload=payload||%s WHERE job_id=%s",
+                       (Jsonb({"publicHandoff": j["payload"]["publicHandoff"]}), j["job_id"]))
         until = None if j.get("_mirrorLease") or exc.provider == "fxembed_mirror" else exc.until
         if (
             until and j["payload"].get("source") == "fxembed"

@@ -86,6 +86,19 @@ def refused(data):
     )
 
 
+def focal_refusal(data):
+    """Only the envelope, the subject and its own author describe focal access."""
+    if refused(data):
+        return True
+    for key in ("status", "tweet", "profile", "user", "author"):
+        subject = data.get(key)
+        if isinstance(subject, dict) and (
+            refused(subject) or refused(subject.get("author")) or refused(subject.get("user"))
+        ):
+            return True
+    return False
+
+
 def public_result(data):
     # A quote or thread may contain a protected author unrelated to the focal post.
     pending = [data]

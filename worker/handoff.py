@@ -36,6 +36,26 @@ def _local_error(job, exc):
     return None
 
 
+def carry_unused(j, exc):
+    """A failed pool turn or an unsent probe did not spend the anonymous turn."""
+    permit = j["payload"].get("publicHandoff")
+    if (
+        isinstance(permit, dict)
+        and permit.get("job") == j["job_id"]
+        and permit.get("lease") == j["lease_token"] - 1
+        and permit.get("error") == j["last_error_code"]
+        and permit.get("failed") in (provider_limit.OFFICIAL, provider_limit.MIRROR)
+        and j["run_after"] > j["updated_at"]
+        and not getattr(exc, "retry_after", 0)
+        and not getattr(exc, "pool_blocked", False)
+        and (isinstance(exc, provider_limit.Waiting) or _local_error(j, exc)
+             or getattr(exc, "code", None) == "pool_mixed")
+    ):
+        permit["lease"] = j["lease_token"]
+        return True
+    return False
+
+
 def record(db, j, exc):
     """Call under the failure fence, before the job is released or a wait is unwrapped."""
     payload = j["payload"]
