@@ -27,10 +27,12 @@ from .organize import organize
 from .personal_imports import imports as personal_imports
 from .signed_media import signed_url
 from .site_password import change_password
+from .site_roles import change_role
 from .xkit_import import import_document
 
 app = Flask(__name__)
 site_auth.auth.post("/password")(change_password)
+site_auth.auth.patch("/users/<int:user_id>/role")(change_role)
 app.register_blueprint(site_auth.auth)
 app.register_blueprint(personal_imports)
 app.register_blueprint(organize)
