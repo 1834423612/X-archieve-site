@@ -1,15 +1,18 @@
 #!/usr/bin/env bash
-# Local development: Next owns the only TCP listener, Waitress uses a private socket.
+# Next owns the only TCP listener, Waitress uses a private socket.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 umask 077
-frontend=1 backend=1
+frontend=1 backend=1 production=0 web_mode=dev
 case "${1:-}" in
   "") ;;
   --frontend-only) backend=0 ;;
   --backend-only) frontend=0 ;;
+  --build) backend=0 production=1 web_mode=build ;;
+  --production-web) backend=0 production=1 web_mode=start ;;
+  --production-backend) frontend=0 production=1 ;;
   --audit-r2) frontend=0 ;;
-  *) echo "Usage: scripts/run [--frontend-only | --backend-only | --audit-r2]" >&2; exit 2 ;;
+  *) echo "Usage: scripts/run [--frontend-only | --backend-only | --audit-r2 | --build | --production-web | --production-backend]" >&2; exit 2 ;;
 esac
 
 # A pasted PostgreSQL URL can contain &, $ or #. Treat .env values as data.
@@ -35,6 +38,20 @@ if [[ ${1:-} == --audit-r2 ]]; then
   exec .venv/bin/python -m worker.cli audit-r2
 fi
 
+fail() { echo "$1" >&2; exit 2; }
+export ARCHIVE_PRODUCTION="$production"
+if (( production )); then
+  unset ARCHIVE_TAILSCALE_HOSTS ARCHIVE_SSH_SOCKET_DIR
+  [[ ${ARCHIVE_PUBLIC_ORIGIN:-} =~ ^https://[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$ ]] ||
+    fail 'ARCHIVE_PUBLIC_ORIGIN 应为 https://archive.example.org 格式的 HTTPS 域名，不带路径或末尾斜杠。'
+  if (( backend )); then
+    [[ -n ${DATABASE_URL:-} ]] || fail '正式部署需要配置 DATABASE_URL。'
+    [[ -n ${ARCHIVE_PASSWORD:-} && ${#ARCHIVE_PASSWORD} -ge 24 ]] || fail 'ARCHIVE_PASSWORD 至少需要 24 个字符。'
+    [[ -x .venv/bin/python ]] || fail '请先创建 .venv 并安装 requirements.txt。'
+  fi
+  command -v node >/dev/null || fail '请将 Node.js 加入服务的 PATH。'
+fi
+
 mkdir -p -m 700 .runtime
 export ARCHIVE_API_SOCKET="$PWD/.runtime/archive-api.sock"
 if (( frontend )); then
@@ -42,7 +59,8 @@ if (( frontend )); then
     source "$HOME/.nvm/nvm.sh"
     nvm use --silent 24 >/dev/null
   fi
-  python3 - <<'PY'
+  if [[ $web_mode != build ]]; then
+    python3 - <<'PY'
 import socket
 with socket.socket() as sock:
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -51,12 +69,17 @@ with socket.socket() as sock:
     except OSError:
         raise SystemExit("localhost:3000 已被占用。未启动第二个站点或更换端口。")
 PY
+  fi
   if [[ ! -x web/node_modules/.bin/next ]]; then
+    (( ! production )) || fail '请先运行 npm --prefix web ci。'
     npm --prefix web ci --no-audit --no-fund
+  fi
+  if [[ $web_mode == start && ! -s web/.next/BUILD_ID ]]; then
+    fail '请先运行 scripts/run --build。'
   fi
 fi
 
-if (( backend )); then
+if (( backend && ! production )); then
   if [[ ! -x .venv/bin/python ]]; then python3 -m venv .venv; fi
   if ! cmp -s requirements.txt .venv/.archive-requirements; then
     .venv/bin/python -m pip --disable-pip-version-check install -q -r requirements.txt
@@ -85,11 +108,13 @@ fi
 
 start_web() {
   cd web
+  local args=("$web_mode")
+  if [[ $web_mode != build ]]; then args+=(--hostname 127.0.0.1 --port 3000); fi
   exec env -i HOME="$HOME" PATH="$PATH" LANG="${LANG:-C.UTF-8}" \
     NEXT_TELEMETRY_DISABLED=1 ARCHIVE_API_SOCKET="$ARCHIVE_API_SOCKET" \
     ARCHIVE_TAILSCALE_HOSTS="${ARCHIVE_TAILSCALE_HOSTS:-}" \
     ARCHIVE_PUBLIC_ORIGIN="${ARCHIVE_PUBLIC_ORIGIN:-}" R2_SIGNED_ORIGIN="${R2_SIGNED_ORIGIN:-}" \
-    node node_modules/next/dist/bin/next dev --hostname 127.0.0.1 --port 3000
+    node node_modules/next/dist/bin/next "${args[@]}"
 }
 
 if (( ! backend )); then start_web; fi
