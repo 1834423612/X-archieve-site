@@ -95,6 +95,43 @@ test("放大时开启声音后，同帖切换与跨作者切换沿用偏好，�
   await playing(page, 201, true, true);
 });
 
+test("浏览器阻止有声播放时只静音重播当前片段，下一条仍按偏好开声", async ({
+  page,
+}) => {
+  const viewer = await feed(page);
+  const button = (name) => viewer.getByRole("button", { name, exact: true });
+  await playing(page, 201, false, true);
+  await page.locator("article video").first().hover();
+  await page.getByRole("button", { name: "展开视频" }).first().click();
+  await viewer.locator("video").hover();
+  await button("取消静音").click();
+  await playing(page, 201, true, false);
+
+  // Reject only the unmuted attempt on this slide. All actual playback,
+  // including the muted retry, still goes through the native media element.
+  const attempts = await page.evaluateHandle(() => {
+    const play = HTMLMediaElement.prototype.play;
+    const muted = [];
+    HTMLMediaElement.prototype.play = function () {
+      if (this.matches('dialog video[src="/api/media/202"]')) {
+        muted.push(this.muted);
+        if (!this.muted)
+          return Promise.reject(
+            new DOMException("Autoplay blocked", "NotAllowedError"),
+          );
+      }
+      return play.call(this);
+    };
+    return muted;
+  });
+  await button("下一个媒体").click();
+  await playing(page, 202, true, true);
+  expect(await attempts.jsonValue()).toEqual([false, true]);
+  await attempts.dispose();
+  await button("下一个视频").click();
+  await playing(page, 203, true, false);
+});
+
 test.describe("触屏预览的声音偏好", () => {
   test.use({
     hasTouch: true,
