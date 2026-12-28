@@ -3,7 +3,7 @@
 import { useEffect, useState } from "react";
 import Link from "next/link";
 import Icon from "./Icon";
-import { api, dateLabel, mutate } from "./client";
+import { api, dateLabel, mutate, viewerUrl, viewerHeaders } from "./client";
 import { button, muted, primary, textButton } from "./styles";
 
 export const labels = {
@@ -25,8 +25,8 @@ export async function downloadZip(id, onChange) {
   const latest = await api(path);
   onChange(latest);
   if (latest.state !== "succeeded") return;
-  const href = "/api" + path + "/file";
-  const check = await fetch(href, { method: "HEAD", cache: "no-store" });
+  const href = viewerUrl("/api" + path + "/file");
+  const check = await fetch(href, { method: "HEAD", cache: "no-store", headers: viewerHeaders() });
   if (
     !check.ok ||
     check.headers.get("content-type")?.split(";")[0] !== "application/zip"
@@ -134,7 +134,7 @@ export default function AuthorExport({ accountId }) {
         {state === "succeeded" && (
           <a
             className={primary}
-            href={"/api/exports/" + id + "/file"}
+            href={viewerUrl("/api/exports/" + id + "/file")}
             aria-disabled={busy}
             download
             onClick={download}

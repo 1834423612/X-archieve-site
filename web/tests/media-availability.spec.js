@@ -81,7 +81,7 @@ test("一批去重查询等待项，媒体保存后在原位置播放且不再�
   await expect(page.getByText("等待重试")).toHaveCount(1);
   await expect(page.getByText("媒体尚未保存")).toHaveCount(1);
   await page.clock.fastForward(2500);
-  await expect(page.locator('video[src="/api/media/11"]')).toHaveCount(2);
+  await expect(page.locator('video[src="/api/media/11?viewer=1"]')).toHaveCount(2);
   await expect(page.getByText("保存失败")).toHaveCount(2);
   await expect(page.locator("body")).not.toContainText("SECRET");
   await expect(page.locator('[src*="invalid.example"]')).toHaveCount(0);

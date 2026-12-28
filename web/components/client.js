@@ -2,16 +2,42 @@
 
 import { useEffect, useState } from "react";
 
+// A document keeps its own expected identity even if a different tab
+// changes the cookie. The server still authenticates each request.
+let viewer = null;
+export function setViewer(user) {
+  viewer = user ? String(user.id) : null;
+}
+
+export function viewerHeaders() {
+  return viewer ? { "X-Archive-User": viewer } : {};
+}
+
+export function viewerUrl(url) {
+  if (!viewer || !url?.startsWith("/api/")) return url;
+  const parsed = new URL(url, "http://localhost");
+  parsed.searchParams.set("viewer", viewer);
+  return parsed.pathname + parsed.search;
+}
+
+export function downloadUrl(url) {
+  return url + (url.includes("?") ? "&" : "?") + "proxy=1";
+}
+
 export async function api(path, options = {}) {
   const response = await fetch("/api" + path, {
     cache: "no-store",
     ...options,
     headers: {
+      ...(path === "/auth/session" ? {} : viewerHeaders()),
       ...(options.body ? { "Content-Type": "application/json" } : {}),
       ...options.headers,
     },
   });
-  if (response.status === 401 && !/^\/auth\/(login|register|session|logout)$/.test(path) && !path.startsWith("/private-fx/")) {
+  if (
+    response.status === 401 &&
+    !/^\/auth\/(add|login|register|session|logout)$/.test(path)
+  ) {
     window.dispatchEvent(new Event("archive-session-expired"));
   }
   let data;
@@ -21,6 +47,8 @@ export async function api(path, options = {}) {
     /* A stopped API can produce a text proxy error. */
   }
   if (!response.ok || !data) {
+    if (response.status === 409 && data?.code === "account_changed")
+      window.dispatchEvent(new Event("archive-account-changed"));
     const message = [data?.detail, data?.error, data?.message].find(
       (value) => typeof value === "string",
     );
@@ -31,6 +59,7 @@ export async function api(path, options = {}) {
           : `读取归档失败（${response.status}）`),
     );
     error.status = response.status;
+    error.code = data?.code;
     throw error;
   }
   return data;
@@ -74,7 +103,7 @@ export function localMedia(url) {
   const parsed = new URL(url, "http://localhost");
   return parsed.origin === "http://localhost" &&
     parsed.pathname.startsWith("/api/media/")
-    ? parsed.pathname + parsed.search
+    ? viewerUrl(parsed.pathname + parsed.search)
     : null;
 }
 

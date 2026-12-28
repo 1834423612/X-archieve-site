@@ -138,7 +138,8 @@ test("个人注册、退出及历史恢复都不能带回旧账号数据", async
   await page.evaluate(() => sessionStorage.setItem("archive.ui.crawl-pins", '["854"]'));
   await page.getByRole("navigation", { name: "主导航" }).getByRole("link", { name: "喜欢" }).click();
   await page.waitForURL("**/likes");
-  await button(page, "设置").click();
+  await button(page, "账号菜单").click();
+  await button(page, "管理账号").click();
   await button(page, "退出登录").click();
   await expect(button(page, "登录")).toBeVisible();
   await expect(page.getByText(sample.text)).toHaveCount(0);

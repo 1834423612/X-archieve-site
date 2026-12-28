@@ -2,12 +2,14 @@
 
 import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
-import { api, mutate, dateLabel, queryPath, useResource } from "./client";
+import { api, mutate, dateLabel, queryPath, useResource, viewerUrl } from "./client";
+import { useSession } from "./SessionGate";
 import { inspectArchive, sendArchive } from "./x-export.mjs";
 import Icon from "./Icon";
 import { button, field, muted, panel, primary, smallHeading } from "./styles";
 
 function Bindings({ user, onChange }) {
+  const { refreshSession } = useSession();
   const [value, setValue] = useState("");
   const [data, setData] = useState(null);
   const [message, setMessage] = useState("");
@@ -34,6 +36,7 @@ function Bindings({ user, onChange }) {
       setMessage(result.message);
       setData(result);
       if (body.handle) setValue("");
+      refreshSession();
       onChange?.();
     } catch (e) {
       setMessage(e.message);
@@ -55,6 +58,7 @@ function Bindings({ user, onChange }) {
           disabled={saving}
           onClick={() => {
             setMessage("");
+            refreshSession();
             refresh((n) => n + 1);
           }}
         >
@@ -525,19 +529,19 @@ function Library({ initialUid }) {
                         playsInline
                         controls
                         preload="metadata"
-                        src={asset.url}
+                        src={viewerUrl(asset.url)}
                       />
                     ) : (
                       <a
                         key={asset.url}
                         className="grid place-items-center bg-surface"
-                        href={asset.url}
+                        href={viewerUrl(asset.url)}
                         target="_blank"
                         rel="noreferrer"
                       >
                         <img
                           className="max-h-[65dvh] w-full object-contain"
-                          src={asset.url}
+                          src={viewerUrl(asset.url)}
                           loading="lazy"
                           alt={"帖子附图 " + (i + 1)}
                         />
@@ -574,14 +578,16 @@ function Library({ initialUid }) {
 }
 
 export default function AccountImport({ user, onChange }) {
+  const { refreshSession } = useSession();
   const [library, setLibrary] = useState({ uid: "", revision: 0 });
   return (
     <>
       <Bindings user={user} onChange={onChange} />
       <Uploader
-        onImported={(uid) =>
-          setLibrary((previous) => ({ uid, revision: previous.revision + 1 }))
-        }
+        onImported={(uid) => {
+          setLibrary((previous) => ({ uid, revision: previous.revision + 1 }));
+          refreshSession();
+        }}
       />
       <Library key={library.revision} initialUid={library.uid} />
     </>

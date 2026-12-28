@@ -144,9 +144,10 @@ for (const width of [320, 390, 680, 1070, 1440]) {
               .toBe(0);
           }
           await page
-            .getByRole("button", { name: "设置", exact: true })
+            .getByRole("button", { name: width < 680 ? "设置" : "账号菜单", exact: true })
             .first()
             .click();
+          if (width >= 680) await page.getByRole("button", { name: "管理账号" }).click();
           const settings = page.getByRole("dialog", { name: "设置" });
           await expect(settings).toBeVisible();
           expect
@@ -218,10 +219,11 @@ for (const width of [320, 680, 1440]) {
       expect(await root.evaluate((el) => el.scrollWidth - el.clientWidth)).toBe(
         0,
       );
-      const settings = root.getByRole("button", { name: "设置" });
+      const settings = root.getByRole("button", { name: mobile ? "设置" : "账号菜单" });
       await settings.scrollIntoViewIfNeeded();
       await expect(settings).toBeInViewport({ ratio: 1 });
       await settings.click();
+      if (!mobile) await page.getByRole("button", { name: "管理账号" }).click();
       await expect(page.getByRole("dialog", { name: "设置" })).toBeVisible();
     },
   );

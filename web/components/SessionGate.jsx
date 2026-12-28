@@ -1,7 +1,15 @@
 "use client";
 
-import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { api, mutate } from "./client";
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
+import { api, mutate, setViewer } from "./client";
 import Icon from "./Icon";
 import { button, field, primary } from "./styles";
 
@@ -40,11 +48,15 @@ function broadcastChange() {
 }
 
 function validUser(user) {
-  return !!user && ["admin", "user"].includes(user.role) &&
-    typeof user.username === "string" && !!user.id;
+  return (
+    !!user &&
+    ["admin", "user"].includes(user.role) &&
+    typeof user.username === "string" &&
+    !!user.id
+  );
 }
 
-function AuthForm({ setup }) {
+export function AuthForm({ setup = false, adding = false }) {
   const [register, setRegister] = useState(setup);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState("");
@@ -55,24 +67,45 @@ function AuthForm({ setup }) {
     setPending(true);
     setError("");
     try {
-      const { user } = await mutate(register ? "/auth/register" : "/auth/login", "POST", values);
+      const { user } = await mutate(
+        adding ? "/auth/add" : register ? "/auth/register" : "/auth/login",
+        "POST",
+        values,
+      );
       if (!validUser(user)) throw new Error("未能确认登录状态，请重试。");
       clearReaderState();
       broadcastChange();
-      location.reload();
+      document.documentElement.hidden = true;
+      if (adding) location.replace("/");
+      else location.reload();
     } catch (e) {
-      setError(e instanceof TypeError ? "无法连接备份站，请检查网络后重试。" : e.message);
+      setError(
+        e instanceof TypeError
+          ? "无法连接备份站，请检查网络后重试。"
+          : e.message,
+      );
       setPending(false);
     }
   }
   return (
     <>
-      <h1 className="mt-5 text-[28px] font-extrabold tracking-tight">
-        {setup ? "创建管理员" : register ? "创建备份站账号" : "登录备份站"}
-      </h1>
+      {!adding && (
+        <h1 className="mt-5 text-[28px] font-extrabold tracking-tight">
+          {setup ? "创建管理员" : register ? "创建备份站账号" : "登录备份站"}
+        </h1>
+      )}
       <p className="mt-2 text-[15px] leading-6 text-secondary">
-        {setup ? <>请使用服务器本机 <code className="break-all">.state/admin-setup.txt</code> 中的一次性初始化码。</>
-          : "使用本站独立账号。请勿输入 X 的登录密码。"}
+        {setup ? (
+          <>
+            请使用服务器本机{" "}
+            <code className="break-all">.state/admin-setup.txt</code>{" "}
+            中的一次性初始化码。
+          </>
+        ) : adding ? (
+          "使用已有的本站账号登录。添加后将切换到该账号，其他账号仍保持登录。"
+        ) : (
+          "使用本站独立账号。请勿输入 X 的登录密码。"
+        )}
       </p>
       <form className="mt-6 space-y-4" onSubmit={submit} key={String(register)}>
         <label className="block font-semibold">
@@ -103,25 +136,49 @@ function AuthForm({ setup }) {
         </label>
         {register && (
           <p className="text-sm leading-5 text-secondary">
-            用户名为 3 至 32 位英文字母、数字或下划线，首位后可用点和短横线。密码为 12 至 128 个字符。
+            用户名为 3 至 32
+            位英文字母、数字或下划线，首位后可用点和短横线。密码为 12 至 128
+            个字符。
           </p>
         )}
         {setup && (
           <label className="block font-semibold">
             初始化码
-            <input className={field + " min-h-12 text-base font-normal"} name="setupCode" type="password" autoComplete="one-time-code" required />
+            <input
+              className={field + " min-h-12 text-base font-normal"}
+              name="setupCode"
+              type="password"
+              autoComplete="one-time-code"
+              required
+            />
           </label>
         )}
-        {error && <p role="alert" className="text-sm text-danger">{error}</p>}
-        <button className={primary + " min-h-12 w-full text-base disabled:opacity-60"} disabled={pending}>
-          {pending ? "请稍候…" : setup ? "创建管理员" : register ? "创建账号" : "登录"}
+        {error && (
+          <p role="alert" className="text-sm text-danger">
+            {error}
+          </p>
+        )}
+        <button
+          className={primary + " min-h-12 w-full text-base disabled:opacity-60"}
+          disabled={pending}
+        >
+          {pending
+            ? "请稍候…"
+            : setup
+              ? "创建管理员"
+              : register
+                ? "创建账号"
+                : "登录"}
         </button>
-        {!setup && (
+        {!setup && !adding && (
           <button
             type="button"
             className={button + " min-h-12 w-full text-base"}
             disabled={pending}
-            onClick={() => { setError(""); setRegister(!register); }}
+            onClick={() => {
+              setError("");
+              setRegister(!register);
+            }}
           >
             {register ? "返回登录" : "注册账号"}
           </button>
@@ -135,6 +192,14 @@ export default function SessionGate({ children }) {
   const [session, setSession] = useState(null);
   const [attempt, retry] = useState(0);
   const scope = useRef();
+  const setXProfile = useCallback((xProfile) => {
+    setSession((current) =>
+      current?.user
+        ? { ...current, user: { ...current.user, xProfile } }
+        : current,
+    );
+  }, []);
+  const refreshSession = useCallback(() => retry((n) => n + 1), []);
   // A restored document stays hidden until the new session has rendered.
   useLayoutEffect(() => {
     if (session) document.documentElement.hidden = false;
@@ -153,13 +218,17 @@ export default function SessionGate({ children }) {
         if (result.user !== null && !validUser(result.user))
           throw new Error("Invalid session");
         const user = result.user;
-        const next = user && JSON.stringify([user.id, user.role, !!user.canViewProtected]);
-        if (scope.current !== undefined && scope.current !== next) return leaveSession();
+        const next =
+          user && JSON.stringify([user.id, user.role, !!user.canViewProtected]);
+        if (scope.current !== undefined && scope.current !== next)
+          return leaveSession();
         scope.current = next;
+        setViewer(user);
         if (!user) clearReaderState();
         setSession(result);
       } catch {
-        if (!signal.aborted || signal.reason === "timeout") setSession({ failed: true });
+        if (!signal.aborted || signal.reason === "timeout")
+          setSession({ failed: true });
       } finally {
         clearTimeout(deadline);
       }
@@ -167,6 +236,7 @@ export default function SessionGate({ children }) {
     function expired() {
       controller?.abort();
       clearReaderState();
+      setViewer(null);
       setSession({ user: null });
     }
     function changed(event) {
@@ -186,6 +256,7 @@ export default function SessionGate({ children }) {
     }
     check();
     window.addEventListener("archive-session-expired", expired);
+    window.addEventListener("archive-account-changed", leaveSession);
     window.addEventListener("storage", changed);
     window.addEventListener("pagehide", hide);
     window.addEventListener("pageshow", restore);
@@ -193,6 +264,7 @@ export default function SessionGate({ children }) {
     return () => {
       controller?.abort();
       window.removeEventListener("archive-session-expired", expired);
+      window.removeEventListener("archive-account-changed", leaveSession);
       window.removeEventListener("storage", changed);
       window.removeEventListener("pagehide", hide);
       window.removeEventListener("pageshow", restore);
@@ -208,12 +280,29 @@ export default function SessionGate({ children }) {
     await mutate("/auth/logout", "POST", {});
     signedOut();
   }
+  async function switchAccount(id) {
+    const result = await mutate("/auth/switch", "POST", { id });
+    if (!validUser(result.user) || result.user.id !== id)
+      throw new Error("未能确认当前账号，请刷新页面。");
+    signedOut();
+  }
   const user = session?.user;
   if (user) {
     const admin = user.role === "admin";
     const capture = admin || user.canCaptureAccount || user.canCapturePost;
     return (
-      <Session.Provider value={{ user, admin, capture, logout, signedOut }}>
+      <Session.Provider
+        value={{
+          user,
+          admin,
+          capture,
+          logout,
+          signedOut,
+          switchAccount,
+          setXProfile,
+          refreshSession,
+        }}
+      >
         {children}
       </Session.Provider>
     );
@@ -225,16 +314,29 @@ export default function SessionGate({ children }) {
         备份站
       </div>
       {!session ? (
-        <p className="mt-6 text-sm text-secondary" role="status">正在确认登录状态…</p>
+        <p className="mt-6 text-sm text-secondary" role="status">
+          正在确认登录状态…
+        </p>
       ) : session.failed ? (
         <>
-          <p className="mt-6" role="alert">无法确认登录状态，请检查网络连接。</p>
-          <button className={button + " mt-4"} onClick={() => { setSession(null); retry(attempt + 1); }}>
+          <p className="mt-6" role="alert">
+            无法确认登录状态，请检查网络连接。
+          </p>
+          <button
+            className={button + " mt-4"}
+            onClick={() => {
+              setSession(null);
+              retry(attempt + 1);
+            }}
+          >
             重新检查
           </button>
         </>
       ) : (
-        <AuthForm key={String(session.setupRequired)} setup={!!session.setupRequired} />
+        <AuthForm
+          key={String(session.setupRequired)}
+          setup={!!session.setupRequired}
+        />
       )}
     </main>
   );

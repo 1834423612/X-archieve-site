@@ -141,7 +141,7 @@ test("第二张图删除的是整帖，取消后仍在原图，确认后继续�
   await expect(page).toHaveURL(/#media-2-1$/);
   await expect(viewer.locator("video")).toHaveAttribute(
     "src",
-    "/api/media/102",
+    "/api/media/102?viewer=1",
   );
   await page.goBack();
   await expect(viewer).toBeHidden();
@@ -164,7 +164,7 @@ test("切换视频后多选使用当前帖，批量删除跳过全部选中项",
   await expect(page).toHaveURL(/#media-4-1$/);
   await expect(viewer.locator("video")).toHaveAttribute(
     "src",
-    "/api/media/104",
+    "/api/media/104?viewer=1",
   );
   expect(await viewer.evaluate((el) => el.scrollWidth)).toBe(320);
   await page.keyboard.press("Escape");

@@ -124,7 +124,7 @@ test.describe("竖屏媒体", () => {
     await expect(page).toHaveURL(/#media-4-1$/);
     await expect(viewer.locator("video")).toHaveAttribute(
       "src",
-      "/api/media/104",
+      "/api/media/104?viewer=1",
     );
     await expect
       .poll(() => viewer.locator("video").evaluate((v) => v.paused))

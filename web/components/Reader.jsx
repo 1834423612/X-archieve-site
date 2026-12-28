@@ -25,6 +25,8 @@ import { useReadingResource } from "./useReadingResource";
 import ReadingUpdates from "./ReadingUpdates";
 import { iconButton } from "./styles";
 import { ArchiveDialog } from "./ArchiveDialog";
+import { AccountAvatar } from "./AccountIdentity";
+import { AccountSwitcher } from "./AccountSwitcher";
 import Settings from "./ReaderSettings";
 import Summary from "./ArchiveSummary";
 import { Navigation, Drawer, Composer, Logo, home } from "./Navigation";
@@ -76,7 +78,7 @@ function TopBar({
 }) {
   const router = useRouter();
   const author = profile.data?.account;
-  const { admin } = useSession();
+  const { user, admin } = useSession();
   const mobileButton = iconButton + " text-content min-[680px]:hidden";
   const search = section === "search";
   const back = (
@@ -102,9 +104,7 @@ function TopBar({
       ref={drawerButton}
       onClick={() => open("drawer")}
     >
-      <span className="grid size-8 place-items-center rounded-full bg-accent text-white">
-        <Icon icon="lucide:layers" size={19} />
-      </span>
+      <AccountAvatar account={user} small />
     </button>
   );
   const settings = (
@@ -500,6 +500,7 @@ export default function Reader({ section, id, filters }) {
             />
           </ArchiveDialog>
         )}
+        {dialog?.name === "switcher" && <AccountSwitcher anchor={dialog.initialPage} close={close} open={open} />}
         {dialog?.name === "settings" && <Settings close={close} initialPage={dialog.initialPage} />}
         {admin && dialog?.name === "stats" && (
           <Summary status={status} retry={refresh} close={close} />

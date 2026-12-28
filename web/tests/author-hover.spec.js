@@ -95,10 +95,10 @@ test("头像停留才加载本地名片，允许移入和移出，不移动焦�
   ).toBeLessThan(2);
   expect(panel.y).toBeGreaterThan(anchor.y + anchor.height);
   const cover = await card(page)
-    .locator('img[src="/api/media/2"]')
+    .locator('img[src="/api/media/2?viewer=1"]')
     .boundingBox();
   const image = await card(page)
-    .locator('img[src="/api/media/1"]')
+    .locator('img[src="/api/media/1?viewer=1"]')
     .boundingBox();
   expect(cover.height).toBe(128);
   expect(image.y).toBeLessThan(cover.y + cover.height);

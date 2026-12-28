@@ -8,6 +8,8 @@ import Icon from "./Icon";
 import { mutate } from "./client";
 import { switchSection } from "./reading-position";
 import { iconButton, primary } from "./styles";
+import { AccountAvatar } from "./AccountIdentity";
+import { AccountTrigger } from "./AccountSwitcher";
 import { useSession } from "./SessionGate";
 
 const destinations = [
@@ -36,24 +38,13 @@ export function Logo({ small = false }) {
   );
 }
 
-export function SiteAvatar() {
-  return (
-    <span
-      aria-hidden
-      className="grid size-10 shrink-0 place-items-center rounded-full bg-accent text-white"
-    >
-      <Icon icon="lucide:layers" size={23} />
-    </span>
-  );
-}
-
 const secondary = new Set(["manage", "account-import", "users"]);
 
 // Use the browser's top layer so the rail can scroll on very short screens
 // without clipping the menu or intercepting a click outside it.
-function RailPopover({ account = false, current, children }) {
-  const id = account ? "archive-account-menu" : "archive-more";
-  const label = account ? "账号菜单" : "更多";
+function RailPopover({ current, children }) {
+  const id = "archive-more";
+  const label = "更多";
   const trigger = useRef(null);
   const menu = useRef(null);
   const [expanded, setExpanded] = useState(false);
@@ -66,10 +57,7 @@ function RailPopover({ account = false, current, children }) {
       const above = box.top - 8;
       const below = innerHeight - box.bottom - 8;
       popup.style.left =
-        Math.max(
-          8,
-          Math.min(account ? box.right - 276 : box.left, innerWidth - 300),
-        ) + "px";
+        Math.max(8, Math.min(box.left, innerWidth - 300)) + "px";
       popup.style.maxHeight = Math.max(above, below) - 8 + "px";
       popup.style.bottom =
         above >= below ? innerHeight - box.top + 8 + "px" : "auto";
@@ -91,11 +79,7 @@ function RailPopover({ account = false, current, children }) {
     };
   }, [expanded]);
   return (
-    <div
-      className={
-        account ? "hidden xl:flex" : "flex justify-center xl:justify-start"
-      }
-    >
+    <div className="flex justify-center xl:justify-start">
       <button
         ref={trigger}
         popoverTarget={id}
@@ -103,30 +87,22 @@ function RailPopover({ account = false, current, children }) {
         aria-label={label}
         title={label}
         className={
-          account
-            ? "grid size-10 place-items-center rounded-full hover:bg-content/10"
-            : "flex h-12 items-center gap-[21px] rounded-full px-[11px] text-[17px] font-medium transition-colors hover:bg-content/[.06] aria-expanded:bg-content/[.055] xl:pr-5 " +
-              (current ? "font-bold" : "")
+          "flex h-12 items-center gap-[21px] rounded-full px-[11px] text-[17px] font-medium transition-colors hover:bg-content/[.06] aria-expanded:bg-content/[.055] xl:pr-5 " +
+          (current ? "font-bold" : "")
         }
       >
-        {account ? (
-          <Icon icon="lucide:ellipsis" />
-        ) : (
-          <>
-            <Icon
-              icon="lucide:circle-ellipsis"
-              size={26}
-              strokeWidth={current ? 2.5 : 2}
-            />
-            <span className="hidden xl:block">更多</span>
-          </>
-        )}
+        <Icon
+          icon="lucide:circle-ellipsis"
+          size={26}
+          strokeWidth={current ? 2.5 : 2}
+        />
+        <span className="hidden xl:block">更多</span>
       </button>
       <div
         ref={menu}
         id={id}
         role="group"
-        aria-label={account ? "当前账号" : "更多功能"}
+        aria-label="更多功能"
         popover="auto"
         onToggle={(e) => setExpanded(e.newState === "open")}
         onClick={(e) => {
@@ -153,84 +129,6 @@ function RailPopover({ account = false, current, children }) {
         className="fixed inset-auto m-0 w-max min-w-[192px] overflow-y-auto overscroll-contain rounded-[18px] border border-content/10 bg-canvas py-1 text-content shadow-[0_8px_28px_rgba(0,0,0,.14)] motion-safe:transition-[opacity,scale] motion-safe:duration-150 starting:scale-95 starting:opacity-0"
       >
         {children}
-      </div>
-    </div>
-  );
-}
-
-function AccountMenu({ user, open }) {
-  const { logout, admin } = useSession();
-  const [pending, setPending] = useState(false);
-  const [error, setError] = useState(false);
-  const identity = (
-    <>
-      <span
-        aria-hidden
-        className="grid size-10 shrink-0 place-items-center rounded-full bg-content/10 text-lg font-bold uppercase"
-      >
-        {user.username.slice(0, 1)}
-      </span>
-      <span className="hidden min-w-0 flex-1 xl:block">
-        <b className="block truncate text-[15px]">{user.username}</b>
-        <span className="block text-sm text-secondary">
-          {admin ? "管理员" : "我的归档"}
-        </span>
-      </span>
-    </>
-  );
-  const action =
-    "flex min-h-10 w-full items-center px-4 py-2 text-left font-medium hover:bg-content/[.06]";
-  return (
-    <div className="mt-auto w-full pt-3 pb-2">
-      {error && (
-        <p role="alert" className="text-sm text-danger">
-          未能退出，请重试
-        </p>
-      )}
-      <div className="flex w-full items-center rounded-full py-1 transition-colors hover:bg-content/[.055] has-[[aria-expanded=true]]:bg-content/[.055] xl:pr-1">
-        <button
-          className="flex min-w-0 grow items-center justify-center gap-3 rounded-full py-1 text-left xl:justify-start xl:pl-1"
-          aria-label="设置"
-          title="设置"
-          onClick={() => open("settings")}
-        >
-          {identity}
-        </button>
-        <RailPopover account>
-          <div className="w-[288px] py-1">
-            <div className="mx-3 mb-1 flex items-center gap-3 border-b border-line px-1 pt-2 pb-3">
-              {identity}
-              <Icon icon="lucide:check" size={18} />
-            </div>
-            <button className={action} onClick={() => open("settings","account")}>
-              管理账号
-            </button>
-            <Link className={action} href="/account-import" prefetch={false}>
-              X 绑定与导入
-            </Link>
-            {admin && (
-              <Link className={action} href="/users" prefetch={false}>
-                用户管理
-              </Link>
-            )}
-            <button
-              className={action}
-              disabled={pending}
-              onClick={async () => {
-                setPending(true);
-                setError(false);
-                try {
-                  await logout();
-                } catch {
-                  setError(true);
-                  setPending(false);
-                }
-              }}
-            >
-              <span className="truncate">退出登录 @{user.username}</span>
-            </button>
-          </div>
-        </RailPopover>
       </div>
     </div>
   );
@@ -396,6 +294,7 @@ function Links({ section, open, close, drawer = false, bottom = false }) {
       {allowed
         .filter((item) => !rail || !collapsible(item))
         .map((item) => row(item))}
+      {bottom && <AccountTrigger open={open} placement="bottom" />}
       {drawer && admin && row(stats)}
       {rail && pinned.map((item) => row(item))}
       {rail && (
@@ -441,7 +340,7 @@ function Links({ section, open, close, drawer = false, bottom = false }) {
 }
 
 export function Navigation({ section, open }) {
-  const { user, capture } = useSession();
+  const { capture } = useSession();
   const selecting = useInlineCleanup()?.active;
   return (
     <>
@@ -470,10 +369,12 @@ export function Navigation({ section, open }) {
             </span>
           </button>
         )}
-        <AccountMenu user={user} open={open} />
+        <div className="mt-auto w-full pt-3 pb-2">
+          <AccountTrigger open={open} placement="rail" />
+        </div>
       </aside>
       <div className="fixed inset-x-0 bottom-0 z-30 border-t border-outline/70 bg-canvas/90 px-4 pb-[calc(4px+env(safe-area-inset-bottom))] backdrop-blur-xl min-[680px]:hidden">
-        <Links section={section} bottom />
+        <Links section={section} open={open} bottom />
         {capture &&
           !selecting &&
           ![
@@ -568,7 +469,7 @@ export function Drawer({ section, open, close }) {
       el.close();
     };
   }, [close]);
-  const switchDialog = (name) => dismiss(() => open(name));
+  const switchDialog = (name, page) => dismiss(() => open(name, page));
   return (
     <dialog
       aria-label="备份站导航"
@@ -601,9 +502,9 @@ export function Drawer({ section, open, close }) {
         )
           dismiss();
       }}
-      className="archive-drawer m-0 h-dvh max-h-dvh w-[min(86vw,320px)] touch-pan-y touch-pinch-zoom overflow-y-auto overscroll-contain bg-canvas px-4 pb-[max(1.5rem,env(safe-area-inset-bottom))] text-content shadow-xl [animation-fill-mode:both] backdrop:[animation-fill-mode:both]"
+      className="archive-drawer m-0 h-dvh max-h-dvh w-[min(86vw,320px)] touch-pan-y touch-pinch-zoom overflow-hidden bg-canvas px-4 pb-[max(8px,env(safe-area-inset-bottom))] open:flex open:flex-col text-content shadow-xl [animation-fill-mode:both] backdrop:[animation-fill-mode:both]"
     >
-      <div className="sticky top-0 z-10 mb-4 flex h-14 items-center justify-between bg-canvas">
+      <div className="mb-2 flex h-14 shrink-0 items-center justify-between bg-canvas">
         <Logo small />
         <button
           className={iconButton}
@@ -613,14 +514,19 @@ export function Drawer({ section, open, close }) {
           <Icon icon="lucide:x" />
         </button>
       </div>
-      <Links section={section} open={switchDialog} close={dismiss} drawer />
-      <button
-        className="mt-3 flex w-full items-center gap-5 border-t border-line px-3 py-4 text-xl transition-colors hover:bg-surface"
-        onClick={() => switchDialog("settings")}
-      >
-        <Icon icon="lucide:settings" size={25} />
-        设置
-      </button>
+      <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain pb-2 [scrollbar-width:none]">
+        <Links section={section} open={switchDialog} close={dismiss} drawer />
+        <button
+          className="mt-3 flex w-full items-center gap-5 border-t border-line px-3 py-4 text-xl transition-colors hover:bg-surface"
+          onClick={() => switchDialog("settings")}
+        >
+          <Icon icon="lucide:settings" size={25} />
+          设置
+        </button>
+      </div>
+      <div className="shrink-0 border-t border-line pt-1">
+        <AccountTrigger open={switchDialog} placement="drawer" />
+      </div>
     </dialog>
   );
 }
@@ -678,7 +584,7 @@ export function Composer({ modal = false, embedded = false, done }) {
             (embedded ? "" : "max-[679px]:hidden"))
       }
     >
-      <SiteAvatar />
+      <AccountAvatar account={user} />
       <div className="min-w-0 flex-1">
         <textarea
           ref={box}

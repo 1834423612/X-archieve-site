@@ -177,7 +177,7 @@ test.describe("触屏自动播放", () => {
       await expect(video).toHaveJSProperty("currentTime", 4);
       await touch(end);
       await expect(viewer.getByRole("tooltip")).toBeHidden();
-      await expect(video).toHaveAttribute("src", "/api/media/201");
+      await expect(video).toHaveAttribute("src", "/api/media/201?viewer=1");
       await expect(video).toHaveJSProperty("paused", true);
       await expect
         .poll(() => video.evaluate((v) => v.currentTime))
@@ -491,11 +491,11 @@ test("大屏来回切换时保留本次播放记录，未看过的相邻片段�
   });
   await inline.getByRole("button", { name: "展开视频" }).click();
   const viewer = page.getByRole("dialog", { name: "媒体查看器" });
-  const original = viewer.locator('video[src="/api/media/201"]');
+  const original = viewer.locator('video[src="/api/media/201?viewer=1"]');
   await expect(original).toHaveJSProperty("currentTime", 7);
   await expect(original).toHaveJSProperty("paused", true);
   await viewer.getByRole("button", { name: "下一个媒体" }).click();
-  const next = viewer.locator('video[src="/api/media/301"]');
+  const next = viewer.locator('video[src="/api/media/301?viewer=1"]');
   await expect(next).toHaveJSProperty("paused", false);
   await expect(next).toHaveJSProperty("muted", true);
   await expect(next).toHaveJSProperty("playbackRate", 1);
@@ -568,7 +568,7 @@ test("桌面视频单击收起侧栏并保留暂停，双击以播放器中心�
   await expect(panel).toBeVisible();
   await video.click();
   await viewer.getByRole("button", { name: "下一个视频" }).click();
-  await expect(video).toHaveAttribute("src", "/api/media/202");
+  await expect(video).toHaveAttribute("src", "/api/media/202?viewer=1");
   await page.waitForTimeout(350);
   await expect(panel).toBeVisible();
   await expect(controls).toHaveCSS("opacity", "1");
@@ -696,7 +696,7 @@ test("多视频轮播适应窄屏，单次播放一个视频，切换后可以�
   const viewer = page.getByRole("dialog", { name: "媒体查看器" });
   await expect(viewer.locator("video")).toHaveAttribute(
     "src",
-    "/api/media/301",
+    "/api/media/301?viewer=1",
   );
   await expect(page.locator("article video").first()).toHaveJSProperty(
     "paused",

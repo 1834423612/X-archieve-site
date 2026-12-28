@@ -208,7 +208,7 @@ test.describe("抽屉手势", () => {
     await touch("touchMove", [242, 280]);
     await touch("touchEnd");
     await expect
-      .poll(() => drawer.evaluate((el) => el.scrollTop))
+      .poll(() => drawer.getByRole("navigation").evaluate((el) => el.parentElement.scrollTop))
       .toBeGreaterThan(0);
     await expect.poll(x).toBe(0);
     await expect(

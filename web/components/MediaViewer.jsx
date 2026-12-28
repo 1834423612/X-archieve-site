@@ -5,7 +5,7 @@ import { useRouter } from "next/navigation";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import ArchiveVideo from "./ArchiveVideo";
 import { AuthorHover, AuthorLink } from "./AuthorCard";
-import { localMedia, mutate, dateLabel, useResource } from "./client";
+import { downloadUrl, localMedia, mutate, dateLabel, useResource } from "./client";
 import {
   AuthorName,
   Avatar,
@@ -1029,7 +1029,7 @@ export default function MediaViewer(view) {
               {(desktop || (more && !video)) && (
                 <a
                   download
-                  href={url + "?proxy=1"}
+                  href={downloadUrl(url)}
                   aria-label="下载当前媒体"
                   title="下载当前媒体"
                   className={control}

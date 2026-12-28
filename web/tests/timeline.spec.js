@@ -213,7 +213,7 @@ test("受限回复在详情和媒体预览中只显示不可点击的提示", as
       },
     }),
   );
-  await page.route("**/api/media/11", (route) =>
+  await page.route("**/api/media/11?viewer=1", (route) =>
     route.fulfill({
       contentType: "image/svg+xml",
       body: '<svg xmlns="http://www.w3.org/2000/svg" width="240" height="160"/>',

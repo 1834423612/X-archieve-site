@@ -66,7 +66,7 @@ async function playing(page, id, expanded, muted) {
       ),
     )
     .toEqual([
-      { src: "/api/media/" + id, expanded, muted, soundEnabled: !muted },
+      { src: "/api/media/" + id + "?viewer=1", expanded, muted, soundEnabled: !muted },
     ]);
 }
 
@@ -113,7 +113,7 @@ test("浏览器阻止有声播放时只静音重播当前片段，下一条仍�
     const play = HTMLMediaElement.prototype.play;
     const muted = [];
     HTMLMediaElement.prototype.play = function () {
-      if (this.matches('dialog video[src="/api/media/202"]')) {
+      if (this.matches('dialog video[src="/api/media/202?viewer=1"]')) {
         muted.push(this.muted);
         if (!this.muted)
           return Promise.reject(

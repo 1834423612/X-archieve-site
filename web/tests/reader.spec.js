@@ -252,7 +252,7 @@ test("媒体只读取本地文件，方向键翻页，Esc 关闭并还原焦点"
   await expect(viewer.getByText("图片　1 / 3")).toBeVisible();
   await expect(
     viewer.getByRole("link", { name: "下载当前媒体" }),
-  ).toHaveAttribute("href", "/api/media/im1?proxy=1");
+  ).toHaveAttribute("href", "/api/media/im1?viewer=1&proxy=1");
   await viewer.getByRole("button", { name: "放大图片" }).click();
   await viewer.getByRole("button", { name: "还原图片" }).click();
   await page.keyboard.press("ArrowRight");
@@ -875,7 +875,8 @@ test("三栏与移动布局、主题持久化、统计、真实结果总数与�
   await expect(summary).toContainText("已校验媒体");
   await page.keyboard.press("Escape");
   await expect(summary).not.toBeVisible();
-  await page.getByRole("button", { name: "设置" }).click();
+  await page.getByRole("button", { name: "账号菜单" }).click();
+  await page.getByRole("button", { name: "管理账号" }).click();
   await page.getByRole("dialog", { name: "设置" }).getByRole("button", {name:"外观"}).click();
   await page.getByRole("button", { name: "经典深色" }).click();
   await page.getByRole("button", { name: "关闭设置" }).click();
@@ -926,7 +927,7 @@ test("作者离线包排队、轮询、刷新恢复和撤销后的下载检查",
     else if (stage === "running") stage = "succeeded";
     return r.fulfill({ json: summary() });
   });
-  await page.route("**/api/exports/" + id + "/file", async (r) => {
+  await page.route("**/api/exports/" + id + "/file?viewer=1", async (r) => {
     if (r.request().method() === "HEAD") {
       return r.fulfill({ status: 200, contentType: "application/zip" });
     }
@@ -954,7 +955,7 @@ test("作者离线包排队、轮询、刷新恢复和撤销后的下载检查",
   await page.reload();
   await expect(region.getByRole("link", { name: "下载 ZIP" })).toBeVisible();
   await page.route(
-    "**/api/exports/" + id + "/file",
+    "**/api/exports/" + id + "/file?viewer=1",
     (r) => r.fulfill({ status: 500, json: { error: "Internal Server Error" } }),
     { times: 1 },
   );

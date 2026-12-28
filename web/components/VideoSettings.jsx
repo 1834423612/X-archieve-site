@@ -1,4 +1,5 @@
 import { useLayoutEffect, useRef, useState } from "react";
+import { downloadUrl } from "./client";
 import Icon from "./Icon";
 import { jumpSeconds, rememberJumps, validSeconds } from "./viewerPreferences";
 
@@ -128,7 +129,7 @@ export default function VideoSettings({
       )}
       <a
         className={row}
-        href={src + "?proxy=1"}
+        href={downloadUrl(src)}
         download
         aria-label="下载当前媒体"
       >

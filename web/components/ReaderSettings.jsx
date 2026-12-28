@@ -2,6 +2,8 @@
 
 import Link from "next/link";
 import { useLayoutEffect, useRef, useState } from "react";
+import { AccountAvatar, AccountName, ProfilePreferences } from "./AccountIdentity";
+import { OtherAccounts } from "./AccountSwitcher";
 import Icon from "./Icon";
 import { mutate } from "./client";
 import { useSession } from "./SessionGate";
@@ -12,7 +14,7 @@ const sections = [
     "account",
     "账号",
     "user-round",
-    "账号信息 用户名 退出登录 绑定 导入 归档作者 我的抓取",
+    "账号信息 用户名 头像 昵称 退出登录 绑定 导入 归档作者 我的抓取",
   ],
   ["access", "安全和访问", "lock-keyhole", "更改密码 登录 权限 隐私"],
   [
@@ -53,12 +55,10 @@ function Appearance({ user }) {
     <>
       <p className={muted}>外观设置保存在当前浏览器，切换账号后仍然生效。</p>
       <article className="my-5 flex items-start gap-3 rounded-2xl border border-outline p-4">
-        <span className="grid size-10 shrink-0 place-items-center rounded-full bg-surface text-lg font-bold uppercase">
-          {user.username[0]}
-        </span>
+        <AccountAvatar account={user} />
         <div className="min-w-0">
           <b className="block truncate">
-            {user.username}{" "}
+            <AccountName account={user} />{" "}
             <span className="font-normal text-secondary">· 刚刚</span>
           </b>
           <p className="text-[length:calc(15px+var(--reading-adjust,0px))] leading-snug">
@@ -294,11 +294,9 @@ function Account({ close, show }) {
   return (
     <>
       <div className="mb-4 flex items-center gap-3">
-        <span className="grid size-10 shrink-0 place-items-center rounded-full bg-surface text-lg font-bold uppercase">
-          {user.username[0]}
-        </span>
+        <AccountAvatar account={user} />
         <div className="min-w-0 grow">
-          <strong className="block truncate">{user.username}</strong>
+          <strong className="block truncate"><AccountName account={user} /></strong>
           <p className={muted}>{admin ? "管理员" : "普通用户"}</p>
         </div>
         <button
@@ -322,6 +320,8 @@ function Account({ close, show }) {
           {error}
         </p>
       )}
+      <ProfilePreferences />
+      <OtherAccounts />
       <Row
         label="账号信息"
         icon="user-round"
