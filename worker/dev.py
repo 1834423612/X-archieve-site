@@ -3,6 +3,7 @@
 import errno
 import logging
 import os
+import re
 import signal
 import socket
 import stat
@@ -20,9 +21,24 @@ from .backup import recover_exclusions
 from .database import ROOT, migrate, service_connections
 
 
+def load_dev_ingest(root):
+    """Reload only the transfer settings. Never combine a shell URL with a file token."""
+    keys = ("ARCHIVE_MEDIA_WORKER_URL", "ARCHIVE_MEDIA_WORKER_TOKEN")
+    if os.getenv("ARCHIVE_PRODUCTION") == "1" or any(key in os.environ for key in keys):
+        return
+    with suppress(FileNotFoundError):
+        for line in (root / ".env").read_text().splitlines():
+            match = re.fullmatch(r"\s*(?:export\s+)?(ARCHIVE_MEDIA_WORKER_(?:URL|TOKEN))=(.*)", line)
+            if match:
+                key, value = match.groups()
+                if len(value) >= 2 and value[0] in ("'", '"') and value[-1] == value[0]:
+                    value = value[1:-1]
+                os.environ.setdefault(key, value)
+
+
 def snapshot(root):
     stamps = {}
-    for pattern in ("worker/*.py", "db/*.sql", ".state/fx-pool/enabled"):
+    for pattern in ("worker/*.py", "db/*.sql", ".state/fx-pool/enabled", ".env"):
         for file in root.glob(pattern):
             with suppress(FileNotFoundError):
                 info = file.stat()
@@ -161,6 +177,7 @@ def main(parent=None):
         return supervisor.run(path, shutdown)
     if os.getppid() != parent:
         return
+    load_dev_ingest(ROOT)
     with service_connections():
         reload_requested = serve(path, shutdown, parent=parent)
     if reload_requested:

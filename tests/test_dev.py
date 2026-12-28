@@ -29,6 +29,26 @@ class DevTests(unittest.TestCase):
             with patch.dict(os.environ, {"ARCHIVE_API_SOCKET": value}), self.assertRaises(SystemExit):
                 dev.main()
 
+    def test_reload_reads_only_the_ingest_pair_and_respects_process_overrides(self):
+        url, token = "ARCHIVE_MEDIA_WORKER_URL", "ARCHIVE_MEDIA_WORKER_TOKEN"
+        before = dev.snapshot(self.root)
+        (self.root / ".env").write_text(
+            f"export {url}='https://ingest.invalid'\n{token}=test-local\nDATABASE_URL=other\n"
+        )
+        self.assertNotEqual(dev.snapshot(self.root), before)
+        with patch.dict(os.environ, {"ARCHIVE_STORAGE": "r2"}, clear=True):
+            dev.load_dev_ingest(self.root)
+            self.assertEqual(os.environ[url], "https://ingest.invalid")
+            self.assertEqual(os.environ[token], "test-local")
+            self.assertNotIn("DATABASE_URL", os.environ)
+        with patch.dict(os.environ, {"ARCHIVE_STORAGE": "r2", url: "external"}, clear=True):
+            dev.load_dev_ingest(self.root)
+            self.assertNotIn(token, os.environ)
+            self.assertEqual(os.environ[url], "external")
+        with patch.dict(os.environ, {"ARCHIVE_STORAGE": "r2", "ARCHIVE_PRODUCTION": "1"}, clear=True):
+            dev.load_dev_ingest(self.root)
+            self.assertNotIn(url, os.environ)
+
     def test_refuse_existing_file_or_running_listener_and_remove_only_owned_socket(self):
         self.path.parent.mkdir()
         self.path.write_text("untouched")
