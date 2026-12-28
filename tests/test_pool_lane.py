@@ -222,6 +222,14 @@ class PoolLane(TestCase):
             self.assertIsNone(jobs.claim(self.db, lane="source"))
             self.assertIsNone(jobs.claim(self.db, lane="mirror"))
 
+    def test_pool_must_not_take_over_a_500_with_an_embedded_refusal(self):
+        queue(self.db, "status", "blocked", {"source": "fxembed", "id": "70"})
+        old = jobs.claim(self.db, lane="source")
+        error = UpstreamError(500)
+        error.pool_blocked = True
+        jobs.handle_failure(self.db, old, error)
+        self.assertIsNone(jobs.claim(self.db, lane="pool"))
+
     def test_expired_interpage_priority_and_stopped_pool_do_not_strand_tasks(self):
         self.listing()
         self.db.execute("UPDATE jobs SET run_after=now()")

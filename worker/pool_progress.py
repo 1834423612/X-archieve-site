@@ -53,6 +53,10 @@ JOINS = sql.SQL(""" LEFT JOIN targets pt ON jobs.job_type='timeline' AND pt.hand
 # Uncorrelated membership checks let PostgreSQL hash the denied IDs and
 # handles once. A first lookup can have only a handle, or just a post ID.
 ELIGIBLE = sql.SQL(""" AND (jobs.state='ready' OR jobs.lease_until<now())
+    AND NOT coalesce(
+        jobs.payload->'publicHandoff'->>'job'=jobs.job_id::text
+        AND jobs.payload->'publicHandoff'->>'lease'=jobs.lease_token::text
+        AND jobs.payload->'publicHandoff'->'failed'='null'::jsonb, false)
     AND (jobs.run_after<=now() OR jobs.last_error_code ~ '^http_5[0-9]{2}$'
         OR jobs.last_error_code IN ('route_cooling','http_408','ReadTimeoutError','TimeoutError','ConnectTimeoutError',
             'ConnectionResetError','ConnectionError','NewConnectionError','NameResolutionError',

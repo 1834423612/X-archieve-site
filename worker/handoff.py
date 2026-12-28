@@ -65,6 +65,7 @@ def record(db, j, exc):
         and previous.get("job") == j["job_id"]
         and previous.get("lease") == j["lease_token"] - 1
         and j["run_after"] > j["updated_at"]
+        and not getattr(exc, "pool_blocked", False)
     ):
         # This lease was borrowed before the normal retry time. Its new
         # fencing token already invalidated the permit. Do not bounce it back.
