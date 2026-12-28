@@ -35,7 +35,7 @@ const empty = {
   tracked: "当前没有跟踪中的任务",
   retry: "没有等待自动重试的任务",
   paused: "没有待处理的任务",
-  partial: "当前没有已知缺口",
+  partial: "当前没有待补齐的任务",
   done: "还没有完成的任务",
   targets: "还没有同步账号",
 };
@@ -168,7 +168,7 @@ function Intake({ data, busy, submit }) {
             </p>
           )}
           <p>
-            每轮结束后，后台会从有效断点继续补抓。来源提供的评论可能不完整。暂停会保留备份，已发出的请求仍可能完成。
+            有效断点可继续翻页。原帖已保存且没有可读的下一页时，回复数量差异只作记录。暂停会保留备份，已发出的请求仍可能完成。
           </p>
         </div>
       </details>
@@ -528,7 +528,7 @@ export function Crawl({ onChange }) {
         )}
         {filter === "partial" && (
           <p className="border-b border-line bg-surface px-4 py-3 text-[13px] leading-5 text-secondary">
-            这里只列出仍缺少帖子或回复的最新记录。补查启动后，任务会移到「未完成」。
+            这里只列出仍需补抓的最新任务。原帖已保存、仅回复数量有差异的任务归入「已完成」，可在任务详情查看记录。
           </p>
         )}
         {dashboard &&

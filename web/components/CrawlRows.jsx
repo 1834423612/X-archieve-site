@@ -17,7 +17,6 @@ const states = {
   source_unconfirmed: "不同来源的结果不一致，稍后自动复查。",
   sources_forbidden: "多个公开来源均返回 403，暂时无法确认访问权限。",
   issuer_retry: "该页只能由原来源续读，已保留断点。",
-  reply_scope_changed: "评论补查暂停。原帖或作者暂不符合公开采集条件，恢复后会自动续查。",
   pool_restricted: "号池返回的内容受限，未保存受限数据。",
   profile_restricted: "来源限制了此账号的访问，本站保留已存内容。",
   cooling: "接口冷却中",
@@ -192,23 +191,40 @@ function MirrorResult({ mirror }) {
   );
 }
 
+function visibleOnly(job) {
+  return (
+    job.mode === "status" &&
+    job.state === "succeeded" &&
+    job.replyState === "visible_only" &&
+    !job.needsCoverage
+  );
+}
+
 function Replies({ job }) {
   if (!job.replyState && job.replyCount == null) return null;
+  // The source count covers direct replies. replyCount also includes nested ones.
+  const visible = visibleOnly(job);
+  const difference =
+    visible &&
+    Number.isSafeInteger(job.reportedReplies) &&
+    Number.isSafeInteger(job.directReplyCount)
+      ? Math.abs(job.reportedReplies - job.directReplyCount)
+      : 0;
+  const counts = [
+    job.directReplyCount != null ? "直接回复 " + job.directReplyCount + " 条" : null,
+    job.reportedReplies != null ? "来源显示 " + job.reportedReplies + " 条回复" : null,
+    difference ? "相差 " + difference + " 条" : null,
+    replyStates[job.replyState],
+  ].filter(Boolean);
   return (
     <>
-      {job.directReplyCount != null && (
-        <p>直接回复 {job.directReplyCount} 条</p>
+      {counts.length > 0 && <p>{counts.join(" · ")}</p>}
+      {visible && (
+        <p>
+          {difference > 0 && "回复数量差异仅作记录，不会因此重新排队。"}
+          可在帖子菜单选择「更新归档快照」。
+        </p>
       )}
-      <p>
-        {[
-          job.reportedReplies != null
-            ? "来源显示 " + job.reportedReplies + " 条回复"
-            : null,
-          replyStates[job.replyState],
-        ]
-          .filter(Boolean)
-          .join(" · ")}
-      </p>
     </>
   );
 }
@@ -419,6 +435,8 @@ function JobDetails({ job, status, providerUntil, tracking, children }) {
 }
 
 function JobNotice({ job, status, earliest }) {
+  if (visibleOnly(job))
+    return <p className="mt-1">原帖已保存，回复以本次可见范围为准。</p>;
   if (status === "checking") {
     return (
       <p className="mt-1 text-secondary">
@@ -651,7 +669,7 @@ function JobProgress({ job }) {
         !job.pages &&
         !poolFirst &&
         " · 已有进度"}
-      {job.replyQueue && job.replyExpected > 0 && (
+      {job.replyQueue && job.replyExpected > 0 && !visibleOnly(job) && (
         <> · 来源记录 {job.replyExpected} 条评论</>
       )}
       {job.mode === "status" && job.replyCount != null && (

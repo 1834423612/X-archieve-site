@@ -6,6 +6,67 @@ const later = "2026-01-15T11:45:27Z";
 
 test.use({ timezoneId: "Asia/Shanghai" });
 
+test("已完成的会话只比较直接回复，差额保留在详情，不触发补查", async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 780 });
+  const { main, changes } = await dashboard(page, [
+    {
+      mode: "status",
+      target: "83",
+      saved: true,
+      state: "succeeded",
+      replyQueue: true,
+      replyExpected: 50,
+      replyCount: 30,
+      directReplyCount: 26,
+      reportedReplies: 44,
+      replyState: "visible_only",
+      needsCoverage: false,
+      replyRechecks: 2,
+    },
+  ]);
+  await main.getByRole("button", { name: "已完成", exact: true }).click();
+  const row = main.getByRole("listitem");
+  await expect(row).toContainText("已完成");
+  await expect(row).toContainText("已保存 30 条评论");
+  await expect(row).toContainText("原帖已保存");
+  await expect(row.getByRole("link")).toHaveAttribute("href", "/posts/83");
+  await row.getByText("任务详情").click();
+  const details = row.locator("details[open]");
+  await expect(details).toContainText("直接回复 26 条");
+  await expect(details).toContainText("来源显示 44 条");
+  await expect(details).toContainText("相差 18 条");
+  await expect(details).toContainText("更新归档快照");
+  await expect(row).not.toContainText(/待补齐|第 3 次|等待空闲名额|来源记录 50|已删除|受保护/);
+  await expect(row.getByRole("button", { name: /重试|继续抓取/ })).toHaveCount(0);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(320);
+  expect(changes).toEqual([]);
+});
+
+test("无回复列表时保持中性，不把未知数当零，真实待补齐任务仍保留", async ({ page }) => {
+  const saved = {
+    mode: "status", state: "succeeded", saved: true, replyState: "visible_only",
+    needsCoverage: false, directReplyCount: null, reportedReplies: null, replyCount: null,
+  };
+  const { main, changes } = await dashboard(page, [
+    { ...saved, target: "91" },
+    { ...saved, target: "92", reportedReplies: 6, directReplyCount: 0, replyCount: 0 },
+    { target: "writer", state: "succeeded", needsCoverage: true, nextSync: soon },
+  ]);
+  const rows = main.getByRole("listitem");
+  const unknown = rows.filter({ hasText: "帖子 91" });
+  await unknown.getByText("任务详情").click();
+  await expect(unknown).toContainText("本次可见范围");
+  await expect(unknown).not.toContainText(/相差|0 条|已删除|私密|待补齐|自动重试/);
+  const empty = rows.filter({ hasText: "帖子 92" });
+  await empty.getByText("任务详情").click();
+  await expect(empty).toContainText("直接回复 0 条");
+  await expect(empty).toContainText("相差 6 条");
+  const timeline = rows.filter({ hasText: "@writer" });
+  await expect(timeline).toContainText("待补齐");
+  await expect(timeline).toContainText("下次自动补查");
+  expect(changes).toEqual([]);
+});
+
 test("补查进度区分评论子任务和文章列表", async ({ page }) => {
   const { main, changes } = await dashboard(page, [
     { mode: "status", target: "853", replyQueue: true, replyExpected: 9 },
