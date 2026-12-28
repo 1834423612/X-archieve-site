@@ -159,7 +159,15 @@ function observe(video, full, preference, resume, ready) {
   };
 }
 
-function Control({ label, icon, filled, shortcut, className = "", ...props }) {
+function Control({
+  label,
+  icon,
+  filled,
+  shortcut,
+  className = "",
+  children,
+  ...props
+}) {
   return (
     <button
       type="button"
@@ -172,14 +180,16 @@ function Control({ label, icon, filled, shortcut, className = "", ...props }) {
       title={shortcut ? label + " (" + shortcut + ")" : label}
       {...props}
     >
-      <Icon
-        icon={"lucide:" + icon}
-        size={icon === "settings" ? 17 : 18}
-        className={
-          "drop-shadow-sm @min-[650px]:size-[22px] " +
-          (filled ? "[&_path]:fill-current [&_rect]:fill-current" : "")
-        }
-      />
+      {children ?? (
+        <Icon
+          icon={"lucide:" + icon}
+          size={icon === "settings" ? 17 : 18}
+          className={
+            "drop-shadow-sm @min-[650px]:size-[22px] " +
+            (filled ? "[&_path]:fill-current [&_rect]:fill-current" : "")
+          }
+        />
+      )}
     </button>
   );
 }
@@ -792,8 +802,14 @@ function Player({ src, item, full, compact, onExpand, suspended, playback }) {
           )}
           <div
             data-controls
+            data-video-controls={
+              full && !fullscreen && controls ? "open" : undefined
+            }
             className={
               "peer/controls absolute inset-x-0 bottom-0 bg-linear-to-t from-black/75 to-transparent px-2 pb-2.5 has-focus-visible:pointer-events-auto has-focus-visible:opacity-100 motion-safe:transition-opacity motion-safe:duration-200 motion-safe:ease-out @min-[650px]:px-3 @min-[650px]:pb-3 " +
+              (full && !fullscreen
+                ? "max-[899px]:px-0 max-[899px]:pb-[calc(8px+env(safe-area-inset-bottom))] "
+                : "") +
               (controls ? "opacity-100" : "pointer-events-none opacity-0")
             }
             onClick={(e) => {
@@ -806,7 +822,14 @@ function Player({ src, item, full, compact, onExpand, suspended, playback }) {
               time={displayTime}
               {...{ duration, buffered, seek, scrub }}
             />
-            <div className="flex items-center">
+            <div
+              className={
+                "flex items-center " +
+                (full && !fullscreen
+                  ? "max-[899px]:gap-1 max-[899px]:px-3 max-[899px]:[&>span]:text-left max-[899px]:[&_button]:size-10"
+                  : "")
+              }
+            >
               <Control
                 className="@max-[112px]:hidden"
                 shortcut="K"
@@ -833,7 +856,12 @@ function Player({ src, item, full, compact, onExpand, suspended, playback }) {
                   {clock(remaining, true)}
                 </span>
               </span>
-              <div className="group/volume relative @max-[76px]:hidden">
+              <div
+                className={
+                  "group/volume relative @max-[76px]:hidden " +
+                  (full && !fullscreen ? "max-[899px]:order-1" : "")
+                }
+              >
                 <Control
                   shortcut="M"
                   label={silent ? "取消静音" : "静音"}
@@ -862,11 +890,27 @@ function Player({ src, item, full, compact, onExpand, suspended, playback }) {
                 className="@max-[214px]:hidden aria-expanded:bg-white/20"
                 aria-expanded={settings}
                 onClick={() => setSettings(!settings)}
-              />
+              >
+                {full && !fullscreen ? (
+                  <>
+                    <span className="text-[15px] font-bold min-[900px]:hidden">
+                      {rate}×
+                    </span>
+                    <Icon
+                      icon="lucide:settings"
+                      className="max-[899px]:hidden"
+                      size={18}
+                    />
+                  </>
+                ) : null}
+              </Control>
               {pip !== null && (
                 <Control
                   shortcut="P"
-                  className="@max-[276px]:hidden"
+                  className={
+                    "@max-[276px]:hidden " +
+                    (full && !fullscreen ? "max-[899px]:order-3" : "")
+                  }
                   label={pip ? "退出画中画" : "画中画"}
                   icon="picture-in-picture-2"
                   onClick={() => display("pip")}
@@ -874,7 +918,13 @@ function Player({ src, item, full, compact, onExpand, suspended, playback }) {
               )}
               <Control
                 shortcut="F"
-                className={expanded ? "" : "@max-[171px]:hidden"}
+                className={
+                  full && !fullscreen
+                    ? "max-[899px]:order-2"
+                    : expanded
+                      ? ""
+                      : "@max-[171px]:hidden"
+                }
                 label={fullscreen ? "退出全屏" : "全屏"}
                 icon={fullscreen ? "minimize" : "maximize"}
                 onClick={() => display("full")}

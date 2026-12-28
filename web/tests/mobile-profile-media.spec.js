@@ -1,0 +1,227 @@
+import { test, expect } from "@playwright/test";
+import { clip } from "./clip";
+
+test.use({
+  viewport: { width: 390, height: 844 },
+  isMobile: true,
+  hasTouch: true,
+});
+
+const author = {
+  id: "42",
+  name: "观景笔记",
+  handle: "viewnotes",
+  banner: "/api/media/9",
+  avatar: "/api/media/8",
+  bio: "城市、河岸和山间的风景。",
+  count: 18750,
+};
+const media = (id, kind) => ({
+  id: String(id),
+  kind,
+  width: 360,
+  height: 480,
+  alt: "风景 " + id,
+  url: "/api/media/" + id,
+});
+
+async function archive(page, video = false) {
+  const posts = Array.from({ length: 16 }, (_, index) => ({
+    id: String(100 + index),
+    kind: "original",
+    author,
+    text: "周末的城市漫步 " + index,
+    createdAt: "2026-01-01T12:00:00Z",
+    metrics: {
+      replies: 59,
+      reposts: 13,
+      likes: 178,
+      bookmarks: 5,
+      views: 8200,
+    },
+    media: index
+      ? []
+      : video
+        ? [media(5, "video")]
+        : [media(1, "image"), media(2, "image")],
+  }));
+  await page.route("**/api/**", (route) => {
+    const path = new URL(route.request().url()).pathname;
+    if (path === "/api/media/5")
+      return route.fulfill({ contentType: "video/webm", body: clip });
+    if (path.startsWith("/api/media/"))
+      return route.fulfill({
+        contentType: "image/svg+xml",
+        body: '<svg xmlns="http://www.w3.org/2000/svg" width="360" height="480"><rect width="100%" height="100%" fill="#245876"/><circle cx="170" cy="200" r="80" fill="#e8b170"/></svg>',
+      });
+    const data = {
+      "/api/status": { accounts: 1, posts: 16, jobs: [], targets: [] },
+      "/api/feed": { posts, nextCursor: null, total: posts.length },
+      "/api/accounts": { accounts: [author] },
+      "/api/accounts/42": { account: author },
+      "/api/accounts/42/exports": { export: null },
+      "/api/posts/100": { post: posts[0], replies: [], versions: [] },
+      "/api/posts/100/marks": {},
+    };
+    return route.fulfill({ json: data[path] ?? {} });
+  });
+}
+
+test("作者封面滚动后收起为带名字和存档数的吸顶栏，标签不被遮挡", async ({
+  page,
+}) => {
+  await archive(page);
+  await page.goto("/authors/42");
+  const bar = page.getByRole("banner", { name: "作者导航" });
+  const tabs = page.getByRole("navigation", { name: "作者时间线" });
+  const title = bar.getByText(author.name, { exact: true });
+  await expect(page.getByRole("heading", { name: author.name })).toBeVisible();
+  await expect(bar.getByRole("link", { name: "返回时间线" })).toBeVisible();
+  await expect(title).toBeHidden();
+  await expect(page.locator("[data-profile-cover]")).toHaveCSS(
+    "width",
+    "390px",
+  );
+  expect((await page.locator("[data-profile-cover]").boundingBox()).y).toBe(0);
+  await page.evaluate(() => scrollTo(0, 580));
+  await expect(title).toBeVisible();
+  await expect(bar).toContainText("18,750 个帖子");
+  await expect(
+    bar.getByRole("button", { name: "加入同步 @viewnotes" }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "加入同步 @viewnotes" }),
+  ).toHaveCount(1);
+  await expect.poll(async () => (await bar.boundingBox()).y).toBe(0);
+  await expect
+    .poll(async () => (await tabs.boundingBox()).y)
+    .toBe((await bar.boundingBox()).height);
+  await expect(tabs.getByRole("link", { name: "媒体" })).toHaveAttribute(
+    "href",
+    /kind=media/,
+  );
+  await page.evaluate(() => scrollTo(0, 0));
+  await expect(title).toBeHidden();
+  await expect(bar.getByRole("link", { name: "搜索归档" })).toHaveAttribute(
+    "href",
+    /author=viewnotes/,
+  );
+  await expect(bar.getByRole("button", { name: "打开导航" })).toBeVisible();
+});
+
+test("照片预览保留作者、正文和底部操作，边缘返回不翻图", async ({ page }) => {
+  await archive(page);
+  await page.goto("/");
+  await page.getByRole("button", { name: "查看图片 1" }).first().tap();
+  const viewer = page.getByRole("dialog", { name: "媒体查看器" });
+  const bar = viewer.getByRole("group", { name: "帖子操作" });
+  await expect(viewer.getByText("@viewnotes")).toBeVisible();
+  await expect(viewer.getByText("周末的城市漫步 0")).toBeVisible();
+  await expect(bar.getByRole("button", { name: "加入书签" })).toBeVisible();
+  await expect(bar.getByRole("link", { name: "查看已归档回复" })).toBeVisible();
+  await expect(viewer.getByRole("button", { name: "关闭媒体" })).toHaveCSS(
+    "width",
+    "40px",
+  );
+  await expect(page).toHaveURL(/#media-100-1$/);
+  const cdp = await page.context().newCDPSession(page);
+  async function swipe(a, b) {
+    for (let i = 0; i <= 5; i++)
+      await cdp.send("Input.dispatchTouchEvent", {
+        type: i ? "touchMove" : "touchStart",
+        touchPoints: [{ x: a + ((b - a) * i) / 5, y: 320 }],
+      });
+    await cdp.send("Input.dispatchTouchEvent", {
+      type: "touchEnd",
+      touchPoints: [],
+    });
+  }
+  await swipe(300, 120);
+  await expect(page).toHaveURL(/#media-100-2$/);
+  await swipe(5, 180);
+  await expect(page).toHaveURL(/#media-100-2$/);
+  await cdp.detach();
+  await page.goBack();
+  await expect(viewer).toBeHidden();
+  await expect(page).toHaveURL(/\/$/);
+});
+
+test("预览进入作者页再返回，只恢复先前的阅读位置", async ({ page }) => {
+  await archive(page);
+  await page.goto("/");
+  const photo = page.getByRole("button", { name: "查看图片 1" }).first();
+  await expect(photo).toBeVisible();
+  await page.evaluate(() => scrollTo(0, 95));
+  const before = await page.evaluate(() => ({
+    key: history.state.archiveView,
+    y: scrollY,
+    length: history.length,
+  }));
+  await photo.tap();
+  const viewer = page.getByRole("dialog", { name: "媒体查看器" });
+  await expect(viewer).toBeVisible();
+  expect(await page.evaluate(() => history.state.archiveView)).toBe(before.key);
+  await viewer.getByText("@viewnotes").tap();
+  await expect(page).toHaveURL(/\/authors\/42$/);
+  await expect(page.getByRole("banner", { name: "作者导航" })).toBeVisible();
+  expect(await page.evaluate(() => history.length)).toBe(before.length + 1);
+  await expect
+    .poll(() => page.evaluate(() => history.state.archiveView))
+    .not.toBe(before.key);
+  expect(await page.evaluate(() => history.state.archiveMedia)).toBeUndefined();
+  await page.goBack();
+  await expect(page).toHaveURL(/\/$/);
+  await expect(viewer).toBeHidden();
+  await expect.poll(() => page.evaluate(() => scrollY)).toBe(before.y);
+  expect(await page.evaluate(() => history.state.archiveView)).toBe(before.key);
+});
+
+test("作者主页预览里再次点击同一作者时只收起照片", async ({ page }) => {
+  await archive(page);
+  await page.goto("/authors/42");
+  const photo = page.getByRole("button", { name: "查看图片 1" }).first();
+  await expect(photo).toBeVisible();
+  await page.evaluate(() => scrollTo(0, 360));
+  const reading = () =>
+    page.evaluate(() => ({
+      key: history.state.archiveView,
+      viewer: !!history.state.archiveMedia,
+      y: scrollY,
+    }));
+  const before = await reading();
+  await photo.tap();
+  const viewer = page.getByRole("dialog", { name: "媒体查看器" });
+  await viewer.getByText("@viewnotes").tap();
+  await expect(viewer).toBeHidden();
+  await expect(page).toHaveURL(/\/authors\/42$/);
+  await expect.poll(reading).toEqual(before);
+});
+
+test("竖屏视频全屏居中，播放进度与操作区互不遮挡", async ({ page }) => {
+  await archive(page, true);
+  await page.goto("/");
+  const inline = page.locator("article video").first();
+  await expect(inline).toHaveJSProperty("paused", false);
+  await inline.tap();
+  const viewer = page.getByRole("dialog", { name: "媒体查看器" });
+  const video = viewer.locator("video");
+  await expect(video).toHaveJSProperty("paused", false);
+  await expect(viewer.getByText("@viewnotes")).toBeVisible();
+  expect((await video.boundingBox()).height).toBe(844);
+  await video.tap();
+  const controls = viewer.locator("[data-controls]");
+  await expect(controls).toHaveCSS("opacity", "1");
+  const actions = viewer.getByRole("group", { name: "帖子操作" });
+  const row = await actions.boundingBox();
+  const progress = await viewer
+    .getByRole("slider", { name: "播放进度" })
+    .boundingBox();
+  expect(row.y + row.height).toBeLessThanOrEqual(progress.y);
+  await viewer.getByRole("button", { name: "播放设置" }).tap();
+  await viewer.getByRole("button", { name: "1.5 倍速", exact: true }).tap();
+  await expect(video).toHaveJSProperty("playbackRate", 1.5);
+  await page.setViewportSize({ width: 320, height: 640 });
+  await expect
+    .poll(() => viewer.evaluate((node) => node.scrollWidth))
+    .toBe(320);
+});

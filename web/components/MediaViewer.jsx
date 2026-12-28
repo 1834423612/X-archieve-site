@@ -1,6 +1,7 @@
 "use client";
 
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import ArchiveVideo from "./ArchiveVideo";
 import { localMedia, mutate, dateLabel, useResource } from "./client";
@@ -16,9 +17,10 @@ import { mediaStatusLabel } from "./useMediaAvailability";
 import { useInlineCleanup } from "./InlineCleanup";
 import { menuItem, PostPopover } from "./PostMenus";
 import Icon from "./Icon";
+import styles from "./MediaViewer.module.css";
 
 const control =
-  "grid size-9 shrink-0 place-items-center rounded-full bg-black/75 text-white backdrop-blur-sm hover:bg-zinc-800/95 focus-visible:outline-white";
+  "grid size-9 shrink-0 place-items-center rounded-full bg-black/75 text-white backdrop-blur-sm hover:bg-zinc-800/95 focus-visible:outline-white max-[899px]:size-10 max-[899px]:bg-[#27313b]/90";
 const wide = "(min-width: 900px)";
 const postUrl = (id) => "/posts/" + encodeURIComponent(id);
 
@@ -384,7 +386,7 @@ function MediaTrack({
     const el = track.current;
     function ownDrag(e) {
       const drag = touch.current;
-      if (!drag || !e.cancelable || e.touches.length !== 1) return;
+      if (!drag || drag.edge || !e.cancelable || e.touches.length !== 1) return;
       const finger = e.touches[0];
       if (Math.hypot(finger.clientX - drag.x, finger.clientY - drag.y) >= 8)
         e.preventDefault();
@@ -459,6 +461,9 @@ function MediaTrack({
     touch.current = {
       x,
       y,
+      // Leave both system navigation edges to the browser. A native back
+      // gesture should pop the viewer entry, never turn a page at the same time.
+      edge: x < 24 || x > window.innerWidth - 24,
       time: e.timeStamp,
       index,
       photo: !!pullToClose && e.target.tagName === "IMG",
@@ -476,6 +481,7 @@ function MediaTrack({
     const dy = e.touches[0].clientY - drag.y;
     if (!drag.axis && Math.max(Math.abs(dx), Math.abs(dy)) < 8) return;
     suppressClick.current = true;
+    if (drag.edge) return;
     // Lock the axis once. A change of direction cancels rather than switching
     // from paging to dismissing the viewer partway through the same gesture.
     if (!drag.axis && vertical && Math.abs(dy) > Math.abs(dx) * 1.3) {
@@ -682,6 +688,7 @@ function ImageRule({ item }) {
 }
 
 export default function MediaViewer(view) {
+  const router = useRouter();
   const { initial, close, post: origin } = view;
   const cleanup = useInlineCleanup();
   const [hidden, setHidden] = useState(false);
@@ -745,7 +752,7 @@ export default function MediaViewer(view) {
     };
     if (origin?.id) {
       history[view.returnUrl ? "replaceState" : "pushState"](
-        null,
+        { ...history.state, archiveMedia: true },
         "",
         "#media-" + encodeURIComponent(origin.id) + "-" + (initial + 1),
       );
@@ -755,15 +762,22 @@ export default function MediaViewer(view) {
     return () => {
       media.removeEventListener("change", resize);
       window.removeEventListener("popstate", back);
-      if (startUrl.current && location.hash.startsWith("#media-"))
-        history.replaceState(null, "", startUrl.current);
+      if (
+        startUrl.current &&
+        history.state?.archiveMedia &&
+        location.hash.startsWith("#media-")
+      ) {
+        const state = { ...history.state };
+        delete state.archiveMedia;
+        history.replaceState(state, "", startUrl.current);
+      }
       el.close();
     };
   }, [origin?.id, initial, view.returnUrl]);
   useEffect(() => {
     if (post?.id && startUrl.current)
       history.replaceState(
-        null,
+        { ...history.state, archiveMedia: true },
         "",
         "#media-" + encodeURIComponent(post.id) + "-" + (index + 1),
       );
@@ -824,7 +838,29 @@ export default function MediaViewer(view) {
       ref={dialog}
       tabIndex={-1}
       aria-label="媒体查看器"
-      className="archive-viewer fixed inset-0 m-0 h-dvh max-h-dvh w-screen max-w-full cursor-default overflow-hidden overscroll-none border-0 bg-black min-[900px]:bg-black/90 p-0 text-[15px] text-white motion-safe:transition-opacity motion-safe:duration-200 open:flex [&::backdrop]:bg-black/40"
+      className="archive-viewer fixed inset-0 m-0 h-dvh max-h-dvh w-screen max-w-full cursor-default overflow-hidden overscroll-y-none border-0 bg-black min-[900px]:bg-black/90 p-0 text-[15px] text-white motion-safe:transition-opacity motion-safe:duration-200 open:flex [&::backdrop]:bg-black/40"
+      onClickCapture={(event) => {
+        if (
+          event.button ||
+          event.metaKey ||
+          event.ctrlKey ||
+          event.shiftKey ||
+          event.altKey
+        )
+          return;
+        const link = event.target.closest(
+          'a[href^="/authors/"],a[href^="/posts/"]',
+        );
+        if (!link || link.target || !history.state?.archiveMedia) return;
+        // Replace the temporary viewer entry so a single back restores the
+        // exact list visit, including its page and reading position.
+        event.preventDefault();
+        event.stopPropagation();
+        if (link.href === startUrl.current) return dismiss();
+        startUrl.current = null;
+        dismiss(true);
+        router.replace(link.getAttribute("href"));
+      }}
       onCancel={(e) => {
         if (e.target !== dialog.current) return;
         e.preventDefault();
@@ -854,12 +890,12 @@ export default function MediaViewer(view) {
         }
       }}
     >
-      <div className="relative flex min-w-0 flex-1 flex-col">
+      <div className={styles.stage + " relative flex min-w-0 flex-1 flex-col"}>
         <div
           inert={controlsHidden}
           aria-hidden={controlsHidden}
           className={
-            "pointer-events-none absolute inset-x-0 top-0 z-20 flex items-center gap-1 p-3 pt-[max(12px,env(safe-area-inset-top))] sm:gap-2 [&>a]:pointer-events-auto [&>button]:pointer-events-auto [&>dialog]:pointer-events-auto motion-safe:transition-opacity motion-safe:duration-150 " +
+            "pointer-events-none absolute inset-x-0 top-0 z-20 flex items-center gap-1 p-3 pt-[calc(12px+env(safe-area-inset-top))] max-[899px]:px-4 sm:gap-2 [&>a]:pointer-events-auto [&>button]:pointer-events-auto [&>dialog]:pointer-events-auto motion-safe:transition-opacity motion-safe:duration-150 " +
             (controlsHidden ? "opacity-0" : "")
           }
         >
@@ -869,7 +905,10 @@ export default function MediaViewer(view) {
             className={control}
             onClick={dismiss}
           >
-            <Icon icon="lucide:x" />
+            <Icon
+              icon={desktop ? "lucide:x" : "lucide:arrow-left"}
+              size={desktop ? 20 : 23}
+            />
           </button>
           <span
             aria-live="polite"
@@ -881,21 +920,15 @@ export default function MediaViewer(view) {
           >
             {video ? "视频" : "图片"}　{index + 1} / {items.length}
           </span>
-          {!desktop && video && post?.author?.handle && (
-            <Link
-              href={postUrl(post.id)}
-              prefetch={false}
-              onClick={() => dismiss(true)}
-              className="min-w-0 truncate rounded-full bg-black/60 px-3 py-1 font-bold"
-            >
-              @{post.author.handle}
-            </Link>
-          )}
           <div className="flex-1" />
-          <MediaPostActions post={post} onRemoved={afterRemoval} />
+          {(desktop || !actions) && (
+            <MediaPostActions post={post} onRemoved={afterRemoval} />
+          )}
           {!!url && (desktop || more || !single || zoom) && (
             <>
-              {!video && canBlock && <ImageRule key={item.id} item={item} />}
+              {!video && canBlock && (desktop || more) && (
+                <ImageRule key={item.id} item={item} />
+              )}
               {!video && (
                 <button
                   aria-label={zoom ? "还原图片" : "放大图片"}
@@ -905,25 +938,27 @@ export default function MediaViewer(view) {
                   <Icon icon={zoom ? "lucide:zoom-out" : "lucide:zoom-in"} />
                 </button>
               )}
-              <a
-                download
-                href={url + "?proxy=1"}
-                aria-label="下载当前媒体"
-                title="下载当前媒体"
-                className={control}
-              >
-                <Icon icon="lucide:download" />
-              </a>
+              {(desktop || more) && (
+                <a
+                  download
+                  href={url + "?proxy=1"}
+                  aria-label="下载当前媒体"
+                  title="下载当前媒体"
+                  className={control}
+                >
+                  <Icon icon="lucide:download" />
+                </a>
+              )}
             </>
           )}
-          {!desktop && !!url && single && !zoom && (
+          {!desktop && !!url && (
             <button
               className={control}
               aria-label="更多媒体操作"
               aria-expanded={more}
               onClick={() => setMore((value) => !value)}
             >
-              <Icon icon="lucide:ellipsis" />
+              <Icon icon="lucide:ellipsis-vertical" size={22} />
             </button>
           )}
           {panel && (
@@ -1050,15 +1085,62 @@ export default function MediaViewer(view) {
               ),
           )}
         </div>
-        {actions ? (
+        {!desktop && post && actions ? (
+          <div
+            className={styles.dock}
+            inert={controlsHidden}
+            aria-hidden={controlsHidden}
+          >
+            <div className="mx-auto w-full max-w-[560px]">
+              <div className="flex items-center gap-3 pb-3" key={post.id}>
+                <Link
+                  href={
+                    post.author?.id
+                      ? "/authors/" + encodeURIComponent(post.author.id)
+                      : postUrl(post.id)
+                  }
+                  prefetch={false}
+                  className="flex min-w-0 flex-1 items-center gap-3 text-white"
+                >
+                  <Avatar author={post.author} />
+                  <span className="min-w-0 leading-5 drop-shadow">
+                    <b className="block truncate">
+                      <AuthorName author={post.author} />
+                    </b>
+                    {post.author?.handle && (
+                      <span className="block truncate text-sm text-white/90">
+                        @{post.author.handle}
+                      </span>
+                    )}
+                  </span>
+                </Link>
+                <MediaPostActions post={post} onRemoved={afterRemoval} />
+              </div>
+              {(post.text || post.article) && (
+                <Link
+                  href={postUrl(post.id)}
+                  prefetch={false}
+                  dir="auto"
+                  className="mb-3 line-clamp-2 text-base leading-[21px] whitespace-pre-line text-white drop-shadow wrap-anywhere"
+                >
+                  {post.text || post.article}
+                </Link>
+              )}
+              <div
+                role="group"
+                aria-label="帖子操作"
+                className={styles.actions}
+              >
+                {sideActions ?? actions}
+              </div>
+            </div>
+          </div>
+        ) : actions ? (
           <div
             inert={controlsHidden}
             aria-hidden={controlsHidden}
             className={
               "mx-auto flex w-full shrink-0 items-center justify-between px-4 pb-[env(safe-area-inset-bottom)] h-[calc(48px+env(safe-area-inset-bottom))] max-w-[390px] min-[900px]:max-w-[576px] motion-safe:transition-opacity motion-safe:duration-150 " +
-              (!desktop && !video
-                ? "absolute inset-x-0 bottom-0 z-10 bg-linear-to-t from-black/65 "
-                : "") +
               (controlsHidden ? "pointer-events-none opacity-0" : "")
             }
             onClick={(e) => {
