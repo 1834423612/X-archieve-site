@@ -57,6 +57,24 @@ class DatabaseReconnect(TestCase):
             )
             self.assertIsNone(database._tcp_options("service=managed host=db.invalid"))
 
+    def test_orphan_session_limits_are_local_to_service_and_respect_server_policy(self):
+        with database.psycopg.connect(database.dsn()) as db:
+            db.execute("SET idle_session_timeout = 0")
+            db.execute("SET lock_timeout = 0")
+            db.execute("SET idle_in_transaction_session_timeout = '5min'")
+            db.commit()
+            database._configure_remote(db)
+            self.assertEqual(db.info.transaction_status, 0)
+            self.assertEqual(db.execute("SHOW idle_session_timeout").fetchone(), ("30min",))
+            self.assertEqual(db.execute("SHOW lock_timeout").fetchone(), ("12s",))
+            self.assertEqual(db.execute("SHOW idle_in_transaction_session_timeout").fetchone(), ("5min",))
+            db.execute("SET idle_in_transaction_session_timeout = 0")
+            db.execute("SET idle_session_timeout = '2h'")
+            db.commit()
+            database._configure_remote(db)
+            self.assertEqual(db.execute("SHOW idle_in_transaction_session_timeout").fetchone(), ("15min",))
+            self.assertEqual(db.execute("SHOW idle_session_timeout").fetchone(), ("2h",))
+
     def test_wake_discards_only_idle_sessions_then_checks_the_replacement(self):
         with (
             patch.object(database, "time", return_value=1000) as clock,

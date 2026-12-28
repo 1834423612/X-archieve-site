@@ -61,6 +61,21 @@ def _idle(conn):
     conn._archive_idle_since = time()
 
 
+def _configure_remote(conn):
+    # A TLS proxy can keep the server-side connection alive after a laptop
+    # vanishes. Bound abandoned locks for this pool only, preserving any
+    # existing non-zero database/role limits and allowing long active SQL.
+    with conn.transaction():
+        conn.execute("""
+            SELECT set_config(setting, fallback, false)
+            FROM (VALUES ('idle_in_transaction_session_timeout', '15min'),
+                         ('idle_session_timeout', '30min'),
+                         ('lock_timeout', '12s')) AS defaults(setting, fallback)
+            WHERE current_setting(setting) = '0'
+        """)
+    _idle(conn)
+
+
 def _check_session(conn):
     # min_size connections can outlive max_idle. Wall time includes laptop
     # sleep. Only replace idle sessions, never replay a transaction.
@@ -94,7 +109,7 @@ def service_connections():
         max_idle=_IDLE_LIMIT,
         timeout=12,
         reconnect_timeout=15,
-        configure=_idle if tcp is not None else None,
+        configure=_configure_remote if tcp is not None else None,
         check=_check_session if tcp is not None else ConnectionPool.check_connection,
         reset=_reset_session,
         open=False,
