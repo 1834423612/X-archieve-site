@@ -20,6 +20,7 @@ export default function DeletionReview({
   path,
   author,
   selection,
+  chooseMore,
   close,
   done,
 }) {
@@ -111,14 +112,30 @@ export default function DeletionReview({
         if (!busy) close();
       }}
     >
-      <h2 className="text-xl font-extrabold">核对删除内容</h2>
+      <div className="flex items-center justify-between gap-1">
+        <h2 className="text-xl font-extrabold">核对删除内容</h2>
+        {chooseMore && !busy && proof && !error && (
+          <button
+            className="min-h-10 shrink-0 px-1 text-sm font-bold text-link hover:underline"
+            type="button"
+            onClick={chooseMore}
+          >
+            改为多选
+          </button>
+        )}
+      </div>
       <p className="mt-2 wrap-anywhere">
         将从本站删除{" "}
-        <b>
-          <AuthorName author={author} wrap />
-          {author.handle && " @" + author.handle}
-        </b>{" "}
-        的 {ids.length} 条帖子。
+        {author && (
+          <>
+            <b>
+              <AuthorName author={author} wrap />
+              {author.handle && " @" + author.handle}
+            </b>{" "}
+            的{" "}
+          </>
+        )}
+        {ids.length} 条帖子及其全部版本。
       </p>
       {busy ? (
         <p role="status" className="mt-4">
@@ -161,6 +178,24 @@ export default function DeletionReview({
           >
             {[...selection.values()].map((p) => (
               <li key={p.id} className="py-2">
+                {!author && p.author && (
+                  <div className="mb-0.5 truncate">
+                    <b>
+                      <AuthorName author={p.author} />
+                    </b>
+                    {p.author.handle && (
+                      <span className="text-secondary">
+                        {" "}
+                        @{p.author.handle}
+                      </span>
+                    )}
+                  </div>
+                )}
+                {p.kind === "repost" && (
+                  <p className="mb-1 text-danger">
+                    这是一条转帖。删除会移除本站的原帖和转帖记录。
+                  </p>
+                )}
                 <p className="line-clamp-2 wrap-anywhere">
                   {p.text || p.article || "仅含媒体"}
                 </p>

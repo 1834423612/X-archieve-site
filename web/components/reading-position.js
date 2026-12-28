@@ -57,3 +57,22 @@ export function rememberPostMarks(id, values) {
       view.extra = markedPages(view.extra, { [id]: values });
   }
 }
+
+export function prunePages(extra, ids) {
+  if (!extra) return extra;
+  return {
+    ...extra,
+    posts: extra.posts
+      .filter((p) => !ids.has(p.id))
+      .map((p) =>
+        ids.has(p.quoteId) || ids.has(p.quote?.id) ? { ...p, quote: null } : p,
+      ),
+  };
+}
+
+export function forgetPosts(ids) {
+  const deleted = new Set(ids);
+  for (const view of views.values()) {
+    if (view.extra) view.extra = prunePages(view.extra, deleted);
+  }
+}

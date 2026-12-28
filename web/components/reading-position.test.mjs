@@ -59,3 +59,27 @@ test("安全上下文保留浏览器生成的历史标识", (t) => {
   assert.equal(history.state.archiveView, "browser-uuid");
   assert.equal(visit, enterView());
 });
+
+test("删除同步清除所有访问记录缓存的原帖、转帖副本与嵌入引用，同时保留游标", async (t) => {
+  const { forgetPosts } = await import("./reading-position.js");
+  const history = browser(t, {});
+  const older = enterView();
+  saveFeed("/feed", {
+    posts: [
+      { id: "12" },
+      { id: "13", quoteId: "12", quote: { id: "12", text: "hidden" } },
+    ],
+    nextCursor: "later",
+  });
+  history.state = {};
+  enterView();
+  saveFeed("/feed?owner=5", {
+    posts: [{ id: "12", kind: "repost" }, { id: "14" }],
+  });
+  forgetPosts(["12"]);
+  assert.deepEqual(older.extra, {
+    posts: [{ id: "13", quoteId: "12", quote: null }],
+    nextCursor: "later",
+  });
+  assert.deepEqual(readFeed("/feed?owner=5").posts, [{ id: "14" }]);
+});
