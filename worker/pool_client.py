@@ -95,6 +95,22 @@ def _secret(directory, name):
         return f.read(4097)
 
 
+def enabled():
+    """Scheduler check only. Never open a service credential while polling."""
+    configured = os.getenv("FXEMBED_POOL_ORIGIN")
+    if configured is not None:
+        return configured == ORIGIN
+    directory = ROOT / ".state" / "fx-pool"
+    try:
+        return (
+            not directory.parent.is_symlink()
+            and not directory.is_symlink()
+            and stat.S_ISREG((directory / "enabled").lstat().st_mode)
+        )
+    except OSError:
+        return False
+
+
 def _headers():
     configured = os.getenv("FXEMBED_POOL_ORIGIN")
     if configured is not None and configured != ORIGIN:

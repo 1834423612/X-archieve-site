@@ -68,6 +68,224 @@ class PoolClient(TestCase):
     def profile(self):
         return sources.public_profile("folio", secondary_only=True)
 
+    def test_enabled_checks_only_the_activation_marker_or_explicit_origin(self):
+        with patch.object(pool_client, "_secret", side_effect=AssertionError("read")):
+            self.assertFalse(pool_client.enabled())
+            self.enabled.touch()
+            self.assertTrue(pool_client.enabled())
+            for origin, enabled in (
+                ("", False),
+                ("https://other.example", False),
+                (POOL, True),
+            ):
+                with patch.dict(os.environ, {"FXEMBED_POOL_ORIGIN": origin}):
+                    self.assertEqual(pool_client.enabled(), enabled)
+            self.enabled.unlink()
+            self.enabled.symlink_to(self.token)
+            self.assertFalse(pool_client.enabled())
+
+    def test_primary_does_not_use_anonymous_profiles_health_or_cursors(self):
+        self.enabled.touch()
+        self.http.side_effect = [
+            response(data={"user": PROFILE}),
+            *[
+                response(
+                    data={
+                        "results": [POST, {**POST, "id": "22", "author": {"id": "12"}}],
+                        "cursor": {"bottom": "discard"},
+                    }
+                )
+                for _ in range(3)
+            ],
+        ]
+        with (
+            patch.dict(os.environ, {"FXEMBED_SECONDARY_ORIGIN": ""}),
+            patch(
+                "worker.sources.route_health.watch",
+                side_effect=AssertionError("anonymous route"),
+            ),
+            sources.pool_primary(),
+        ):
+            self.assertEqual(sources.public_profile("folio"), PROFILE)
+            for variant in ("replies", "statuses", "media"):
+                items, cursor = sources.fetch_page(
+                    "fxembed", "timeline", "id:9", None, profile=variant, secondary=True
+                )
+                self.assertEqual(
+                    ([item["id"] for item in items], cursor), (["10"], None)
+                )
+        self.assertEqual(
+            [c.args[1].rstrip("?") for c in self.http.call_args_list],
+            [
+                POOL + "/2/profile/folio",
+                POOL + "/2/profile/id:9/statuses?count=20&with_replies=true",
+                POOL + "/2/profile/id:9/statuses?count=20",
+                POOL + "/2/profile/id:9/media?count=20",
+            ],
+        )
+        self.assertTrue(
+            all(
+                c.kwargs["headers"].get("Authorization") == "Bearer " + TOKEN
+                for c in self.http.call_args_list
+            )
+        )
+
+    def test_primary_conversation_is_a_single_verified_page(self):
+        self.enabled.touch()
+        for count, extra, partial in (
+            (1, {}, False),
+            (2, {}, True),
+            (1, {"partial": True}, True),
+            (1, {"cursor": {"bottom": "discard"}}, True),
+        ):
+            self.http.reset_mock()
+            self.http.side_effect = [
+                response(
+                    data={
+                        "status": {**POST, "replies": count},
+                        "replies": [REPLY],
+                        **extra,
+                    }
+                )
+            ]
+            conversation = sources.Conversation(prefer_mirror=True)
+            with sources.pool_primary():
+                items, cursor = sources.fetch_page(
+                    "fxembed", "status", "10", None, conversation=conversation
+                )
+            self.assertEqual(
+                ([item["id"] for item in items], cursor), (["10", "11"], None)
+            )
+            self.assertEqual(conversation.reported, count)
+            self.assertEqual(conversation.pool_supplement, partial)
+            self.assertEqual(conversation.endpoint, "fxembed-v2-conversation")
+            self.assertFalse(conversation.mirror)
+            self.assertTrue(conversation.has_replies)
+            self.assertEqual(
+                self.http.call_args.args[1],
+                POOL + "/2/conversation/10?ranking_mode=likes",
+            )
+            self.http.assert_called_once()
+
+    def test_primary_rejects_disabled_scope_and_foreign_cursors_before_dispatch(self):
+        with self.assertRaises(sources.SourceError) as exc, sources.pool_primary():
+            self.profile()
+        self.assertEqual(exc.exception.code, "pool_unavailable")
+        self.enabled.touch()
+        for mode, target, cursor, route in (
+            ("timeline", "id:9", "foreign", "replies"),
+            ("timeline", "id:9", None, "articles"),
+            ("timeline", "folio", None, "media"),
+            ("status", "10", "foreign", "replies"),
+        ):
+            with self.assertRaises(sources.SourceError), sources.pool_primary():
+                sources.fetch_page(
+                    "fxembed", mode, target, cursor, profile=route, secondary=True
+                )
+        self.http.assert_not_called()
+
+    def test_primary_propagates_refusals_throttles_and_invalid_or_protected_pages(self):
+        self.enabled.touch()
+        for status in (401, 403, 429, 503):
+            self.http.reset_mock()
+            self.http.side_effect = [response(status, {"reason": "protected"})]
+            with (
+                patch("worker.sources._pause_until", {}),
+                self.assertRaises(UpstreamError) as exc,
+                sources.pool_primary(),
+            ):
+                self.profile()
+            self.assertEqual(
+                (exc.exception.status, exc.exception.provider), (status, "fxembed_pool")
+            )
+            self.http.assert_called_once()
+        for payload in (
+            {},
+            {"results": [{**POST, "author": {"id": "88"}}]},
+            {"results": [{**POST, "author": {**PROFILE, "protected": True}}]},
+        ):
+            self.http.reset_mock()
+            self.http.side_effect = [response(data=payload)]
+            with self.assertRaises(sources.SourceError) as exc, sources.pool_primary():
+                sources.fetch_page("fxembed", "timeline", "id:9", None, secondary=True)
+            self.assertEqual(exc.exception.provider, "fxembed_pool")
+            self.http.assert_called_once()
+            self.assertTrue(self.http.call_args.args[1].startswith(POOL))
+
+    def test_official_outage_can_supplement_without_converting_a_timeline_checkpoint(
+        self,
+    ):
+        self.enabled.touch()
+        with patch.dict(os.environ, {"FXEMBED_SECONDARY_ORIGIN": ""}):
+            self.http.side_effect = [
+                response(503),
+                response(data={"profile": PROFILE}),
+                response(500),
+            ]
+            self.assertEqual(sources.public_profile("folio"), PROFILE)
+            self.assertTrue(self.http.call_args.args[1].startswith(POOL))
+            with self.assertRaises(UpstreamError):
+                sources.fetch_page("fxembed", "timeline", "id:9", None)
+            self.assertEqual(self.http.call_count, 3)
+            self.http.reset_mock()
+            self.http.side_effect = [
+                TimeoutError(),
+                response(data={"status": POST, "replies": [REPLY]}),
+            ]
+            conversation = sources.Conversation(ranking="recency")
+            items, _ = sources.fetch_page(
+                "fxembed", "status", "10", None, conversation=conversation
+            )
+            self.assertEqual([i["id"] for i in items], ["10", "11"])
+            self.assertTrue(conversation.pool_supplement)
+            self.assertEqual(self.http.call_count, 2)
+
+    def test_previous_pool_attempt_disables_supplements_for_the_task_only(self):
+        self.enabled.touch()
+        self.http.side_effect = [
+            response(503),
+            response(500),
+            response(500),
+            response(data={"user": PROFILE}),
+        ]
+        with sources.pool_already_tried():
+            with self.assertRaises(UpstreamError):
+                self.profile()
+            with self.assertRaises(UpstreamError):
+                sources.fetch_page("fxembed", "timeline", "id:9", None, secondary=True)
+            self.assertEqual(self.http.call_count, 2)
+        self.assertEqual(self.profile(), PROFILE)
+        self.assertEqual(self.http.call_count, 4)
+
+    def test_track_only_real_first_supplement_even_if_it_fails(self):
+        self.enabled.touch()
+        for result in (response(data={"user": PROFILE}), response(503)):
+            seen = []
+            self.http.reset_mock()
+            self.http.side_effect = [
+                response(500),
+                response(500),
+                result,
+                response(500),
+            ]
+            with sources.track_pool_attempts(seen.append):
+                with (
+                    patch.dict(os.environ, {"FXEMBED_POOL_ORIGIN": ""}),
+                    self.assertRaises(UpstreamError),
+                ):
+                    self.profile()
+                self.assertEqual(seen, [])
+                try:
+                    self.profile()
+                except UpstreamError as error:
+                    self.assertEqual(error.status, 500)
+                with self.assertRaises(UpstreamError):
+                    sources.fetch_page(
+                        "fxembed", "timeline", "id:9", None, secondary=True
+                    )
+            self.assertEqual(seen, ["/2/profile/folio"])
+            self.assertEqual(self.http.call_count, 4)
+
     def blocked(self, failure=None):
         self.http.reset_mock()
         self.http.side_effect = [

@@ -79,13 +79,49 @@ _dispatch_locks = {}
 _client = ContextVar("public_api_pool", default=None)
 _pause_until = {}
 _attempt = ContextVar("public_provider_attempt", default=None)
+_pool_mode = ContextVar("public_pool_mode", default="optional")
+_pool_recorder = ContextVar("public_pool_recorder", default=None)
+_POOL_SPENT = object()
 OFFICIAL = "https://api.fxtwitter.com"
+
+
+@contextmanager
+def pool_primary():
+    """Pin one job to the authenticated public-only service. No anonymous fallback."""
+    token = _pool_mode.set("primary")
+    try:
+        yield
+    except (UpstreamError, SourceError, OSError, urllib3.exceptions.HTTPError) as exc:
+        exc.provider = provider_limit.POOL
+        raise
+    finally:
+        _pool_mode.reset(token)
+
+
+@contextmanager
+def pool_already_tried():
+    """This job already spent its independent pool attempt."""
+    token = _pool_mode.set("skip")
+    try:
+        yield
+    finally:
+        _pool_mode.reset(token)
+
+
+@contextmanager
+def track_pool_attempts(callback):
+    """Reserve at most one optional supplement and report its path to this job."""
+    token = _pool_recorder.set(callback)
+    try:
+        yield
+    finally:
+        _pool_recorder.reset(token)
 
 
 @contextmanager
 def _public_origin(origin):
     """Carry quota and issuer through validation of a successful HTTP body."""
-    attempt = provider_limit.Request(origin == OFFICIAL)
+    attempt = provider_limit.Request(origin == OFFICIAL, pool=origin == pool_client.ORIGIN)
     token = _attempt.set(attempt)
     try:
         yield attempt
@@ -287,17 +323,18 @@ def request_json(endpoint, params, headers):
 
 def _dispatch(endpoint, params, headers):
     global _pause_until
-    pace(endpoint)
     official = endpoint.startswith(OFFICIAL + "/")
     pool = endpoint.startswith(pool_client.ORIGIN + "/")
-    mirror = secondary_origin() or os.getenv("FXEMBED_PROFILE_ORIGIN", "").rstrip("/")
-    if not pool and not official and not (mirror and endpoint.startswith(mirror + "/")):
-        return _request_json(endpoint, params, headers)
+    if _pool_mode.get() == "primary" and not pool:
+        raise SourceError("Unexpected pool request", "pool_scope")
+    pace(endpoint)
+    if not pool and not official:
+        mirror = secondary_origin() or os.getenv("FXEMBED_PROFILE_ORIGIN", "").rstrip("/")
+        if not (mirror and endpoint.startswith(mirror + "/")):
+            return _request_json(endpoint, params, headers)
     attempt = _attempt.get()
-    if pool:
-        attempt = provider_limit.Request(False, pool=True)
-    elif attempt is None or attempt.official != official:
-        attempt = provider_limit.Request(official)
+    if attempt is None or attempt.official != official or pool != (attempt.provider == provider_limit.POOL):
+        attempt = provider_limit.Request(official, pool=pool)
     # Library callers outside the queue have no database transaction or lease.
     # Workers always recheck the durable deadline after host pacing instead.
     if not attempt.durable:
@@ -374,6 +411,7 @@ def _request_json(endpoint, params, headers, attempt=None):
                         attempt.body(reason)
                     if (
                         not attempt.delay
+                        and attempt.provider != provider_limit.POOL
                         and response.status in (401, 403, 404, 410)
                         and not params.get("cursor")
                     ):
@@ -398,17 +436,39 @@ def _request_json(endpoint, params, headers, attempt=None):
             return obj
 
 
-def _pool_page(exc, path, params):
-    """An optional mirror supplement can never replace the original failure."""
-    if getattr(exc, "provider", None) != provider_limit.MIRROR or not pool_client.available(exc):
-        return None
+def _read_pool(path, params):
     request = pool_client.prepare(path, params)
     if not request:
+        raise SourceError("Pool configuration unavailable", "pool_unavailable")
+    recorder = _pool_recorder.get()
+    if _pool_mode.get() == "optional" and callable(recorder):
+        _pool_recorder.set(_POOL_SPENT)
+        recorder(path)
+    data = request_json(*request)
+    if not isinstance(data, dict):
+        raise SourceError("Invalid pool response", "invalid_response", retryable=True)
+    code = response_code(data)
+    if code >= 400:
+        raise UpstreamError(code)
+    if code != 200 or is_recommendation(data):
+        raise SourceError("Invalid pool response", "invalid_response", retryable=True)
+    if not pool_client.public_result(data):
+        raise SourceError("Nonpublic pool response", "pool_restricted")
+    return data
+
+
+def _pool_page(exc, path, params):
+    """An optional public supplement can never replace the original failure."""
+    if (
+        _pool_mode.get() != "optional"
+        or _pool_recorder.get() is _POOL_SPENT
+        or getattr(exc, "provider", None) not in (provider_limit.OFFICIAL, provider_limit.MIRROR)
+        or not pool_client.available(exc)
+    ):
         return None
     try:
-        data = request_json(*request)
-        if response_code(data) != 200 or is_recommendation(data) or not pool_client.public_result(data):
-            return None
+        with _public_origin(pool_client.ORIGIN):
+            data = _read_pool(path, params)
         return {**data, "cursor": None, "partial": True}
     except (provider_limit.Waiting, UpstreamError, SourceError, OSError, urllib3.exceptions.HTTPError):
         return None
@@ -625,6 +685,10 @@ def _verify_suspension(name, uid, *, reported=False):
 def public_profile(name, *, secondary_only=False, official_only=False, prior_uid=None):
     """A mirror is operator-configured, never supplied by a crawl request."""
     handle(name)
+    if _pool_mode.get() == "primary":
+        with _public_origin(pool_client.ORIGIN):
+            path = "/2/profile/" + name
+            return _parse_profile(_read_pool(path, {}), path, name, prior_uid)
     primary = OFFICIAL
     mirror = secondary_origin() or os.getenv("FXEMBED_PROFILE_ORIGIN", "").rstrip("/")
     origins = [primary]
@@ -650,9 +714,15 @@ def public_profile(name, *, secondary_only=False, official_only=False, prior_uid
                 raise primary_failure
             if getattr(exc, "retry_after", 0):
                 raise
-            if origin == secondary_origin() and not getattr(primary_failure, "pool_blocked", False):
+            if (
+                not official_only and origin == origins[-1] and can_try_alternative(exc)
+                and not getattr(exc, "pool_blocked", False)
+                and not getattr(primary_failure, "pool_blocked", False)
+                and getattr(primary_failure, "code", None) != "profile_unconfirmed"
+            ):
                 path = "/2/profile/" + name
-                supplement = _pool_page(exc, path, {})
+                candidate = exc if pool_client.available(exc) else primary_failure
+                supplement = _pool_page(candidate, path, {})
                 if supplement:
                     try:
                         return _parse_profile(supplement, path, name, prior_uid)
@@ -802,8 +872,45 @@ def _supplement_comments(
     return {**data, key: original[key]}, alternate
 
 
+def _primary_conversation(target, cursor, conversation):
+    if cursor is not None or conversation.ranking not in ("likes", "recency"):
+        raise SourceError("Pool does not consume cursors or custom rankings", "pool_scope")
+    params = {"ranking_mode": conversation.ranking}
+    data = _read_pool("/2/conversation/" + identifier(target), params)
+    _, items = _parse_status(data, pool_client.ORIGIN, "2/conversation/", "status", target, params)
+    replies = data.get("replies")
+    if replies is not None and (
+        not isinstance(replies, list) or any(not isinstance(row, dict) for row in replies)
+    ):
+        raise SourceError("Invalid pool replies", "invalid_response", retryable=True)
+    count = data["status"].get("replies")
+    reported = type(count) is int and 0 <= count < 2**63
+    if reported:
+        conversation.reported = count
+    direct = {
+        row["id"] for row in replies or []
+        if isinstance(row, dict) and not is_recommendation(row)
+        and isinstance(row.get("id"), str) and row["id"] != target and reply_parent(row) == target
+    }
+    tokens = data.get("cursor")
+    conversation.pool_supplement = bool(
+        items[0].get("complete") is False or data.get("partial") or data.get("truncated")
+        or data.get("has_next_page") or data.get("next_cursor")
+        or (any(tokens.values()) if isinstance(tokens, dict) else tokens)
+        or not reported or replies is None or len(direct) != count
+    )
+    conversation.endpoint = "fxembed-v2-conversation"
+    conversation.mirror = False
+    conversation.has_replies = replies is not None
+    # This lane never owns pagination. Omit provider-specific continuation fields.
+    return {k: v for k, v in data.items() if k not in ("cursor", "next_cursor", "has_next_page")}, items
+
+
 def public_status(target, cursor, conversation):
     """Try equivalent public endpoints only on page one, under one request budget."""
+    if _pool_mode.get() == "primary":
+        with _public_origin(pool_client.ORIGIN):
+            return _primary_conversation(target, cursor, conversation)
     routes = status_routes()
     mirror = secondary_origin()
     if cursor and conversation.mirror and not mirror:
@@ -867,7 +974,7 @@ def public_status(target, cursor, conversation):
                 if getattr(exc, "pool_blocked", False):
                     pool_candidate = False
                 elif (
-                    pool_candidate is None and origin == mirror and pool_client.available(exc)
+                    pool_candidate is None and pool_client.available(exc)
                     and name in ("fxembed-v2-conversation", "fxembed-v2-status")
                 ):
                     pool_candidate = (exc, name, path, key, params)
@@ -1026,6 +1133,21 @@ class MirrorPage:
         return self.token
 
 
+def _pool_rows(data, target):
+    if not isinstance(data.get("results"), list):
+        raise SourceError("Invalid pool timeline", "invalid_response", retryable=True)
+    rows = [
+        row for row in data["results"]
+        if isinstance(row, dict) and not is_recommendation(row)
+        and isinstance(row.get("author"), dict)
+        and (row["author"].get("id") == target[3:] if target.startswith("id:")
+             else str(row["author"].get("screen_name", "")).lower() == target.lower())
+    ]
+    if data["results"] and not rows:
+        raise SourceError("Pool timeline owner mismatched", "timeline_owner_mismatch")
+    return rows
+
+
 def fetch_page(
     source, mode, target, cursor, window=None, *, conversation=None, profile="replies", secondary=False
 ):
@@ -1036,6 +1158,10 @@ def fetch_page(
     else:
         handle(target)
     items = []
+    if _pool_mode.get() == "primary" and (
+        source != "fxembed" or mode not in ("timeline", "status") or cursor is not None
+    ):
+        raise SourceError("Unsupported pool request", "pool_scope")
     if source == "fxembed" and mode == "status":
         conversation = conversation or Conversation()
         data, items = public_status(target, cursor, conversation)
@@ -1065,6 +1191,14 @@ def fetch_page(
             if cursor:
                 raise SourceError("Missing replies on continuation", "missing_replies", retryable=True)
             return items, None
+    elif _pool_mode.get() == "primary":
+        if not secondary or not target.startswith("id:") or profile not in ("replies", "statuses", "media"):
+            raise SourceError("Unsupported pool listing", "pool_scope")
+        route = "statuses" if profile == "replies" else profile
+        params = {"with_replies": "true"} if profile == "replies" else {}
+        with _public_origin(pool_client.ORIGIN):
+            rows = _pool_rows(_read_pool(f"/2/profile/{target}/{route}", params), target)
+        next_cursor = None
     elif source == "fxembed":
         if mode == "window":
             raise SourceError("Date search needs the configured search provider")
@@ -1104,15 +1238,12 @@ def fetch_page(
             # Keep the mirror route failure visible, even if another provider
             # happens to return a usable first page.
             data = _pool_page(exc, "/2/" + path, params)
-            if not data or not isinstance(data.get("results"), list):
+            if not data:
                 raise
-            rows = [
-                row for row in data["results"]
-                if isinstance(row, dict) and not is_recommendation(row)
-                and isinstance(row.get("author"), dict)
-                and (row["author"].get("id") == target[3:] if target.startswith("id:")
-                     else str(row["author"].get("screen_name", "")).lower() == target.lower())
-            ]
+            try:
+                rows = _pool_rows(data, target)
+            except SourceError:
+                raise exc from None
             if not rows:
                 raise
         if secondary and isinstance(rows, list):
