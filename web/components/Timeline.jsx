@@ -9,12 +9,12 @@ import Share from "./Share";
 import { actionIcon, AuthorCard, PostMenu } from "./PostMenus";
 import {
   readFeed,
-  rememberPostMarks,
   saveFeed,
   forgetPosts,
   prunePages,
   switchTab,
 } from "./reading-position";
+import { useConfirmedMarks, usePostMarks } from "./usePostMarks";
 import { PostCleanupButton, useInlineCleanup } from "./InlineCleanup";
 import { useViewState } from "./useViewMemory";
 import { useReadingResource } from "./useReadingResource";
@@ -525,7 +525,7 @@ function SnapshotCount({ value, label }) {
   ) : null;
 }
 
-function MarkButton({ type, active, busy, toggle, size, count }) {
+function MarkButton({ type, active, toggle, size, count }) {
   const like = type === "liked";
   const label = like
     ? active
@@ -541,9 +541,8 @@ function MarkButton({ type, active, busy, toggle, size, count }) {
       aria-label={label}
       title={label}
       aria-pressed={active}
-      disabled={busy}
       className={
-        "group/mark inline-flex h-9 min-w-9 shrink-0 items-center justify-center transition-colors duration-200 disabled:opacity-100 " +
+        "group/mark inline-flex h-9 min-w-9 shrink-0 items-center justify-center transition-colors duration-200 " +
         (like
           ? "hover:text-liked focus-visible:text-liked aria-pressed:text-liked"
           : "hover:text-accent focus-visible:text-accent aria-pressed:text-accent")
@@ -589,35 +588,13 @@ function MarkButton({ type, active, busy, toggle, size, count }) {
   );
 }
 
-function usePostActions({ post, onMarks, detail, replyCount }) {
-  const [pending, setPending] = useState(null);
-  const [error, setError] = useState("");
-  const busy = !!pending;
-  const toggle = async (key) => {
-    if (busy) return;
-    setError("");
-    const values = { [key]: !post[key] };
-    setPending(values);
-    try {
-      await mutate(postUrl(post.id) + "/marks", "PUT", values);
-      rememberPostMarks(post.id, values);
-      onMarks(post.id, values);
-      if (key === "bookmarked")
-        window.dispatchEvent(new CustomEvent("archive-bookmark", { detail: values.bookmarked }));
-      return true;
-    } catch (e) {
-      setError(e.message);
-    } finally {
-      setPending(null);
-    }
-  };
-  const current = pending ? { ...post, ...pending } : post;
+function usePostActions({ post, detail, replyCount }) {
+  const { current, toggle, error } = usePostMarks(post);
   const size = detail ? 22.5 : 18.75;
   const metrics = post.metrics || {};
   const share = (
     <Share
       post={current}
-      busy={busy}
       toggle={toggle}
       size={size}
       error={error}
@@ -629,7 +606,6 @@ function usePostActions({ post, onMarks, detail, replyCount }) {
       count={detail ? metrics.bookmarks : undefined}
       size={size}
       active={!!current.bookmarked}
-      busy={busy}
       toggle={toggle}
     />
   );
@@ -673,7 +649,6 @@ function usePostActions({ post, onMarks, detail, replyCount }) {
           count={metrics.likes}
           size={size}
           active={!!current.liked}
-          busy={busy}
           toggle={toggle}
         />
         {(stage || (!detail && !panel)) && metrics.views != null && (
@@ -692,14 +667,12 @@ function usePostActions({ post, onMarks, detail, replyCount }) {
               count={detail || panel ? metrics.bookmarks : undefined}
               size={size}
               active={!!current.bookmarked}
-              busy={busy}
               toggle={toggle}
             />
           )}
           <Share
             post={current}
             panel={panel}
-            busy={busy}
             toggle={toggle}
             size={size}
             error={error}
@@ -712,15 +685,14 @@ function usePostActions({ post, onMarks, detail, replyCount }) {
   return { renderActions, error, bookmark, share };
 }
 
-function ClipActions({ post, onMarks, mode }) {
-  const { renderActions } = usePostActions({ post, onMarks });
+function ClipActions({ post, mode }) {
+  const { renderActions } = usePostActions({ post });
   return renderActions(mode);
 }
 
 function PostCard({
   post,
   detail = false,
-  onMarks,
   quote,
   tile,
   videoFeed,
@@ -739,14 +711,13 @@ function PostCard({
   const metrics = post.metrics || {};
   const { renderActions, error, bookmark, share } = usePostActions({
     post,
-    onMarks,
     detail,
     replyCount,
   });
   const clips = videoFeed && {
     ...videoFeed,
     actionsFor: (other, mode) => (
-      <ClipActions key={other.id} post={other} onMarks={onMarks} mode={mode} />
+      <ClipActions key={other.id} post={other} mode={mode} />
     ),
   };
   const avatar = author.id ? (
@@ -1073,7 +1044,13 @@ function FeedResults({
   const cleanup = useInlineCleanup();
   const [busy, setBusy] = useState(false);
   const [moreError, setMoreError] = useState("");
-  const [marks, setMarks] = useState({});
+  const marks = useConfirmedMarks((values) => {
+    if (
+      (section === "likes" && values.liked === false) ||
+      (section === "bookmarks" && values.bookmarked === false)
+    )
+      updateCount();
+  });
   useLayoutEffect(() => {
     saveFeed(
       endpoint,
@@ -1179,14 +1156,6 @@ function FeedResults({
             quote={byId.get(p.quoteId)}
             key={p.eventId || p.id}
             post={p}
-            onMarks={(id, values) => {
-              setMarks((old) => ({ ...old, [id]: { ...old[id], ...values } }));
-              if (
-                (section === "likes" && values.liked === false) ||
-                (section === "bookmarks" && values.bookmarked === false)
-              )
-                updateCount();
-            }}
           />
         ))}
       </div>
@@ -1292,9 +1261,7 @@ export function PostDetail({ id, revision, retry }) {
     if (anchor === "versions") el.open = true;
     el.scrollIntoView();
   }, [original, restored]);
-  const [marks, setMarks] = useState({});
-  const onMarks = (id, value) =>
-    setMarks((old) => ({ ...old, [id]: { ...old[id], ...value } }));
+  const marks = useConfirmedMarks();
   const parentId = data?.post.replyTo;
   const fallback = useReadingResource(
     parentId && data.parent === undefined ? postUrl(parentId) : null,
@@ -1348,7 +1315,6 @@ export function PostDetail({ id, revision, retry }) {
             <PostCard
               post={{ ...parent, ...marks[parent.id] }}
               connected
-              onMarks={onMarks}
             />
           )}
           <div className={parent ? "min-h-[calc(100dvh-53px)]" : undefined}>
@@ -1356,7 +1322,6 @@ export function PostDetail({ id, revision, retry }) {
               detail
               post={{ ...data.post, ...marks[id] }}
               linkedAbove={!!parent}
-              onMarks={onMarks}
               parent={
                 parent?.author ??
                 (data.parent === null || fallback.error ? null : undefined)
@@ -1389,7 +1354,6 @@ export function PostDetail({ id, revision, retry }) {
                     >
                       <PostCard
                         post={{ ...p, ...marks[p.id] }}
-                        onMarks={onMarks}
                         connected={
                           next?.replyTo === p.id &&
                           !next.unavailable &&

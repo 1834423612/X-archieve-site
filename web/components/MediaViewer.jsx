@@ -13,6 +13,7 @@ import {
   UnavailableReply,
 } from "./Shared";
 import useClipNavigation from "./useClipNavigation";
+import { useMarkSnapshot } from "./usePostMarks";
 import { mediaStatusLabel } from "./useMediaAvailability";
 import { useInlineCleanup } from "./InlineCleanup";
 import { menuItem, PostPopover } from "./PostMenus";
@@ -782,6 +783,7 @@ export default function MediaViewer(view) {
   }, [close]);
   const item = items[index];
   const video = item.kind === "video";
+  const markError = useMarkSnapshot(post?.id)?.error;
   const url = localMedia(item.url);
   const panel = !!post && desktop;
   const pullToClose = !desktop && !video && url ? dismiss : null;
@@ -959,6 +961,14 @@ export default function MediaViewer(view) {
       }}
     >
       <div className={styles.stage + " relative flex min-w-0 flex-1 flex-col"}>
+        {markError && !controlsHidden && (
+          <p
+            role="alert"
+            className="pointer-events-none absolute inset-x-4 top-[calc(64px+env(safe-area-inset-top))] z-20 mx-auto w-fit max-w-[90%] rounded-2xl bg-black/80 px-4 py-2 text-sm text-white"
+          >
+            {markError}
+          </p>
+        )}
         <div
           inert={controlsHidden}
           aria-hidden={controlsHidden}

@@ -129,7 +129,7 @@ export function rememberPostMarks(id, values) {
             ...page,
             post: update(page.post),
             parent: update(page.parent),
-            replies: page.replies.map(update),
+            replies: page.replies?.map(update),
           };
       }
     }

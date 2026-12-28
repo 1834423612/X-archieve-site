@@ -4,7 +4,7 @@ import Icon from "./Icon";
 import { actionIcon, menuItem, PostPopover } from "./PostMenus";
 import { field } from "./styles";
 
-export default function Share({ post, toggle, busy, size = 18, error, panel }) {
+export default function Share({ post, toggle, size = 18, error, panel }) {
   const [notice, setNotice] = useState("");
   const [fallback, setFallback] = useState("");
   async function copy() {
@@ -43,9 +43,9 @@ export default function Share({ post, toggle, busy, size = 18, error, panel }) {
           <button
             className={menuItem}
             type="button"
-            disabled={busy}
-            onClick={async () => {
-              if (await toggle("bookmarked")) close();
+            onClick={() => {
+              toggle("bookmarked");
+              close();
             }}
           >
             <Icon
