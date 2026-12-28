@@ -29,7 +29,12 @@ JOINS = sql.SQL(""" LEFT JOIN targets pt ON jobs.job_type='timeline' AND pt.hand
              ELSE coalesce(pp.author_user_id,jobs.payload->>'userId',jobs.payload->>'checkpointOwner',
                  jobs.payload->>'replyOwnerId') END AS uid,
         coalesce(jobs.payload->>'handle',jobs.payload->>'replyHandle') AS handle) subject
-    LEFT JOIN (
+    LEFT JOIN recent ON recent.kind=jobs.job_type
+        AND recent.subject_key=CASE WHEN jobs.job_type='status' THEN jobs.payload->>'id'
+                                   ELSE coalesce('uid:'||pt.user_id,pt.handle) END""")
+
+# A plain aggregated join can be rescanned for every eligible timeline.
+RECENT = sql.SQL("""recent AS MATERIALIZED (
         SELECT j.job_type AS kind,
             CASE WHEN j.job_type='status' THEN j.payload->>'id'
                  ELSE coalesce('uid:'||coalesce(j.payload->>'anchorUserId',j.payload->>'userId',rt.user_id),
@@ -49,9 +54,7 @@ JOINS = sql.SQL(""" LEFT JOIN targets pt ON jobs.job_type='timeline' AND pt.hand
                           WHERE s.job_id=j.job_id AND s.source='pool'),j.updated_at)
                 >now()-interval '10 minutes'
         GROUP BY 1,2
-    ) recent ON recent.kind=jobs.job_type
-        AND recent.subject_key=CASE WHEN jobs.job_type='status' THEN jobs.payload->>'id'
-                                   ELSE coalesce('uid:'||pt.user_id,pt.handle) END""")
+    ), """)
 
 # A local transport backoff can use another endpoint. Explicit provider waits
 # and target holds are applied by the shared claim query before leasing.

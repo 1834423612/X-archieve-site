@@ -1,8 +1,8 @@
 """Real isolated PostgreSQL queue and storage lifecycle, synthetic edge transport."""
 import json
 import os
-from pathlib import Path
 import tempfile
+from pathlib import Path
 from unittest import TestCase
 from unittest.mock import MagicMock, patch
 
@@ -112,6 +112,41 @@ class EdgeQueue(TestCase):
             row = self.conn.execute("SELECT * FROM jobs WHERE job_id=%s",(job["job_id"],)).fetchone()
             self.assertEqual((row["state"], row["last_error_code"]), (state, "edge_"+code.lower()))
             self.job = jobs.claim(self.conn, lane="download")
+
+    def test_direct_rescue_requires_repeated_1102_and_host_permission(self):
+        from worker import media_fallback
+        with tempfile.TemporaryDirectory() as tmp, patch.object(media_fallback, "STATE", Path(tmp)/"policy"), \
+             patch.object(media_fallback, "device", return_value="laptop") as device, \
+             patch.object(jobs, "ROOT", Path(tmp)), patch.object(jobs, "download") as download, \
+             patch.object(media, "_inspect", return_value=(SHA, 42, "image/png", (5, 3, None, None))), \
+             patch.object(media, "put", return_value=None) as put:
+            self.request.side_effect = edge_media.EdgeError("RESOURCE_LIMIT", True)
+            self.job.update(last_error_code="edge_resource_limit", attempts=2)
+            with self.assertRaises(edge_media.EdgeError):
+                jobs.process(self.db, self.job)
+            media_fallback.configure(2)
+            self.assertEqual(media_fallback.limit(), 2)
+            device.return_value = "server"
+            self.assertEqual(media_fallback.limit(), 0)
+            with self.assertRaises(edge_media.EdgeError):
+                jobs.process(self.db, self.job)
+            device.return_value = "laptop"
+            for previous, error in [(None, "RESOURCE_LIMIT"), ("edge_protocol", "RESOURCE_LIMIT"),
+                                    ("edge_resource_limit", "BUSY"), ("edge_resource_limit", "AUTH"),
+                                    ("edge_resource_limit", "UPSTREAM_429")]:
+                self.request.side_effect = edge_media.EdgeError(error, True)
+                self.job["last_error_code"] = previous
+                with self.assertRaises(edge_media.EdgeError):
+                    jobs.process(self.db, self.job)
+            download.assert_not_called()
+            self.request.side_effect = edge_media.EdgeError("RESOURCE_LIMIT", True)
+            jobs.process(self.db, self.job)
+            download.assert_called_once()
+            put.assert_called_once()
+            row = self.conn.execute("SELECT state,payload FROM jobs WHERE job_id=%s",(self.job["job_id"],)).fetchone()
+            self.assertEqual((row["state"],row["payload"]["mediaRecovery"]), ("succeeded","edge_resource_limit"))
+            media_fallback.configure(0)
+            self.assertEqual(media_fallback.limit(), 0)
 
 
 class EdgeTransport(TestCase):

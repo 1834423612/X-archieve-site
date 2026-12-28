@@ -26,7 +26,7 @@ from PIL import Image
 from psycopg import Pipeline
 
 from .database import ROOT
-from .ingest import guard, queue, retire_unused
+from .ingest import LOCK, guard, queue, retire_unused
 from .video import capture_hls, probe_video
 from .video_recovery import VideoValidationError, video_scope
 
@@ -300,6 +300,10 @@ def attach(db, vid, sha, restore_verified=False):
 
 def plan_upload(db, vid, sha, size, mime, restore_verified=False):
     guard(db)
+    return _plan_upload(db, vid, sha, size, mime, restore_verified)
+
+
+def _plan_upload(db, vid, sha, size, mime, restore_verified):
     if not variant_info(db, vid):
         return None, False
     existing = db.execute(
@@ -327,6 +331,10 @@ def plan_upload(db, vid, sha, size, mime, restore_verified=False):
 
 def finish_upload(db, vid, r, restore_verified=False):
     guard(db)
+    return _finish_upload(db, vid, r, restore_verified)
+
+
+def _finish_upload(db, vid, r, restore_verified):
     other = db.execute(
         """SELECT replica_id FROM object_replicas WHERE object_sha256=%s AND state='verified'
                         AND NOT retired AND replica_id<>%s LIMIT 1""",
@@ -392,24 +400,48 @@ def publish_file(
     )
 
 
+def _publication_guard(db, vid, sha):
+    # Other writers (deletion, exclusions, recovery, backups) still take the
+    # exclusive archive guard. Concurrent publishers can only race on the
+    # same variant or on a digest they attach/retire. Lock both old and new
+    # hashes in a stable order, in a fresh snapshot after the variant lock.
+    db.execute("SELECT pg_advisory_xact_lock_shared(%s)", (LOCK,))
+    db.execute("SELECT pg_advisory_xact_lock(735399404,hashtext(%s))", (str(vid),))
+    db.execute(
+        """SELECT pg_advisory_xact_lock(735399405, key) FROM (
+              SELECT hashtext(%s) AS key
+              UNION SELECT hashtext(object_sha256) FROM media_variants
+                    WHERE variant_id=%s AND object_sha256 IS NOT NULL
+              ORDER BY key
+           ) digests""", (sha, vid),
+    )
+
+
 def publish_inspected(
     db, vid, inspection, upload, *, durable, validate_lease, complete_job, restore_verified=False
 ):
     """One reservation, deduplication and recovery protocol for both transports."""
     sha, size, mime, metadata = inspection
+
+    def lock_and_validate():
+        if durable and validate_lease and not restore_verified:
+            _publication_guard(db, vid, sha)
+        else:
+            guard(db)
+        if validate_lease:
+            validate_lease(db)
+
     # Group adjacent writes on a remote database. Keep the two transaction
     # boundaries around the external PUT, with a fresh lease check on each side.
     with db.pipeline() if Pipeline.is_supported() else contextlib.nullcontext():
-        guard(db)
-        if validate_lease:
-            validate_lease(db)
+        lock_and_validate()
         width, height, duration, codec = metadata
         db.execute(
             """UPDATE media_variants SET width=%s,height=%s,duration_seconds=%s,video_codec=%s,
                source_content_type=%s WHERE variant_id=%s""",
             (width, height, duration, codec, mime, vid),
         )
-        r, fresh = plan_upload(db, vid, sha, size, mime, restore_verified)
+        r, fresh = _plan_upload(db, vid, sha, size, mime, restore_verified)
         if not fresh:
             if complete_job:
                 complete_job(db)
@@ -422,13 +454,11 @@ def publish_inspected(
     try:
         etag = upload(r)
         with db.pipeline() if Pipeline.is_supported() else contextlib.nullcontext():
-            guard(db)
-            if validate_lease:
-                validate_lease(db)
+            lock_and_validate()
             if etag:
                 db.execute("UPDATE object_replicas SET provider_etag=%s WHERE replica_id=%s",
                            (etag, r["replica_id"]))
-            result = finish_upload(db, vid, r, restore_verified)
+            result = _finish_upload(db, vid, r, restore_verified)
             if complete_job:
                 complete_job(db)
         if durable:
@@ -592,8 +622,17 @@ def reap_uploads(db):
     guard(db)
     _repair_gc(db)
     root = intent_dir(db)
+    # The exclusive guard prevents new reservations while we sweep. Check
+    # in-flight generations in one round trip rather than twice per upload.
+    pending = db.execute(
+        """SELECT replica_id,backend,storage_name,location_key,object_sha256,
+                  pg_try_advisory_xact_lock(735399402,hashtext(location_key)) AS available
+           FROM object_replicas WHERE state='pending' AND NOT retired AND backend=%s""",
+        (os.getenv("ARCHIVE_STORAGE", "local"),),
+    ).fetchall()
+    active = {r["location_key"].rsplit("/", 1)[-1] for r in pending if not r["available"]}
     for path in root.glob("*"):
-        if not re.fullmatch(r"[0-9a-f]{32}(?:\.recheck)?", path.name):
+        if path.stem in active or not re.fullmatch(r"[0-9a-f]{32}(?:\.recheck)?", path.name):
             continue
         try:
             _reap_intent(db, path)
@@ -608,19 +647,12 @@ def reap_uploads(db):
             with contextlib.suppress(OSError):
                 retry = time.time() + 900
                 os.utime(path, (retry, retry), follow_symlinks=False)
-    pending = db.execute(
-        """SELECT replica_id,backend,storage_name,location_key,object_sha256
-           FROM object_replicas WHERE state='pending' AND NOT retired AND backend=%s""",
-        (os.getenv("ARCHIVE_STORAGE", "local"),),
-    ).fetchall()
     for row in pending:
         try:
             _managed_location(row)
         except (ValueError, OSError):
             continue
-        if db.execute(
-            "SELECT pg_try_advisory_xact_lock(735399402,hashtext(%s)) AS ok", (row["location_key"],)
-        ).fetchone()["ok"]:
+        if row["available"]:
             db.execute(
                 "UPDATE object_replicas SET retired=true WHERE replica_id=%s", (row["replica_id"],)
             )

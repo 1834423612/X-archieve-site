@@ -9,6 +9,8 @@ from psycopg.conninfo import conninfo_to_dict, make_conninfo
 from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
 
+from .media_queue import MAX_MEDIA_SESSIONS, lane_count
+
 ROOT = Path(__file__).resolve().parents[1]
 
 # Binary psycopg can bundle an OpenSSL built with a different default CA
@@ -110,7 +112,9 @@ def service_connections():
         url,
         kwargs={**_options, **(tcp or {})},
         min_size=3,
-        max_size=12,
+        # A transfer can own one session across R2 I/O. Preserve the existing
+        # budget for the API, non-media queues and heartbeat renewals.
+        max_size=12 + min(MAX_MEDIA_SESSIONS, lane_count()),
         max_idle=_IDLE_LIMIT,
         timeout=12,
         reconnect_timeout=15,

@@ -32,16 +32,28 @@ class Client:
                 or not re.fullmatch(r"https://[a-zA-Z0-9.-]+/?", endpoint)
                 or not re.fullmatch(r"[!-~]{32,512}", self.token)):
             raise EdgeError("CONFIG")
+        host = endpoint.removeprefix("https://").rstrip("/")
+        clients = media._connections.get()
+        self.owned = clients is None
+        if clients is not None and "ingest" in clients:
+            previous, pool = clients["ingest"]
+            if previous == host:
+                self.pool = pool
+                return
+            clients.pop("ingest")
+            pool.close()
         self.pool = urllib3.HTTPSConnectionPool(
-            endpoint.removeprefix("https://").rstrip("/"), port=443,
-            timeout=urllib3.Timeout(connect=8, read=510), retries=False,
+            host, port=443, timeout=urllib3.Timeout(connect=8, read=510), retries=False,
         )
+        if clients is not None:
+            clients["ingest"] = (host, self.pool)
 
     def __enter__(self):
         return self
 
     def __exit__(self, *args):
-        self.pool.close()
+        if self.owned:
+            self.pool.close()
 
     def call(self, action, body):
         # Use one connection for staging and publication. Never forward site
@@ -65,7 +77,12 @@ class Client:
         if status in (401, 403):
             raise EdgeError("AUTH")
         if status == 429:
-            raise EdgeError("BUSY", True)
+            delay = str(response.headers.get("Retry-After", ""))
+            raise EdgeError("BUSY", True, min(int(delay), 86400) if re.fullmatch(r"[0-9]{1,9}", delay) else 0)
+        if status >= 500 and re.search(rb"\b(?:error code:|error)\s*1102\b", raw, re.IGNORECASE):
+            raise EdgeError("RESOURCE_LIMIT", True)
+        if status >= 500 and (len(raw) > 8192 or not raw.lstrip().startswith(b"{")):
+            raise EdgeError(f"HTTP_{status}", True)
         if len(raw) > 8192 or 300 <= status < 400:
             raise EdgeError("PROTOCOL")
         try:

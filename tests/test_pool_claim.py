@@ -27,6 +27,15 @@ class PoolClaimTests(TestCase):
     def take(self):
         return jobs.claim(self.db, lane="pool")
 
+    def test_pool_history_is_materialized_once_per_claim(self):
+        class Trace:
+            def execute(inner, stmt, args=()):
+                text = stmt if isinstance(stmt, str) else stmt.as_string(self.db)
+                if "candidate AS (" in text:
+                    self.assertIn("recent AS MATERIALIZED", text)
+                return self.db.execute(stmt, args)
+        self.assertIsNone(jobs.claim(Trace(), lane="pool"))
+
     def timeline(self, handle="reader", uid="9", **payload):
         self.db.execute(
             "INSERT INTO targets(handle,user_id,state,source) VALUES (%s,%s,'syncing','fxembed')",

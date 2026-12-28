@@ -6,6 +6,7 @@ import threading
 import uuid
 from contextlib import contextmanager, nullcontext
 from datetime import datetime
+from functools import lru_cache
 from pathlib import Path
 from time import monotonic
 
@@ -16,6 +17,8 @@ from psycopg.types.json import Jsonb
 from . import (
     edge_media,
     handoff,
+    media,
+    media_fallback,
     mirror_progress,
     pool_client,
     pool_progress,
@@ -31,7 +34,7 @@ from . import (
 )
 from .database import ROOT, connect, migrate
 from .export_jobs import build_export, reap_exports, wait_for_export
-from .ingest import digest, guard, ingest_page, queue, save_public_profile
+from .ingest import LOCK, digest, guard, ingest_page, queue, save_public_profile
 from .media import (
     UpstreamError,
     collect_replica,
@@ -42,6 +45,7 @@ from .media import (
     reap_uploads,
     variant_info,
 )
+from .media_queue import DownloadWindow, lane_count, media_sessions
 from .remote_state import record_failure, record_success
 from .sources import (
     Conversation,
@@ -94,7 +98,7 @@ def source_workers():
     return max(1, min(2, int(os.getenv("ARCHIVE_SOURCE_WORKERS", "1"))))
 
 
-def claim(db, *, lane="all"):
+def claim(db, *, lane="all", allow_recovery=True):
     jobs = _LANES[lane]
     active = sql.SQL("")
     if lane == "mirror" and not secondary_origin():
@@ -104,7 +108,13 @@ def claim(db, *, lane="all"):
     if lane in ("pool", "mirror", "source", "archive", "all") and (
         secondary_origin() or source_workers() > 1 or pool_client.enabled()
     ):
-        guard(db)
+        if lane in ("pool", "mirror"):
+            # Serialize decisions about source owners with each other and
+            # exclusive archive writers, without blocking unrelated R2 receipts.
+            db.execute("SELECT pg_advisory_xact_lock_shared(%s)", (LOCK,))
+            db.execute("SELECT pg_advisory_xact_lock(735399406)")
+        else:
+            guard(db)
         # Resolve the handful of active leases once, not once per pair of
         # candidate and active job. Use the same precedence as public_job_owner.
         active = sql.SQL("""active AS MATERIALIZED (
@@ -135,6 +145,7 @@ def claim(db, *, lane="all"):
     if lane in ("mirror", "source", "archive", "all") and pool_client.enabled():
         jobs += pool_transfer.AVAILABLE
     if lane == "pool":
+        active += pool_progress.RECENT
         health_join, health_rank = pool_progress.JOINS, pool_progress.RANK
         due = sql.SQL("TRUE") + pool_progress.ELIGIBLE
         provider = sql.SQL("'fxembed_pool'")
@@ -169,12 +180,23 @@ def claim(db, *, lane="all"):
     due = handoff.eligible(lane, due)
     if lane in ("source", "archive", "all", "mirror", "pool"):
         jobs += source_review.eligible(provider)
+    # The download predicate and sort key match jobs_download_claim_idx.
+    # Source-only conditions involving now() would force a full backlog sort.
+    group_rank = reply_rank = sql.SQL("")
+    if lane == "download":
+        jobs += sql.SQL(" AND jobs.state IN ('ready','leased')")
+        if not allow_recovery:
+            jobs += sql.SQL(" AND jobs.last_error_code IS DISTINCT FROM 'edge_resource_limit'")
+    else:
+        group_rank = sql.SQL("CASE WHEN job_type IN ('download','gc') THEN 0 ELSE 1 END,")
+        reply_rank = sql.SQL("""WHEN jobs.job_type='status' AND jobs.payload ?| ARRAY['replyQueue','replyRechecks']
+              AND jobs.run_after<=now()-interval '5 minutes' THEN least(priority,99)""")
     return db.execute(
         sql.SQL("""WITH {}candidate AS (
         SELECT jobs.job_id FROM jobs {} WHERE {} AND attempts<max_attempts AND {}
           AND NOT EXISTS (SELECT FROM provider_cooldowns WHERE provider={}
                           AND retry_at>now())
-        ORDER BY CASE WHEN job_type IN ('download','gc') THEN 0 ELSE 1 END,
+        ORDER BY {}
           CASE
             WHEN jobs.payload->>'forceNext'='single' THEN least(priority,70)
             WHEN jobs.payload->>'forceNext'='batch' THEN least(priority,80)
@@ -184,14 +206,15 @@ def claim(db, *, lane="all"):
             WHEN jobs.last_error_code='source_check' THEN least(priority,90)
             -- A steady stream of account syncs must not starve the bounded
             -- comment queue. Only age due work, never relax admission gates.
-            WHEN jobs.job_type='status' AND jobs.payload ?| ARRAY['replyQueue','replyRechecks']
-              AND jobs.run_after<=now()-interval '5 minutes' THEN least(priority,99)
+            {}
             ELSE priority END,{} run_after,job_id
         FOR UPDATE OF jobs SKIP LOCKED LIMIT 1)
         UPDATE jobs j SET state='leased',lease_token=lease_token+1,lease_until=now()+interval '15 minutes',
           payload=CASE WHEN j.payload ? 'forceNext' THEN j.payload-'forceNext' ELSE j.payload END,
           lease_owner=%s,attempts=attempts+CASE WHEN %s AND j.job_type='timeline' THEN 0 ELSE 1 END,updated_at=now()
-        FROM candidate c WHERE j.job_id=c.job_id RETURNING j.*""").format(active, health_join, jobs, due, provider, health_rank),
+        FROM candidate c WHERE j.job_id=c.job_id RETURNING j.*""").format(
+            active, health_join, jobs, due, provider, group_rank, reply_rank, health_rank
+        ),
         ((lane + "-" if lane in ("mirror", "pool") else "") + uuid.uuid4().hex, lane in ("mirror", "pool")),
     ).fetchone()
 
@@ -1403,6 +1426,10 @@ def _save_download(db, job, variant, path):
         publish(exc.code)
 
 
+def _downloadable(v):
+    return v and v["source_url"] and v["state"] not in ("verified", "not_selected", "unavailable")
+
+
 def _edge_download(db, job, variant):
     vid = job["media_variant_id"]
 
@@ -1415,21 +1442,56 @@ def _edge_download(db, job, variant):
                 ))):
             raise LostLease()
 
-    with heartbeat(job), edge_media.Client() as client:
-        staged = client.stage(variant)
-        try:
+    @contextmanager
+    def session():
+        with (media_sessions if db is None else nullcontext()), (
+            connect() if db is None else nullcontext(db)
+        ) as conn:
+            try:
+                yield conn
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+
+    def publish(inspection, write, *, direct=False):
+        def complete(conn):
+            release(conn, job, "succeeded")
+            if direct:
+                conn.execute(
+                    """UPDATE jobs SET payload=payload || '{"mediaRecovery":"edge_resource_limit"}'::jsonb
+                       WHERE job_id=%s""", (job["job_id"],),
+                )
+
+        with session() as conn:
             publish_inspected(
-                db, vid, staged.inspection, staged.publish, durable=True,
-                validate_lease=check, complete_job=lambda conn: release(conn, job, "succeeded"),
+                conn, vid, inspection, write, durable=True, validate_lease=check, complete_job=complete,
             )
-            # The deduplication path can still own the archive lock. Release
-            # it before any best-effort request to discard the temporary copy.
-            db.commit()
-        except Exception:
-            db.rollback()
-            raise
-        finally:
-            staged.discard()
+
+    with heartbeat(job), edge_media.Client() as client:
+        try:
+            staged = client.stage(variant)
+            try:
+                publish(staged.inspection, staged.publish)
+            finally:
+                staged.discard()
+        except edge_media.EdgeError as exc:
+            if (exc.code != "edge_resource_limit" or job["last_error_code"] != exc.code
+                    or job["attempts"] < 2 or exc.retry_after):
+                raise
+            with media_fallback.permit() as allowed:
+                if not allowed:
+                    raise
+                # The job may have changed while waiting for a local slot.
+                with session() as conn:
+                    check(conn)
+                spool = ROOT / ".state" / "spool"
+                spool.mkdir(mode=0o700, parents=True, exist_ok=True)
+                with tempfile.NamedTemporaryFile(dir=spool, suffix=".part") as temp:
+                    path = Path(temp.name)
+                    download(variant["source_url"], path)
+                    inspection = media._inspect(path, variant["media_kind"])
+                    publish(inspection, lambda r: media.put(r, path, inspection[2]), direct=True)
 
 
 def process(db, j, *, early_profile=False):
@@ -1451,7 +1513,7 @@ def process(db, j, *, early_profile=False):
     elif kind == "download":
         vid = j["media_variant_id"]
         v = variant_info(db, vid)
-        if v and v["source_url"] and v["state"] not in ("verified", "not_selected", "unavailable"):
+        if _downloadable(v):
             db.commit()
             if edge_media.configured():
                 _edge_download(db, j, v)
@@ -1765,10 +1827,11 @@ def _maintenance_due():
         return True
 
 
-def tick(*, lane="all", stopped=None):
-    job = failure = None
+def tick(*, lane="all", stopped=None, window=None, allow_recovery=True):
+    job = failure = variant = None
+    edge = lane == "download" and edge_media.configured()
     try:
-        with connect() as db:
+        with (media_sessions if edge else nullcontext()), connect() as db:
             # Send adjacent statements without holding the archive writer lock
             # for a network round trip per statement. Only orphan/expiry scans
             # share a timer. Scheduling, leases and claims run on every poll.
@@ -1780,7 +1843,9 @@ def tick(*, lane="all", stopped=None):
                         reap_exports(db)
                 if stopped is not None and stopped.is_set():
                     return False
-                job = claim(db, lane=lane)
+                job = claim(db, lane=lane, allow_recovery=allow_recovery)
+                if edge and job:
+                    variant = variant_info(db, job["media_variant_id"])
             if job and lane == "pool":
                 job["_poolLease"] = True
             if job and lane == "mirror" and job["job_type"] == "timeline":
@@ -1794,30 +1859,44 @@ def tick(*, lane="all", stopped=None):
                 queue_metrics.flush()
             return False
         try:
-            with (
-                queue_metrics.track(job),
-                connect() as db,
-                route_health.monitor(),
-                provider_limit.monitor(),
-                pool_scope(job, db),
-            ):
-                if job.get("_poolLease") and job["job_type"] == "timeline":
-                    process_mirror(db, job, pool=True)
-                elif job.get("_mirrorLease"):
-                    process_mirror(db, job)
-                elif job.get("job_type") in ("timeline", "status") and secondary_origin():
-                    with heartbeat(job):
+            if _downloadable(variant):
+                if window and job["last_error_code"] == "edge_resource_limit":
+                    # Restore a probe if this retry took the last idle slot.
+                    window.recovery_started()
+                _edge_download(None, job, variant)
+            else:
+                with (
+                    queue_metrics.track(job),
+                    connect() as db,
+                    route_health.monitor(),
+                    provider_limit.monitor(),
+                    pool_scope(job, db),
+                ):
+                    if job.get("_poolLease") and job["job_type"] == "timeline":
+                        process_mirror(db, job, pool=True)
+                    elif job.get("_mirrorLease"):
+                        process_mirror(db, job)
+                    elif job.get("job_type") in ("timeline", "status") and secondary_origin():
+                        with heartbeat(job):
+                            process(db, job, early_profile=True)
+                    else:
                         process(db, job, early_profile=True)
-                else:
-                    process(db, job, early_profile=True)
         except (LostLease, OperationalError):
             raise
         except Exception as exc:
+            if window and isinstance(exc, edge_media.EdgeError) and exc.retryable:
+                if exc.code == "edge_resource_limit" and not exc.retry_after:
+                    window.resource_limit()
+                else:
+                    window.pressure(exc.retry_after or (5 if exc.code in ("edge_busy", "edge_upstream_429") else 1))
             # If persisting a real failure disconnects, retry its fenced write
             # after reconnecting (including any provider Retry-After).
             failure = exc
             with connect() as db:
                 handle_failure(db, job, exc)
+        else:
+            if window:
+                window.completed()
     except LostLease:
         pass
     except OperationalError as exc:
@@ -1876,10 +1955,16 @@ def run_queue(lane, stopped):
     return _run_queue(lane, stopped)
 
 
+@lru_cache(maxsize=1)
+def _download_window(count):
+    return DownloadWindow(count)
+
+
 def _run_queue(lane, stopped):
     # A database outage affects this lane's next poll, never the API or peers.
     delay = 1
     pending = None
+    window = _download_window(lane_count()) if lane == "download" and edge_media.configured() else None
     try:
         while not stopped.is_set():
             supervisor.pulse()
@@ -1887,6 +1972,20 @@ def _run_queue(lane, stopped):
                 if pending:
                     recover_lease(*pending)
                     pending = None
+                elif window:
+                    if not window.enter():
+                        stopped.wait(0.25)
+                        continue
+                    try:
+                        with window.retry_slot(media_fallback.limit()) as allowed:
+                            busy = tick(lane=lane, stopped=stopped, window=window, allow_recovery=allowed)
+                        if not busy:
+                            window.idle()
+                    except OperationalError:
+                        window.pressure()
+                        raise
+                    finally:
+                        window.leave()
                 elif not tick(lane=lane, stopped=stopped):
                     if lane == "export":
                         wait_for_export(stopped)
@@ -1908,7 +2007,7 @@ def _run_queue(lane, stopped):
 
 
 def queue_lanes():
-    count = max(0, min(4, int(os.getenv("ARCHIVE_MEDIA_WORKERS", "0"))))
+    count = lane_count()
     return (
         (["source"] * source_workers() if count else ["archive"])
         + ["export"]

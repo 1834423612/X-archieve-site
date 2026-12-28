@@ -214,6 +214,19 @@ class ReplicaGC(TestCase):
         self.assertFalse(delayed.exists())
         self.assertNotIn(("fixture", key), self.bucket.objects)
 
+    def test_sweep_skips_active_intents_in_one_pending_snapshot(self):
+        row, _ = media.plan_upload(self.db, self.second, "c"*64, 123, "image/png")
+        path = media.record_intent(self.db, row)
+        with connect() as uploader:
+            uploader.execute("SELECT pg_advisory_xact_lock(735399402,hashtext(%s))", (row["location_key"],))
+            with patch.object(media, "_reap_intent", wraps=media._reap_intent) as reap:
+                media.reap_uploads(self.db)
+                self.assertTrue(path.exists())
+                self.assertNotIn(path, [call.args[1] for call in reap.call_args_list])
+        media.reap_uploads(self.db)
+        self.assertTrue(self.db.execute("SELECT retired FROM object_replicas WHERE replica_id=%s",
+                                      (row["replica_id"],)).fetchone()["retired"])
+
     def test_pending_repair_only_handles_own_bucket_and_valid_keys(self):
         row, _ = media.plan_upload(self.db, self.second, "b" * 64, 123, "image/png")
 
