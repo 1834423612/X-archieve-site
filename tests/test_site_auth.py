@@ -227,6 +227,46 @@ class SiteAuthTests(TestCase):
             {**ordinary, **permissions},
         )
 
+    def test_admin_details_include_only_the_chosen_users_bindings_beyond_the_shared_inbox(self):
+        member = self.register().json["user"]
+        path = f"/api/auth/users/{member['id']}"
+        self.assertEqual(self.app.test_client().get(path).status_code, 401)
+        self.assertEqual(self.client.get(path).status_code, 403)
+        admin = self.app.test_client()
+        self.register(admin, username="Owner", setupCode=self.code)
+        self.db.execute(
+            """WITH others AS (
+                   INSERT INTO site_users(username,password_hash)
+                   SELECT 'fixture_' || n,'disabled' FROM generate_series(1,21) n
+                   RETURNING id
+               )
+               INSERT INTO site_bindings(owner_id,handle,state,requested_at)
+               SELECT id,'other_' || n,'pending',now()-interval '1 day'
+               FROM others CROSS JOIN generate_series(1,5) n"""
+        )
+        self.db.execute(
+            """INSERT INTO site_bindings(owner_id,handle,state,decided_at)
+               VALUES (%s,'awaiting','pending',NULL), (%s,'yes','approved',now()),
+                      (%s,'no','declined',now())""",
+            (member["id"],) * 3,
+        )
+        directory = admin.get("/api/auth/users").json
+        self.assertEqual(len(directory["users"]), 23)
+        self.assertEqual(directory["pendingCounts"][str(member["id"])], 1)
+        self.assertEqual(sum(directory["pendingCounts"].values()), 106)
+        detail = admin.get(path).json
+        self.assertEqual(set(detail), {"user", "createdAt", "bindings"})
+        self.assertEqual(detail["user"], member)
+        self.assertTrue(detail["createdAt"])
+        rows = detail["bindings"]
+        self.assertEqual(rows[0]["state"], "pending")
+        self.assertCountEqual([r["handle"] for r in rows], ["awaiting", "yes", "no"])
+        for row in rows:
+            self.assertEqual(set(row), {"id", "handle", "state", "requestedAt", "decidedAt"})
+            self.assertEqual(row["decidedAt"] is None, row["state"] == "pending")
+        self.assertEqual(admin.get("/api/auth/users/0").status_code, 404)
+        self.assertEqual(admin.get("/api/auth/session").json["user"]["role"], "admin")
+
     def test_invalid_credentials_and_privilege_injection(self):
         for bad in (
             {"role": "admin"},

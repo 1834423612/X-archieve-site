@@ -324,6 +324,7 @@ def _register(username, password, code):
 
 
 @auth.get("/users")
+@auth.get("/users/<int:user_id>")
 @auth.patch("/users/<int:user_id>")
 def users(user_id=None):
     viewer = current_user()
@@ -339,7 +340,36 @@ def users(user_id=None):
                     for row in db.execute(
                         f"SELECT {_PROFILE} FROM site_users ORDER BY id"
                     )
-                ]
+                ],
+                "pendingCounts": {
+                    str(row["owner_id"]): row["total"]
+                    for row in db.execute(
+                        """SELECT owner_id, count(*) AS total FROM site_bindings
+                           WHERE state='pending' GROUP BY owner_id"""
+                    )
+                },
+            }
+        if not 0 < user_id < 2**63:
+            return {"error": "没有找到这个用户。"}, 404
+        if request.method in ("GET", "HEAD"):
+            row = db.execute(
+                f"SELECT {_PROFILE},created_at FROM site_users WHERE id=%s", (user_id,)
+            ).fetchone()
+            if not row:
+                return {"error": "没有找到这个用户。"}, 404
+            # The global inbox is bounded. Select this owner's records directly,
+            # without opening the member's session or reading their archive.
+            bindings = db.execute(
+                """SELECT id,handle,state,requested_at AS "requestedAt",
+                          decided_at AS "decidedAt"
+                   FROM site_bindings WHERE owner_id=%s
+                   ORDER BY (state='pending') DESC,requested_at DESC,id DESC""",
+                (user_id,),
+            ).fetchall()
+            return {
+                "user": _user(row),
+                "createdAt": row["created_at"],
+                "bindings": bindings,
             }
         fields = request.get_json()
         if not fields or any(
