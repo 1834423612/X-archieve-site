@@ -8,6 +8,7 @@ import { previewText, textParts } from "./post-text.mjs";
 import Share from "./Share";
 import { actionIcon, PostMenu } from "./PostMenus";
 import { AuthorCard, AuthorHover, AuthorLink } from "./AuthorCard";
+import { postByline, RepostHeader } from "./Repost";
 import {
   readFeed,
   saveFeed,
@@ -419,6 +420,7 @@ function Quote({ id, known }) {
     visible && !removed && known === undefined ? postUrl(id) : null,
   );
   const quoted = removed ? null : known === undefined ? data?.post : known;
+  const byline = postByline(quoted);
   const unavailable = removed || error || known === null;
   const text = quoted?.text || quoted?.article || "";
   const summary = previewText(text);
@@ -442,27 +444,30 @@ function Quote({ id, known }) {
         >
           {quoted ? (
             <>
+              <RepostHeader post={quoted} compact embedded />
               <div className="flex h-6 items-center gap-1 pr-8 text-secondary">
-                <AuthorHover author={quoted.author} className="inline-flex min-w-0 items-center gap-1">
+                <AuthorHover author={byline.author} className="inline-flex min-w-0 items-center gap-1">
                   <span className="shrink-0 [&>span]:size-6! [&>span]:text-xs!">
-                    <Avatar author={quoted.author} small />
+                    <Avatar author={byline.author} small />
                   </span>
                   <b className="min-w-0 truncate text-content">
-                    <AuthorName author={quoted.author} />
+                    <AuthorName author={byline.author} />
                   </b>
                 </AuthorHover>
-                {quoted.author.handle && (
+                {byline.author.handle && (
                   <span className="min-w-0 truncate">
-                    @{quoted.author.handle}
+                    @{byline.author.handle}
                   </span>
                 )}
-                <time
-                  className="shrink-0 max-[390px]:hidden"
-                  dateTime={quoted.createdAt || undefined}
-                  title={dateLabel(quoted.createdAt, true)}
-                >
-                  · {shortDate(quoted.createdAt)}
-                </time>
+                {byline.createdAt && (
+                  <time
+                    className="shrink-0 max-[390px]:hidden"
+                    dateTime={byline.createdAt}
+                    title={dateLabel(byline.createdAt, true)}
+                  >
+                    · {shortDate(byline.createdAt)}
+                  </time>
+                )}
               </div>
               <PostSource post={quoted} />
               {text && (
@@ -497,7 +502,7 @@ function Quote({ id, known }) {
           <MediaGrid
             post={quoted}
             items={quoted.media}
-            canBlock={Boolean(quoted.author.id)}
+            canBlock={!quoted.repostAuthor && Boolean(quoted.author.id)}
           />
         </div>
       )}
@@ -709,7 +714,7 @@ function PostCard({
   replyCount,
 }) {
   const router = useRouter();
-  const author = post.author;
+  const { author, createdAt } = postByline(post);
   const cleanup = useInlineCleanup();
   const selected = cleanup?.has(post.id);
   if (cleanup?.isRemoved(post.replyTo)) parent = null;
@@ -764,16 +769,16 @@ function PostCard({
             @{author.handle}
           </AuthorHover>
         )}
-        {!detail && (
+        {!detail && (!post.repostAuthor || createdAt) && (
           <>
             <span className="text-secondary">·</span>
             <Link
               className="shrink-0 text-secondary hover:underline"
               href={href}
-              title={dateLabel(post.createdAt, true)}
+              title={dateLabel(createdAt, true)}
             >
-              <time dateTime={post.createdAt || undefined}>
-                {shortDate(post.createdAt)}
+              <time dateTime={createdAt || undefined}>
+                {shortDate(createdAt)}
               </time>
             </Link>
           </>
@@ -850,13 +855,13 @@ function PostCard({
           known={post.quote === undefined ? quote : post.quote}
         />
       )}
-      {detail && (
+      {detail && (!post.repostAuthor || createdAt) && (
         <Link
           className="mt-4 block w-fit text-[15px] leading-5 text-secondary hover:underline"
           href={href}
         >
-          <time dateTime={post.createdAt || undefined}>
-            {dateLabel(post.createdAt, true)}
+          <time dateTime={createdAt || undefined}>
+            {dateLabel(createdAt, true)}
           </time>
           {metrics.views != null && (
             <span title="抓取时的浏览量">
@@ -949,27 +954,7 @@ function PostCard({
               置顶
             </div>
           )}
-          {post.kind === "repost" && (
-            <div
-              className="mb-1 flex min-w-0 items-center gap-2 pl-6 text-[13px] leading-4 font-bold text-secondary"
-              title={dateLabel(post.eventAt, true)}
-            >
-              <Icon icon="lucide:repeat-2" size={16} />
-              {post.owner?.id ? (
-                <AuthorLink
-                  className="inline-flex min-w-0 items-center gap-1 hover:underline"
-                  author={post.owner}
-                >
-                  <span className="min-w-0 truncate">
-                    <AuthorName author={post.owner} />
-                  </span>
-                  <span className="shrink-0">转帖</span>
-                </AuthorLink>
-              ) : (
-                "转帖"
-              )}
-            </div>
-          )}
+          <RepostHeader post={post} />
           {detail ? (
             body
           ) : (
@@ -1331,7 +1316,7 @@ export function PostDetail({ id, revision, retry }) {
               post={{ ...data.post, ...marks[id] }}
               linkedAbove={!!parent}
               parent={
-                parent?.author ??
+                postByline(parent)?.author ??
                 (data.parent === null || fallback.error ? null : undefined)
               }
               quote={data.quote}
@@ -1371,7 +1356,7 @@ export function PostDetail({ id, revision, retry }) {
                         directReply={p.replyTo === id}
                         parent={
                           p.parentAuthor === undefined
-                            ? thread.get(p.replyTo)?.author
+                            ? postByline(thread.get(p.replyTo))?.author
                             : p.parentAuthor
                         }
                         quote={thread.get(p.quoteId)}
@@ -1437,7 +1422,7 @@ export function PostDetail({ id, revision, retry }) {
                     )}
                     <MediaGrid
                       items={v.media}
-                      canBlock={!!data.post.author.id}
+                      canBlock={!data.post.repostAuthor && !!data.post.author.id}
                     />
                   </div>
                 ))

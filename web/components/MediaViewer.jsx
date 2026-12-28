@@ -5,6 +5,7 @@ import { useRouter } from "next/navigation";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import ArchiveVideo from "./ArchiveVideo";
 import { AuthorHover, AuthorLink } from "./AuthorCard";
+import { postByline, RepostHeader } from "./Repost";
 import { downloadUrl, localMedia, mutate, dateLabel, useResource } from "./client";
 import {
   AuthorName,
@@ -131,9 +132,59 @@ function successor(posts, post, index, removed) {
   if (remaining.length) return { post: remaining[0], index: 0 };
 }
 
+function MediaByline({ post, close, overlay }) {
+  const { author } = postByline(post);
+  const className =
+    "flex min-w-0 flex-1 items-center " +
+    (overlay ? "gap-3 text-white" : "gap-2");
+  const content = (
+    <>
+      <Avatar author={author} />
+      <span className={"min-w-0 leading-5 " + (overlay ? "drop-shadow" : "")}>
+        <b
+          className={
+            "block truncate " + (author.id && !overlay ? "hover:underline" : "")
+          }
+        >
+          <AuthorName author={author} />
+        </b>
+        {author.handle && (
+          <span
+            className={
+              "block truncate " +
+              (overlay ? "text-sm text-white/90" : "text-secondary")
+            }
+          >
+            @{author.handle}
+          </span>
+        )}
+      </span>
+    </>
+  );
+  if (!author.id && post.repostAuthor)
+    return <span className={className}>{content}</span>;
+  const href = author.id
+    ? "/authors/" + encodeURIComponent(author.id)
+    : postUrl(post.id);
+  return overlay ? (
+    <Link href={href} prefetch={false} className={className}>
+      {content}
+    </Link>
+  ) : (
+    <AuthorLink
+      author={author}
+      href={href}
+      onClick={close}
+      className={className}
+    >
+      {content}
+    </AuthorLink>
+  );
+}
+
 function PostPanel({ post, close, actions, collapsed }) {
   const { data, error } = useResource(postUrl(post.id));
-  const author = post.author;
+  const { createdAt } = postByline(post);
   const metrics = post.metrics || {};
   return (
     <aside
@@ -142,29 +193,9 @@ function PostPanel({ post, close, actions, collapsed }) {
       className="w-[350px] shrink-0 cursor-default overflow-y-auto overscroll-contain border-l border-line bg-canvas text-content motion-safe:transition-[translate,opacity] motion-safe:duration-200 motion-safe:ease-out motion-safe:starting:translate-x-4 motion-safe:starting:opacity-0"
     >
       <div className="border-b border-line px-4 pt-3">
+        <RepostHeader post={post} onClick={close} compact />
         <div className="flex items-center gap-2">
-          <AuthorLink
-            author={author}
-            href={
-              author.id
-                ? "/authors/" + encodeURIComponent(author.id)
-                : postUrl(post.id)
-            }
-            onClick={close}
-            className="flex min-w-0 flex-1 items-center gap-2"
-          >
-            <Avatar author={author} />
-            <span className="min-w-0 leading-5">
-              <b className="block truncate hover:underline">
-                <AuthorName author={author} />
-              </b>
-              {author.handle && (
-                <span className="block truncate text-secondary">
-                  @{author.handle}
-                </span>
-              )}
-            </span>
-          </AuthorLink>
+          <MediaByline post={post} close={close} />
           <Link
             href={postUrl(post.id)}
             aria-label="打开帖子"
@@ -183,23 +214,25 @@ function PostPanel({ post, close, actions, collapsed }) {
             {post.text}
           </p>
         )}
-        <Link
-          href={postUrl(post.id)}
-          onClick={close}
-          className="my-4 block text-secondary hover:underline"
-        >
-          {dateLabel(post.createdAt, true)}
-          {metrics.views != null && (
-            <>
-              {" "}
-              ·{" "}
-              <b className="text-content">
-                {metrics.views.toLocaleString("zh-CN")}
-              </b>{" "}
-              次查看
-            </>
-          )}
-        </Link>
+        {(!post.repostAuthor || createdAt) && (
+          <Link
+            href={postUrl(post.id)}
+            onClick={close}
+            className="my-4 block text-secondary hover:underline"
+          >
+            {dateLabel(createdAt, true)}
+            {metrics.views != null && (
+              <>
+                {" "}
+                ·{" "}
+                <b className="text-content">
+                  {metrics.views.toLocaleString("zh-CN")}
+                </b>{" "}
+                次查看
+              </>
+            )}
+          </Link>
+        )}
       </div>
       {actions && (
         <div
@@ -226,6 +259,7 @@ function PostPanel({ post, close, actions, collapsed }) {
                 panel
               />
             );
+          const { author, createdAt } = postByline(reply);
           return (
             <Link
               key={reply.id}
@@ -234,17 +268,18 @@ function PostPanel({ post, close, actions, collapsed }) {
               onClick={close}
               className="flex gap-2 border-b border-line px-4 py-3 hover:bg-hover"
             >
-              <AuthorHover author={reply.author} className="h-fit shrink-0">
-                <Avatar author={reply.author} />
+              <AuthorHover author={author} className="h-fit shrink-0">
+                <Avatar author={author} />
               </AuthorHover>
               <div className="min-w-0 flex-1 leading-5">
+                <RepostHeader post={reply} compact embedded />
                 <p className="truncate">
-                  <AuthorHover author={reply.author} as="b">
-                    <AuthorName author={reply.author} />
+                  <AuthorHover author={author} as="b">
+                    <AuthorName author={author} />
                   </AuthorHover>{" "}
                   <span className="text-secondary">
-                    {reply.author.handle && "@" + reply.author.handle + " · "}
-                    {dateLabel(reply.createdAt)}
+                    {author.handle && "@" + author.handle}
+                    {createdAt && " · " + dateLabel(createdAt)}
                   </span>
                 </p>
                 <p dir="auto" className="whitespace-pre-wrap wrap-anywhere">
@@ -652,8 +687,8 @@ function MediaTrack({
                   style={{ left: index * 100 + "%", top: i ? "100%" : "-100%" }}
                 >
                   <Icon icon="lucide:play" size={32} />
-                  {target.post?.author?.handle && (
-                    <span>@{target.post.author.handle}</span>
+                  {postByline(target.post)?.author?.handle && (
+                    <span>@{postByline(target.post).author.handle}</span>
                   )}
                 </div>
               ),
@@ -713,29 +748,12 @@ function PostDock({ post, hidden, onRemoved, children }) {
       aria-hidden={hidden}
     >
       <div className="mx-auto w-full max-w-[560px]">
-        <div className="flex items-center gap-3 pb-3" key={post.id}>
-          <Link
-            href={
-              post.author?.id
-                ? "/authors/" + encodeURIComponent(post.author.id)
-                : postUrl(post.id)
-            }
-            prefetch={false}
-            className="flex min-w-0 flex-1 items-center gap-3 text-white"
-          >
-            <Avatar author={post.author} />
-            <span className="min-w-0 leading-5 drop-shadow">
-              <b className="block truncate">
-                <AuthorName author={post.author} />
-              </b>
-              {post.author?.handle && (
-                <span className="block truncate text-sm text-white/90">
-                  @{post.author.handle}
-                </span>
-              )}
-            </span>
-          </Link>
-          <MediaPostActions post={post} onRemoved={onRemoved} />
+        <div className="min-w-0 pb-3" key={post.id}>
+          <RepostHeader post={post} compact overlay />
+          <div className="flex items-center gap-3">
+            <MediaByline post={post} overlay />
+            <MediaPostActions post={post} onRemoved={onRemoved} />
+          </div>
         </div>
         {(post.text || post.article) && (
           <Link
@@ -1014,7 +1032,7 @@ export default function MediaViewer(view) {
           )}
           {!!url && (desktop || more || !single || zoom) && (
             <>
-              {admin && !video && canBlock && (desktop || more) && (
+              {admin && !video && canBlock && !post?.repostAuthor && (desktop || more) && (
                 <ImageRule key={item.id} item={item} />
               )}
               {!video && (

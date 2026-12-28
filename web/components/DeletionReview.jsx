@@ -4,6 +4,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { api, mutate } from "./client";
 import { button, dialogStyle, muted, primary } from "./styles";
 import { AuthorName, Loading } from "./Shared";
+import { postByline, RepostHeader } from "./Repost";
 import { formatBytes } from "./StorageUsage";
 
 function matchesSelection(returned, ids) {
@@ -176,34 +177,40 @@ export default function DeletionReview({
             aria-label="将要删除的帖子"
             className="my-3 max-h-[25dvh] divide-y divide-line overflow-y-auto overscroll-contain border-y border-line text-sm"
           >
-            {[...selection.values()].map((p) => (
-              <li key={p.id} className="py-2">
-                {!author && p.author && (
-                  <div className="mb-0.5 truncate">
-                    <b>
-                      <AuthorName author={p.author} />
-                    </b>
-                    {p.author.handle && (
-                      <span className="text-secondary">
-                        {" "}
-                        @{p.author.handle}
-                      </span>
-                    )}
-                  </div>
-                )}
-                {p.kind === "repost" && (
-                  <p className="mb-1 text-danger">
-                    这是一条转帖。删除会移除本站的原帖和转帖记录。
+            {[...selection.values()].map((p) => {
+              const byline = postByline(p).author;
+              return (
+                <li key={p.id} className="py-2">
+                  <RepostHeader post={p} compact embedded />
+                  {!author && byline && (
+                    <div className="mb-0.5 truncate">
+                      <b>
+                        <AuthorName author={byline} />
+                      </b>
+                      {byline.handle && (
+                        <span className="text-secondary">
+                          {" "}
+                          @{byline.handle}
+                        </span>
+                      )}
+                    </div>
+                  )}
+                  {p.kind === "repost" && (
+                    <p className="mb-1 text-danger">
+                      {p.repostAuthor
+                        ? "删除会移除本站保存的这条转帖记录。"
+                        : "这是一条转帖。删除会移除本站的原帖和转帖记录。"}
+                    </p>
+                  )}
+                  <p className="line-clamp-2 wrap-anywhere">
+                    {p.text || p.article || "仅含媒体"}
                   </p>
-                )}
-                <p className="line-clamp-2 wrap-anywhere">
-                  {p.text || p.article || "仅含媒体"}
-                </p>
-                <span className="text-xs text-secondary">
-                  {p.id} · {p.media?.length || 0} 个附件
-                </span>
-              </li>
-            ))}
+                  <span className="text-xs text-secondary">
+                    {p.id} · {p.media?.length || 0} 个附件
+                  </span>
+                </li>
+              );
+            })}
           </ul>
           <p className={muted}>
             保留 {proof.sharedObjects} 份共享文件，预计回收{" "}

@@ -36,6 +36,118 @@ const repost = {
 };
 const locks = '[role="img"][aria-label="受保护账号"]';
 
+const shared = {
+  ...quoted,
+  id: "32",
+  kind: "repost",
+  owner: author,
+  author: { ...publicAuthor, avatar: "/api/media/91" },
+  text: "公开原帖的正文",
+  eventAt: "2026-01-02T00:00:00Z",
+  media: [
+    { id: "99", kind: "image", width: 320, height: 250, url: "/api/media/99" },
+  ],
+};
+const legacy = {
+  ...shared,
+  id: "33",
+  author,
+  repostAuthor: { name: null, handle: "earlier", avatar: null, id: null },
+  text: "仅保存了用户名",
+  media: [
+    { id: "98", kind: "image", width: 320, height: 250, url: "/api/media/98" },
+  ],
+};
+const withheld = {
+  ...legacy,
+  id: "34",
+  repostAuthor: { name: null, handle: null, avatar: null, id: null },
+  text: "原帖不可用，仅保留转推记录。",
+  media: [],
+};
+
+for (const width of [390, 1440]) {
+  test(
+    "转帖仅在顶部显示转帖人，正文和媒体正确归属原作者 " + width,
+    async ({ page }) => {
+      await page.setViewportSize({ width, height: 840 });
+      await page.route("**/api/media/*", (route) =>
+        route.fulfill({
+          contentType: "image/svg+xml",
+          body: '<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"/>',
+        }),
+      );
+      await page.route("**/api/feed*", (route) =>
+        route.fulfill({
+          json: { posts: [shared, legacy, withheld], nextCursor: null },
+        }),
+      );
+      await page.route("**/api/posts/32*", (route) =>
+        route.fulfill({
+          json: { post: shared, replies: [], versions: [] },
+        }),
+      );
+      await page.route("**/api/posts/33*", (route) =>
+        route.fulfill({
+          json: { post: legacy, replies: [], versions: [] },
+        }),
+      );
+      await page.goto("/");
+      const card = (id) => page.locator('article[data-post-id="' + id + '"]');
+      for (const id of ["32", "33", "34"]) {
+        await expect(card(id).locator('a[href="/authors/10"]')).toContainText(
+          "已转帖",
+        );
+        await expect(card(id).locator("header")).not.toContainText(author.name);
+      }
+      await expect(card("32").getByLabel("查看作者主页")).toHaveAttribute(
+        "href",
+        "/authors/20",
+      );
+      await expect(card("32").locator("header")).toContainText("@open");
+      await expect(card("32").locator("time")).toHaveAttribute(
+        "datetime",
+        shared.createdAt,
+      );
+      await expect(card("33").locator("header")).toContainText("@earlier");
+      await expect(card("33").locator("time")).toHaveCount(0);
+      await expect(card("34").locator("header")).toContainText(
+        "原帖作者不可用",
+      );
+      for (const id of ["33", "34"]) {
+        await expect(card(id).getByLabel("查看作者主页")).toHaveCount(0);
+        await expect(
+          card(id).getByRole("button", { name: /作者资料/ }),
+        ).toHaveCount(0);
+      }
+      await card("32").getByRole("button", { name: "查看图片 1" }).click();
+      const viewer = page.getByRole("dialog").filter({ hasText: shared.text });
+      await expect(viewer.locator('a[href="/authors/10"]')).toContainText(
+        "已转帖",
+      );
+      await expect(viewer.locator('a[href="/authors/20"]')).toContainText(
+        "@open",
+      );
+      await expect(viewer.locator('img[src*="/api/media/91"]')).toHaveCount(1);
+      await viewer.getByLabel("关闭媒体").click();
+      await card("33").getByRole("button", { name: "查看图片 1" }).click();
+      const older = page.getByRole("dialog").filter({ hasText: legacy.text });
+      await expect(older.getByText("@earlier", { exact: true })).toBeVisible();
+      await expect(older.getByRole("link", { name: /earlier/ })).toHaveCount(0);
+      await expect(older.locator('a[href="/authors/10"]')).toContainText(
+        "已转帖",
+      );
+      await older.getByLabel("关闭媒体").click();
+      await card("32").getByText(shared.text).click();
+      await expect(page).toHaveURL(/\/posts\/32$/);
+      await expect(page.locator("#focused-post header")).toContainText("@open");
+      await expect(
+        page.locator('#focused-post a[href="/authors/10"]'),
+      ).toContainText("已转帖");
+    },
+  );
+}
+
 test("离线读本的作者和转帖人沿用同一受保护标记", async ({ page }) => {
   await page.setContent(`
     <h1 id="title"></h1>
@@ -47,7 +159,7 @@ test("离线读本的作者和转帖人沿用同一受保护标记", async ({ pa
       window.archiveEvents = rows;
       window.archiveTitle = "离线作者";
     },
-    [quoted, repost],
+    [quoted, repost, legacy, withheld],
   );
   await page.addScriptTag({
     path: join(__dirname, "../offline/reader.js"),
@@ -59,6 +171,13 @@ test("离线读本的作者和转帖人沿用同一受保护标记", async ({ pa
     page.locator("article header").nth(1).locator(locks),
   ).toHaveCount(0);
   await expect(page.locator("article").nth(1).locator(locks)).toHaveCount(1);
+  await expect(page.locator("article header").nth(2)).toContainText("@earlier");
+  await expect(page.locator("article header").nth(3)).toContainText(
+    "原帖作者不可用",
+  );
+  await expect(
+    page.locator("article header").nth(3).locator(locks),
+  ).toHaveCount(0);
 });
 
 test.beforeEach(async ({ page }) => {

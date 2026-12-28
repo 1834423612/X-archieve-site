@@ -36,20 +36,24 @@
   function card(p) {
     const item = element("article", null, "space-y-2 px-4 py-3");
     const meta = element("header", null, "flex items-center gap-2");
-    if (objectPath(p.author.avatar)) {
+    const author = p.repostAuthor || p.author;
+    if (objectPath(author.avatar)) {
       const avatar = element("img", null, "size-10 rounded-full object-cover");
-      avatar.alt = ""; avatar.src = p.author.avatar;
+      avatar.alt = ""; avatar.src = author.avatar;
       meta.append(avatar);
     }
     const info = element("div");
-    info.append(authorName(p.author));
-    if (p.author.handle) info.append(element("span", " @" + p.author.handle, "text-sm text-secondary"));
-    const when = p.eventAt ? new Date(p.eventAt).toLocaleString("zh-CN") : "时间未知";
-    info.append(element("div", when, "text-xs text-secondary"));
+    info.append(authorName(p.repostAuthor && !author.name
+      ? { name: author.handle ? "原帖作者" : "原帖作者不可用" } : author));
+    if (author.handle) info.append(element("span", " @" + author.handle, "text-sm text-secondary"));
+    const date = p.repostAuthor ? p.repostCreatedAt : p.createdAt || p.eventAt;
+    if (date) info.append(element("div", new Date(date).toLocaleString("zh-CN"), "text-xs text-secondary"));
     meta.append(info);
-    if (p.kind === "repost") {
+    if (p.kind === "repost" || p.repostAuthor) {
       const repost = element("p", null, "text-sm text-secondary");
-      repost.append(authorName(p.owner), " 转帖");
+      const owner = p.owner || (p.repostAuthor && p.author);
+      if (owner) repost.append(authorName(owner), " 已转帖");
+      else repost.append("转帖");
       item.append(repost);
     }
     item.append(meta, element("p", p.text || "", "whitespace-pre-wrap wrap-anywhere"));
@@ -86,7 +90,9 @@
     matches = rows.filter((p) => {
       if (fragment) return p.id === fragment[1];
       if (collection === "media" ? !p.media.length : collection && !p[collection]) return false;
-      return !term || [p.text, p.article, p.author.handle, p.author.name].some((s) => s?.toLocaleLowerCase().includes(term));
+      return !term || [p.text, p.article, p.author.handle, p.author.name,
+        p.repostAuthor?.handle, p.repostAuthor?.name, p.owner?.handle, p.owner?.name
+      ].some((s) => s?.toLocaleLowerCase().includes(term));
     });
     if (fragment) matches = matches.slice(0, 1);
     get("feed").replaceChildren();
