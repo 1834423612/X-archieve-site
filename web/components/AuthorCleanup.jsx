@@ -89,7 +89,7 @@ function PostRow({ post, checked, disabled, toggle }) {
   );
 }
 
-function Selection({ path, author, filters, refresh }) {
+function Selection({ path, author, filters, refresh, inline }) {
   const [cursors, setCursors] = useState([]);
   const [revision, reload] = useState(0);
   const [selection, setSelection] = useState(new Map());
@@ -121,9 +121,11 @@ function Selection({ path, author, filters, refresh }) {
   }
   function turn(pages) {
     setCursors(pages);
-    toolbar.current?.scrollIntoView({ block: "start" });
+    if (inline) inline.scroller.current?.scrollTo(0, 0);
+    else toolbar.current?.scrollIntoView({ block: "start" });
   }
   function done(result) {
+    if (inline) return inline.done(result);
     setReview(false);
     setSelection(new Map());
     setCursors([]);
@@ -139,7 +141,10 @@ function Selection({ path, author, filters, refresh }) {
     <>
       <div
         ref={toolbar}
-        className="sticky top-[53px] z-10 flex scroll-mt-14 flex-wrap items-center justify-between gap-2 border-y border-line bg-canvas/95 px-4 py-2 text-sm backdrop-blur-md"
+        className={
+          "sticky z-10 flex scroll-mt-14 flex-wrap items-center justify-between gap-2 border-y border-line bg-canvas/95 px-4 py-2 text-sm backdrop-blur-md " +
+          (inline ? "top-0" : "top-[53px]")
+        }
       >
         <label className="flex min-h-9 cursor-pointer items-center gap-2">
           <input
@@ -154,13 +159,40 @@ function Selection({ path, author, filters, refresh }) {
           />
           全选本页
         </label>
-        <div className="flex items-center gap-2">
-          {!!selection.size && (
+        <div
+          className={
+            "flex items-center gap-2 " +
+            (inline ? "max-[470px]:w-full max-[470px]:justify-between" : "")
+          }
+        >
+          {(!!selection.size || inline) && (
             <button
-              className={textButton + " min-h-9"}
-              onClick={() => setSelection(new Map())}
+              className={textButton + " min-h-9 disabled:text-secondary"}
+              onClick={() => {
+                setSelection(new Map());
+                setFeedback("");
+              }}
+              disabled={!selection.size}
             >
               清空
+            </button>
+          )}
+          {inline?.addPosts && (
+            <button
+              className={button + " px-3!"}
+              disabled={!selection.size}
+              onClick={() => {
+                if (!inline.addPosts(Array.from(selection.values()))) {
+                  inline.scroller.current?.scrollTo(0, 0);
+                  setFeedback(
+                    "未能加入多选。请确认帖子仍在归档中，合计最多选择 " +
+                      limit +
+                      " 条。",
+                  );
+                }
+              }}
+            >
+              加入多选
             </button>
           )}
           <button
@@ -174,7 +206,10 @@ function Selection({ path, author, filters, refresh }) {
       </div>
       <div className="px-4">
         {feedback && (
-          <p role="status" className="pt-3 text-sm text-link">
+          <p
+            role={inline ? "alert" : "status"}
+            className={"pt-3 text-sm " + (inline ? "text-danger" : "text-link")}
+          >
             {feedback}
           </p>
         )}
@@ -229,7 +264,8 @@ function Selection({ path, author, filters, refresh }) {
       )}
       {review && (
         <DeletionReview
-          {...{ author, path, selection, done }}
+          {...{ author, selection, done }}
+          path={inline ? "/cleanup" : path}
           close={() => setReview(false)}
         />
       )}
@@ -237,19 +273,26 @@ function Selection({ path, author, filters, refresh }) {
   );
 }
 
-function AuthorPosts({ author, change, refresh }) {
-  const path = "/accounts/" + encodeURIComponent(author.id) + "/cleanup";
+export function AuthorPosts({ author, change, refresh, inline }) {
+  const id = encodeURIComponent(author.id);
+  const path = inline
+    ? "/cleanup/authors/" + id
+    : "/accounts/" + id + "/cleanup";
   const [filters, setFilters] = useState({});
   return (
     <>
-      <div className="flex items-center gap-3 px-4 pb-2">
-        <Identity author={author} />
-        <button className={button} onClick={change}>
-          更换作者
-        </button>
-      </div>
+      {!inline && (
+        <div className="flex items-center gap-3 px-4 pb-2">
+          <Identity author={author} />
+          <button className={button} onClick={change}>
+            更换作者
+          </button>
+        </div>
+      )}
       <p className={muted + " px-4"}>
-        只列出本人发布的内容，不含转帖。切换作者或筛选条件会清空选择。
+        {inline
+          ? "仅显示本人发布的帖子，不含转帖。更改筛选会清空本次选择。"
+          : "只列出本人发布的内容，不含转帖。切换作者或筛选条件会清空选择。"}
       </p>
       <form
         className="flex items-center gap-2 px-4 py-3"
@@ -284,7 +327,7 @@ function AuthorPosts({ author, change, refresh }) {
       </form>
       <Selection
         key={JSON.stringify(filters)}
-        {...{ path, author, filters, refresh }}
+        {...{ path, author, filters, refresh, inline }}
       />
     </>
   );

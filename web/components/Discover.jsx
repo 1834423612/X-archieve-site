@@ -15,6 +15,7 @@ import { queryPath, mutate, localMedia, dateLabel } from "./client";
 import Icon from "./Icon";
 import { primary, button, iconButton } from "./styles";
 import AuthorExport from "./AuthorExport";
+import AuthorCleanupButton from "./AuthorCleanupButton";
 import { Feed } from "./Timeline";
 import { useViewState } from "./useViewMemory";
 
@@ -328,6 +329,7 @@ function AuthorRow({ a }) {
         author={a}
         href={authorPath(a)}
         linkClassName="after:absolute after:inset-0"
+        trailing={<AuthorCleanupButton author={a} />}
         stacked
       >
         <AuthorSource a={a} />
@@ -441,15 +443,7 @@ export function Profile({ profile, filters, revision, actions }) {
               <Avatar author={a} large />
             </div>
             <div className="flex items-center gap-2 pt-3">
-              <Link
-                className={iconButton + " border border-outline text-content"}
-                href={"/manage#cleanup-" + encodeURIComponent(a.id)}
-                title="清理作者帖子"
-                aria-label="清理作者帖子"
-                prefetch={false}
-              >
-                <Icon icon="lucide:list-checks" size={18} />
-              </Link>
+              <AuthorCleanupButton author={a} />
               <button
                 className={iconButton + " border border-outline text-content"}
                 title="搜索作者帖子"

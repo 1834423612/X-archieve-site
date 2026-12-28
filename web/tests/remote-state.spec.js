@@ -46,7 +46,7 @@ async function mockArchive(page, knownPin = false) {
     if (path === "/api/accounts") return send({ accounts });
     if (path === "/api/accounts/1001") return send({ account: author });
     if (path === "/api/accounts/1001/exports") return send({ export: null });
-    if (path === "/api/accounts/1001/cleanup")
+    if (path === "/api/cleanup/authors/1001")
       return send({ posts: archived, total: 4, nextCursor: null });
     if (path === "/api/storage") return send({ bytes: 0, files: 0 });
     if (path === "/api/feed") {
@@ -194,12 +194,13 @@ test("个人页来源分区能排序、清除并返回，已删除和读取受�
   await profile.getByRole("link", { name: /返回作者时间线/ }).click();
   await expect(page).toHaveURL(/\/authors\/1001$/);
   await expect(items).toHaveCount(4);
-  await profile.getByRole("link", { name: "清理作者帖子" }).click();
-  await expect(page).toHaveURL(/\/manage#cleanup-1001$/);
-  await expect(page.locator("#cleanup")).toContainText("青山");
-  await expect(
-    page.locator("#cleanup").getByRole("checkbox", { checked: true }),
-  ).toHaveCount(0);
+  const name = "清理 @mountains 的帖子";
+  await profile.getByRole("button", { name }).click();
+  const cleanup = page.getByRole("dialog", { name });
+  await expect(cleanup).toContainText("青山");
+  await expect(cleanup.getByRole("listitem")).toHaveCount(4);
+  await expect(cleanup.getByRole("checkbox", { checked: true })).toHaveCount(0);
+  await expect(page).toHaveURL(/\/authors\/1001$/);
 });
 
 test("详情保留原帖正文和上次核对时间，来历不明的筛选参数不会发到后端", async ({
