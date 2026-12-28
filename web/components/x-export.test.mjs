@@ -94,3 +94,22 @@ test("loose JS data files parse without execution and imports are chunked", asyn
   await assert.rejects(inspectArchive([file("like.js", "[]")]));
   await assert.rejects(inspectArchive([...files, ...files]));
 });
+
+test("do not repeatedly submit attachments after a full quota or lost session", async () => {
+  for (const status of [401, 403, 413, 429, 503]) {
+    let sends = 0;
+    const file = { read: async () => new Blob(["a"]) };
+    const send = async (path) => {
+      if (path === "/personal/import") return { added: 0, updated: 0 };
+      sends++;
+      throw Object.assign(new Error("cannot upload"), { status });
+    };
+    await assert.rejects(
+      sendArchive(
+        { account: { uid: "1" }, entries: [], media: [file, file] },
+        send,
+      ),
+    );
+    assert.equal(sends, 1);
+  }
+});

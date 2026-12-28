@@ -240,7 +240,16 @@ export async function sendArchive(
         if (response?.complete) files++;
         else failed++;
       } catch (err) {
-        if (signal?.aborted || err instanceof TypeError || err.status === 401)
+        if (err.status === 413)
+          throw new Error(
+            "上传超过媒体额度或服务器大小限制，请检查空间或仅导入文字。",
+          );
+        if (
+          signal?.aborted ||
+          err instanceof TypeError ||
+          [401, 403, 429].includes(err.status) ||
+          err.status >= 500
+        )
           throw err;
         failed++;
       }

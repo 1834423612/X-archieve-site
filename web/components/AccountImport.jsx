@@ -12,16 +12,20 @@ function Bindings({ user, onChange }) {
   const [data, setData] = useState(null);
   const [message, setMessage] = useState("");
   const [saving, setSaving] = useState(false);
+  const [revision, refresh] = useState(0);
   const allowed = user.role === "admin" || user.canCaptureAccount;
   useEffect(() => {
+    if (saving) return;
     const controller = new AbortController();
     api("/personal/bindings", { signal: controller.signal })
-      .then(setData)
+      .then((next) => {
+        if (!controller.signal.aborted) setData(next);
+      })
       .catch((e) => {
         if (!controller.signal.aborted) setMessage(e.message);
       });
     return () => controller.abort();
-  }, []);
+  }, [revision, saving]);
   async function send(body) {
     if (saving) return;
     setSaving(true);
@@ -39,10 +43,24 @@ function Bindings({ user, onChange }) {
   }
   return (
     <section className={panel + " space-y-3 p-4"}>
-      <h2 className={smallHeading}>
-        <Icon icon="lucide:link-2" />
-        绑定自己的 X 账号
-      </h2>
+      <div className="flex items-center justify-between">
+        <h2 className={smallHeading}>
+          <Icon icon="lucide:link-2" />
+          绑定自己的 X 账号
+        </h2>
+        <button
+          className="grid size-9 place-items-center rounded-full text-secondary hover:bg-hover"
+          aria-label="刷新绑定状态"
+          title="刷新绑定状态"
+          disabled={saving}
+          onClick={() => {
+            setMessage("");
+            refresh((n) => n + 1);
+          }}
+        >
+          <Icon icon="lucide:refresh-cw" size={17} />
+        </button>
+      </div>
       <p className={muted}>
         没有导出包也可以填写自己的主页。
         {allowed
@@ -99,7 +117,12 @@ function Bindings({ user, onChange }) {
               {
                 {
                   pending: "等待管理员审批",
-                  approved: "已批准，等待入库",
+                  approved:
+                    item.availability === "restricted"
+                      ? "已绑定 · 查看受保护归档需授权"
+                      : item.availability === "failed"
+                        ? "关联失败，请联系管理员恢复任务"
+                        : "已批准，等待入库",
                   declined: "未通过",
                 }[item.state]
               }
@@ -484,7 +507,7 @@ function Library({ initialUid }) {
                   查看原帖 ↗
                 </a>
               </header>
-              <p className="whitespace-pre-wrap wrap-anywhere">
+              <p className="whitespace-pre-wrap wrap-anywhere text-[length:calc(15px+var(--reading-adjust,0px))]">
                 {item.text || "导出包仅包含帖子编号 " + item.id}
               </p>
               {!!item.media?.length && (

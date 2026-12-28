@@ -24,12 +24,14 @@ export async function api(path, options = {}) {
     const message = [data?.detail, data?.error, data?.message].find(
       (value) => typeof value === "string",
     );
-    throw new Error(
+    const error = new Error(
       message ||
         (response.status >= 500
           ? "归档服务暂时无法连接。请确认本机服务已启动。"
           : `读取归档失败（${response.status}）`),
     );
+    error.status = response.status;
+    throw error;
   }
   return data;
 }

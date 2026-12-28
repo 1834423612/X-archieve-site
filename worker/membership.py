@@ -288,9 +288,15 @@ def bindings(db, user, payload):
             abort(400)
     items = db.execute(
         """SELECT b.id,b.handle,b.state,
-           CASE WHEN NOT site_reader.restricted(b.owner_id,l.x_uid,NULL) THEN l.x_uid END AS uid
+           CASE WHEN NOT access.restricted THEN l.x_uid END AS uid,
+           CASE WHEN access.restricted THEN 'restricted'
+                WHEN l.x_uid IS NOT NULL THEN 'linked'
+                WHEN t.state IN ('paused','disabled','dead_letter') THEN 'failed'
+                ELSE 'pending' END AS availability
            FROM site_bindings b LEFT JOIN site_links l
            ON l.owner_id=b.owner_id AND l.kind='handle' AND l.target=b.handle
+           LEFT JOIN targets t ON t.handle=l.target
+           CROSS JOIN LATERAL (SELECT site_reader.restricted(b.owner_id,l.x_uid,NULL) AS restricted) access
            WHERE b.owner_id=%s ORDER BY b.requested_at DESC""",
         (user["id"],),
     ).fetchall()

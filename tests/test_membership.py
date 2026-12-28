@@ -97,6 +97,9 @@ class Membership(TestCase):
         self.db.execute(
             "INSERT INTO protected_authors(user_id,handle) VALUES ('88','alpha')"
         )
+        binding = self.client.post("/api/personal/bindings", json={"handle": "alpha"})
+        self.assertEqual(binding.json["items"][0]["availability"], "restricted")
+        self.assertIsNone(binding.json["items"][0]["uid"])
         self.assertEqual(
             self.client.get("/api/mine").json["items"][0]["state"], "restricted"
         )
