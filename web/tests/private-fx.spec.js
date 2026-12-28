@@ -380,6 +380,36 @@ const runCall = [
   { id: profile.id, action: "profile", confirm: true, freeBinding: true },
 ];
 
+test("转推只对当前账号生效，重新打开可取消，单帖没有这个选项", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 375, height: 720 });
+  const { main, filter, dialog, calls, session } = await dashboard(page);
+  await filter.click();
+  await account(main).click();
+  const toggle = dialog.getByRole("switch", { name: "包含转推" });
+  await expect(toggle).not.toBeChecked();
+  await toggle.click();
+  await expect(toggle).toBeChecked();
+  await expect(dialog).toContainText("转帖");
+  expect(calls).toEqual([]);
+  session.targets[0] = { ...session.targets[0], includeReposts: true };
+  await confirm(dialog).click();
+  await dialog.getByRole("button", { name: "停止任务" }).click();
+  await expect(dialog).toContainText("已停止");
+  await page.keyboard.press("Escape");
+  await status(main).click();
+  await expect(toggle).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  await account(main).click();
+  await expect(toggle).toBeChecked();
+  await toggle.click();
+  await confirm(dialog).click();
+  await expect.poll(() => calls.length).toBe(3);
+  expect(calls[0][2]).toEqual({ ...runCall[2], includeReposts: true });
+  expect(calls[2][2]).toEqual({ ...runCall[2], includeReposts: false });
+});
+
 test("站内管理员无额外登录，确认一次即可交给后台", async ({ page }) => {
   await page.setViewportSize({ width: 320, height: 730 });
   const { main, filter, session, calls, checks, dialog } =

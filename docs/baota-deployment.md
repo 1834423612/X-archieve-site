@@ -93,6 +93,8 @@ proxy_read_timeout 180s;
 
 ### 可选的个人 Fx 归档
 
+使用「包含转推」时，需同时升级两个项目。在宝塔终端进入 FxEmbed 目录，运行 `npm run build:private`，然后启动新版归档后台。详见[只给一个账号开启转推](fxembed-access.md#只给一个账号开启转推)。
+
 默认关闭。需要时由后端运行用户按[本机 FxEmbed 配置](fxembed-access.md#构建并启用)安装并启用。以上述目录为例，后端在 `/www/wwwroot/xarchive` 时，私有工具目录应为 `/www/wwwroot/FxEmbed`。它不需要公开域名或单独的监听端口。后端进程也要能执行 Node.js。不要将这两个项目目录作为静态站点根目录。
 
 生产模式使用上面的两个启动命令，脚本会为前后端设置 `ARCHIVE_PRODUCTION=1` 和 `ARCHIVE_REQUIRE_LOGIN=1`。请通过与 `ARCHIVE_PUBLIC_ORIGIN` 完全一致的 HTTPS 域名登录本站管理员账号。在「抓取管理 → 需登录」核对是否显示个人会话状态。查看状态不消耗上游额度，按目标确认后才会执行。普通用户不能发起查询。站内登录不能代替后端保存的 X 会话。

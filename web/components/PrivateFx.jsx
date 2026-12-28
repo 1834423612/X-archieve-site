@@ -254,13 +254,17 @@ function RunProgress({ item, session, providerUntil, compact }) {
       {listingNames[run.listing] && (
         <span className="block">{listingNames[run.listing]}</span>
       )}
+      {run.includeReposts && <span className="block">包含转推</span>}
       {partial && automatic && run.recoveryRound > 0 && (
         <span className="block text-link">
           已保存可见内容 · 第 {run.recoveryRound} 轮补查
         </span>
       )}
       {run.message && (
-        <span className="block wrap-anywhere">{run.message}</span>
+        <span className="block wrap-anywhere">
+          {run.state === "failed" && "上次任务已停止。"}
+          {run.message}
+        </span>
       )}
       {run.state === "quota" && (
         <span className="block">
@@ -609,10 +613,55 @@ export function PrivateList({
   );
 }
 
-function Review({ item, binding, quota }) {
+function Review({
+  item,
+  binding,
+  quota,
+  includeReposts,
+  setIncludeReposts,
+  pending,
+}) {
+  const changed = includeReposts !== !!item.includeReposts;
   return (
     <div className="space-y-2 border-t border-line pt-4 text-sm leading-5">
       <h3 className="font-bold text-content">本次归档范围</h3>
+      {item.kind === "timeline" && (
+        <button
+          role="switch"
+          aria-label="包含转推"
+          aria-checked={includeReposts}
+          type="button"
+          disabled={pending}
+          onClick={() => setIncludeReposts(!includeReposts)}
+          className="flex w-full items-center gap-3 rounded-xl py-2 text-left disabled:opacity-60"
+        >
+          <Icon icon="lucide:repeat-2" size={20} />
+          <span className="min-w-0 flex-1">
+            <span className="block text-[15px] font-semibold">包含转推</span>
+            <span className="mt-1 block text-[13px] text-secondary">
+              {includeReposts
+                ? "只对 @" +
+                  item.target +
+                  " 生效。归档后在作者页「转帖」查看，受限原帖仅留转推记录。"
+                : "默认跳过转推。确认后只为 @" + item.target + " 记住选择。"}
+            </span>
+          </span>
+          <span
+            aria-hidden
+            className={
+              "flex h-5 w-[34px] shrink-0 items-center rounded-full p-0.5 transition-colors " +
+              (includeReposts ? "bg-accent" : "bg-secondary")
+            }
+          >
+            <span
+              className={
+                "size-4 rounded-full bg-white transition-transform " +
+                (includeReposts ? "translate-x-[14px]" : "")
+              }
+            />
+          </span>
+        </button>
+      )}
       <p>
         {item.action === "status" ? (
           "仅查询这条帖子，每次请求计入 1 次额度。"
@@ -624,12 +673,14 @@ function Review({ item, binding, quota }) {
                 : "本次验证计入 1 次额度。")}
             {binding && quota
               ? "当前仅能绑定，时间线需在额度恢复后手动继续。"
-              : limitedListing(item)
-                ? "本次优先复查本人回复，保留其他列表的断点。每次切换接口和重试均计入额度。"
-                : (item.action === "next"
-                    ? "从下一页继续，"
-                    : "从时间线首页开始，") +
-                  "后台自动翻页，每页计入 1 次额度。"}
+              : changed
+                ? "两种范围分别保存进度。首次使用从首页开始，每页计入 1 次额度。"
+                : limitedListing(item)
+                  ? "本次优先复查本人回复，保留其他列表的断点。每次切换接口和重试均计入额度。"
+                  : (item.action === "next"
+                      ? "从下一页继续，"
+                      : "从时间线首页开始，") +
+                    "后台自动翻页，每页计入 1 次额度。"}
           </>
         )}
         关闭页面不影响任务。
@@ -649,6 +700,8 @@ export function PrivateDialog({
   actions,
 }) {
   const { send, pending, responses, refresh } = actions;
+  const [choice, setChoice] = useState(null);
+  const includeReposts = choice ?? !!item.includeReposts;
   const response = responses[item.id];
   const waiting = response?.accepted;
   const active = session.activeId === item.id || isActive(item);
@@ -679,6 +732,9 @@ export function PrivateDialog({
       id: item.id,
       action: item.action,
       confirm: true,
+      ...(item.kind === "timeline" && (includeReposts || item.includeReposts)
+        ? { includeReposts }
+        : {}),
       ...(needsReview(item) ? { reviewedAt: item.observedAt } : {}),
       ...(binding ? { freeBinding: true } : {}),
     });
@@ -696,7 +752,7 @@ export function PrivateDialog({
             : pending
               ? "正在更新其他任务，请稍候。"
               : item.run?.state === "failed"
-                ? "请先核对停止原因。"
+                ? "请核对上次停止原因。重新启动会保留已有归档。"
                 : item.run?.state === "done"
                   ? "本轮已结束，无需再次确认。"
                   : "确认一次即可，任务将在后台执行。";
@@ -728,7 +784,11 @@ export function PrivateDialog({
         </div>
         <Budget session={session} providerUntil={providerUntil} item={item} />
         {enabled && !active && !waiting && (
-          <Review {...{ item, binding, quota }} />
+          <Review
+            {...{ item, binding, quota, includeReposts }}
+            setIncludeReposts={setChoice}
+            pending={!!pending}
+          />
         )}
       </div>
       {enabled && (
