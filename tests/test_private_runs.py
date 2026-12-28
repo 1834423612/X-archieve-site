@@ -296,6 +296,86 @@ class AccountRuns(TestCase):
         )
         self.assertEqual(self.dashboard()["used"], 2)
 
+    def repost(self, rid="77"):
+        return {
+            "id": rid,
+            "type": "repost",
+            "created_timestamp": 1716500022,
+            "author": {"id": "42", "screen_name": "example", "protected": True},
+            "original": {
+                "id": "601",
+                "text": "public excerpt",
+                "author": {"id": "602", "screen_name": "writer", "protected": False},
+                "media": {
+                    "all": [{"type": "photo", "url": "https://pbs.twimg.com/media/sample.jpg"}]
+                },
+            },
+        }
+
+    def start_reposts(self):
+        result = self.send(
+            "run",
+            id=self.jid,
+            action="profile",
+            confirm=True,
+            freeBinding=True,
+            includeReposts=True,
+        )
+        self.assertEqual(result.status_code, 202, result.json)
+        self.launch.return_value["user"]["statuses"] = 0
+        runs.tick()
+        self.assertEqual(self.summary()["run"]["state"], "queued")
+
+    def test_repost_mode_archives_only_the_authorized_wrapper_and_public_preview(self):
+        self.start_reposts()
+        data = {"code": 200, "results": [self.repost(), self.repost()]}
+        self.assertTrue(self.respond(data)["includeReposts"])
+        self.assertEqual(self.summary()["run"]["state"], "done")
+        self.assertEqual(self.summary()["saved"], 1)
+        self.assertTrue(self.summary()["includeReposts"])
+        rows = self.client.get("/api/feed?owner=42&kind=repost").json["posts"]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["id"], "77")
+        self.assertEqual(rows[0]["owner"]["id"], "42")
+        self.assertIn("@writer", rows[0]["text"])
+        self.assertIn("public excerpt", rows[0]["text"])
+        self.assertEqual(len(rows[0]["media"]), 1)
+        self.assertIsNone(self.db.execute("SELECT FROM posts WHERE post_id='601'").fetchone())
+        self.assertIsNone(self.db.execute("SELECT FROM users WHERE user_id='602'").fetchone())
+        self.assertEqual(self.client.get("/api/feed?owner=42&kind=original").json["posts"], [])
+        self.assertEqual(self.client.get("/api/feed?owner=602").json["posts"], [])
+
+    def test_repost_mode_omits_private_excluded_and_unavailable_originals(self):
+        self.start_reposts()
+        hidden = self.repost()
+        hidden["original"]["author"]["protected"] = True
+        excluded = self.repost("78")
+        self.db.execute("INSERT INTO exclusions(post_id) VALUES ('601')")
+        missing = {**self.repost("79"), "original": None}
+        wrong = {**self.repost("80"), "author": {"id": "43", "screen_name": "example"}}
+        self.respond({"code": 200, "results": [hidden, excluded, missing, wrong]})
+        self.assertEqual(self.summary()["saved"], 3)
+        rows = self.client.get("/api/feed?owner=42&kind=repost").json["posts"]
+        self.assertEqual({r["id"] for r in rows}, {"77", "78", "79"})
+        for row in rows:
+            self.assertNotIn("writer", row["text"])
+            self.assertNotIn("public excerpt", row["text"])
+            self.assertEqual(row["media"], [])
+        self.assertIsNone(
+            self.db.execute(
+                "SELECT FROM source_records WHERE body::text LIKE '%public excerpt%'"
+            ).fetchone()
+        )
+
+    def test_repost_disabled_does_not_admit_wrapper_rows_or_originals(self):
+        self.start()
+        runs.tick()
+        self.respond({"code": 200, "results": [post(), self.repost()]})
+        self.assertEqual(self.summary()["saved"], 1)
+        self.assertIsNone(
+            self.db.execute("SELECT FROM posts WHERE post_id IN ('77','601')").fetchone()
+        )
+
     def test_explicit_zero_profile_finishes_without_a_timeline_request(self):
         self.start()
         self.launch.return_value["user"]["statuses"] = 0
@@ -762,6 +842,99 @@ class AccountRuns(TestCase):
         runs.tick()
         self.launch.assert_not_called()
         self.assertIsNone(self.dashboard()["activeId"])
+
+    def test_expired_private_cursor_recovers_once_without_replaying_forever(self):
+        self.start()
+        runs.tick()
+        self.page("stale", "content", [post()])
+        self.assertEqual(self.respond({"code": 404})["cursor"], "stale")
+        self.assertEqual(self.respond({"code": 404})["cursor"], "stale")
+        runs.tick()
+        self.assertEqual(self.launch.call_count, 4)
+        self.assertIn("首页", self.summary()["run"]["message"])
+        first = self.respond({"code": 200, "results": [post()], "cursor": {"bottom": "fresh"}})
+        self.assertEqual(first, {"kind": "timeline", "target": "id:42"})
+        self.assertEqual(self.summary()["saved"], 1)
+        for _ in range(2):
+            self.assertEqual(self.respond({"code": 404})["cursor"], "fresh")
+        self.advance()
+        runs.tick()
+        self.assertEqual(self.launch.call_count, 7)
+        self.assertEqual(self.summary()["run"]["state"], "failed")
+        self.assertIsNone(self.summary()["run"]["nextAt"])
+        self.assertEqual(self.summary()["saved"], 1)
+
+    def test_recovered_head_has_its_own_failure_count(self):
+        self.start()
+        runs.tick()
+        self.page("old", "content", [post()])
+        self.respond({"code": 404})
+        self.respond({"code": 404})
+        self.assertNotIn("cursor", self.respond({"code": 404}))
+        self.assertEqual(self.summary()["run"]["retries"], 1)
+        self.assertLessEqual(self.due_seconds(), 60)
+
+    def test_missing_page_with_explicit_rate_limit_preserves_cursor(self):
+        self.start()
+        runs.tick()
+        self.page("old", "content", [post()])
+        self.respond({"code": 404})
+        self.respond({"code": 404, "reason": "rate_limited"})
+        runs.tick()
+        self.assertGreater(self.due_seconds(), 86300)
+        self.assertEqual(self.summary()["action"], "next")
+        self.assertIn("限流", self.summary()["run"]["message"])
+        self.assertEqual(self.launch.call_count, 4)
+
+    def test_old_missing_retry_heals_only_the_failed_listing_and_obeys_the_deadline(self):
+        self.start()
+        runs.tick()
+        self.page("expired", "content", [post()])
+        self.db.execute(
+            """UPDATE private_fx_progress SET parked='{"statuses":{"cursor":"other"}}'"""
+        )
+        self.db.execute("""UPDATE private_fx_runs SET requests=3,retries=3,state='retry',
+            due_at=clock_timestamp()+interval '15 minutes'""")
+        self.db.execute(
+            """INSERT INTO private_fx_requests(job_id,session_tag,result,finished_at)
+            SELECT %s,'offline','missing',clock_timestamp() FROM generate_series(1,3)""",
+            (self.jid,),
+        )
+        runs.tick()
+        self.assertEqual(self.launch.call_count, 2)
+        self.assertGreater(self.due_seconds(), 880)
+        self.assertIn("首页", self.summary()["run"]["message"])
+        self.assertNotIn("cursor", self.respond({"code": 404, "reason": "route_not_found"}))
+        wire = self.respond({"code": 200, "results": [post("99")]})
+        self.assertNotIn("cursor", wire)
+        self.assertEqual(wire["listing"], "profile_replies")
+        self.assertEqual(self.summary()["saved"], 2)
+        self.assertEqual(self.summary()["run"]["state"], "done")
+        self.assertEqual(
+            self.db.execute(
+                "SELECT parked #>> '{statuses,cursor}' AS c FROM private_fx_progress"
+            ).fetchone()["c"],
+            "other",
+        )
+
+    def test_first_repost_page_after_route_change_respects_author_identity(self):
+        self.start_reposts()
+        self.respond({"code": 404, "reason": "route_not_found"})
+        wire = self.respond({"code": 200, "results": [self.repost()]})
+        self.assertEqual(wire["listing"], "profile_replies")
+        self.assertTrue(wire["includeReposts"])
+        self.assertEqual(self.summary()["run"]["state"], "done")
+        self.assertEqual(self.summary()["saved"], 1)
+
+    def test_foreign_repost_identity_fails_closed_with_a_specific_reason(self):
+        self.start_reposts()
+        foreign = self.repost()
+        foreign["author"]["id"] = "11"
+        self.respond({"code": 200, "results": [foreign]})
+        self.assertEqual(self.summary()["run"]["state"], "failed")
+        self.assertIn("转推者", self.summary()["run"]["message"])
+        self.assertIsNone(self.summary()["run"]["nextAt"])
+        self.assertEqual(self.summary()["saved"], 0)
 
     def test_route_404_without_evidence_retries_same_route_after_backoff(self):
         self.start()

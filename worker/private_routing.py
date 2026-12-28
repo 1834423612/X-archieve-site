@@ -46,6 +46,53 @@ def empty_profile(user):
 PARTIAL_END = "本轮已结束。已保留可见内容，其他列表未返回更多可归档的帖子，可手动复查。"
 
 
+def recover_missing_cursor(db, run):
+    """Park an unusable continuation once per listing and grant, preserving the deadline."""
+    if (
+        run["kind"] != "timeline"
+        or run["state"] != "retry"
+        or run["retries"] < 2
+        or run["requests"] < 2
+    ):
+        return
+    row = db.execute(
+        """SELECT cursor,parked FROM private_fx_progress
+           WHERE job_id=%s AND author_uid=%s AND subject=%s AND listing=%s
+             AND include_reposts=%s AND cursor IS NOT NULL FOR UPDATE""",
+        (run["job_id"], run["target_uid"], run["subject"], run["listing"], run["include_reposts"]),
+    ).fetchone()
+    if not row:
+        return
+    # The first 404 on a page may be transient. A 403, a rate limit, an
+    # unconfirmed request or a different session must never trigger a rewind.
+    repeated = db.execute(
+        """SELECT count(*)=2 AND bool_and(session_tag=%s AND result='missing'
+                      AND finished_at IS NOT NULL AND pause_until IS NULL) AS missing
+           FROM (SELECT * FROM private_fx_requests WHERE job_id=%s ORDER BY seq DESC LIMIT 2) q""",
+        (run["session_tag"], run["job_id"]),
+    ).fetchone()
+    if not repeated["missing"]:
+        return
+    key = "expired:" + run["listing"]
+    if row["parked"].get(key, {}).get("run") == run["run_id"]:
+        raise fx.Refused("从首页恢复后，来源仍无法读取后续页。本轮已停止，已保留归档和断点。")
+    # The previous token never crosses into another listing or capture mode.
+    db.execute(
+        """UPDATE private_fx_progress SET
+               parked=parked||jsonb_build_object(%s::text,jsonb_build_object(
+                   'cursor',cursor,'seen',seen,'hasPosts',has_posts,'run',%s::bigint)),
+               cursor=NULL,seen='{}',has_posts=false WHERE job_id=%s""",
+        (key, run["run_id"], run["job_id"]),
+    )
+    db.execute(
+        """UPDATE private_fx_runs SET repeats=0,retries=0,page_tag=NULL,
+               message='连续两次找不到后续页，已保留旧断点。下次从此列表首页重新定位，已有内容会去重。'
+           WHERE run_id=%s""",
+        (run["run_id"],),
+    )
+    run.update(repeats=0, retries=0, page_tag=None)
+
+
 def finish_idle_partial(db, run):
     """End a pending scan with no usable text heads, without another probe."""
     legacy = run["empty_families"] is None

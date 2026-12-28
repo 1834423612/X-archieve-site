@@ -14,7 +14,7 @@ from datetime import datetime, timedelta
 
 from flask import Blueprint, jsonify, request
 
-from . import remote_state, site_auth
+from . import private_reposts, remote_state, site_auth
 from .database import ROOT, connect
 from .evidence import is_recommendation
 from .ingest import (
@@ -28,6 +28,7 @@ from .ingest import (
 )
 from .private_targets import list_targets, lookup
 from .quality import original_profile
+from .source_policy import rate_limited
 from .sources import convert
 
 STATE = ROOT / ".state" / "private-fx"
@@ -194,16 +195,22 @@ def _payload(target, snapshot, action):
     return data
 
 
-def _matched_posts(target, snap, data):
+def _matched_posts(target, snap, data, *, db=None):
     single = target["kind"] == "status"
     rows = [data.get("status")] if single else data.get("results")
     if not isinstance(rows, list) or len(rows) > 20:
         raise ValueError("Unexpected page")
     accepted = {}
+    reposts = {}
     for row in rows:
+        repost = isinstance(row, dict) and row.get("type") == "repost"
         if (
             not isinstance(row, dict)
-            or row.get("type") != "status"
+            or (row.get("type") != "status" and not repost)
+            or (
+                repost
+                and (single or db is None or not snap["uid"] or not snap.get("includeReposts"))
+            )
             or is_recommendation(row)
             or row.get("reposted_by")
             or row.get("retweeted_tweet")
@@ -219,6 +226,11 @@ def _matched_posts(target, snap, data):
             continue
         if not single and handle(author.get("screen_name")).lower() != target["target"].lower():
             continue
+        if repost:
+            event = private_reposts.wrapper(row)
+            accepted[event["id"]] = event
+            reposts[event["id"]] = row
+            continue
         # Keep only the focal author's own rows. A quote can link an already
         # archived post but cannot add another account to the collection.
         converted = convert(row, False, include_context=False)
@@ -229,8 +241,17 @@ def _matched_posts(target, snap, data):
             continue
         accepted[item["id"]] = item
     if not accepted and (single or rows):
+        if not single and any(isinstance(r, dict) and r.get("type") == "repost" for r in rows):
+            if not snap.get("includeReposts"):
+                raise Refused("当前任务未启用转推，收到的转推记录未保存。请核对本次归档范围。")
+            raise Refused("无法核对转推者的账号 ID 和用户名。本页未保存，请核对绑定账号后再试。")
+        if not single:
+            raise Refused("本页没有可核对为目标作者的帖子。已保留此前归档，请核对绑定账号。")
         raise Refused(MESSAGES["mismatch"])
-    return list(accepted.values())
+    items = list(accepted.values())
+    if reposts:
+        private_reposts.attach(db, items, reposts.values())
+    return items
 
 
 def _advance(snap, data, payload):
@@ -314,7 +335,7 @@ def _archive(db, target, snap, payload, data):
         upsert_author(db, author, rid, promote=True)
         protected = user.get("protected") is True
     else:
-        items = _matched_posts(target, snap, data)
+        items = _matched_posts(target, snap, data, db=db)
         if timeline:
             pinned_owner = _include_pin(db, target, snap, data.get("pinned"), items)
         if (
@@ -767,9 +788,11 @@ def _finish(seq, target, tag, payload, data, *, actor_id, include_reposts=False,
     result = {401: "session", 403: "denied", 404: "missing", 410: "missing", 429: "rate"}.get(
         code, "failed"
     )
+    if code not in (200, 401, 403) and rate_limited(data.get("reason")):
+        result = "rate"
     delay = data.get("retryAfter")
     delay = min(delay, 2147483647) if type(delay) is int and delay > 0 else 0
-    if not delay and (code == 429 or (code == 403 and data.get("reason") != "protected")):
+    if not delay and (result == "rate" or (code == 403 and data.get("reason") != "protected")):
         delay = 86400
     # Persist any provider pause before doing fallible archive writes. A crash
     # leaves the reservation charged and cannot erase an observed rate limit.
@@ -789,13 +812,15 @@ def _finish(seq, target, tag, payload, data, *, actor_id, include_reposts=False,
         with connect() as db:
             check_authority(db, actor_id)
             guard(db)
-            if lookup(db, target["id"]) != target or tag != session_tag():
-                raise Refused(MESSAGES["mismatch"])
+            if lookup(db, target["id"]) != target:
+                raise Refused("查询期间目标账号或任务已变化。本页未保存，请刷新进度再确认。")
+            if tag != session_tag():
+                raise Refused("查询期间个人会话已变化。本页未保存，请重新确认。")
             snap = _progress(db, target, include_reposts=include_reposts)
             if snap["includeReposts"] != include_reposts:
-                raise Refused(MESSAGES["mismatch"])
+                raise Refused("归档范围已变化。本页未保存，请刷新进度再确认。")
             if _payload(target, snap, _action(target, snap["uid"], snap["cursor"])) != payload:
-                raise Refused(MESSAGES["mismatch"])
+                raise Refused("查询期间分页断点已更新。已保留新进度，请刷新后核对。")
             result, uid, count, more = _archive(db, target, snap, payload, data)
             if snap["new"] and include_reposts and uid:
                 db.execute(

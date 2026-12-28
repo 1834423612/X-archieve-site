@@ -307,6 +307,7 @@ def _revalidate(db, run):
 def _next(db, run):
     guard(db)
     _revalidate(db, run)
+    routing.recover_missing_cursor(db, run)
     if run["state"] == "running":
         _retry(db, run, "上次请求中断，稍后从断点继续。")
         return None
@@ -395,6 +396,10 @@ def _request(run, prepared):
             message = (
                 "来源已限流，等待恢复。"
                 if code == 429 or exc.seconds
+                else "来源未找到此分页，将再核对此断点一次。"
+                if code == 404 and payload.get("cursor")
+                else "来源未找到此列表，稍后再核对。"
+                if code == 404
                 else "来源暂时无法返回这一页，稍后从断点继续。"
             )
             with fx.connect() as db:
@@ -432,6 +437,9 @@ def tick():
                 if run["wait"] and run["wait"] > 0:
                     if run["wait"] > 5:
                         _revalidate(db, run)
+                        if run["state"] == "retry" and run["retries"] >= 2:
+                            guard(db)
+                            routing.recover_missing_cursor(db, run)
                     return min(60, float(run["wait"]))
                 prepared = _next(db, run)
             if prepared:

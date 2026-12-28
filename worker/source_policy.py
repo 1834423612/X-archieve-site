@@ -41,6 +41,10 @@ def access_refused(reason):
     return isinstance(reason, str) and reason.lower() in _REFUSALS
 
 
+def rate_limited(reason):
+    return isinstance(reason, str) and reason.lower() in ("rate", "rate_limited")
+
+
 def private_retry_stop(*, failures=0, next_round=0):
     """A page failure and an exhausted set of equivalent routes have separate budgets."""
     if failures >= 5:
@@ -74,7 +78,7 @@ def can_switch(*, status, reason=None, retry_after=None, private=False):
     None is a transport/validation failure already classified as retryable.
     A missing private object is *not* evidence of a missing operation.
     """
-    if retry_after or access_refused(reason) or reason in ("rate", "rate_limited"):
+    if retry_after or access_refused(reason) or rate_limited(reason):
         return False
     if status == 404:
         return not private or reason == "route_not_found"
