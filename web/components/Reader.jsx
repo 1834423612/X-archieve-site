@@ -517,7 +517,7 @@ export default function Reader({ section, id, filters }) {
               <Manage status={status} refresh={refresh} />
             ) : section === "authors" ? (
               id ? (
-                <Profile {...{ profile, filters, revision, actions }} />
+                <Profile {...{ id, profile, filters, revision, actions }} />
               ) : (
                 <>
                   <ReadingUpdates resource={accounts} />

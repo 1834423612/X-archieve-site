@@ -43,7 +43,7 @@ export function useViewState(
 
 // A local panel is not a new route. Keep a single same-document entry for
 // all secondary filters. Pagination and refreshes never push history.
-export function usePanelTabs(active, select) {
+export function usePanelTabs(active, select, scope) {
   const callback = useRef(select);
   const previous = useRef(null);
   useLayoutEffect(() => {
@@ -61,7 +61,7 @@ export function usePanelTabs(active, select) {
     };
     window.addEventListener("popstate", restore);
     return () => window.removeEventListener("popstate", restore);
-  }, []);
+  }, [scope]);
   return (next, ...args) => {
     const panel = history.state?.archivePanel;
     if (panel && next === "all") {

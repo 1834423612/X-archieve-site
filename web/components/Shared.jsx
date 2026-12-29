@@ -3,7 +3,6 @@
 import Link from "next/link";
 import { useState } from "react";
 import Icon from "./Icon";
-import { VerifiedBadge } from "./ProfileFacts";
 import { useSession } from "./SessionGate";
 import { button, primary, textButton } from "./styles";
 import { localMedia } from "./client";
@@ -35,6 +34,34 @@ export function UnavailableReply({ reason, panel = false }) {
         {label}
       </p>
     </div>
+  );
+}
+
+function VerifiedBadge({ author }) {
+  const verification = author?.profile?.verification;
+  if (verification?.verified !== true) return null;
+  const tone =
+    verification.type === "organization"
+      ? "#cb9207"
+      : verification.type === "government"
+        ? "#8295a7"
+        : "#1d9bf0";
+  return (
+    <svg
+      role="img"
+      aria-label="认证账号"
+      viewBox="0 0 24 24"
+      className="ms-1 inline-block size-[1.06em] shrink-0 align-[-.18em]"
+      fill={tone}
+    >
+      <path d="M12 1a4 4 0 0 1 3.1 1.5 4.1 4.1 0 0 1 5.3 3.9A4.1 4.1 0 0 1 22 12a4.1 4.1 0 0 1-1.6 5.6 4.1 4.1 0 0 1-5.3 3.9 4 4 0 0 1-6.2 0 4.1 4.1 0 0 1-5.3-3.9A4.1 4.1 0 0 1 2 12a4.1 4.1 0 0 1 1.6-5.6 4.1 4.1 0 0 1 5.3-3.9A4 4 0 0 1 12 1Z" />
+      <path
+        d="m7 12 3.3 3.3 6.8-7"
+        stroke="#fff"
+        strokeWidth="2.6"
+        fill="none"
+      />
+    </svg>
   );
 }
 
@@ -75,6 +102,11 @@ export function AuthorName({ author, children, wrap = false }) {
   );
 }
 
+export function organizationAvatar(author) {
+  const check = author?.profile?.verification;
+  return check?.verified === true && check.type === "organization";
+}
+
 export function Avatar({ author, small = false, large = false }) {
   const url =
     localMedia(author.avatar) ||
@@ -101,7 +133,8 @@ export function Avatar({ author, small = false, large = false }) {
   return (
     <span
       className={
-        "grid shrink-0 place-items-center overflow-hidden rounded-full bg-avatar font-bold text-white [&_img]:size-full [&_img]:object-cover " +
+        "grid shrink-0 place-items-center overflow-hidden bg-avatar font-bold text-white [&_img]:size-full [&_img]:object-cover " +
+        (organizationAvatar(author) ? "rounded-[12%] " : "rounded-full ") +
         (large
           ? "size-full text-[clamp(28px,6vw,48px)]"
           : small

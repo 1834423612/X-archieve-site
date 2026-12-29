@@ -39,7 +39,9 @@ export function useReaderMotion(scope, canGoBack) {
         { duration, easing: ease },
       );
     }
-    if (from && from !== view && !(nativeEdge && returning)) {
+    const sameProfile =
+      view.profileRoot && view.profileRoot === from?.profileRoot;
+    if (from && from !== view && !sameProfile && !(nativeEdge && returning)) {
       const slide = mobile.matches && from.route !== view.route;
       if (slide) settle(returning ? -27 : 50, 225, 0.86);
       else if (!reduced.matches)
@@ -75,17 +77,31 @@ export function useReaderMotion(scope, canGoBack) {
         window.getSelection()?.toString()
       )
         return;
-      start = { x, y, time: event.timeStamp, distance: 0 };
+      start = {
+        x,
+        y,
+        time: event.timeStamp,
+        distance: 0,
+        scrollY: window.scrollY,
+        cancelable: event.cancelable,
+      };
     }
     function move(event) {
       if (!start) return;
-      if (event.touches.length !== 1 || !event.cancelable) return cancel();
+      // Chromium may deliver an entirely non-cancelable edge swipe directly
+      // after a fling. Only accept it if the page has stayed vertically still.
+      if (
+        event.touches.length !== 1 ||
+        (!event.cancelable &&
+          (start.cancelable || window.scrollY !== start.scrollY))
+      )
+        return cancel();
       const dx = event.touches[0].clientX - start.x;
       const dy = Math.abs(event.touches[0].clientY - start.y);
       if (!start.distance && Math.max(Math.abs(dx), dy) < 8) return;
       if (dx <= 0 || dy * 1.4 > dx || window.getSelection()?.toString())
         return cancel();
-      event.preventDefault();
+      if (event.cancelable) event.preventDefault();
       animation?.cancel();
       start.distance = Math.min(dx, el.clientWidth);
       if (reduced.matches) return;
@@ -99,6 +115,7 @@ export function useReaderMotion(scope, canGoBack) {
         dx >= 68 && dx / Math.max(1, event.timeStamp - start.time) > 0.6;
       if (
         (!quick && dx < el.clientWidth * 0.32) ||
+        (!start.cancelable && window.scrollY !== start.scrollY) ||
         !dx ||
         event.touches.length ||
         !canGoBack() ||

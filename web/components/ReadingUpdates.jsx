@@ -3,6 +3,7 @@
 import { useEffect, useState } from "react";
 import Icon from "./Icon";
 import { Avatar } from "./Shared";
+import { profileStart } from "./reading-position";
 
 export default function ReadingUpdates({
   resource: { notice, accept },
@@ -22,12 +23,12 @@ export default function ReadingUpdates({
   return (
     <div
       className={
-        "pointer-events-none sticky z-20 flex h-0 justify-center " +
+        "pointer-events-none z-20 flex h-0 justify-center " +
         (home
-          ? "top-[119px] min-[680px]:top-[68px]"
+          ? "sticky top-[119px] min-[680px]:top-[68px]"
           : profile
-            ? "top-[calc(114px+env(safe-area-inset-top))]"
-            : "top-[65px]")
+            ? "fixed top-[calc(118px+env(safe-area-inset-top))] w-full max-w-[598px]"
+            : "sticky top-[65px]")
       }
       role="status"
     >
@@ -36,7 +37,7 @@ export default function ReadingUpdates({
         className="reading-updates pointer-events-auto flex h-10 shrink-0 items-center justify-center gap-2 rounded-full bg-accent px-4 text-[15px] leading-none font-semibold text-white shadow-[0_3px_14px_rgba(0,0,0,.18)] transition-colors hover:brightness-95 min-[680px]:h-9 min-[680px]:border min-[680px]:border-outline/60 min-[680px]:bg-canvas min-[680px]:text-content"
         aria-label={label}
         title={label}
-        onClick={accept}
+        onClick={() => accept(profile ? profileStart() : 0)}
       >
         <span
           className={

@@ -1,6 +1,8 @@
 "use client";
 
-import ProfileFacts from "./ProfileFacts";
+import ProfileFacts, { ProfileAbout, publicProfile } from "./ProfileFacts";
+import ProfileBio from "./ProfileBio";
+import { PostPopover, menuItem } from "./PostMenus";
 import { CaptureSettings } from "./CapturePlan";
 
 import Link from "next/link";
@@ -10,6 +12,7 @@ import { createPortal } from "react-dom";
 import { useProfileDock } from "./MobileProfileBar";
 import {
   AuthorIdentity,
+  organizationAvatar,
   AuthorName,
   Avatar,
   ErrorBox,
@@ -23,8 +26,8 @@ import AuthorExport from "./AuthorExport";
 import { useSession } from "./SessionGate";
 import AuthorCleanupButton from "./AuthorCleanupButton";
 import { Feed } from "./Timeline";
-import { useViewState } from "./useViewMemory";
-import { switchTab } from "./reading-position";
+import { useViewState, usePanelTabs } from "./useViewMemory";
+import { switchProfileTab, switchTab } from "./reading-position";
 
 const authorPath = (a) =>
   a.id ? "/authors/" + encodeURIComponent(a.id) : "/crawl";
@@ -160,7 +163,7 @@ export function SearchBox({ filters, accounts, scoped = false }) {
   );
 }
 
-export function Tabs({ label, tabs, active }) {
+export function Tabs({ label, tabs, active, profile = false }) {
   const router = useRouter();
   return (
     <nav aria-label={label} className="flex h-[53px] min-w-0 flex-1">
@@ -172,6 +175,13 @@ export function Tabs({ label, tabs, active }) {
           onNavigate={(event) => {
             event.preventDefault();
             if (active === id) return;
+            if (profile)
+              return switchProfileTab(
+                router,
+                url,
+                i === 0,
+                active === tabs[0][0],
+              );
             switchTab(router, url, i === 0);
           }}
           aria-current={active === id ? "page" : undefined}
@@ -186,14 +196,28 @@ export function Tabs({ label, tabs, active }) {
                   ? tabs.length - 1
                   : (i + (e.key === "ArrowRight" ? 1 : -1) + tabs.length) %
                     tabs.length;
-            e.currentTarget.parentElement.children[n].focus();
+            e.currentTarget.parentElement.children[n].focus({
+              preventScroll: true,
+            });
           }}
           className="group flex min-w-0 flex-1 items-center justify-center font-medium text-secondary transition-colors duration-200 hover:bg-content/10 aria-[current=page]:font-bold aria-[current=page]:text-content"
         >
-          <span className="relative flex h-full w-full items-center justify-center whitespace-nowrap">
+          <span
+            className={
+              "relative flex h-full items-center justify-center whitespace-nowrap " +
+              (profile ? "max-[679px]:w-full" : "w-full")
+            }
+          >
             {name}
             {active === id && (
-              <span className="tab-line absolute inset-x-0 bottom-0 h-[3px] min-w-8 rounded-full bg-content" />
+              <span
+                className={
+                  "tab-line absolute inset-x-0 bottom-0 rounded-full " +
+                  (profile
+                    ? "h-[3px] bg-content min-[680px]:h-1 min-[680px]:bg-accent"
+                    : "h-[3px] min-w-8 bg-content")
+                }
+              />
             )}
           </span>
         </Link>
@@ -335,7 +359,9 @@ function AuthorRow({ a }) {
       >
         <AuthorSource a={a} />
         {a.bio && (
-          <p className="mt-1 whitespace-pre-wrap wrap-anywhere">{a.bio}</p>
+          <p dir="auto" className="mt-1 whitespace-pre-wrap wrap-anywhere">
+            <ProfileBio author={a} />
+          </p>
         )}
       </AuthorIdentity>
     </li>
@@ -417,15 +443,41 @@ export function Authors({ accounts, actions, filters }) {
   );
 }
 
-export function Profile({ profile, filters, revision, actions }) {
+export function Profile({ id, profile, filters, revision, actions }) {
   const { admin } = useSession();
-  const router = useRouter();
+  const [panel, setPanel] = useState("all");
+  const switchPanel = usePanelTabs(panel, setPanel, id + "/" + filters.kind);
   const { profile: region, dock } = useProfileDock(profile.data?.account?.id);
+  if (profile.errorStatus === 404) {
+    const external = /^\d+$/.test(id) ? null : publicProfile({ handle: id });
+    return (
+      <Empty
+        title="暂无可查看的资料"
+        info={
+          <>
+            你的归档中没有这个账号的可用资料。
+            {external && (
+              <a
+                className="mt-4 block text-link hover:underline"
+                href={external}
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                在 X 上查看 @{id}
+              </a>
+            )}
+          </>
+        }
+      />
+    );
+  }
   if (profile.error)
     return <ErrorBox text={profile.error} retry={actions.refresh} />;
   if (!profile.data) return <Loading />;
   const a = profile.data.account;
   const banner = localMedia(a.banner);
+  const xProfile = publicProfile(a);
+  const about = () => switchPanel("about");
   const links = [
     ["original", "帖子", "panels-top-left"],
     ["reply", "回复", "message-circle"],
@@ -444,7 +496,8 @@ export function Profile({ profile, filters, revision, actions }) {
         {label}
       </span>
     </>,
-    queryPath(authorPath(a), { ...filters, kind }),
+    // Keep a handle-based visit local even after the API resolves its numeric ID.
+    queryPath("/authors/" + encodeURIComponent(id), { ...filters, kind }),
   ]);
   return (
     <>
@@ -454,59 +507,109 @@ export function Profile({ profile, filters, revision, actions }) {
             <img src={banner} alt="" className="size-full object-cover" />
           )}
         </div>
-        <div className="px-4 pb-3">
+        <div className="px-4 pb-4">
           <div className="flex items-start justify-between gap-2">
-            <div className="relative -mt-[12.5%] aspect-square w-1/4 overflow-hidden rounded-full border-4 border-canvas bg-canvas">
+            <div
+              className={
+                "relative -mt-[12.5%] aspect-square w-1/4 shrink-0 overflow-hidden border-4 border-canvas bg-canvas " +
+                (organizationAvatar(a) ? "rounded-[10%]" : "rounded-full")
+              }
+            >
               <Avatar author={a} large />
             </div>
             <div
               data-sync-anchor
-              className="flex min-h-[52px] items-center gap-2 pt-3"
+              className="flex min-h-[52px] flex-wrap items-start justify-end gap-2 pt-3 max-[359px]:gap-1"
             >
-              <AuthorCleanupButton author={a} />
-              <button
-                className={
-                  iconButton +
-                  " border border-outline text-content max-[679px]:hidden"
+              <PostPopover
+                name="作者操作"
+                label="更多作者操作"
+                triggerClass={
+                  iconButton + " border border-outline text-content"
                 }
-                title="搜索作者帖子"
-                aria-label="搜索作者帖子"
-                onClick={() =>
-                  router.push(
-                    queryPath("/search", { author: a.handle || a.id }),
-                  )
-                }
+                trigger={<Icon icon="lucide:ellipsis" size={19} />}
               >
-                <Icon icon="lucide:search" size={18} />
-              </button>
+                {(close) => (
+                  <>
+                    <button
+                      type="button"
+                      className={menuItem}
+                      onClick={() => {
+                        close();
+                        about();
+                      }}
+                    >
+                      <Icon icon="lucide:info" />
+                      关于此账号
+                    </button>
+                    <Link
+                      className={menuItem}
+                      href={queryPath("/search", { author: a.handle || a.id })}
+                      prefetch={false}
+                      onClick={close}
+                    >
+                      <Icon icon="lucide:search" />
+                      搜索作者帖子
+                    </Link>
+                    {xProfile && (
+                      <a
+                        href={xProfile}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className={menuItem}
+                        onClick={close}
+                      >
+                        <Icon icon="lucide:external-link" />在 X 上查看
+                      </a>
+                    )}
+                  </>
+                )}
+              </PostPopover>
+              <AuthorCleanupButton author={a} />
               {admin && <SyncControl author={a} {...actions} dock={dock} />}
             </div>
           </div>
-          <h1 className="mt-3 text-xl leading-6 font-extrabold wrap-anywhere">
+          <h1 className="mt-4 text-xl leading-6 font-extrabold wrap-anywhere">
             <AuthorName author={a} wrap />
           </h1>
           {a.handle && <p className="text-secondary">@{a.handle}</p>}
           <AuthorSource a={a} viewing={filters.remote === "unavailable"} />
           {a.bio && (
-            <p className="mt-3 whitespace-pre-wrap wrap-anywhere">{a.bio}</p>
+            <p dir="auto" className="mt-3 whitespace-pre-wrap wrap-anywhere">
+              <ProfileBio author={a} />
+            </p>
           )}
-          <ProfileFacts author={a} />
-          {admin && Array.isArray(actions.status.data?.targets) && a.handle && (
-            <CaptureSettings
+          <ProfileFacts author={a} onAbout={about} />
+          {panel === "about" && (
+            <ProfileAbout
               author={a}
-              notify={actions.notify}
-              target={actions.status.data.targets.find((t) =>
-                t.author?.id && a.id
-                  ? t.author.id === a.id
-                  : t.handle.toLowerCase() === a.handle.toLowerCase(),
-              )}
+              region={region}
+              close={() => switchPanel("all")}
             />
           )}
-          {admin && <AuthorExport key={a.id} accountId={a.id} />}
+          {admin && (
+            <AuthorExport key={a.id} accountId={a.id}>
+              {Array.isArray(actions.status.data?.targets) && a.handle && (
+                <CaptureSettings
+                  profile
+                  author={a}
+                  notify={actions.notify}
+                  target={actions.status.data.targets.find((t) =>
+                    t.author?.id && a.id
+                      ? t.author.id === a.id
+                      : t.handle.toLowerCase() === a.handle.toLowerCase(),
+                  )}
+                />
+              )}
+            </AuthorExport>
+          )}
         </div>
       </section>
-      <div className="border-b border-line max-[679px]:sticky max-[679px]:top-[calc(56px+env(safe-area-inset-top))] max-[679px]:z-20 max-[679px]:bg-canvas/95 max-[679px]:backdrop-blur-md max-[679px]:[&_a[aria-current]]:flex-[1.7] max-[679px]:[&_.tab-line]:bg-content">
-        <Tabs label="作者时间线" tabs={links} active={filters.kind} />
+      <div
+        data-profile-tabs=""
+        className="sticky top-[53px] z-20 border-b border-line bg-canvas/95 backdrop-blur-md max-[679px]:top-[calc(56px+env(safe-area-inset-top))] max-[679px]:[&_a[aria-current]]:flex-[1.7]"
+      >
+        <Tabs profile label="作者时间线" tabs={links} active={filters.kind} />
       </div>
       {filters.remote && (
         <h2 className="flex items-center gap-2 border-b border-line bg-surface px-4 py-3 font-bold">
@@ -514,13 +617,15 @@ export function Profile({ profile, filters, revision, actions }) {
           原站不可用的帖子
         </h2>
       )}
-      <Feed
-        section="authors"
-        id={a.id}
-        filters={filters}
-        revision={revision}
-        retry={actions.refresh}
-      />
+      <div className="min-h-[calc(100dvh-107px)]">
+        <Feed
+          section="authors"
+          id={a.id}
+          filters={filters}
+          revision={revision}
+          retry={actions.refresh}
+        />
+      </div>
     </>
   );
 }

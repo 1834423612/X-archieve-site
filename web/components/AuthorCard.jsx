@@ -4,9 +4,10 @@ import Link from "next/link";
 import { useState } from "react";
 import AuthorCleanupButton from "./AuthorCleanupButton";
 import Icon from "./Icon";
+import ProfileBio from "./ProfileBio";
 import ProfileFacts from "./ProfileFacts";
 import { PostPopover } from "./PostMenus";
-import { AuthorName, Avatar } from "./Shared";
+import { AuthorName, Avatar, organizationAvatar } from "./Shared";
 import { localMedia, useResource } from "./client";
 import { button } from "./styles";
 
@@ -39,7 +40,10 @@ function ProfilePreview({ author, close }) {
             prefetch={false}
             onClick={close}
             aria-label="查看作者头像和资料"
-            className="relative size-[76px] shrink-0 overflow-hidden rounded-full border-4 border-canvas bg-canvas [&>span]:text-2xl!"
+            className={
+              "relative size-[76px] shrink-0 overflow-hidden border-4 border-canvas bg-canvas [&>span]:text-2xl! " +
+              (organizationAvatar(profile) ? "rounded-[10%]" : "rounded-full")
+            }
           >
             <Avatar author={profile} large />
           </Link>
@@ -69,15 +73,15 @@ function ProfilePreview({ author, close }) {
             <p className="truncate text-sm text-secondary">@{profile.handle}</p>
           )}
         </Link>
-        <ProfileFacts author={profile} compact />
         {profile.bio && (
           <p
             dir="auto"
             className="mt-3 line-clamp-3 text-[15px] leading-5 whitespace-pre-wrap wrap-anywhere"
           >
-            {profile.bio}
+            <ProfileBio author={profile} onNavigate={close} />
           </p>
         )}
+        <ProfileFacts author={profile} compact />
         {Number.isSafeInteger(profile.count) && (
           <div className="mt-3 flex flex-wrap gap-x-5 gap-y-1 text-sm text-secondary tabular-nums">
             <span>

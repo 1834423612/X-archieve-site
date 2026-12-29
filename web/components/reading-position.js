@@ -29,13 +29,18 @@ function current() {
   return typeof window !== "undefined" && views.get(history.state?.archiveView);
 }
 
+function newKey() {
+  return (
+    globalThis.crypto?.randomUUID?.() ?? `view-${Date.now()}-${++sequence}`
+  );
+}
+
 // Called from layout effects after Next.js has committed the history entry.
 // The same visit survives nested routes, back/forward and repeated URLs.
 export function enterView() {
   let view = current();
   if (!view) {
-    const key =
-      globalThis.crypto?.randomUUID?.() ?? `view-${Date.now()}-${++sequence}`;
+    const key = newKey();
     const tab =
       nextTab &&
       nextTab.href === window.location.pathname + window.location.search &&
@@ -84,6 +89,60 @@ export function hasPreviousView() {
     views.has(current()?.previous) ||
     Boolean(current() && history.state?.archivePanel)
   );
+}
+
+// The sticky bar's bounding rect stops moving once the header has collapsed.
+// Its preceding profile region still gives the real start of the tab strip.
+export function profileStart() {
+  const tabs = document.querySelector("#reading [data-profile-tabs]");
+  const region = tabs?.previousElementSibling;
+  if (!region) return 0;
+  const top = parseFloat(getComputedStyle(tabs).top) || 0;
+  return Math.max(
+    0,
+    Math.ceil(window.scrollY + region.getBoundingClientRect().bottom - top),
+  );
+}
+
+// A profile is one activity. Its five lists have independent cursors, notices,
+// media positions and scroll depth, but only one secondary history entry.
+export function switchProfileTab(router, href, primary, fromPrimary) {
+  const view = current();
+  const route = location.pathname;
+  if (!view || view.route !== route || !href.startsWith(route + "?"))
+    return switchTab(router, href, primary);
+  const sibling = view.tabGroup === route;
+  view.y = window.scrollY;
+  if (sibling && primary) return router.back();
+  const root = (view.profileRoot ??= view.key);
+  view.profileHref ??= route + location.search;
+  const cached = [...views.values()].find(
+    (item) => item.profileRoot === root && item.profileHref === href,
+  );
+  const target = cached ?? {
+    key: newKey(),
+    route,
+    profileRoot: root,
+    profileHref: href,
+    fields: new Map(),
+    resources: new Map(),
+    y: Math.min(view.y, profileStart()),
+  };
+  for (const [path, resource] of view.resources) {
+    if (path.startsWith("/accounts")) target.resources.set(path, resource);
+  }
+  const push = fromPrimary && !sibling;
+  target.previous = push ? view.key : view.previous;
+  target.tabGroup = !primary && (sibling || push) ? route : undefined;
+  views.set(target.key, target);
+  // Next.js reflects native history changes in useSearchParams without a
+  // server-component request or its default page-level scroll behavior.
+  history[push ? "pushState" : "replaceState"](
+    { archiveView: target.key },
+    "",
+    href,
+  );
+  enterView();
 }
 
 // One depth per tab group. A detail link still pushes its own activity.

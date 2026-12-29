@@ -4,7 +4,7 @@ import { AuthorIdentity } from "./Shared";
 import { api, mutate } from "./client";
 import { ArchiveDialog } from "./ArchiveDialog";
 import Icon from "./Icon";
-import { primary, textButton } from "./styles";
+import { button, primary, textButton } from "./styles";
 
 const fields = {
   original: "原创",
@@ -259,6 +259,7 @@ export function CaptureSettings({
   refresh,
   notify,
   compact = false,
+  profile = false,
 }) {
   const [draft, setDraft] = useState(null);
   const [error, setError] = useState("");
@@ -307,9 +308,11 @@ export function CaptureSettings({
         title={title}
         aria-haspopup="dialog"
         className={
-          compact
-            ? textButton
-            : "inline-flex min-h-9 items-center gap-1.5 rounded-full px-1 text-sm font-medium text-link hover:underline"
+          profile
+            ? button + " max-[419px]:gap-1.5 max-[419px]:px-3"
+            : compact
+              ? textButton
+              : "inline-flex min-h-9 items-center gap-1.5 rounded-full px-1 text-sm font-medium text-link hover:underline"
         }
         onClick={() => {
           setDraft(target?.capturePolicy || {});
@@ -372,7 +375,7 @@ export function CaptureSettings({
               {error}
             </p>
           )}
-          <div className="mt-2 flex items-center justify-end gap-5 border-t border-line pt-4">
+          <div className="sticky -bottom-5 -mx-5 -mb-5 mt-2 flex items-center justify-end gap-5 border-t border-line bg-canvas px-5 pt-3 pb-[max(16px,env(safe-area-inset-bottom))]">
             <button
               type="button"
               className={textButton}

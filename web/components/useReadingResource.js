@@ -71,16 +71,16 @@ export function useReadingResource(path, revision, watch = false) {
         path,
         view,
         restored,
-        accept() {
+        accept(top = 0) {
           if (!record.pending || signal.aborted) return;
           record.data = record.pending;
           record.pending = record.notice = null;
           record.generation++;
           if (view.endpoint === path) view.extra = null;
-          view.y = 0;
+          view.y = top;
           view.anchor = null;
           publish();
-          window.scrollTo({ top: 0, behavior: "instant" });
+          window.scrollTo({ top, behavior: "instant" });
         },
       });
     };
@@ -106,6 +106,7 @@ export function useReadingResource(path, revision, watch = false) {
         if (check && data.unchanged) return;
         const notice = !force && changes(record.data, data);
         record.error = null;
+        record.errorStatus = null;
         if (notice) {
           record.pending = data;
           record.notice = notice;
@@ -119,6 +120,7 @@ export function useReadingResource(path, revision, watch = false) {
       } catch (error) {
         if (!signal.aborted && !record.data) {
           record.error = error.message;
+          record.errorStatus = error.status;
           publish();
         }
       } finally {

@@ -26,7 +26,11 @@ export async function downloadZip(id, onChange) {
   onChange(latest);
   if (latest.state !== "succeeded") return;
   const href = viewerUrl("/api" + path + "/file");
-  const check = await fetch(href, { method: "HEAD", cache: "no-store", headers: viewerHeaders() });
+  const check = await fetch(href, {
+    method: "HEAD",
+    cache: "no-store",
+    headers: viewerHeaders(),
+  });
   if (
     !check.ok ||
     check.headers.get("content-type")?.split(";")[0] !== "application/zip"
@@ -45,7 +49,7 @@ export async function downloadZip(id, onChange) {
   link.remove();
 }
 
-export default function AuthorExport({ accountId }) {
+export default function AuthorExport({ accountId, children }) {
   const path = "/accounts/" + encodeURIComponent(accountId) + "/exports";
   const [job, setJob] = useState(null);
   const [loading, setLoading] = useState(true);
@@ -130,7 +134,8 @@ export default function AuthorExport({ accountId }) {
 
   return (
     <section className="mt-4" aria-label="作者离线阅读包">
-      <div className="flex flex-wrap items-center gap-2">
+      <div className="flex flex-wrap items-center gap-2 max-[359px]:gap-1.5">
+        {children}
         {state === "succeeded" && (
           <a
             className={primary}
@@ -145,7 +150,7 @@ export default function AuthorExport({ accountId }) {
         )}
         <button
           type="button"
-          className={button}
+          className={button + " max-[419px]:gap-1.5 max-[419px]:px-3"}
           onClick={request}
           disabled={loading || busy || working(job)}
         >
@@ -162,8 +167,21 @@ export default function AuthorExport({ accountId }) {
           />
           {job && !working(job) ? "重新生成离线包" : "生成离线包"}
         </button>
-        <Link href="/exports" className={textButton + " px-2 py-2"}>
-          管理离线包
+        <Link
+          href="/exports"
+          aria-label="管理离线包"
+          title="管理离线包"
+          className={
+            textButton +
+            " min-h-9 px-2 max-[479px]:size-9 max-[479px]:justify-center max-[479px]:rounded-full max-[479px]:border max-[479px]:border-outline max-[479px]:text-content pointer-coarse:max-[479px]:size-10"
+          }
+        >
+          <Icon
+            icon="lucide:folder-open"
+            size={17}
+            className="min-[480px]:hidden"
+          />
+          <span className="max-[479px]:sr-only">管理离线包</span>
         </Link>
       </div>
       {job && (
