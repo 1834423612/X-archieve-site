@@ -151,6 +151,7 @@ test("引用投票从所点图片开始，过滤外链和空选项，滚轮、�
   await page.goto("/");
   const thumbs = page.getByRole("button", { name: /查看投票配图/ });
   await expect(thumbs).toHaveCount(2);
+  const before = await page.evaluate(() => history.length);
   await thumbs.last().click();
   const dialog = page.getByRole("dialog", { name: "媒体查看器" });
   await expect(dialog).toBeVisible();
@@ -162,6 +163,7 @@ test("引用投票从所点图片开始，过滤外链和空选项，滚轮、�
   await expect(dialog.getByRole("img")).toHaveAttribute("src", "/api/media/spring?viewer=1");
   await page.keyboard.press("ArrowDown");
   await expect(dialog).toContainText("2 / 2");
+  expect(await page.evaluate(() => history.length)).toBe(before + 1);
   await page.goBack();
   await expect(dialog).toHaveCount(0);
   await expect(page).toHaveURL(/\/$/);

@@ -909,6 +909,9 @@ export default function MediaViewer(view) {
     const media = matchMedia(wide);
     const resize = () => setDesktop(media.matches);
     media.addEventListener("change", resize);
+    // A replayed effect (Strict Mode or a resumed tree) still owns its
+    // existing entry. Its cleanup restored the URL, not the stack depth.
+    const replace = Boolean(view.returnUrl || startUrl.current);
     startUrl.current = view.returnUrl || location.href;
     const back = () => {
       // Closing the poll gallery opened from a reply restores this viewer.
@@ -918,7 +921,7 @@ export default function MediaViewer(view) {
       closeRef.current();
     };
     if (originId) {
-      history[view.returnUrl ? "replaceState" : "pushState"](
+      history[replace ? "replaceState" : "pushState"](
         { ...history.state, archiveMedia: true },
         "",
         "#media-" + encodeURIComponent(originId) + "-" + (initial + 1),

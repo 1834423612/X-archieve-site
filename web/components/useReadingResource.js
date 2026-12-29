@@ -61,7 +61,6 @@ export function useReadingResource(path, revision, watch = false) {
     view.resources.set(path, record);
     const restored = Boolean(record.data) && !manual;
     const opened = record.opened;
-    delete record.opened;
     const controller = new AbortController();
     const { signal } = controller;
     let busy = false;
@@ -179,11 +178,16 @@ export function useReadingResource(path, revision, watch = false) {
       else refresh();
     }
     let force = manual;
-    if (
-      restored &&
-      ((path.startsWith("/accounts") && Date.now() - record.checked < 20000) ||
-        (opened && path.startsWith("/posts/") && Date.now() - record.checked < threadFreshMs))
-    ) {
+    if (path.startsWith("/posts/")) {
+      // Paint the card synchronously. A discarded mount should never start
+      // a second conversation request or consume the fast-reopen marker.
+      queueMicrotask(() => {
+        if (signal.aborted) return;
+        delete record.opened;
+        if (!restored || !opened || Date.now() - record.checked >= threadFreshMs)
+          refresh();
+      });
+    } else if (restored && path.startsWith("/accounts") && Date.now() - record.checked < 20000) {
       if (watch) timer = setTimeout(refresh, 45000);
     } else refresh();
     window.addEventListener("archive-captured", captured);
