@@ -74,19 +74,19 @@ const alphabet = () =>
   Array.from({ length: 104 }, (_, i) => ({
     id: String(i + 1),
     handle: String.fromCharCode(97 + (i % 26)) + i,
-    name: "作者" + i,
+    name: String.fromCharCode(90 - (i % 26)) + "作者" + i,
     accountStatus: "public",
     count: i,
   }));
 
 for (const width of [360, 1360]) {
   test(
-    "按用户名排序时可拖动字母定位，键盘和其他排序也可用 " + width,
+    "按昵称排序时可拖动字母定位，键盘和其他排序也可用 " + width,
     async ({ page }) => {
       await page.setViewportSize({ width, height: 730 });
       const { main } = await directory(page, alphabet().reverse());
-      const rail = main.getByRole("slider", { name: "按用户名首字母定位" });
-      await expect(main.getByRole("listitem").first()).toContainText("@a0");
+      const rail = main.getByRole("slider", { name: "按昵称首字母定位" });
+      await expect(main.getByRole("listitem").first()).toContainText("@z25");
       await expect(rail).toBeInViewport();
       const rect = await rail.boundingBox();
       if (width === 360) {
@@ -133,6 +133,9 @@ for (const width of [360, 1360]) {
         ).toBeInViewport();
         await page.setViewportSize({ width, height: 730 });
       }
+      await main.getByRole("button", { name: /作者排序/ }).click();
+      await page.getByRole("button", { name: "昵称 Z–A" }).click();
+      await expect(main.getByRole("listitem").first()).toContainText("@a78");
       await main.getByRole("button", { name: /作者排序/ }).click();
       await page.getByRole("button", { name: "帖子最多" }).click();
       await expect(rail).toHaveCount(0);

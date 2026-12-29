@@ -25,6 +25,7 @@ import Icon from "./Icon";
 import { primary, button, iconButton } from "./styles";
 import AuthorExport from "./AuthorExport";
 import AuthorIndex from "./AuthorIndex";
+import { authorOrder } from "./author-order.mjs";
 import ReadingUpdates from "./ReadingUpdates";
 import { useAuthorAliases, useSession } from "./SessionGate";
 import { AnnotationActions, AnnotationPanel } from "./AuthorAnnotations";
@@ -324,12 +325,8 @@ const statuses = {
   public: "公开账号",
   unknown: "暂无资料",
 };
-const orders = { az: "用户名 A–Z", za: "用户名 Z–A", posts: "帖子最多" };
+const orders = { az: "昵称 A–Z", za: "昵称 Z–A", posts: "帖子最多" };
 const isOrder = (value) => Object.hasOwn(orders, value);
-const byHandle = new Intl.Collator("en", {
-  sensitivity: "base",
-  numeric: true,
-});
 
 function accountStatus(a) {
   if (a.accountStatus !== "all" && Object.hasOwn(statuses, a.accountStatus))
@@ -423,31 +420,15 @@ const AuthorRow = memo(function AuthorRow({ a }) {
 
 function directoryGroups(accounts, value, status, order, aliases) {
   const counts = { all: accounts.length };
-  const groups = new Map();
+  const matches = [];
   for (const author of accounts) {
     const state = accountStatus(author);
     counts[state] = (counts[state] || 0) + 1;
     if ((status !== "all" && state !== status) || !matchesAuthor(author, value, aliases))
       continue;
-    const initial = (author.handle || author.name || "")
-      .replace(/^@/, "")[0]
-      ?.toUpperCase();
-    const letter =
-      order === "posts" ? "" : /^[A-Z]$/.test(initial) ? initial : "#";
-    if (!groups.has(letter)) groups.set(letter, []);
-    groups.get(letter).push(author);
+    matches.push(author);
   }
-  const direction = order === "za" ? -1 : 1;
-  const letters = [...groups.keys()].sort((a, b) =>
-    a === "#" ? 1 : b === "#" ? -1 : direction * byHandle.compare(a, b),
-  );
-  for (const authors of groups.values())
-    authors.sort(
-      (a, b) =>
-        (order === "posts" && (b.count || 0) - (a.count || 0)) ||
-        direction * byHandle.compare(a.handle || a.name, b.handle || b.name),
-    );
-  return { counts, letters, groups };
+  return { counts, ...authorOrder(matches, order, aliases) };
 }
 
 function Directory({ all, remote, resource }) {

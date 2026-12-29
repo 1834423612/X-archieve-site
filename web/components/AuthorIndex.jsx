@@ -96,7 +96,7 @@ export default function AuthorIndex({ letters, headings }) {
       ref={track}
       role="slider"
       tabIndex={0}
-      aria-label="按用户名首字母定位"
+      aria-label="按昵称首字母定位"
       aria-orientation="vertical"
       aria-valuemin={1}
       aria-valuemax={letters.length}
