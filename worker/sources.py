@@ -24,6 +24,7 @@ from . import (
 )
 from .cf_limits import daily_wait
 from .evidence import is_recommendation, sanitize
+from .fx_profile import biography
 from .ingest import digest, handle, identifier, normalize
 from .media import UpstreamError
 from .quality import best_video, original_photo, original_profile
@@ -693,7 +694,7 @@ def convert(row, paid, depth=0, *, include_context=True):
         "id": identifier(author.get("id")),
         "handle": author.get("userName") or author.get("screen_name"),
         "name": author.get("name"),
-        "bio": author.get("description"),
+        "bio": biography(author),
         "avatar": original_profile(author.get("avatar_url") or author.get("profilePicture")),
         "banner": original_profile(author.get("banner_url") or author.get("coverPicture")),
     }

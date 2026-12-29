@@ -1,10 +1,12 @@
 """Share authorized rows within a single SELECT. No cross-request identity cache."""
 
+from .fx_profile import VISIBLE_BIO
+
 # site_reader.posts applies all grants, exclusions, private repost and visibility
 # checks. Repeating that view within each author/quote join can make the planner
 # rescan a member's entire archive for every result. Keep permission checks in
 # the current statement snapshot, with the same constraints as 062/076/079/082.
-_SCOPE = """
+_SCOPE = f"""
 WITH RECURSIVE posts AS MATERIALIZED (
     SELECT post_id,author_user_id,selected_version_id,source_created_at,
            is_stub,availability,availability_evidence_response_id
@@ -12,11 +14,12 @@ WITH RECURSIVE posts AS MATERIALIZED (
 ), timeline_events AS MATERIALIZED (
     SELECT e.* FROM site_reader.event_candidates e JOIN posts p ON p.post_id=e.displayed_post_id
 ), current_authors AS MATERIALIZED (
-    SELECT a.id,a.handle,a.name,a.bio,
+    SELECT a.id,a.handle,a.name,b.biography AS bio,
            CASE WHEN EXISTS (SELECT FROM xarchive.site_users v
                              WHERE v.id=site_reader.viewer() AND (v.role='admin' OR v.can_view_protected))
                 THEN a.profile ELSE u.fx_profile END AS profile
     FROM xarchive.current_authors a JOIN xarchive.users u ON u.user_id=a.id
+    LEFT JOIN LATERAL ({VISIBLE_BIO}) b ON true
     WHERE a.id IN (SELECT uid FROM site_reader.subjects UNION ALL SELECT author_user_id FROM posts)
 ), post_relations AS (
     SELECT r.* FROM xarchive.post_relations r

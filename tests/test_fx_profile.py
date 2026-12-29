@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from worker import backup, crawl, ingest, jobs, membership, private_fx, reader, sources
+from worker import backup, crawl, ingest, jobs, membership, private_fx, reader, scoped_reads, sources
 from worker.database import connect
 
 USER = {
@@ -49,6 +49,78 @@ class FxProfileTest(unittest.TestCase):
         self.db.execute(
             "INSERT INTO targets(handle,source) VALUES ('writer','fxembed')"
         )
+
+    def test_profile_details_and_bio_facets_are_safe_and_reused_from_archived_snapshots(self):
+        facet = {
+            "type": "url", "indices": [3, 17], "original": "https://t.co/a",
+            "replacement": "https://example.org/story", "display": "example.org/story",
+        }
+        profile = {
+            **USER, "url": "https://x.com/writer", "profile_embed": False,
+            "birthday": {"day": 19, "month": 5},
+            "description": "🦆 https://example.org/story",
+            "raw_description": {
+                "text": "🦆 https://t.co/a",
+                "facets": [
+                    {**facet, "secret": "omit"},
+                    {**facet, "replacement": "javascript:alert(1)"},
+                    {**facet, "indices": [10, 9]},
+                ],
+            },
+        }
+        ingest.save_public_profile(self.db, "writer", profile)
+        for _ in range(2):
+            current = reader.accounts(self.db, "writer")["profile"]
+            self.assertEqual(current["birthday"], {"day": 19, "month": 5})
+            self.assertEqual(current["url"], "https://x.com/writer")
+            self.assertFalse(current["profile_embed"])
+            self.assertEqual(current["raw_description"], {"text": "🦆 https://t.co/a", "facets": [facet]})
+            # Simulate a pre-upgrade compact profile with the complete snapshot still available.
+            self.db.execute("UPDATE users SET fx_profile=NULL WHERE user_id='500'")
+
+    def test_raw_bio_used_when_expanded_text_missing(self):
+        profile = {
+            **USER, "description": None, "url": "https://x.com/wrong",
+            "raw_description": {"text": "@writer", "facets": [{"type": "mention", "indices": [0, 7]}]},
+        }
+        ingest.save_public_profile(self.db, "writer", profile)
+        current = reader.accounts(self.db, "writer")
+        self.assertEqual(current["bio"], "@writer")
+        self.assertNotIn("url", current["profile"])
+        self.assertEqual(current["profile"]["raw_description"], profile["raw_description"])
+
+    def test_sparse_updates_do_not_drop_changes_or_verification_and_changed_bio_drops_facets(self):
+        initial = {
+            **USER,
+            "raw_description": {"text": "Example", "facets": [{"type": "bold", "indices": [0, 7]}]},
+            "verification": {**USER["verification"], "verified_at": "2018-01-04T00:00:00Z", "verified_by": "Example"},
+            "about_account": {
+                **USER["about_account"],
+                "username_changes": {"count": 3, "last_changed_at": "2021-06-20T00:00:00Z"},
+            },
+        }
+        ingest.save_public_profile(self.db, "writer", initial)
+        ingest.save_public_profile(self.db, "writer", {
+            "id": "500", "screen_name": "writer", "description": "New",
+            "verification": {"verified": True, "type": "individual"},
+            "about_account": {"source": "App Store"},
+        })
+        for account in (reader.accounts(self.db, "writer"), reader.accounts(self.db)[0]):
+            current = account["profile"]
+            self.assertEqual(current["about_account"], {**initial["about_account"], "source": "App Store"})
+            self.assertEqual(current["verification"], initial["verification"])
+            self.assertFalse(current.get("raw_description"))
+
+    def test_legacy_evidence_only_enriches_matching_profile_not_private_or_context(self):
+        post = {"id": "101", "author": USER, "text": "test"}
+        ingest.ingest_page(self.db, {"posts": sources.convert(post, False)}, "fxembed", profile_ids={"500"})
+        self.db.execute("UPDATE users SET fx_profile=NULL WHERE user_id='500'")
+        self.db.execute("UPDATE user_snapshots SET raw_profile='{}' WHERE user_id='500'")
+        current = reader.accounts(self.db, "writer")["profile"]
+        self.assertEqual(current["about_account"]["username_changes"]["count"], 0)
+        self.assertEqual(current["location"], "Columbus")
+        self.db.execute("UPDATE source_records SET body=jsonb_set(body,'{author,id}','\"501\"')")
+        self.assertFalse(reader.accounts(self.db, "writer")["profile"])
 
     def test_combined_profile_fetch_persists_fields_and_restores_them(self):
         data = {"code": 200, "user": {**USER, "cookie": "omit", "extra": "omit"}}
@@ -123,7 +195,8 @@ class FxProfileTest(unittest.TestCase):
             target,
             {"cursor": None, "seen": []},
             {"kind": "profile"},
-            {"user": {**USER, "location": "Session only"}},
+            {"user": {**USER, "location": "Session only", "description": "Private bio",
+                      "birthday": {"month": 4, "day": 2}}},
         )
         self.assertEqual(
             reader.accounts(self.db, "500")["profile"]["location"], "Session only"
@@ -139,6 +212,13 @@ class FxProfileTest(unittest.TestCase):
         self.assertEqual(
             reader.accounts(self.db, "500")["profile"]["location"], "Columbus"
         )
+        current = reader.accounts(self.db, "500")
+        self.assertEqual(current["bio"], "Example")
+        self.assertNotIn("birthday", current["profile"])
+        self.assertEqual(reader.accounts(scoped_reads.Reader(self.db), "500"), current)
+        scoped = membership.accounts(scoped_reads.Reader(self.db), 1)[0]
+        self.assertEqual(scoped["bio"], "Example")
+        self.assertNotIn("birthday", scoped["profile"])
 
     def test_unsupported_fields_and_untrusted_evidence_do_not_create_badges_or_links(
         self,

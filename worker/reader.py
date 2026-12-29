@@ -3,6 +3,7 @@ import json
 import re
 from datetime import date
 
+from .fx_profile import VISIBLE_BIO, enrich_account
 from .ingest import identifier, timestamp
 
 POST_JOIN = " JOIN posts p ON p.post_id=e.displayed_post_id"
@@ -549,10 +550,24 @@ def accounts(db, uid=None, *, limit=None):
         return db.execute(
             query + " ORDER BY lower(coalesce(a.handle,s.handle)) NULLS LAST,a.id"
         ).fetchall()
-    return db.execute(
-        ACCOUNT_SELECT
+    # Resolve one authorized account first. Pull rich text only for that
+    # account, not for every post in the feed. Pre-079 captures kept the
+    # profile inside their source record. Accept only the same visible post
+    # and author from that response, never a quoted author or another UID.
+    row = db.execute(
+        "WITH matched_author AS (" + ACCOUNT_SELECT
         + """ WHERE a.id=%s OR lower(a.handle)=lower(%s) OR a.id=(
         SELECT user_id FROM handle_history WHERE normalized_handle=lower(%s) ORDER BY last_observed_at DESC LIMIT 1)
-        ORDER BY (a.id=%s) DESC,(lower(a.handle)=lower(%s)) DESC NULLS LAST LIMIT 1""",
+        ORDER BY (a.id=%s) DESC,(lower(a.handle)=lower(%s)) DESC NULLS LAST LIMIT 1)
+        SELECT a.*,b.biography AS _biography, CASE WHEN b.raw_profile='{}'::jsonb THEN (
+            SELECT sr.body->'author'
+            FROM xarchive.source_records sr JOIN posts p ON p.post_id=sr.post_id
+            WHERE sr.response_id=b.response_id AND sr.provider IN ('fxembed','muse-xkit-fxembed')
+              AND p.author_user_id=a.id AND sr.body #>> '{author,id}'=a.id
+              AND sr.body #>> '{author,protected}' IS DISTINCT FROM 'true'
+            ORDER BY sr.ordinal LIMIT 1
+        ) ELSE b.raw_profile END AS _snapshot
+        FROM matched_author a LEFT JOIN LATERAL (""" + VISIBLE_BIO + ") b ON true",
         (uid, uid, uid, uid, uid),
     ).fetchone()
+    return enrich_account(row) if row else None

@@ -10,7 +10,7 @@ from psycopg import Pipeline
 from psycopg.types.json import Jsonb
 
 from .evidence import EVIDENCE_SOURCES, is_recommendation
-from .fx_profile import projection, snapshot_profile
+from .fx_profile import biography, projection, snapshot_profile
 
 LOCK = 735399401
 
@@ -132,7 +132,7 @@ def profile_author(name, profile):
             "id": profile.get("id"),
             "handle": profile["screen_name"],
             "name": profile.get("name") or None,
-            "bio": profile.get("description"),
+            "bio": biography(profile),
             "avatar": asset(profile.get("avatar_url")),
             "banner": asset(profile.get("banner_url")),
         }
@@ -162,6 +162,39 @@ def save_public_profile(db, name, profile):
         )
 
 
+def _merge_profile(previous, incoming):
+    """SQL expressions below are constant column names. Only values are bound.
+
+    FxEmbed returns partial About data in statuses and often only a badge for
+    context authors. Preserve absent fields, but discard old badge details on
+    revocation. Never merge the session-only projection into the public one.
+    """
+    return f"""({previous} || {incoming}
+        || CASE WHEN {incoming} ? 'about_account' AND {previous} ? 'about_account'
+                THEN jsonb_build_object('about_account',
+                    ({previous}->'about_account') || ({incoming}->'about_account'))
+                ELSE '{{}}'::jsonb END
+        || CASE WHEN {incoming} #>> '{{verification,verified}}'='true'
+                 AND {previous} #>> '{{verification,verified}}'='true'
+                THEN jsonb_build_object('verification',
+                    ({previous}->'verification') || ({incoming}->'verification'))
+                ELSE '{{}}'::jsonb END)"""
+
+
+_USER_UPSERT = f"""INSERT INTO users(user_id,source_created_at,fx_profile,fx_session_profile)
+    VALUES (%s,%s,%s,%s) ON CONFLICT(user_id) DO UPDATE SET
+    last_observed_at=now(),
+    source_created_at=coalesce(users.source_created_at,excluded.source_created_at),
+    fx_profile=CASE WHEN excluded.fx_profile IS NULL THEN users.fx_profile
+        ELSE {_merge_profile("coalesce(users.fx_profile,'{}')", "excluded.fx_profile")} END,
+    fx_session_profile=CASE
+        WHEN excluded.fx_session_profile IS NOT NULL THEN
+            {_merge_profile("coalesce(users.fx_session_profile,users.fx_profile,'{}')", "excluded.fx_session_profile")}
+        WHEN excluded.fx_profile IS NOT NULL AND users.fx_session_profile IS NOT NULL THEN
+            {_merge_profile("users.fx_session_profile", "excluded.fx_profile")}
+        ELSE users.fx_session_profile END"""
+
+
 def upsert_author(db, a, rid, *, promote=False, raw_profile=None, private=False):
     uid = a["id"]
     raw = raw_profile or {}
@@ -171,21 +204,11 @@ def upsert_author(db, a, rid, *, promote=False, raw_profile=None, private=False)
     public = Jsonb(fields) if fields and not private else None
     session = Jsonb(fields) if fields and private else None
     db.execute(
-        """INSERT INTO users(user_id,source_created_at,fx_profile,fx_session_profile)
-           VALUES (%s,%s,%s,%s) ON CONFLICT(user_id) DO UPDATE SET
-           last_observed_at=now(),
-           source_created_at=coalesce(users.source_created_at,excluded.source_created_at),
-           fx_profile=CASE WHEN excluded.fx_profile IS NULL THEN users.fx_profile
-               ELSE coalesce(users.fx_profile,'{}') || excluded.fx_profile END,
-           fx_session_profile=CASE
-               WHEN excluded.fx_session_profile IS NOT NULL THEN
-                   coalesce(users.fx_session_profile,users.fx_profile,'{}') || excluded.fx_session_profile
-               WHEN excluded.fx_profile IS NOT NULL THEN users.fx_session_profile || excluded.fx_profile
-               ELSE users.fx_session_profile END""",
+        _USER_UPSERT,
         (uid, fields.get("joined"), public, session),
     )
     db.execute(
-        """INSERT INTO user_snapshots(user_id,response_id,observed_at,handle,display_name,biography,
+        f"""INSERT INTO user_snapshots(user_id,response_id,observed_at,handle,display_name,biography,
                   location_text,external_url,followers_count,following_count,source_post_count,raw_profile,private_profile)
            VALUES (%s,%s,now(),%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
            ON CONFLICT(user_id,response_id) DO UPDATE SET
@@ -198,7 +221,7 @@ def upsert_author(db, a, rid, *, promote=False, raw_profile=None, private=False)
                followers_count=coalesce(excluded.followers_count,user_snapshots.followers_count),
                following_count=coalesce(excluded.following_count,user_snapshots.following_count),
                source_post_count=coalesce(excluded.source_post_count,user_snapshots.source_post_count),
-               raw_profile=user_snapshots.raw_profile || excluded.raw_profile,
+               raw_profile={_merge_profile("user_snapshots.raw_profile", "excluded.raw_profile")},
                private_profile=user_snapshots.private_profile OR excluded.private_profile""",
         (uid, rid, a["handle"], a["name"], a["bio"], raw.get("location"),
          (raw.get("website") or {}).get("url"), raw.get("followers"), raw.get("following"),

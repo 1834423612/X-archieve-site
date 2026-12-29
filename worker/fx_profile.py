@@ -16,7 +16,20 @@ READER_KEYS = (
     "verification",
     "about_account",
     "profession",
+    "profile_embed",
+    "birthday",
 )
+
+# A private session can observe the same UID as an earlier public capture.
+# Older snapshots predate private_profile, so check the endpoint as well.
+VISIBLE_BIO = """SELECT s.biography, s.raw_profile, s.response_id
+    FROM xarchive.user_snapshots s JOIN xarchive.raw_responses r USING(response_id)
+    WHERE s.user_id=a.id AND s.biography IS NOT NULL AND (
+        site_reader.viewer() IS NULL OR EXISTS (
+            SELECT FROM xarchive.site_users v WHERE v.id=site_reader.viewer()
+                AND (v.role='admin' OR v.can_view_protected))
+        OR (NOT s.private_profile AND r.endpoint_name NOT IN ('fxembed-session','fxembed-session-profile'))
+    ) ORDER BY s.snapshot_id DESC LIMIT 1"""
 
 
 def _text(value, limit=1024):
@@ -37,6 +50,7 @@ def _url(value):
     try:
         url = urlsplit(value)
         if url.scheme in ("https", "http") and url.hostname and url.username is None:
+            _ = url.port  # Reject invalid port numbers too.
             return sanitize(value)
     except ValueError:
         pass
@@ -102,6 +116,7 @@ def _description(value):
     if not _text(value.get("text"), 10000):
         return None
     result = {"text": value["text"], "facets": []}
+    length = len(value["text"].encode("utf-16-le")) // 2
     if isinstance(value.get("facets"), list):
         for facet in value["facets"][:256]:
             if not isinstance(facet, dict) or is_recommendation(facet):
@@ -111,14 +126,29 @@ def _description(value):
                 isinstance(indices, list)
                 and len(indices) == 2
                 and all(map(_number, indices))
+                and 0 <= indices[0] < indices[1] <= length
+                and _text(facet.get("type"), 64)
             ):
                 fields = {
                     k: facet[k]
                     for k in ("type", "original", "replacement", "display", "id")
                     if _text(facet.get(k), 4096)
                 }
+                if fields["type"] == "url":
+                    replacement = _url(fields.get("replacement") or fields.get("original"))
+                    if not replacement:
+                        continue
+                    fields["replacement"] = replacement
                 result["facets"].append({"indices": indices, **sanitize(fields)})
     return result
+
+
+def biography(user):
+    """Some sparse profiles supply only the unexpanded text with its UTF-16 facets."""
+    raw = user.get("raw_description")
+    if user.get("description") is None and isinstance(raw, dict) and _text(raw.get("text"), 10000):
+        return raw["text"]
+    return user.get("description")
 
 
 def snapshot_profile(user, uid, *, attribution_only=False):
@@ -184,9 +214,12 @@ def snapshot_profile(user, uid, *, attribution_only=False):
         result["profession"] = profession
     birthday = user.get("birthday")
     if isinstance(birthday, dict):
-        result["birthday"] = {
-            k: birthday[k] for k in ("day", "month", "year") if _number(birthday.get(k))
+        parts = {
+            k: birthday[k] for k, limit in (("day", 31), ("month", 12), ("year", 9999))
+            if _number(birthday.get(k)) and 1 <= birthday[k] <= limit
         }
+        if parts:
+            result["birthday"] = parts
     if isinstance(user.get("raw_description"), dict):
         result["raw_description"] = _description(user["raw_description"])
     return result
@@ -202,8 +235,27 @@ def projection(snapshot):
         joined = joined_at(fields.pop("joined"))
         if joined:
             fields["joined"] = joined.isoformat()
+    url = snapshot.get("url")
+    if isinstance(url, str) and (match := re.fullmatch(
+        r"https://(?:www\.)?(?:x|twitter)\.com/([A-Za-z0-9_]{1,15})/?", url, re.IGNORECASE | re.ASCII
+    )) and match[1].lower() == str(snapshot.get("screen_name", "")).lower():
+        fields["url"] = url
     return fields
 
 
 def reader_profile(user):
     return projection(snapshot_profile(user, user["id"]))
+
+
+def enrich_account(account):
+    """Use the bio's own facets, never stale links from an earlier profile."""
+    raw = snapshot_profile(account.pop("_snapshot"), account["id"])
+    account["bio"] = account.pop("_biography")
+    if not raw:
+        return account
+    fields = {**projection(raw), **(account.get("profile") or {})}
+    description = raw.get("raw_description")
+    if description and description["facets"] and biography(raw) == account["bio"]:
+        fields["raw_description"] = description
+    account["profile"] = fields or None
+    return account

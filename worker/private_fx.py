@@ -19,7 +19,7 @@ from psycopg.errors import DeadlockDetected, LockNotAvailable, SerializationFail
 from . import capture_plan, private_reposts, remote_state, site_auth, supervisor
 from .database import ROOT, connect
 from .evidence import is_recommendation
-from .fx_profile import snapshot_profile
+from .fx_profile import biography, snapshot_profile
 from .ingest import (
     clean_author,
     guard,
@@ -330,7 +330,7 @@ def _archive(db, target, snap, payload, data):
                 "id": uid,
                 "handle": name,
                 "name": user.get("name"),
-                "bio": user.get("description"),
+                "bio": biography(user),
                 "avatar": original_profile(user.get("avatar_url")),
                 "banner": original_profile(user.get("banner_url")),
             }
