@@ -14,6 +14,8 @@ from .evidence import EVIDENCE_SOURCES, is_recommendation
 from .fx_profile import biography, projection, snapshot_profile
 
 LOCK = 735399401
+# Highest priority until the first account listing or requested post is saved.
+FIRST_CAPTURE = 40
 
 
 def guard(db):

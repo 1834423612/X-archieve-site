@@ -2,16 +2,22 @@
 
 from psycopg import sql
 
+from . import pool_client
 from .ingest import guard
 from .sources import secondary_origin
 
 
 def conversation_wait():
     """Earliest available source for a new public conversation without a cursor."""
+    sources = ["fxembed"]
     if secondary_origin():
-        return sql.SQL("""(SELECT min(retry_at) FROM provider_cooldowns
-            WHERE provider IN ('fxembed','fxembed_mirror') AND retry_at>now() HAVING count(*)=2)""")
-    return sql.SQL("(SELECT retry_at FROM provider_cooldowns WHERE provider='fxembed' AND retry_at>now())")
+        sources.append("fxembed_mirror")
+    if pool_client.enabled():
+        sources.append("fxembed_pool")
+    return sql.SQL("""(SELECT min(retry_at) FROM provider_cooldowns
+        WHERE provider = ANY({}::text[]) AND retry_at>now() HAVING count(*)={})""").format(
+        sql.Literal(sources), sql.Literal(len(sources))
+    )
 
 
 # All repairs run under the scheduler's writer lock. The reply queue also

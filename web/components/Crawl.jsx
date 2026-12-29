@@ -206,17 +206,20 @@ function Intake({ data, busy, submit }) {
             </p>
           )}
           {data?.poolEnabled && (
-            <p>
-              小号池会主动分担日常公开查询。可读取账号资料和单帖，并独立翻页抓取账号的帖子和媒体列表
-              {data.poolArticles === true && "，也可补抓公开文章"}
-              。会话只读取第一页。池内任一账号收到限流提示，整个池暂停。
-            </p>
+            <>
+              <p>
+                官方和小号池共享公开任务。双方空闲时尽量平分新任务，一方忙碌或限流时，另一方可接手符合条件的任务。
+              </p>
+              <p>
+                帖子、媒体和评论都能翻页，双方沿各自的断点继续。旧版号池无法翻页的评论由官方重新核对。
+                {data.poolArticles === true && "小号池也可补抓公开文章。"}
+                池内任一账号收到限流提示，整个池暂停。
+              </p>
+            </>
           )}
           {data && (
             <p>
-              {!data.dualSource && data.interval > 0 && (
-                <>同批任务错开 {data.interval} 秒，</>
-              )}
+              首次添加的账号和单帖优先抓取。评论复查任务保存当前页后让位，稍后从断点继续。
               每轮最多 {data.pageBudget} 页。账号每{" "}
               {data.syncSeconds % 60 === 0
                 ? data.syncSeconds / 60 + " 分钟"

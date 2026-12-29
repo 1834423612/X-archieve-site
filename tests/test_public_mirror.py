@@ -54,7 +54,7 @@ class MirrorTests(TestCase):
             clock.return_value += 301
             self.assertEqual(self.take()["payload"]["id"], "43")
 
-    def test_two_accounts_can_start_together_but_only_a_single_lease_per_account(self):
+    def test_three_accounts_can_start_together_but_only_a_single_lease_per_account(self):
         enqueue(self.db, [("handle", "folio"), ("handle", "another"), ("handle", "later")])
         jobs.schedule(self.db)
         first = jobs.claim(self.db, lane="source")
@@ -62,6 +62,8 @@ class MirrorTests(TestCase):
         queue(self.db, "timeline", "sweep", {**first["payload"], "backlog": True}, priority=1)
         second = self.take()
         self.assertNotEqual(first["payload"]["handle"], second["payload"]["handle"])
+        third = jobs.claim(self.db, lane="source")
+        self.assertEqual({j["payload"]["handle"] for j in (first, second, third)}, {"folio", "another", "later"})
         self.assertIsNone(jobs.claim(self.db, lane="source"))
         self.assertIsNone(jobs.claim(self.db, lane="mirror"))
         self.assertIn("mirror", jobs.queue_lanes())

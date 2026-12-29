@@ -241,17 +241,18 @@ test("小号池只分担公开查询，独立显示运行、冷却和未启用",
   await refresh.click();
   await expect(sources).toContainText("小号池 · 就绪");
   await main.locator("summary").filter({ hasText: "三源" }).click();
-  const scope = main.getByText(/小号池会主动分担日常公开查询/);
+  const scope = main.getByText(/帖子、媒体和评论都能翻页/);
   await expect(scope).toBeVisible();
-  await expect(scope).toContainText("独立翻页抓取账号的帖子和媒体列表");
+  await expect(main.getByText(/官方和小号池共享公开任务/)).toBeVisible();
   await expect(scope).toContainText("也可补抓公开文章");
   await expect(main.getByText(/官方最短间隔 0.375 秒/)).toBeVisible();
   await expect(main.getByText(/官方并发上限 3 路/)).toBeVisible();
   await expect(main.getByText(/小号池并发上限 5 路/)).toBeVisible();
   await expect(main.getByText(/全池每分钟最多 270 次请求/)).toBeVisible();
   await expect(main).not.toContainText(/自建最短间隔|最多两路并行/);
-  await expect(scope).toContainText("会话只读取第一页");
-  await expect(scope).not.toContainText("后续翻页由原来源继续");
+  await expect(scope).toContainText("各自的断点");
+  await expect(scope).toContainText("旧版号池");
+  await expect(main).not.toContainText(/会话只读取第一页|同批任务错开/);
   settings.poolArticles = false;
   settings.activity = { running: 1, queued: 0, retrying: 0 };
   settings.runningSources.pool = 1;
@@ -300,14 +301,19 @@ test("未开启自建来源也能独立使用小号池", async ({ page }) => {
   await expect(sources).toContainText("官方 · 限流");
   await expect(sources).toContainText("小号池 · 就绪");
   await main.locator("summary").filter({ hasText: "双源" }).click();
-  await expect(main.getByText(/小号池会主动分担/)).toBeVisible();
+  await expect(main.getByText(/双方空闲时尽量平分新任务/)).toBeVisible();
+  await expect(main.getByText(/另一方可接手/)).toBeVisible();
+  await expect(main).not.toContainText("同批任务错开");
   await expect(main).not.toContainText(/最多两路并行|并发上限|全池每分钟|补抓公开文章|undefined|NaN/);
   await expect(main).not.toContainText(/全局限流|自建/);
 });
 
-test("未启用双源时仍按原有间隔说明抓取节奏", async ({ page }) => {
+test("单源批量提交也立即排队，保留分页上限和同步频率", async ({ page }) => {
   const main = await openCrawl(page, false, [null]);
   await main.getByText("公开来源与隐私").click();
-  await expect(main.getByText(/同批任务错开 9 秒/)).toBeVisible();
+  await expect(main.getByText(/首次添加的账号和单帖优先/)).toBeVisible();
+  await expect(main.getByText(/复查任务保存当前页后让位/)).toBeVisible();
+  await expect(main.getByText(/每轮最多 25 页/)).toContainText("60 分钟");
+  await expect(main).not.toContainText(/错开|共享公开任务|旧版号池/);
   await expect(main).not.toContainText("双源");
 });

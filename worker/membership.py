@@ -245,6 +245,7 @@ def check_access(user):
 def bindings(db, user, payload):
     admin = user["role"] == "admin"
     message = ""
+    summary = None
     if payload is not None:
         guard(db)
         if set(payload) == {"handle"}:
@@ -335,4 +336,4 @@ def bindings(db, user, payload):
         if admin
         else []
     )
-    return {"items": items, "requests": inbox, "message": message}
+    return {"items": items, "requests": inbox, "message": message}, summary

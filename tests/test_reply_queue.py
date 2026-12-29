@@ -223,12 +223,15 @@ class ReplyQueueTest(TestCase):
         self.assertEqual(resumed["payload"]["scope"], job["payload"]["scope"])
         self.assertIsNone(resumed["last_error_code"])
 
-    def test_old_replies_get_a_turn_even_if_new_timeline_heads_keep_arriving(self):
+    def test_fresh_beats_aged_replies_which_still_beat_regular_syncs(self):
         self.publish(row())
         self.db.execute("UPDATE jobs SET run_after=now()-interval '6 minutes' WHERE job_type='status'")
         crawl.enqueue(self.db, [("handle", "fresh")])
         with self.db.pipeline():
             jobs.schedule(self.db)
+        self.assertEqual(jobs.claim(self.db, lane="source")["payload"]["handle"], "fresh")
+        self.db.execute("""INSERT INTO jobs(job_type,dedupe_key,payload)
+            VALUES ('timeline','regular','{"source":"fxembed","handle":"regular"}')""")
         self.assertEqual(self.lease()["payload"]["id"], "10")
 
     def test_moved_owner_and_unavailable_post_cannot_resume_automatically(self):

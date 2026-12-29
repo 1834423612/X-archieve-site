@@ -163,6 +163,159 @@ class PoolLane(TestCase):
         self.assertEqual((next_job["job_id"], next_job["attempts"]), (first["job_id"], 1))
         self.assertEqual(next_job["payload"]["pool"]["added"], 1)
 
+    def test_old_listing_cannot_block_another_tab_or_supply_its_ticket(self):
+        self.db.execute("INSERT INTO targets(handle,user_id,source,state) VALUES ('folio','9','fxembed','syncing')")
+        queue(self.db, "timeline", "history", {
+            "source": "fxembed", "handle": "folio", "anchorUserId": "9", "profileRoute": "media",
+            "scope": "history", "backlog": True,
+            "pool": {"uid":"9", "route":"replies", "paged":True, "listing":True, "pages":7, "added":3},
+        })
+        self.transport.return_value = {"results":[POST]}
+        self.db.execute("""UPDATE jobs SET payload=jsonb_set(payload,'{pool,retryAt}',
+                            to_jsonb(extract(epoch FROM now())+300))""")
+        self.assertIsNone(jobs.claim(self.db, lane="pool"))
+        self.db.execute("UPDATE jobs SET payload=payload#-'{pool,retryAt}'")
+        self.run_lease(self.take())
+        self.assertNotIn("pool_page", self.transport.call_args.args[1])
+        self.assertEqual(self.transport.call_args.args[0], pool_client.ORIGIN+"/2/profile/id:9/media")
+        current = self.db.execute("SELECT payload->'pool' p FROM jobs WHERE dedupe_key='history'").fetchone()["p"]
+        self.assertEqual((current["route"],current["priorPages"],current["pages"]), ("media",7,1))
+        self.assertIsNone(jobs.claim(self.db, lane="pool"))
+
+    def test_stale_ticket_on_official_transition_is_not_retried_on_failure(self):
+        self.db.execute("INSERT INTO targets(handle,user_id,source,state) VALUES ('folio','9','fxembed','syncing')")
+        queue(self.db, "timeline", "history", {
+            "source": "fxembed", "handle": "folio", "anchorUserId": "9", "profileRoute": "statuses",
+            "scope": "history", "backlog": True,
+            "pool": {"uid":"9", "route":"replies", "paged":True, "next":"p1."+"s"*60, "pages":7, "added":3},
+        })
+        self.transport.side_effect = UpstreamError(503)
+        task = self.take()
+        with self.assertRaises(UpstreamError) as error:
+            self.run_lease(task)
+        jobs.handle_failure(self.db, task, error.exception)
+        self.assertNotIn("pool_page", self.transport.call_args.args[1])
+        self.assertIsNone(jobs.claim(self.db,lane="pool"))
+        self.assertNotIn("next", jobs.claim(self.db,lane="source")["payload"]["pool"])
+
+    def test_pool_finishes_new_account_without_replaying_entire_list(self):
+        enqueue(self.db, [("handle", "folio")])
+        self.transport.side_effect = [
+            {"user": {**AUTHOR, "statuses":2}},
+            {"results":[POST], "poolPage": "p1."+"x"*60},
+            {"results":[{**POST,"id":"9"}]},
+            {"results":[]},
+        ]
+        self.run_lease(self.take())
+        self.run_lease(self.take())
+        self.run_lease(self.take())
+        media = self.take()
+        self.assertEqual(media["payload"]["profileRoute"], "media")
+        self.run_lease(media)
+        self.assertIsNone(jobs.claim(self.db, lane="source"))
+        self.assertEqual(self.db.execute("SELECT state,head_ids FROM targets").fetchone(),
+                         {"state":"waiting", "head_ids":["10"]})
+        self.assertEqual(self.db.execute("SELECT pages,cursor FROM source_progress").fetchone(),
+                         {"pages":3, "cursor":None})
+        self.assertEqual(self.transport.call_count, 4)
+
+    def test_unreliable_empty_pool_list_does_not_claim_full_coverage(self):
+        enqueue(self.db, [("handle", "folio")])
+        self.transport.side_effect = [{"user": {**AUTHOR,"statuses":50}}, {"results":[]}]
+        self.run_lease(self.take())
+        self.run_lease(self.take())
+        resume = jobs.claim(self.db, lane="source")
+        self.assertIsNone(resume["payload"].get("profileRoute"))
+        self.assertIsNone(self.db.execute("SELECT 1 FROM source_progress").fetchone())
+
+    def start_pages(self):
+        self.transport.return_value = {
+            "status": {**POST, "replies": 4}, "replies": [REPLY],
+            "poolPage": "p1." + "t"*70, "has_next_page": True,
+        }
+        job = self.status()
+        self.run_lease(job)
+        self.db.execute("UPDATE jobs SET run_after=now()")
+        return job
+
+    def test_background_comment_ticket_ages_before_handoff_but_yields_to_new_heads(self):
+        self.start_pages()
+        self.db.execute("""UPDATE jobs SET priority=150, run_after=now()-interval '35 seconds'
+                           WHERE dedupe_key='pool-test'""")
+        for handle, uid in [("old","812"), ("new","813")]:
+            self.db.execute("INSERT INTO targets(handle,user_id,source,state) VALUES (%s,%s,'fxembed','syncing')",
+                            (handle,uid))
+            queue(self.db,"timeline",handle,{"handle":handle,"source":"fxembed","scope":handle},
+                  priority=jobs.FIRST_CAPTURE if handle=="new" else 100)
+        self.assertEqual(self.take()["dedupe_key"], "new")
+        resumed = self.take()
+        self.assertEqual(resumed["dedupe_key"], "pool-test")
+        self.transport.return_value = {"status":None, "replies":[{**REPLY, "id":"12"}]}
+        self.run_lease(resumed)
+        self.assertEqual(self.transport.call_args.args[1]["pool_page"], "p1."+"t"*70)
+        self.assertEqual(self.take()["dedupe_key"], "old")
+
+    def test_pool_reads_its_own_comment_pages_without_an_official_replay(self):
+        self.start_pages()
+        self.assertIsNone(jobs.claim(self.db, lane="source"))
+        self.transport.return_value = {"status": None, "replies": [{**REPLY, "id":"12"}]}
+        self.run_lease(self.take())
+        self.assertEqual(self.transport.call_args.args[1]["pool_page"], "p1."+"t"*70)
+        info = self.db.execute("SELECT payload->'pool' p FROM jobs WHERE dedupe_key='pool-test'").fetchone()["p"]
+        self.assertEqual((info["pages"], info["added"]), (2,2))
+        self.assertEqual(self.db.execute("SELECT reply_count, cursor FROM source_progress").fetchone(),
+                         {"reply_count": 2, "cursor": None})
+        self.assertTrue(self.db.execute("SELECT 1 FROM jobs WHERE state='succeeded' AND NOT payload->'pool' ? 'next'").fetchone())
+
+    def test_interrupted_pool_replays_overlap_then_official_recovers_its_own_cursor(self):
+        self.start_pages()
+        continuation = self.take()
+        jobs.handle_failure(self.db, continuation, UpstreamError(503))
+        self.transport.return_value = {
+            "status": {**POST, "replies": 4}, "replies": [REPLY], "cursor": {"bottom":"official"},
+        }
+        self.run_lease(jobs.claim(self.db, lane="source"))
+        self.assertNotIn("pool_page", self.transport.call_args.args[1])
+        self.assertFalse(self.transport.call_args.args[1].get("cursor"))
+        self.db.execute("""UPDATE jobs SET run_after=now(),payload=payload#-'{pool,retryAt}'""")
+        self.db.execute("INSERT INTO provider_cooldowns VALUES ('fxembed',now()+interval '1 minute')")
+        self.transport.return_value = {
+            "status": None, "replies":[{**REPLY, "id":"12"}], "poolPage":"p1."+"q"*70, "has_next_page":True,
+        }
+        self.run_lease(self.take())
+        self.assertEqual(self.transport.call_args.args[1]["pool_page"], "p1."+"t"*70)
+        self.assertEqual(self.db.execute("SELECT cursor FROM source_progress").fetchone()["cursor"], "official")
+        self.db.execute("UPDATE jobs SET run_after=now()")
+        self.db.execute("DELETE FROM provider_cooldowns")
+        self.db.execute("INSERT INTO provider_cooldowns VALUES ('fxembed_pool',now()+interval '1 minute')")
+        self.transport.return_value = {"status":None, "replies":[{**REPLY,"id":"12"},{**REPLY,"id":"13"}]}
+        self.run_lease(jobs.claim(self.db, lane="source"))
+        self.assertEqual(self.transport.call_args.args[1]["cursor"], "official")
+        self.assertEqual(self.db.execute("SELECT reply_count FROM source_progress").fetchone()["reply_count"], 3)
+        self.assertEqual(self.db.execute("SELECT count(*) n FROM post_versions").fetchone()["n"], 4)
+
+    def test_pool_takes_an_interrupted_official_traversal_without_exporting_cursor(self):
+        queue(self.db, "status", "pool-test", {"source": "fxembed", "id": "10", "scope": "pool-test"})
+        self.transport.return_value = {
+            "status": {**POST, "replies": 4}, "replies": [REPLY], "cursor": {"bottom":"official"},
+        }
+        self.run_lease(jobs.claim(self.db, lane="source"))
+        self.db.execute("UPDATE jobs SET run_after=now()")
+        self.assertIsNone(jobs.claim(self.db, lane="pool"))
+        self.db.execute("INSERT INTO provider_cooldowns VALUES ('fxembed',now()+interval '1 minute')")
+        self.transport.return_value = {
+            "status": {**POST, "replies": 4}, "replies":[REPLY],
+            "poolPage":"p1."+"r"*70, "has_next_page": True,
+        }
+        self.run_lease(self.take())
+        self.assertFalse(self.transport.call_args.args[1].get("cursor"))
+        self.assertNotIn("pool_page", self.transport.call_args.args[1])
+        self.db.execute("UPDATE jobs SET run_after=now()")
+        self.transport.return_value = {"status":None, "replies":[{**REPLY, "id":"12"}]}
+        self.run_lease(self.take())
+        self.assertEqual(self.db.execute("SELECT reply_count, cursor FROM source_progress").fetchone(),
+                         {"reply_count": 2, "cursor": None})
+
     def test_complete_public_conversation_does_not_need_an_anonymous_lookup(self):
         self.transport.return_value = {"status": {**POST, "replies": 1}, "replies": [REPLY]}
         self.run_lease(self.status())
@@ -206,6 +359,44 @@ class PoolLane(TestCase):
         )
         self.assertIsNone(jobs.claim(self.db, lane="source"))
         self.assertIsNone(jobs.claim(self.db, lane="pool"))
+
+    def test_public_partial_waits_for_issuer_window_then_can_use_pool_once(self):
+        self.transport.return_value = {
+            "status": {**POST, "replies": 4}, "replies": [REPLY], "cursor": {"bottom": "old"},
+        }
+        self.run_lease(self.status())
+        self.db.execute("""UPDATE jobs SET payload=jsonb_set(payload,'{pool}','{"status":true}'),
+                           run_after=now()""")
+        lease = jobs.claim(self.db, lane="source")
+        exc = UpstreamError(403)
+        exc.generic_forbidden = True
+        jobs.handle_failure(self.db, lease, exc)
+        self.assertEqual(self.db.execute("SELECT last_error_code FROM jobs").fetchone()["last_error_code"],
+                         "issuer_retry")
+        self.assertIsNone(jobs.claim(self.db, lane="pool"))
+        self.db.execute("UPDATE jobs SET run_after=now(),payload=jsonb_set(payload,'{publicReview,until}','0')")
+        self.db.execute("INSERT INTO provider_cooldowns VALUES ('fxembed',now()+interval '1 minute')")
+        self.db.execute("INSERT INTO public_target_holds VALUES ('fxembed','post:10',now()+interval '1 minute')")
+        self.assertIsNone(jobs.claim(self.db, lane="pool"))
+        self.db.execute("DELETE FROM public_target_holds")
+        self.run_lease(self.take())
+        self.assertFalse(self.transport.call_args.args[1].get("cursor"))
+        self.db.execute("UPDATE jobs SET run_after=now()-interval '2 minutes'")
+        self.assertIsNone(jobs.claim(self.db, lane="pool"))
+
+    def test_stalled_old_pool_head_can_upgrade_once_without_detouring_a_healthy_turn(self):
+        self.transport.return_value = {
+            "status": {**POST, "replies": 4}, "replies": [REPLY], "cursor": {"bottom": "old"},
+        }
+        self.run_lease(self.status())
+        self.db.execute("""UPDATE jobs SET payload=jsonb_set(payload,'{pool}','{"status":true}'),
+                           run_after=now()""")
+        self.assertIsNone(jobs.claim(self.db, lane="pool"))
+        self.db.execute("UPDATE jobs SET run_after=now()-interval '2 minutes'")
+        self.run_lease(self.take())
+        self.db.execute("UPDATE jobs SET run_after=now()-interval '2 minutes'")
+        self.assertIsNone(jobs.claim(self.db, lane="pool"))
+        self.assertEqual(jobs.claim(self.db,lane="source")["payload"]["id"],"10")
 
     def test_partial_status_continues_once_without_copying_a_pool_token_or_reingesting_replies(self):
         self.transport.return_value = {

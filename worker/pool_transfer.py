@@ -10,8 +10,11 @@ from .pool_client import PoolPage, articles_enabled, valid_ticket
 # The row lease fences writers during I/O. Between pages give the new owner
 # priority only while it can actually work, even if the previous host recovers.
 _HELD = sql.SQL("""(
-    jobs.job_type='timeline' AND jobs.payload->'pool' ? 'next'
-    AND coalesce(jobs.payload->>'profileRoute','replies')=jobs.payload->'pool'->>'route'
+    jobs.payload->'pool' ? 'next'
+    AND ((jobs.job_type='timeline'
+           AND coalesce(jobs.payload->>'profileRoute','replies')=jobs.payload->'pool'->>'route')
+         OR (jobs.job_type='status' AND jobs.payload->>'id'=jobs.payload->'pool'->>'post'
+             AND coalesce(jobs.payload->>'ranking','likes')=jobs.payload->'pool'->>'ranking'))
     AND CASE WHEN jobs.payload->'pool'->>'holdUntil' ~ '^[0-9]{1,12}$'
              THEN (jobs.payload->'pool'->>'holdUntil')::bigint>extract(epoch FROM clock_timestamp())
              ELSE false END
@@ -94,10 +97,27 @@ def advance(saved, uid, route, items, token, added, budget, *, known_page=False)
     return state
 
 
+def conversation_page(saved, post, ranking):
+    if saved.get("post") == post and saved.get("ranking") == ranking and valid_ticket(saved.get("next")):
+        return PoolPage(post, ranking, saved["next"])
+    return None
+
+
+def conversation_checkpoint(previous, post, ranking, ticket, traversed, added):
+    # Keep only pool-owned state here. source_progress.cursor belongs to
+    # the anonymous reader even while the pool covers overlapping pages.
+    saved = {"status": True, "paged": True, "pages": previous.get("pages", 0) + 1,
+             "added": previous.get("added", 0) + added}
+    if ticket:
+        saved.update(post=post, ranking=ranking, next=ticket, holdUntil=int(time())+90,
+                     traversed=sorted(traversed))
+    return saved
+
+
 def interrupted(saved, stage, transient, limited):
     state = dict(saved)
     state.pop("holdUntil", None)
-    if stage == "listing":
+    if stage in ("listing", "status"):
         state["paged"] = True
     if state.get("next") and (transient or limited):
         # The pool can retry only its own page, independently of the original
@@ -107,6 +127,6 @@ def interrupted(saved, stage, transient, limited):
             state["failures"] = n + int(not limited)
             state["retryAt"] = int(time()) + (1 if limited else (30, 120, 600)[n])
             return state
-    for key in ("next", "retryAt", "seen", "empty"):
+    for key in ("next", "retryAt", "seen", "empty", "traversed"):
         state.pop(key, None)
     return {**state, stage: True}

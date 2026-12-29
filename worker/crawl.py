@@ -18,7 +18,7 @@ from . import (
     retry_scope,
     source_diagnostics,
 )
-from .ingest import guard, handle, queue
+from .ingest import FIRST_CAPTURE, guard, handle, queue
 from .sources import public_interval, secondary_origin
 
 HOSTS = {"x.com", "www.x.com", "mobile.x.com", "twitter.com", "www.twitter.com", "mobile.twitter.com"}
@@ -131,6 +131,27 @@ def _tracked_aliases(db, handles):
     }
 
 
+def _new_target(db, name, policy, anchor=None):
+    """Publish a target and its first head atomically, without a scheduler pass."""
+    scope = uuid.uuid4().hex
+    payload = {
+        "source": "fxembed", "scope": scope, "handle": name,
+        "recent": False, "anchors": [], "userId": None,
+    }
+    if anchor:
+        payload["anchorPostId"] = anchor
+    return db.execute(
+        """WITH added AS (
+               INSERT INTO targets(handle,source,state,capture_policy)
+               VALUES (%s,'fxembed','syncing',%s)
+               ON CONFLICT DO NOTHING RETURNING handle
+           )
+           INSERT INTO jobs(job_type,dedupe_key,payload,priority)
+           SELECT 'timeline',%s,%s,%s FROM added RETURNING job_id""",
+        (name, Jsonb(policy), scope, Jsonb(payload), FIRST_CAPTURE),
+    )
+
+
 def enqueue(db, items, *, refresh=False, policies=None):
     if type(refresh) is not bool or (refresh and (len(items) != 1 or items[0][0] != "status")):
         raise ValueError("更新快照只适用于一条帖子。")
@@ -140,67 +161,61 @@ def enqueue(db, items, *, refresh=False, policies=None):
     summary = {"queued": 0, "added": 0, "duplicates": 0, "excluded": 0}
     aliases = _tracked_aliases(db, [v.lower() for k, v in items if k == "handle"])
     ids = [value for kind, value in items if kind == "status"]
-    blocked = {
-        r["post_id"] for r in db.execute("SELECT post_id FROM exclusions WHERE post_id=ANY(%s)", (ids,))
-    }
+    blocked, duplicates = set(), set()
     if ids:
-        blocked.update(r["post_id"] for r in db.execute(
-            """SELECT post_id FROM remote_posts WHERE post_id=ANY(%s) AND resolved_at IS NULL
-               AND (NOT %s OR reason<>'unavailable')""", (ids, refresh)
-        ))
-    # A timeline item or a bookmark enrichment alone does not establish that
-    # the user requested a conversation. A released exclusion leaves a stub.
-    duplicates = {
-        r["id"]
-        for r in db.execute(
-            """SELECT DISTINCT j.payload->>'id' AS id FROM jobs j
-               LEFT JOIN posts p ON p.post_id=j.payload->>'id'
-               WHERE j.job_type='status' AND j.payload->>'id'=ANY(%s) AND (
-                   (j.state<>'succeeded' AND NOT (
-                       j.payload ? 'replyQueue' AND j.state IN ('paused','dead_letter')
-                       AND j.last_error_code IS DISTINCT FROM 'manual_pause'))
-                   OR (j.state='succeeded' AND NOT %s AND p.is_stub IS NOT TRUE
-                       AND NOT j.payload ? 'mark' AND NOT starts_with(j.dedupe_key,'enrich:'))
-               )""",
-            (ids, refresh),
-        )
-    }
-    for kind, value in items:
-        policy = (policies or {}).get((kind, value), {})
-        slots = summary["added"] // 2 if secondary_origin() else summary["added"]
-        delay = (summary["queued"] + slots) * interval()
-        if kind == "handle":
-            value = value.lower()
-            if value in aliases:
+        blocked = {
+            r["post_id"]
+            for r in db.execute(
+                """SELECT post_id FROM exclusions WHERE post_id=ANY(%s)
+                   UNION ALL SELECT post_id FROM remote_posts WHERE post_id=ANY(%s)
+                   AND resolved_at IS NULL AND (NOT %s OR reason<>'unavailable')""",
+                (ids, ids, refresh),
+            )
+        }
+        # A timeline item or a bookmark enrichment alone does not establish that
+        # the user requested a conversation. A released exclusion leaves a stub.
+        duplicates = {
+            r["id"]
+            for r in db.execute(
+                """SELECT DISTINCT j.payload->>'id' AS id FROM jobs j
+                   LEFT JOIN posts p ON p.post_id=j.payload->>'id'
+                   WHERE j.job_type='status' AND j.payload->>'id'=ANY(%s) AND (
+                       (j.state<>'succeeded' AND NOT (
+                           j.payload ? 'replyQueue' AND j.state IN ('paused','dead_letter')
+                           AND j.last_error_code IS DISTINCT FROM 'manual_pause'))
+                       OR (j.state='succeeded' AND NOT %s AND p.is_stub IS NOT TRUE
+                           AND NOT j.payload ? 'mark' AND NOT starts_with(j.dedupe_key,'enrich:'))
+                   )""",
+                (ids, refresh),
+            )
+        }
+    # Pipeline writes in input order. Provider admission enforces each rate limit.
+    heads = []
+    with db.pipeline():
+        for kind, value in items:
+            policy = (policies or {}).get((kind, value), {})
+            if kind == "handle":
+                value = value.lower()
+                if value in aliases:
+                    summary["duplicates"] += 1
+                    continue
+                heads.append(_new_target(db, value, policy))
+            elif value in blocked:
+                summary["excluded"] += 1
+            elif value in duplicates:
                 summary["duplicates"] += 1
-                continue
-            inserted = db.execute(
-                """INSERT INTO targets(handle,source,next_sync,capture_policy)
-                VALUES (%s,'fxembed',now()+make_interval(secs=>%s),%s)
-                ON CONFLICT DO NOTHING RETURNING handle""",
-                (value, delay, Jsonb(policy)),
-            ).fetchone()
-            summary["added" if inserted else "duplicates"] += 1
-        elif value in blocked:
-            summary["excluded"] += 1
-        elif value in duplicates:
-            summary["duplicates"] += 1
-        else:
-            scope = uuid.uuid4().hex
-            payload = {"id": value, "source": "fxembed", "scope": scope}
-            if refresh:
-                payload["manualSnapshot"] = True
-            if policy:
-                payload["capturePolicy"] = policy
-            queue(db, "status", scope, payload)
-            if delay:
-                db.execute(
-                    """UPDATE jobs SET run_after=now()+make_interval(secs=>%s)
-                              WHERE job_type='status' AND dedupe_key=%s""",
-                    (delay, scope),
-                )
-            duplicates.add(value)
-            summary["queued"] += 1
+            else:
+                scope = uuid.uuid4().hex
+                payload = {"id": value, "source": "fxembed", "scope": scope}
+                if refresh:
+                    payload["manualSnapshot"] = True
+                if policy:
+                    payload["capturePolicy"] = policy
+                queue(db, "status", scope, payload, priority=100 if refresh else FIRST_CAPTURE)
+                duplicates.add(value)
+                summary["queued"] += 1
+    for head in heads:
+        summary["added" if head.fetchone() else "duplicates"] += 1
     return summary
 
 
@@ -223,15 +238,29 @@ def enqueue_anchor(db, items, pid):
     if name in _tracked_aliases(db, [name]):
         result["duplicates"] = 1
         return result
-    new = db.execute(
-        "INSERT INTO targets(handle,source) VALUES (%s,'fxembed') ON CONFLICT DO NOTHING RETURNING handle",
-        (name,),
-    ).fetchone()
+    if _new_target(db, name, {}, pid).fetchone():
+        result["added"] = 1
+        return result
     target = db.execute("SELECT state,source FROM targets WHERE handle=%s FOR UPDATE", (name,)).fetchone()
-    # A newly added target can still attach an identity hint before its
-    # first job starts. A completed scan must wait for sync or explicit retry.
-    if target["source"] != "fxembed" or target["state"] in ("disabled", "syncing", "waiting"):
+    if target["source"] != "fxembed" or target["state"] in ("disabled", "waiting"):
         result["duplicates"] = 1
+        return result
+    if target["state"] == "syncing":
+        # Accept a hint only before the first lease. A competing claimant
+        # wins immediately; never change a running or previously tried job.
+        attached = db.execute(
+            """UPDATE jobs SET payload=payload||%s,updated_at=now()
+               WHERE job_id=(
+                   SELECT job_id FROM jobs WHERE job_type='timeline'
+                     AND payload->>'handle'=%s AND payload->>'source'='fxembed'
+                     AND state='ready' AND priority=%s AND lease_token=0
+                     AND attempts=0 AND last_error_code IS NULL
+                     AND NOT payload ?| ARRAY['anchorPostId','anchorUserId','backlog']
+                   ORDER BY job_id DESC LIMIT 1 FOR UPDATE SKIP LOCKED
+               ) RETURNING job_id""",
+            (Jsonb({"anchorPostId": pid}), name, FIRST_CAPTURE),
+        ).fetchone()
+        result["queued" if attached else "duplicates"] = 1
         return result
     if target["state"] in ("paused", "dead_letter"):
         # Reuse only a failed initial lookup. Never discard a checkpoint, manual
@@ -253,7 +282,7 @@ def enqueue_anchor(db, items, pid):
             return result
         db.execute(
             """UPDATE jobs SET payload=(payload-'anchorUserId') || %s,state='ready',run_after=now(),
-                last_error_code=NULL,attempts=0,updated_at=now() WHERE job_id=%s""",
+                last_error_code=NULL,attempts=0,priority=100,updated_at=now() WHERE job_id=%s""",
             (
                 Jsonb({"anchorPostId": pid, "recent": False, "anchors": []}),
                 old["job_id"],
@@ -275,7 +304,7 @@ def enqueue_anchor(db, items, pid):
             },
         )
     db.execute("UPDATE targets SET state='syncing' WHERE handle=%s", (name,))
-    result["added" if new else "queued"] = 1
+    result["queued"] = 1
     return result
 
 
@@ -298,6 +327,7 @@ def retry_job(db, jid):
     guard(db)
     row = db.execute(
         sql.SQL("""UPDATE jobs SET state='ready',attempts=0,updated_at=now(),
+             priority=CASE WHEN priority=%s AND job_type IN ('timeline','status') THEN 100 ELSE priority END,
              payload={payload}-'checkpointOwner'-'publicReview'-'publicHandoff',
              run_after=CASE WHEN last_error_code IN ('http_429','manual_pause') THEN greatest(run_after,now())
                            ELSE now() END,
@@ -340,7 +370,7 @@ def retry_job(db, jid):
             terminal=sql.SQL(pending.TERMINAL),
             payload=retry_scope.retry_payload(sql.SQL("jobs.payload"), job_id=sql.SQL("jobs.job_id"))
         ),
-        (jid,),
+        (FIRST_CAPTURE, jid),
     ).fetchone()
     if row and row["job_type"] == "timeline" and not row["payload"].get("backlog"):
         db.execute("UPDATE targets SET state='syncing' WHERE handle=%s", (row["payload"]["handle"],))
@@ -520,8 +550,6 @@ def dashboard(db, args, *, private=None):
         SELECT j.job_id,j.updated_at,j.state AS job_state,t.provider,t.mode,t.target,
             CASE WHEN j.state='ready' THEN t.scope END AS scope,
             gate.preferred,
-            -- The public pool can page its own post and media lists.
-            -- Conversation work uses the pool only for the first page.
             CASE WHEN gate.preferred OR (t.provider='fxembed' AND j.state='leased' AND starts_with(j.lease_owner,'pool-'))
                 THEN 'fxembed_pool'
             WHEN t.provider='fxembed' AND (
@@ -541,8 +569,10 @@ def dashboard(db, args, *, private=None):
             coalesce(j.payload->>'scope',j.job_id::text)||':'||(j.payload->>'source') AS scope) t
         """ + pending.COVERAGE_HISTORY + """
         CROSS JOIN LATERAL (SELECT coalesce(%s AND j.state='ready' AND t.provider='fxembed'
-            AND t.mode='timeline' AND j.payload->'pool' ? 'next'
-            AND j.payload->'pool'->>'route'=coalesce(j.payload->>'profileRoute','replies')
+            AND j.payload->'pool' ? 'next'
+            AND ((t.mode='timeline' AND j.payload->'pool'->>'route'=coalesce(j.payload->>'profileRoute','replies'))
+              OR (t.mode='status' AND j.payload->'pool'->>'post'=t.target
+                  AND j.payload->'pool'->>'ranking'=coalesce(j.payload->>'ranking','likes')))
             AND CASE WHEN j.payload->'pool'->>'holdUntil' ~ '^[0-9]{1,12}$'
                      THEN (j.payload->'pool'->>'holdUntil')::bigint>extract(epoch FROM now())
                      ELSE false END

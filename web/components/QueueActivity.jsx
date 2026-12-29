@@ -652,7 +652,7 @@ function LiveActivity({ data, filter, select, until, opening }) {
               </tr>
             </tbody>
           </table>
-          <p>等待按原来源计算。其他来源可提前接手，同一账号依次执行。</p>
+          <p>等待时间按原来源计算。其他来源可接手符合条件的任务，同一账号依次执行。</p>
           <p>
             排队和重试中，{b.accounts} 个账号有 {b.timelines} 项列表任务（含{" "}
             {b.history} 项历史补抓），另有 {b.replies} 项评论补查。

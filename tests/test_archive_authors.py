@@ -233,7 +233,9 @@ class ArchiveAuthorsTest(unittest.TestCase):
             [("90", "archived", False), (None, "writer", True)],
         )
         dashboard = self.client.get("/api/crawl").json
-        self.assertEqual(dashboard["jobs"][0]["author"]["id"], "90")
+        authors = {job["target"]: job["author"]["id"] for job in dashboard["jobs"]}
+        self.assertEqual(authors["archived"], "90")
+        self.assertIsNone(authors["writer"])
         self.assertIsNone(dashboard["targets"][0]["author"]["id"])
 
     def test_anchor_replaces_failed_lookup_without_reusing_backlog(self):

@@ -34,6 +34,7 @@ from . import (
     provider_limit,
     public_recovery,
     queue_metrics,
+    queue_wakeup,
     reply_queue,
     route_health,
     source_review,
@@ -42,7 +43,7 @@ from . import (
 )
 from .database import ROOT, connect, migrate
 from .export_jobs import build_export, reap_export_objects, reap_exports, wait_for_export
-from .ingest import LOCK, digest, guard, ingest_page, queue, save_public_profile
+from .ingest import FIRST_CAPTURE, LOCK, digest, guard, ingest_page, queue, save_public_profile
 from .media import (
     UpstreamError,
     collect_replica,
@@ -108,7 +109,7 @@ _LANES = {
 }
 
 
-def claim(db, *, lane="all", allow_recovery=True, promote_replies=False, prefer_articles=False,
+def claim(db, *, lane="all", allow_recovery=True, shared_claim=False, prefer_articles=False,
           pool_slots=None):
     if pool_slots is not None and (lane != "pool" or not 1 <= pool_slots <= 6):
         raise ValueError("Invalid pool claim size")
@@ -120,15 +121,13 @@ def claim(db, *, lane="all", allow_recovery=True, promote_replies=False, prefer_
         return [] if pool_slots is not None else None
     # Other processes may already own an author even with one local lane.
     if lane in ("pool", "mirror", "source", "archive", "all"):
-        if lane in ("pool", "mirror") or promote_replies:
+        if lane in ("pool", "mirror") or shared_claim:
             # Serialize decisions about source owners with each other and
             # exclusive archive writers, without blocking unrelated R2 receipts.
             db.execute("SELECT pg_advisory_xact_lock_shared(%s)", (LOCK,))
             db.execute("SELECT pg_advisory_xact_lock(735399406)")
-            if promote_replies:
-                # Only jobs and reply candidates change here. The second
-                # lock serializes the capacity check with other claimants.
-                reply_queue.dispatch(db)
+            # Only the scheduler promotes reply candidates. Claimants share
+            # the ownership lock without scanning the backlog per free slot.
         else:
             guard(db)
         # Resolve the handful of active leases once, not once per pair of
@@ -221,9 +220,16 @@ def claim(db, *, lane="all", allow_recovery=True, promote_replies=False, prefer_
         if not allow_recovery:
             jobs += sql.SQL(" AND jobs.last_error_code IS DISTINCT FROM 'edge_resource_limit'")
     else:
-        group_rank = sql.SQL("CASE WHEN job_type IN ('download','gc') THEN 0 ELSE 1 END,")
+        group_rank = sql.SQL("""CASE WHEN job_type IN ('timeline','status') AND priority={} THEN -1
+            WHEN job_type IN ('download','gc') THEN 0 ELSE 1 END,""").format(sql.Literal(FIRST_CAPTURE))
         reply_rank = sql.SQL("""WHEN jobs.job_type='status' AND jobs.payload ?| ARRAY['replyQueue','replyRechecks']
               AND jobs.run_after<=now()-interval '5 minutes' THEN least(priority,99)""")
+    if lane == "pool":
+        # Serve delayed second pages before a busy sync queue outlives the
+        # 90s handoff window. New heads and explicit retries still win.
+        reply_rank += sql.SQL("""
+            WHEN jobs.job_type='status' AND jobs.payload->'pool' ? 'next'
+            AND jobs.run_after<=now()-interval '30 seconds' THEN least(priority,99)""")
     eligible = sql.SQL("""FROM jobs {} WHERE {} AND attempts<max_attempts AND {}
           AND NOT EXISTS (SELECT FROM provider_cooldowns WHERE provider={}
                           AND retry_at>now())""").format(health_join, jobs, due, provider)
@@ -303,11 +309,14 @@ def release(db, j, state, delay=0, error=None, reset=False, *, partial=False, up
     if "publicReview" in j["payload"] and (not error or error == "page_budget"):
         db.execute("UPDATE jobs SET payload=payload-'publicReview' WHERE job_id=%s", (j["job_id"],))
         j["payload"].pop("publicReview", None)
+    # Spend the submission boost at the first page boundary. Later pages
+    # yield to new heads but still precede routine conversation rechecks.
     db.execute(
         """UPDATE jobs SET state=%s,lease_owner=NULL,lease_until=NULL,run_after=now()+make_interval(secs=>%s),
+                  priority=CASE WHEN priority=%s AND job_type IN ('status','timeline') THEN 100 ELSE priority END,
                   attempts=CASE WHEN %s THEN 0 ELSE attempts END,last_error_code=%s,updated_at=now()
                   WHERE job_id=%s""",
-        (state, delay, reset, error, j["job_id"]),
+        (state, delay, FIRST_CAPTURE, reset, error, j["job_id"]),
     )
     if check_reply:
         public_recovery.finish_unavailable_replies(db, j["job_id"])
@@ -445,7 +454,7 @@ def schedule(db):
         db.execute("UPDATE targets SET state='syncing' WHERE handle=%s", (target["handle"],))
     schedule_healthy_media(db)
     public_recovery.resume_checkpoints(db)
-    reply_queue.dispatch(db)
+    return reply_queue.dispatch(db)
 
 
 def schedule_healthy_media(db):
@@ -704,6 +713,7 @@ def capture_replies(
             scope,
         ),
     )
+    conversation.saved_count = len(new)
     return cursor
 
 
@@ -1008,6 +1018,9 @@ def collect_page(db, j, *, early_profile=False):
         if mode == "status" and p["source"] == "fxembed" and policy.get("comments", True)
         else None
     )
+    pool_read = bool(conversation and j.get("_poolLease"))
+    if pool_read:
+        request_cursor = pool_transfer.conversation_page(p.get("pool", {}), target, conversation.ranking)
     if conversation and conversation.mirror and p.get("mirrorIssuer") != digest(
         [secondary_origin(), target, conversation.ranking]
     ):
@@ -1223,20 +1236,36 @@ def collect_page(db, j, *, early_profile=False):
             "INSERT INTO source_progress(scope,state) VALUES (%s,'in_progress') ON CONFLICT DO NOTHING",
             (scope,),
         )
-        traversed = set(p.pop("replyTraversal", [])) if p.get("replyRechecks") or "replyTraversal" in p else None
-        cursor = capture_replies(
-            db, scope, target, conversation, progress, items, cursor, profile_ids=profile_ids,
-            traversed=traversed,
-        )
-        if traversed is not None and cursor:
-            p["replyTraversal"] = sorted(traversed)
-        if conversation.pool_supplement or j.get("_poolLease"):
-            # A pool head can cover a small conversation. If it omitted a
-            # continuation, let a public source begin its own traversal once.
-            p["pool"] = {**p.get("pool", {}), "status": True}
+        pool = p.get("pool", {})
+        if pool_read:
+            # The two walks share durable reply IDs, not cursor or cycle
+            # detection. Each can pass over the other's saved prefix once.
+            traversed = set(pool.get("traversed", [])) if request_cursor else set()
+            checkpoint = dict(progress, cursor=pool.get("next"), seen=[pool.get("next")])
+            ticket = capture_replies(
+                db, scope, target, conversation, checkpoint, items, conversation.pool_next,
+                profile_ids=profile_ids, traversed=traversed,
+            )
+            p["pool"] = pool_transfer.conversation_checkpoint(
+                pool, target, conversation.ranking, ticket, traversed, conversation.saved_count
+            )
+            supplement = bool(ticket or conversation.pool_supplement)
+            cursor = None
+        else:
+            revisiting = p.get("replyRechecks") or "replyTraversal" in p or pool.get("status")
+            traversed = set(p.pop("replyTraversal", [])) if revisiting else None
+            cursor = capture_replies(
+                db, scope, target, conversation, progress, items, cursor, profile_ids=profile_ids,
+                traversed=traversed,
+            )
+            if traversed is not None and cursor:
+                p["replyTraversal"] = sorted(traversed)
             if conversation.pool_supplement:
+                p["pool"] = {**pool, "status": True}
                 supplement = True
                 cursor = None
+            elif pool.get("next") and not cursor:
+                p["pool"] = {k: pool[k] for k in ("status", "paged", "added", "pages") if k in pool}
         if (not supplement and not cursor and not request_cursor and not progress.get("pages")
                 and conversation.automatic and conversation.positive_count and conversation.has_replies
                 and not conversation.replies and not conversation.unavailable and not p.get("replyCheck")):
@@ -1337,6 +1366,10 @@ def collect_page(db, j, *, early_profile=False):
             schedule_sweeps(db, j, p, articles_only=True)
         elif p.get("headRoute") == "statuses":
             state = "posts_only"
+    if pool_read and supplement:
+        # Resume this issuer's saved position on failure without replaying
+        # its earlier requests. Pool tickets never enter source_progress.
+        cursor, seen = progress.get("cursor"), progress.get("seen") or []
     record_progress(db, scope, p, mode, items, cursor, seen, state, pages)
     if anchored:
         db.execute("UPDATE source_progress SET endpoint=%s WHERE scope=%s", (endpoint, scope))
@@ -1372,6 +1405,42 @@ def collect_page(db, j, *, early_profile=False):
         )
 
 
+def _first_pool_listing(db, job, payload, uid, route, items, token, saved, previous, verified):
+    """Let a verified first walk finish on the pool. Never close another walk."""
+    if (not verified or route not in ("replies", "media") or job["last_error_code"]
+            or payload.get("recent") or payload.get("backlog") or payload.get("recoveryRoute")
+            or payload.get("publicReview") or payload.get("anchorPostId")
+            or (job["priority"] != FIRST_CAPTURE and not previous.get("primary"))):
+        return False
+    events = [row.get("eventId") or row["id"] for row in items if not row.get("_context")]
+    if (not events and not token and not previous.get("next") and route == "replies"
+            and payload.get("reportedStatuses") != 0):
+        return False
+    scope = payload["scope"] + ":fxembed"
+    if db.execute("SELECT 1 FROM source_progress WHERE scope=%s", (scope,)).fetchone():
+        return False
+    if token and not saved.get("next"):
+        return False  # duplicate, invalid, or stalled page
+    if not previous.get("next") and route == "replies" and events:
+        db.execute("UPDATE targets SET head_ids=%s WHERE handle=%s", (events[:6],payload["handle"]))
+    payload.update(anchorUserId=uid, userId=uid, headRoute="replies", listedStatuses=True)
+    saved["primary"] = True
+    if saved.get("next"):
+        return False
+    if route == "replies":
+        # Media is a separate listing. Both lanes may pick up this stage.
+        payload.update(profileRoute="media", pool={"primary": True, "priorPages": saved["pages"],
+                                                   "added": saved["added"]})
+        return False
+    pages = previous.get("priorPages", 0) + saved["pages"]
+    saved["pages"] = pages
+    db.execute("UPDATE jobs SET payload=%s WHERE job_id=%s", (Jsonb(payload),job["job_id"]))
+    record_progress(db, scope, payload, "timeline", items, None, [], "endpoint_exhausted", pages)
+    db.execute("UPDATE source_progress SET endpoint='fxembed-v2-profile-media' WHERE scope=%s", (scope,))
+    release(db, job, "succeeded")
+    return True
+
+
 def process_mirror(db, j, *, pool=False):
     """Prepare an independent account or fill gaps without changing its official cursor."""
     if checkpoint_stopped(db, j):
@@ -1392,6 +1461,7 @@ def process_mirror(db, j, *, pool=False):
     next_token = None
     retry, limited = False, 0
     state, added = "unavailable", 0
+    listing_info = {}
     route = p.get("profileRoute")
     variant = route if route in ("media", "articles") else "statuses"
     if pool:
@@ -1401,10 +1471,20 @@ def process_mirror(db, j, *, pool=False):
             not uid or not pool_client.articles_enabled() or p.get("recoveryRoute", "articles") != "articles"
         ):
             raise SourceError("Ineligible article scope", "pool_unavailable")
-        if previous.get("listing") and previous.get("paged"):
-            raise SourceError("Ineligible pool stage", "pool_unavailable")
         if not route or route == "replies":
             variant = "replies"
+        if previous.get("route") and previous["route"] != variant:
+            # Official finished the prior listing. Drop its ticket and cycle
+            # history even on failure, but preserve cumulative accounting.
+            if previous.get("uid") != uid or not uid:
+                raise SourceError("Timeline owner changed", "profile_mismatch")
+            previous = p["pool"] = {
+                "uid": uid, "route": variant,
+                "priorPages": previous.get("priorPages", 0) + previous.get("pages", 0),
+                **{k: previous[k] for k in ("profile", "added") if k in previous},
+            }
+        if previous.get("listing") and previous.get("paged"):
+            raise SourceError("Ineligible pool stage", "pool_unavailable")
     try:
         if target["protected"]:
             raise SourceError("Protected profile", "profile_protected")
@@ -1423,7 +1503,8 @@ def process_mirror(db, j, *, pool=False):
                 added = page.get("added", 0)
                 token = MirrorPage(page.get("issuer"), page.get("token")) if page else None
             rows, next_token = fetch_page(
-                "fxembed", "timeline", "id:" + uid, token, profile=variant, secondary=True
+                "fxembed", "timeline", "id:" + uid, token, profile=variant, secondary=True,
+                **({"listing_info": listing_info} if pool else {}),
             )
             items = owned_timeline(rows, uid, with_replies=variant == "replies")
     except UpstreamError as exc:
@@ -1549,6 +1630,11 @@ def process_mirror(db, j, *, pool=False):
                     and not j["last_error_code"] and duplicates and not new_count
                 ),
             )
+            if previous.get("priorPages"):
+                p["pool"]["priorPages"] = previous["priorPages"]
+            if _first_pool_listing(db, j, p, uid, variant, items, next_token, p["pool"], previous,
+                                   listing_info.get("verified")):
+                return
         else:
             p["pool"] = pool_transfer.interrupted(previous, j["_poolStage"], False, False)
     else:
@@ -1566,9 +1652,10 @@ def process_mirror(db, j, *, pool=False):
     # The primary still owns the retry budget, timestamps, error and cursor.
     db.execute(
         """UPDATE jobs SET state='ready', lease_owner=NULL,lease_until=NULL,
-                    payload=%s,updated_at=now()
+                    payload=%s,updated_at=now(),
+                    priority=CASE WHEN priority=%s AND %s THEN 100 ELSE priority END
                   WHERE job_id=%s""",
-        (Jsonb(p), j["job_id"]),
+        (Jsonb(p), FIRST_CAPTURE, state == "supplement", j["job_id"]),
     )
 
 
@@ -2072,9 +2159,12 @@ _maintenance_lock = threading.Lock()
 _next_maintenance = 0.0
 _next_schedule = 0.0
 _pool_idle_until = 0.0
+_pool_idle_generation = None
+_source_idle = None
 _pool_claim = threading.Condition()
 _pool_waiters = []
 _source_claims = threading.BoundedSemaphore(2)
+_shared_source_claim = threading.Lock()
 # Count turns independently for each provider. A preferred turn still
 # picks ordinary work when no article list is currently readable.
 _official_turns = cycle((True, False, False))
@@ -2083,17 +2173,21 @@ _pool_turns = cycle((True, False, False))
 
 def _take_pool_job(stopped):
     """Only idle workers request leases. Deliver them after commit, never prefetch."""
-    global _pool_idle_until
-    capacity = pool_workers()
+    global _pool_idle_until, _pool_idle_generation
     ticket = Future()
     with _pool_claim:
-        if stopped.is_set() or monotonic() < _pool_idle_until:
+        if stopped.is_set() or (
+            monotonic() < _pool_idle_until and _pool_idle_generation == queue_wakeup.generation()
+        ):
             return None
         _pool_waiters.append(ticket)
         _pool_claim.notify_all()
         _pool_claim.wait_for(lambda: ticket.done() or _pool_waiters[0] is ticket)
         if ticket.done():
             return ticket.result()
+        # Decide at leadership, not registration. A new pair should not both
+        # go to the pool, but a busy official source must not slow down a batch.
+        capacity = 1 if queue_wakeup.sharing() else pool_workers()
         # The first waiter leads one transaction. Finish gathering the group
         # during checkout so even a burst doesn't queue six DB connections.
         _pool_claim.wait_for(lambda: len(_pool_waiters) >= capacity or stopped.is_set(), 0.025)
@@ -2106,6 +2200,7 @@ def _take_pool_job(stopped):
             with connect() as db:
                 with _pool_claim:
                     count = min(capacity, len(_pool_waiters))
+                    generation = queue_wakeup.generation()
                 if not stopped.is_set():
                     with db.pipeline() if Pipeline.is_supported() else nullcontext():
                         batch = claim(db, lane="pool", pool_slots=count, prefer_articles=next(_pool_turns)) or []
@@ -2120,8 +2215,9 @@ def _take_pool_job(stopped):
             # Checkout itself may have failed. Wake everyone instead of
             # making each remaining waiter repeat the same timeout.
             count = len(_pool_waiters)
-        elif not batch:
-            # One empty scan is enough for peers that arrived during SQL too.
+        elif not batch and generation == queue_wakeup.generation():
+            # Waiters joining after a concurrent commit need their own scan.
+            _pool_idle_generation = generation
             _pool_idle_until = monotonic() + 2.5
             count = len(_pool_waiters)
         for i, waiting in enumerate(_pool_waiters[:count]):
@@ -2179,22 +2275,54 @@ def _maintenance_due():
 
 
 def _take_job(lane, stopped, edge, allow_recovery):
-    if lane == "pool" and stopped is not None:
-        return _take_pool_job(stopped), None
-    job = variant = None
+    if stopped is None or lane not in ("pool", "source", "archive"):
+        return _claim_job(lane, stopped, edge, allow_recovery)
+    with queue_wakeup.available(lane) as previous:
+        if lane == "pool":
+            job, variant = _take_pool_job(stopped), None
+        elif source_workers() == 1:
+            job, variant = _claim_job(lane, stopped, edge, allow_recovery)
+        else:
+            job, variant = _take_official_job(lane, stopped, edge, allow_recovery)
+        if not job or job.get("priority") != FIRST_CAPTURE:
+            queue_wakeup.exhausted(previous)
+        return job, variant
+
+
+def _take_official_job(lane, stopped, edge, allow_recovery):
+    global _source_idle
+    # Check again *after* obtaining a slot, before checking out a connection.
+    # Never cache an empty source scan for a media-capable archive reader.
+    # With two ready sources, let one claimant per source enter the database
+    # ownership queue. No lane waits for another lane to become available.
+    with _source_claims, _shared_source_claim if queue_wakeup.sharing() else nullcontext():
+        if stopped.is_set():
+            return None, None
+        generation = queue_wakeup.generation()
+        if lane == "source":
+            with _maintenance_lock:
+                if (_source_idle and _source_idle[:2] == (stopped, generation)
+                        and monotonic() < _source_idle[2]):
+                    return None, None
+        job, variant = _claim_job(lane, stopped, edge, allow_recovery)
+        if lane == "source" and not job and not stopped.is_set():
+            with _maintenance_lock:
+                _source_idle = (stopped, generation, monotonic() + 0.5)
+        return job, variant
+
+
+def _claim_job(lane, stopped, edge, allow_recovery):
+    job = variant = dispatched = None
     try:
         with (
             media_sessions if edge else nullcontext(),
             _schedule_slot(lane, stopped) as scan,
-            _source_claims if not scan else nullcontext(),
             connect() as db,
         ):
-            # Send adjacent statements without holding the archive writer lock
-            # for a network round trip per statement. Leases and claims still
-            # run on every poll, even while another reader scans due targets.
+            # Keep the writer lock for a pipelined claim only, never for I/O.
             with db.pipeline() if Pipeline.is_supported() else nullcontext():
                 if scan and lane in ("all", "archive", "source"):
-                    schedule(db)
+                    dispatched = schedule(db)
                     if lane == "all" or _maintenance_due():
                         reap_uploads(db)
                         reap_exports(db)
@@ -2204,7 +2332,7 @@ def _take_job(lane, stopped, edge, allow_recovery):
                 if stopped is not None and lane in ("source", "archive"):
                     prefer_articles = next(_official_turns)
                 job = claim(db, lane=lane, allow_recovery=allow_recovery,
-                            promote_replies=not scan, prefer_articles=prefer_articles)
+                            shared_claim=not scan, prefer_articles=prefer_articles)
                 if edge and job:
                     variant = variant_info(db, job["media_variant_id"])
             if job and lane == "pool":
@@ -2219,6 +2347,10 @@ def _take_job(lane, stopped, edge, allow_recovery):
         if job:
             raise InterruptedLease(job, None) from exc
         raise
+    # Only a committed batch can invalidate the other readers' cached miss.
+    # Read pipeline results here so admission adds no SQL round-trip.
+    if dispatched is not None and dispatched.rowcount > 1 and stopped is not None:
+        queue_wakeup.notify()
     return job, variant
 
 
@@ -2339,11 +2471,14 @@ def _run_queue(lane, stopped):
     # A database outage affects this lane's next poll, never the API or peers.
     delay = 1
     next_export_cleanup = 0
+    public_lane = lane in ("source", "archive", "pool", "mirror", "all")
     pending = None
     window = _download_window(lane_count()) if lane == "download" and edge_media.configured() else None
     try:
         while not stopped.is_set():
             supervisor.pulse()
+            if public_lane:
+                generation = queue_wakeup.generation()
             if lane in ("download", "archive", "all"):
                 edge_media.expire_channel()
             try:
@@ -2372,10 +2507,10 @@ def _run_queue(lane, stopped):
                 elif not tick(lane=lane, stopped=stopped):
                     if lane == "export":
                         wait_for_export(stopped)
-                    elif lane == "pool":
-                        # A partially occupied pool can refill promptly. Truly
-                        # empty scans are shared for the full idle interval.
-                        stopped.wait(max(0.5, _pool_idle_until - monotonic()))
+                    elif public_lane:
+                        timeout = max(0.5, _pool_idle_until - monotonic()) if lane == "pool" else 3
+                        with queue_wakeup.available(lane) if lane in ("source", "archive", "pool") else nullcontext():
+                            queue_wakeup.wait(generation, stopped, timeout)
                     else:
                         stopped.wait(3)
                 delay = 1
@@ -2389,7 +2524,7 @@ def _run_queue(lane, stopped):
                 delay = min(30, delay * 2)
     finally:
         stopped.set()
-        if lane in ("mirror", "source", "pool", "archive", "all"):
+        if public_lane:
             queue_metrics.flush(force=True)
 
 

@@ -28,7 +28,7 @@ def batch_candidates(eligible, order, slots):
 
 # Also used by expired lease cleanup, where only jobs is in scope.
 CANDIDATES = sql.SQL("""jobs.job_type IN ('timeline','status') AND jobs.payload->>'source'='fxembed'
-    AND (jobs.state='ready' OR (jobs.state='leased' AND starts_with(jobs.lease_owner,'pool-')))
+    AND (jobs.state='ready' OR (jobs.state='leased' AND jobs.lease_until<now()))
     AND NOT starts_with(jobs.dedupe_key,'enrich:')
     AND NOT jobs.payload ?| ARRAY['anchorPostId','privateUid','mark','loginRequired','requiresLogin']
     AND ((coalesce(jobs.payload->>'profileRoute','replies') IN ('replies','statuses','media')
@@ -36,6 +36,11 @@ CANDIDATES = sql.SQL("""jobs.job_type IN ('timeline','status') AND jobs.payload-
          OR (jobs.job_type='timeline' AND jobs.payload->>'profileRoute'='articles'
              AND coalesce(jobs.payload->>'recoveryRoute','articles')='articles'))
     AND (jobs.last_error_code IS NULL OR jobs.last_error_code ~ '^http_5[0-9]{2}$'
+        OR (jobs.job_type='status' AND jobs.last_error_code='issuer_retry'
+            AND jobs.payload->'publicReview'->>'job'=jobs.job_id::text
+            AND jobs.payload->'publicReview'->'denied' ? 'fxembed'
+            AND NOT jobs.payload->'publicReview'->'tried' ? 'fxembed_pool'
+            AND (jobs.payload->'publicReview'->>'until')::bigint<=extract(epoch FROM now()))
         OR jobs.last_error_code IN ('route_cooling','page_budget','invalid_response','http_408','source_check',
            'ReadTimeoutError','TimeoutError','ConnectTimeoutError','ConnectionResetError',
            'ConnectionError','NewConnectionError','NameResolutionError','ProtocolError','URLError'))""")
@@ -47,7 +52,13 @@ JOINS = sql.SQL(""" LEFT JOIN targets pt ON jobs.job_type='timeline' AND pt.hand
     LEFT JOIN source_progress pc ON jobs.job_type='status'
         AND pc.scope=coalesce(jobs.payload->>'scope',jobs.job_id::text)||':fxembed'
     CROSS JOIN LATERAL (SELECT
-        jobs.payload->'pool' AS saved,
+        -- The official reader can finish a tab while the pool is cold.
+        -- Admit only a forward transition for the verified same owner.
+        CASE WHEN jobs.job_type='timeline' AND jobs.payload->'pool'->'uid'=to_jsonb(pt.user_id)
+             AND jobs.payload->'pool'->'paged'='true'::jsonb AND jobs.payload->'pool' ? 'pages'
+             AND ((jobs.payload->'pool'->>'route'='replies' AND jobs.payload->>'profileRoute'='statuses')
+                  OR (jobs.payload->'pool'->>'route' IN ('replies','statuses') AND jobs.payload->>'profileRoute'='media'))
+             THEN NULL ELSE jobs.payload->'pool' END AS saved,
         coalesce(jobs.payload->>'profileRoute','replies') AS route,
         CASE WHEN jobs.job_type='status' THEN 'status'
              WHEN pt.user_id IS NULL THEN 'profile' ELSE 'listing' END AS stage,
@@ -87,8 +98,11 @@ RECENT = sql.SQL("""recent AS MATERIALIZED (
 # Uncorrelated membership checks let PostgreSQL hash the denied IDs and
 # handles once. A first lookup can have only a handle, or just a post ID.
 ELIGIBLE = sql.SQL(""" AND (jobs.state='ready' OR jobs.lease_until<now())
-    AND CASE WHEN subject.saved->>'retryAt' ~ '^[0-9]{1,12}([.][0-9]{1,9})?$'
-             THEN (subject.saved->>'retryAt')::numeric<=extract(epoch FROM now()) ELSE true END
+    -- Prune finished pool walks before joining recent history or looking
+    -- up authors. They cannot turn back into first-page candidates.
+    AND ((subject.saved ? 'paged') IS NOT TRUE OR subject.saved ? 'next')
+    AND CASE WHEN jobs.payload->'pool'->>'retryAt' ~ '^[0-9]{1,12}([.][0-9]{1,9})?$'
+             THEN (jobs.payload->'pool'->>'retryAt')::numeric<=extract(epoch FROM now()) ELSE true END
     AND NOT coalesce(
         jobs.payload->'publicHandoff'->>'job'=jobs.job_id::text
         AND jobs.payload->'publicHandoff'->>'lease'=jobs.lease_token::text
@@ -99,11 +113,37 @@ ELIGIBLE = sql.SQL(""" AND (jobs.state='ready' OR jobs.lease_until<now())
             'ProtocolError','URLError'))
     AND CASE
         WHEN subject.saved ? 'next' THEN
-            subject.stage='listing' AND NOT subject.saved ? 'listing'
-            AND subject.saved->>'route'=subject.route AND subject.saved->'uid'=to_jsonb(pt.user_id)
+            ((subject.stage='listing' AND NOT subject.saved ? 'listing'
+            AND subject.saved->>'route'=subject.route AND subject.saved->'uid'=to_jsonb(pt.user_id))
+              OR (subject.stage='status' AND subject.saved->>'post'=jobs.payload->>'id'
+                  AND subject.saved->>'ranking'=coalesce(jobs.payload->>'ranking','likes')))
             AND jsonb_typeof(subject.saved->'next')='string'
             AND length(subject.saved->>'next') BETWEEN 51 AND 6003
             AND subject.saved->>'next' ~ '^p1[.][A-Za-z0-9_-]+$'
+        WHEN subject.stage='status' THEN
+            -- A healthy issuer owns its next page. During an outage start
+            -- an independent walk once, never export an anonymous cursor.
+            (recent.did_status IS NOT TRUE AND NOT coalesce(subject.saved ? 'status',false)
+                AND pc.cursor IS NULL AND coalesce(pc.pages,0)=0
+                AND pc.endpoint IS NULL AND NOT jobs.payload ? 'replyTraversal')
+            -- Legacy heads had no ticket. Give one overdue, still partial
+            -- conversation a new pool walk. Success and failure set paged.
+            OR (subject.saved->'status'='true'::jsonb AND NOT subject.saved ? 'paged'
+                AND pc.endpoint='fxembed-v2-conversation' AND pc.reply_state='partial'
+                AND jobs.run_after<=now()-interval '90 seconds' AND jobs.last_error_code IS NULL)
+            -- A generic issuer error has already waited its full window.
+            -- No export of its cursor and no second walk on a finished tab.
+            OR (jobs.last_error_code='issuer_retry' AND pc.endpoint='fxembed-v2-conversation'
+                AND pc.reply_state='partial' AND NOT coalesce(subject.saved ? 'paged',false))
+            OR (pc.cursor IS NOT NULL AND pc.endpoint='fxembed-v2-conversation'
+                AND NOT coalesce(subject.saved ? 'paged',false)
+                AND (EXISTS (SELECT FROM provider_cooldowns
+                             WHERE provider='fxembed' AND retry_at>now())
+                     OR jobs.last_error_code ~ '^http_5[0-9]{2}$'
+                     OR jobs.last_error_code IN ('http_408','ReadTimeoutError','TimeoutError','ConnectTimeoutError',
+                         'ConnectionResetError','ConnectionError','NewConnectionError','NameResolutionError',
+                         'ProtocolError','URLError')
+                     OR (jobs.state='leased' AND jobs.lease_until<now())))
         WHEN subject.stage='listing' AND subject.saved ? 'listing' THEN
             -- One transition probe for a recent successful pool head on a stalled anonymous job.
             jobs.last_error_code ~ '^http_5[0-9]{2}$' AND jobs.updated_at>now()-interval '15 minutes'
@@ -127,18 +167,21 @@ ELIGIBLE = sql.SQL(""" AND (jobs.state='ready' OR jobs.lease_until<now())
          AND ((pt.user_id IS NULL AND recent.did_profile IS NOT TRUE)
               OR pt.user_id ~ '^[1-9][0-9]{0,31}$'))
         OR (jobs.job_type='status' AND jobs.payload->>'id' ~ '^[1-9][0-9]{0,31}$'
-         AND recent.did_status IS NOT TRUE AND pc.cursor IS NULL AND coalesce(pc.pages,0)=0
-         AND pc.endpoint IS NULL AND jobs.payload->>'mirrorCursor' IS DISTINCT FROM 'true'
-         AND NOT jobs.payload ?| ARRAY['cursor','mirrorIssuer','replyTraversal']
+         AND coalesce(jobs.payload->>'ranking','likes') IN ('likes','recency')
+         AND jobs.payload->>'mirrorCursor' IS DISTINCT FROM 'true'
+         AND NOT jobs.payload ?| ARRAY['cursor','mirrorIssuer','sourceRefused']
          AND coalesce(pp.availability,'unknown') IN ('unknown','available')
-         AND NOT EXISTS (SELECT FROM exclusions e WHERE e.post_id=jobs.payload->>'id')
-         AND NOT public_post_locked(jobs.payload->>'id',subject.uid)
-         AND NOT EXISTS (SELECT FROM remote_posts r WHERE r.post_id=jobs.payload->>'id' AND r.resolved_at IS NULL)
-         AND NOT EXISTS (SELECT FROM targets t WHERE t.state='disabled' AND t.user_id=subject.uid)
-         AND NOT EXISTS (SELECT FROM targets t WHERE t.state='disabled' AND t.handle=subject.handle)
-         AND (NOT jobs.payload ? 'replyQueue' OR EXISTS (SELECT FROM public_reply_targets r
+         AND (subject.uid IN (SELECT user_id FROM targets WHERE state='disabled')) IS NOT TRUE
+         AND (subject.handle IN (SELECT handle FROM targets WHERE state='disabled')) IS NOT TRUE
+         -- public_reply_targets already checks exclusions, protection and
+         -- disappearance for this exact root and owner. Do not scan twice.
+         AND CASE WHEN jobs.payload ? 'replyQueue' THEN EXISTS (SELECT FROM public_reply_targets r
              WHERE r.post_id=pp.post_id AND r.user_id=jobs.payload->>'userId'
-             AND r.handle=jobs.payload->>'replyHandle'))
+             AND r.handle=jobs.payload->>'replyHandle')
+           ELSE NOT EXISTS (SELECT FROM exclusions e WHERE e.post_id=jobs.payload->>'id')
+             AND NOT public_post_locked(jobs.payload->>'id',subject.uid)
+             AND NOT EXISTS (SELECT FROM remote_posts r WHERE r.post_id=jobs.payload->>'id'
+                             AND r.resolved_at IS NULL) END
          AND (NOT jobs.payload ? 'replyRechecks' OR (pp.selected_version_id IS NOT NULL
              AND NOT pp.is_stub AND pp.author_user_id=jobs.payload->>'replyOwnerId')))
     )""")

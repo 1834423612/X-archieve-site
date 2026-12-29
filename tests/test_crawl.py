@@ -41,11 +41,13 @@ class CrawlTests(TestCase):
         self.assertEqual(queued.json, {"queued": 2, "added": 1, "duplicates": 2, "excluded": 1})
         self.assertEqual(self.post("crawl", text=batch).json["queued"], 0)
         self.assertEqual(self.post("capture", url="https://x.com/a/status/920").status_code, 202)
-        rows = self.db.execute("SELECT payload,run_after FROM jobs ORDER BY job_id").fetchall()
+        rows = self.db.execute(
+            "SELECT payload,run_after<=now() AS due FROM jobs WHERE job_type='status' ORDER BY job_id"
+        ).fetchall()
         self.assertEqual([r["payload"]["id"] for r in rows], ["910", "920"])
         self.assertNotIn("secret", str(rows))
         self.assertNotEqual(rows[0]["payload"]["scope"], rows[1]["payload"]["scope"])
-        self.assertGreaterEqual((rows[1]["run_after"] - rows[0]["run_after"]).total_seconds(), 7)
+        self.assertTrue(all(r["due"] for r in rows))
 
     def test_pause_revokes_live_lease_and_never_modifies_other_job_types(self):
         self.post("crawl", text="https://x.com/i/status/90")

@@ -28,6 +28,7 @@ from . import (
     private_runs,
     provider_limit,
     public_once,
+    queue_wakeup,
     reader,
     route_health,
     scoped_reads,
@@ -350,7 +351,9 @@ def bindings():
     if not g.site_user:
         abort(401)
     with connect() as db:
-        return membership.bindings(db, g.site_user, body() if request.method == "POST" else None)
+        result, summary = membership.bindings(db, g.site_user, body() if request.method == "POST" else None)
+    _notify_capture(summary)
+    return result
 
 
 @app.post("/api/import")
@@ -375,7 +378,8 @@ def target():
     with connect() as db:
         items = [("handle", name)]
         result = submit(db, items, capture_plan.policies(items, data.get("strategies")))
-        return {"handle": name, "duplicate": bool(result["duplicates"]), **result}, 201
+    _notify_capture(result)
+    return {"handle": name, "duplicate": bool(result["duplicates"]), **result}, 201
 
 
 @app.post("/api/capture")
@@ -389,12 +393,13 @@ def capture():
         result = submit(db, items, capture_plan.policies(items, data.get("strategies")))
         if result["excluded"]:
             abort(409)
-        return {
-            "queued": pid if result["queued"] else None,
-            "duplicate": bool(result["duplicates"]),
-            "duplicates": result["duplicates"],
-            "linked": result.get("linked", 0),
-        }, 202
+    _notify_capture(result)
+    return {
+        "queued": pid if result["queued"] else None,
+        "duplicate": bool(result["duplicates"]),
+        "duplicates": result["duplicates"],
+        "linked": result.get("linked", 0),
+    }, 202
 
 
 @app.get("/api/crawl")
@@ -421,6 +426,13 @@ def crawl_preview():
     return {"author": author or capture_plan.preview(kind, target)}
 
 
+def _notify_capture(summary):
+    # Call only after the connection context commits, never on a duplicate,
+    # rejected request, or a link to an existing archive.
+    if summary and (summary["added"] or summary["queued"]):
+        queue_wakeup.notify()
+
+
 def submit(db, items, policies=None):
     if g.site_user:
         return membership.submit(db, g.site_user, items, policies=policies)
@@ -438,10 +450,13 @@ def crawl_batch():
         if "anchorPostId" in data:
             if "refresh" in data:
                 raise ValueError("核对作者和更新帖子快照不能合并提交。")
-            return crawl.enqueue_anchor(db, items, data["anchorPostId"]), 202
-        if "refresh" in data:
-            return crawl.enqueue(db, items, refresh=data["refresh"]), 202
-        return submit(db, items, policies), 202
+            result = crawl.enqueue_anchor(db, items, data["anchorPostId"])
+        elif "refresh" in data:
+            result = crawl.enqueue(db, items, refresh=data["refresh"])
+        else:
+            result = submit(db, items, policies)
+    _notify_capture(result)
+    return result, 202
 
 
 def _public_grant(db):

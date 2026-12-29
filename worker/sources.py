@@ -81,10 +81,12 @@ class Conversation:
     prefer_mirror: bool = False
     single_source: bool = False
     pool_supplement: bool = False
+    saved_count: int = 0
     verify_missing: bool = False
     pool_missing: bool = False
     automatic: bool = False
     positive_count: bool = False
+    pool_next: str | None = field(default=None, repr=False)
 
 
 PARSE_ERRORS = (ValueError, TypeError, KeyError, AttributeError, OverflowError, OSError)
@@ -597,7 +599,10 @@ def _read_pool(path, params, *, page=None):
         # list entry does not establish the visibility of the focal subject.
         code = "pool_restricted" if pool_client.focal_refusal(data) else "pool_mixed"
         raise SourceError("Nonpublic pool response", code)
-    if _pool_mode.get() != "primary" or not path.endswith(("/statuses", "/media", "/articles")):
+    conversation = path.startswith("/2/conversation/")
+    if _pool_mode.get() != "primary" or not (conversation or path.endswith(("/statuses", "/media", "/articles"))):
+        if conversation and data.get("poolPage") is not None:
+            data = {**data, "has_next_page": True}
         data = {k: v for k, v in data.items() if k != "poolPage"}
     return data
 
@@ -1052,8 +1057,9 @@ def _status_request(origin, path, key, target, params):
     return _parse_status(data, origin, path, key, target, params)
 
 
-def _parse_status(data, origin, path, key, target, params):
-    if not params.get("cursor"):
+def _parse_status(data, origin, path, key, target, params, *, pool_continuation=False):
+    continuation = pool_continuation or bool(params.get("cursor"))
+    if not continuation:
         check_visibility("/" + path + target, data)
     _check_conversation_access("/" + path + target, data)
     code = response_code(data)
@@ -1062,7 +1068,7 @@ def _parse_status(data, origin, path, key, target, params):
     if code != 200:
         raise UpstreamError(code)
     row = data.get(key)
-    if params.get("cursor") and row is None and isinstance(data.get("replies"), list):
+    if continuation and row is None and isinstance(data.get("replies"), list):
         # The original post was archived with the first page.
         return data, []
     if not isinstance(row, dict) or row.get("id") != target or is_recommendation(data):
@@ -1100,9 +1106,11 @@ def _pool_status(exc, path, key, target, params, *, verify_missing=False):
     return None
 
 
-def _pool_status_page(data, items, conversation, endpoint):
+def _pool_status_page(data, items, conversation, endpoint, *, page=None):
     """Do not infer an unseen page from a public reply counter."""
-    status = data["status"]
+    # A verified continuation can contain replies without repeating the root.
+    status = data.get("status") or {}
+    root = items[0] if items else {}
     count = status.get("replies")
     if type(count) is int and 0 <= count < 2**63:
         conversation.reported = count
@@ -1117,51 +1125,65 @@ def _pool_status_page(data, items, conversation, endpoint):
         for token in (bottom, data.get("next_cursor"))
     )
     incomplete = (
-        items[0].get("complete") is False
+        root.get("complete") is False
         or status.get("complete") is False
         or any(
             flag.get("partial") is True or flag.get("truncated") is True
             for flag in (status, data)
         )
-        or any(not media.get("url") for media in items[0].get("media", []))
+        or any(not media.get("url") for media in root.get("media", []))
     )
-    if incomplete:
+    if incomplete and items:
         items[0]["complete"] = False
-    conversation.pool_supplement = incomplete or more
+    ticket = data.get("poolPage")
+    if ticket is not None and not pool_client.valid_ticket(ticket):
+        raise SourceError("Invalid pool response ticket", "invalid_cursor", retryable=True)
     conversation.endpoint = endpoint
     conversation.mirror = False
     conversation.has_replies = endpoint == "fxembed-v2-conversation" and isinstance(
         data.get("replies"), list
     )
-    # This lane never owns pagination. Omit provider-specific continuation fields.
+    # A page of already archived replies can still advance with a new
+    # ticket. The identical ticket can only replay the current page.
+    can_advance = (
+        _pool_mode.get() == "primary" and conversation.has_replies
+        and not incomplete and (page is None or ticket != page.ticket)
+    )
+    conversation.pool_next = ticket if can_advance else None
+    conversation.pool_supplement = incomplete or ((more or ticket is not None) and not conversation.pool_next)
+    # The queue keeps pool_next separately. Never export it as an anonymous cursor.
     return {
         k: v
         for k, v in data.items()
-        if k not in ("cursor", "next_cursor", "has_next_page")
+        if k not in ("cursor", "next_cursor", "has_next_page", "poolPage")
     }, items
 
 
 def _primary_conversation(target, cursor, conversation):
-    if cursor is not None or conversation.ranking not in ("likes", "recency"):
-        raise SourceError("Pool does not consume cursors or custom rankings", "pool_scope")
+    if conversation.ranking not in ("likes", "recency"):
+        raise SourceError("Unsupported pool ranking", "pool_scope")
     params = {"ranking_mode": conversation.ranking}
-    data = _read_pool("/2/conversation/" + identifier(target), params)
-    _, items = _parse_status(data, pool_client.ORIGIN, "2/conversation/", "status", target, params)
+    data = _read_pool("/2/conversation/" + identifier(target), params, page=cursor)
+    _, items = _parse_status(
+        data, pool_client.ORIGIN, "2/conversation/", "status", target, params,
+        pool_continuation=cursor is not None,
+    )
     replies = data.get("replies")
     if replies is not None and (
         not isinstance(replies, list) or any(not isinstance(row, dict) for row in replies)
     ):
         raise SourceError("Invalid pool replies", "invalid_response", retryable=True)
-    return _pool_status_page(data, items, conversation, "fxembed-v2-conversation")
+    return _pool_status_page(data, items, conversation, "fxembed-v2-conversation", page=cursor)
 
 
 def public_status(target, cursor, conversation):
     """Try equivalent public endpoints only on page one, under one request budget."""
-    if isinstance(cursor, pool_client.PoolPage) or pool_client.valid_ticket(cursor):
-        raise SourceError("Unexpected pool ticket", "invalid_cursor")
+    conversation.pool_next = None
     if _pool_mode.get() == "primary":
         with _public_origin(pool_client.ORIGIN):
             return _primary_conversation(target, cursor, conversation)
+    if isinstance(cursor, pool_client.PoolPage) or pool_client.valid_ticket(cursor):
+        raise SourceError("Unexpected pool ticket", "invalid_cursor")
     routes = status_routes()
     mirror = secondary_origin()
     if cursor and conversation.mirror and not mirror:
@@ -1462,7 +1484,8 @@ def review_pool_head(uid):
 
 
 def fetch_page(
-    source, mode, target, cursor, window=None, *, conversation=None, profile="replies", secondary=False
+    source, mode, target, cursor, window=None, *, conversation=None, profile="replies", secondary=False,
+    listing_info=None,
 ):
     if mode == "status":
         identifier(target)
@@ -1517,6 +1540,12 @@ def fetch_page(
             data = _read_pool(f"/2/profile/{target}/{route}", params, page=cursor)
             rows = _pool_rows(data, target)
             next_cursor = data.get("poolPage")
+            if listing_info is not None:
+                # A legacy raw cursor, filtering or a partial response cannot
+                # certify the end of an independently paged account.
+                listing_info["verified"] = len(rows) == len(data["results"]) and not any(
+                    data.get(k) for k in ("partial", "cursor", "next_cursor", "has_next_page")
+                )
             if next_cursor is not None and not pool_client.valid_ticket(next_cursor):
                 raise SourceError("Invalid pool response ticket", "invalid_cursor", retryable=True)
     elif source == "fxembed":

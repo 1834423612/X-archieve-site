@@ -126,6 +126,10 @@ class DedupTest(TestCase):
 
     def test_handle_aliases_do_not_requeue_or_change_periodic_sync(self):
         self.assertEqual(self.submit("@Reader\nX.com/reader/media").json["duplicates"], 1)
+        first = self.db.execute(
+            "UPDATE jobs SET state='succeeded' WHERE job_type='timeline' RETURNING job_id"
+        ).fetchall()
+        self.assertEqual(len(first), 1)
         ingest_page(self.db, {"posts": [row()]})
         self.db.execute(
             "UPDATE targets SET user_id='7',state='waiting',next_sync=now()+interval '1 hour'"
@@ -140,7 +144,7 @@ class DedupTest(TestCase):
         duplicate = self.client.post("/api/targets", json={"handle": "@Renamed"})
         self.assertTrue(duplicate.json["duplicate"])
         self.assertEqual(self.db.execute("SELECT * FROM targets").fetchall(), before)
-        self.assertFalse(self.db.execute("SELECT FROM jobs").fetchone())
+        self.assertEqual(self.db.execute("SELECT job_id FROM jobs").fetchall(), first)
         self.assertTrue(crawl.control_target(self.db, "reader", "sync"))
         jobs.schedule(self.db)
         self.assertEqual(jobs.claim(self.db)["job_type"], "timeline")
@@ -213,5 +217,7 @@ class DedupTest(TestCase):
             self.assertEqual(sum(r["duplicates"] for r in results), 2)
         finally:
             with connect() as db:
-                db.execute("DELETE FROM jobs WHERE payload->>'id'=%s", (pid,))
+                db.execute(
+                    "DELETE FROM jobs WHERE payload->>'id'=%s OR payload->>'handle'=%s", (pid, name)
+                )
                 db.execute("DELETE FROM targets WHERE handle=%s", (name,))

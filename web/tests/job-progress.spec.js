@@ -200,3 +200,47 @@ test("仅页数或状态切换时短亮，刷新旧数据和减少动态效果�
   await expect(row).toContainText("已读 36 页");
   expect(await effects()).toEqual([200, 200]);
 });
+
+test("评论页数按各来源累计，小号池的页数和新增回复单列", async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 740 });
+  const job = {
+    id: "7",
+    target: "800",
+    mode: "status",
+    provider: "fxembed",
+    requestSource: "pool",
+    state: "leased",
+    queueStage: "running",
+    updatedAt: now,
+    pages: 7,
+    replyQueue: true,
+    replyCount: 32,
+    poolProgress: { pages: 3, added: 9, route: null, hasMore: true, preferred: true },
+  };
+  const row = await openQueue(page, [
+    job,
+    {
+      ...job,
+      id: "8",
+      target: "801",
+      requestSource: "official",
+      replyQueue: false,
+      poolProgress: { ...job.poolProgress, preferred: false, added: 0, hasMore: false },
+    },
+  ]);
+  const comments = page.locator('[data-job-id="8"]');
+  for (const item of [row, comments]) {
+    const visible = await item.innerText();
+    expect(visible).toContain("累计已读 7 页");
+    expect(visible).toContain("小号池 · 已读 3 页");
+    expect(visible).toContain("已保存 32 条评论");
+    expect(visible).not.toMatch(/10 页|账号时间线|主列表|帖子和本人回复/);
+  }
+  await expect(row).toContainText("评论补抓");
+  await expect(row).toContainText("本轮新增 9 条回复");
+  await expect(row).toContainText("已存断点");
+  await expect(comments).toContainText("评论 · 累计已读");
+  await expect(comments).toContainText("本轮新增 0 条回复");
+  await expect(comments).not.toContainText("已存断点");
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320);
+});

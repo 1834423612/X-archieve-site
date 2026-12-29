@@ -105,7 +105,7 @@ class ParallelDownloads(TestCase):
 
     def test_busy_readers_leave_shared_media_lock_available(self):
         with connect() as db, connect() as media:
-            jobs.claim(db, lane="source", promote_replies=True)
+            jobs.claim(db, lane="source", shared_claim=True)
             self.assertTrue(media.execute(
                 "SELECT pg_try_advisory_xact_lock_shared(%s) AS ok", (ingest.LOCK,)
             ).fetchone()["ok"])
@@ -207,14 +207,14 @@ class ParallelDownloads(TestCase):
             connection.return_value.__enter__.return_value.rollback.assert_called_once()
             run.assert_not_called()
 
-    def test_background_lanes_share_due_scans_but_keep_claiming_and_dispatching(self):
+    def test_empty_source_workers_share_due_scans_and_skip_redundant_claims(self):
         stopped = threading.Event()
         with (
             patch.dict(os.environ, ARCHIVE_SOURCE_WORKERS="10"),
             patch.object(jobs, "_next_schedule", 0, create=True),
             patch.object(jobs, "monotonic", return_value=100) as clock,
             patch.object(jobs, "schedule", wraps=jobs.schedule) as schedule,
-            patch.object(jobs.reply_queue, "dispatch") as replies,
+            patch.object(jobs.reply_queue, "dispatch", return_value=None) as replies,
             patch.object(jobs, "claim", wraps=jobs.claim) as claim,
             ThreadPoolExecutor(10) as pool,
         ):
@@ -222,8 +222,11 @@ class ParallelDownloads(TestCase):
             for task in work:
                 self.assertFalse(task.result(5))
             self.assertEqual(schedule.call_count, 1)
-            self.assertEqual(claim.call_count, 10)
-            self.assertEqual(replies.call_count, 10)
+            # At most two concurrent checkouts. Claims already in flight
+            # finish normally, later workers share their empty result.
+            self.assertGreaterEqual(claim.call_count, 1)
+            self.assertLessEqual(claim.call_count, 2)
+            self.assertEqual(replies.call_count, 1)
             clock.return_value = 100.5
             jobs.tick(lane="archive", stopped=stopped)
             jobs.tick(lane="source", stopped=stopped)
@@ -244,7 +247,7 @@ class ParallelDownloads(TestCase):
             patch.dict(os.environ, ARCHIVE_SOURCE_WORKERS="10"),
             patch.object(jobs, "_next_schedule", 0, create=True),
             patch.object(jobs, "monotonic", return_value=100),
-            patch.object(jobs, "schedule") as schedule,
+            patch.object(jobs, "schedule", return_value=None) as schedule,
             patch.object(jobs, "claim", return_value=None) as claim,
         ):
             with patch.object(jobs, "connect", disconnected), self.assertRaises(jobs.OperationalError):

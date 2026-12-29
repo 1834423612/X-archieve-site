@@ -206,6 +206,152 @@ class PoolClient(TestCase):
                         self.assertEqual([r["id"] for r in c.unavailable], ["11"])
 
     @patch.dict(os.environ, ARCHIVE_POOL_ARTICLES="1")
+    def test_primary_conversation_ticket_stays_on_its_own_post_and_ranking(self):
+        self.enabled.touch()
+        first, second = "p1." + "a" * 48, "p1." + "b" * 48
+        nested = {**REPLY, "id": "12", "replying_to": {"status": "11"}}
+        for ranking in ("likes", "recency"):
+            self.http.reset_mock()
+            self.http.side_effect = [
+                response(
+                    data={
+                        "status": POST,
+                        "replies": [REPLY],
+                        "poolPage": first,
+                        "has_next_page": True,
+                    }
+                ),
+                response(
+                    data={
+                        "status": None,
+                        "replies": [REPLY],
+                        "poolPage": second,
+                        "has_next_page": True,
+                    }
+                ),
+                response(data={"replies": [nested, REPLY], "has_next_page": False}),
+            ]
+            with sources.pool_primary():
+                for before, after, ids in (
+                    (None, first, ["10", "11"]),
+                    (first, second, []),
+                    (second, None, ["12"]),
+                ):
+                    c = sources.Conversation(
+                        ranking, previous={"11"} if before else set()
+                    )
+                    page = (
+                        pool_client.PoolPage("10", ranking, before) if before else None
+                    )
+                    rows, cursor = sources.fetch_page(
+                        "fxembed", "status", "10", page, conversation=c
+                    )
+                    self.assertEqual([r["id"] for r in rows], ids)
+                    self.assertIsNone(cursor)
+                    self.assertEqual(c.pool_next, after)
+                    self.assertFalse(c.pool_supplement)
+                    if after:
+                        self.assertNotIn(after, repr(c))
+                    if before:
+                        self.assertEqual(c.revisited, {"11"})
+            url = POOL + "/2/conversation/10?ranking_mode=" + ranking
+            self.assertEqual(
+                [call.args[1] for call in self.http.call_args_list],
+                [url, url + "&pool_page=" + first, url + "&pool_page=" + second],
+            )
+
+    def test_conversation_page_rejects_cross_scope_and_raw_tokens_before_dispatch(self):
+        self.enabled.touch()
+        ticket = "p1." + "x" * 48
+        page = pool_client.PoolPage("10", "likes", ticket)
+        for cursor in (page, ticket):
+            with self.assertRaises(sources.SourceError):
+                sources.fetch_page("fxembed", "status", "10", cursor)
+        with sources.pool_primary():
+            for cursor in (
+                ticket,
+                pool_client.PoolPage("10", "likes", "bad"),
+                pool_client.PoolPage("10", "recency", ticket),
+                pool_client.PoolPage("11", "likes", ticket),
+                pool_client.PoolPage("10", "replies", ticket),
+            ):
+                with self.assertRaises(sources.SourceError):
+                    sources.fetch_page("fxembed", "status", "10", cursor)
+            with self.assertRaises(sources.SourceError):
+                sources.fetch_page("fxembed", "timeline", "id:10", page, secondary=True)
+        self.http.assert_not_called()
+
+    def test_conversation_continuation_rejects_invalid_or_restricted_responses(self):
+        self.enabled.touch()
+        ticket = "p1." + "x" * 48
+        page = pool_client.PoolPage("10", "likes", ticket)
+        for extra in (
+            {"poolPage": "guest-cursor"},
+            {"poolPage": {"value": ticket}},
+            {"status": {**POST, "id": "12"}},
+            {"status": {**POST, "author": {**PROFILE, "protected": True}}},
+            {"login_required": True},
+        ):
+            self.http.side_effect = [
+                response(data={"status": POST, "replies": [REPLY], **extra})
+            ]
+            c = sources.Conversation()
+            with self.assertRaises(sources.SourceError), sources.pool_primary():
+                sources.fetch_page("fxembed", "status", "10", page, conversation=c)
+            self.assertIsNone(c.pool_next)
+
+    def test_identical_ticket_and_partial_root_can_only_request_an_independent_recheck(
+        self,
+    ):
+        self.enabled.touch()
+        ticket = "p1." + "x" * 48
+        for cursor, extra in (
+            (pool_client.PoolPage("10", "likes", ticket), {}),
+            (None, {"partial": True}),
+        ):
+            self.http.side_effect = [
+                response(
+                    data={
+                        "status": POST,
+                        "replies": [REPLY],
+                        "poolPage": ticket,
+                        **extra,
+                    }
+                )
+            ]
+            c = sources.Conversation()
+            with sources.pool_primary():
+                _, anonymous = sources.fetch_page(
+                    "fxembed", "status", "10", cursor, conversation=c
+                )
+            self.assertIsNone(anonymous)
+            self.assertIsNone(c.pool_next)
+            self.assertTrue(c.pool_supplement)
+
+    def test_optional_conversation_and_legacy_gap_never_expose_a_ticket(self):
+        self.enabled.touch()
+        ticket = "p1." + "x" * 48
+        for primary in (True, False):
+            self.http.side_effect = [
+                *([] if primary else [response(503), response(503)]),
+                response(
+                    data={
+                        "status": POST,
+                        "replies": [REPLY],
+                        "has_next_page": True,
+                        "poolPage": None if primary else ticket,
+                    }
+                ),
+            ]
+            c = sources.Conversation("recency")
+            with sources.pool_primary() if primary else nullcontext():
+                _, cursor = sources.fetch_page(
+                    "fxembed", "status", "10", None, conversation=c
+                )
+            self.assertIsNone(cursor)
+            self.assertIsNone(c.pool_next)
+            self.assertTrue(c.pool_supplement)
+
     def test_primary_article_tickets_are_not_shared_with_other_listings(self):
         self.enabled.touch()
         token = "p1." + "z" * 48

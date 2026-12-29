@@ -1,4 +1,4 @@
-"""Public pool reads with opaque, account- and route-bound timeline tickets."""
+"""Public pool reads with opaque, account- and route-bound pagination tickets."""
 
 import json
 import os
@@ -53,15 +53,20 @@ class PoolPage:
     ticket: str = field(repr=False)
 
     def matches(self, path, params):
+        if not isinstance(self.uid, str) or not valid_ticket(self.ticket):
+            return False
+        # Conversation tickets bind the focal post and ranking. They cannot
+        # continue an account listing even if its numeric ID is identical.
+        if self.route in ("likes", "recency"):
+            return path == f"/2/conversation/{self.uid}" and params == {"ranking_mode": self.route}
         # Replies and originals share a path, but have distinct continuations.
-        if not listing_allowed(self.route) or not isinstance(self.uid, str):
+        if not listing_allowed(self.route):
             return False
         listing = "statuses" if self.route == "replies" else self.route
         return (
             path == f"/2/profile/id:{self.uid}/{listing}"
             and params.get("with_replies")
             == ("true" if self.route == "replies" else None)
-            and valid_ticket(self.ticket)
         )
 
 

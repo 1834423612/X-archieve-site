@@ -648,7 +648,10 @@ function progressLabel(job) {
   if (job.recoveryRoute === "media") return "补抓媒体";
   if (job.recoveryRoute) return "补抓帖子";
   if (job.mode === "window") return "历史搜索";
-  if (job.mode === "status") return job.replyCount == null ? "单帖" : "会话";
+  if (job.mode === "status") {
+    if (job.poolProgress) return "评论";
+    return job.replyCount == null ? "单帖" : "会话";
+  }
   return (
     routes[job.endpoint?.replace("fxembed-v2-profile-", "")] || "账号时间线"
   );
@@ -656,20 +659,21 @@ function progressLabel(job) {
 
 function JobProgress({ job }) {
   const pool = job.poolProgress;
+  const comments = job.mode === "status" && !!pool;
   const highlight = useChangeHighlight(
     [job.pages ?? 0, pool?.pages ?? 0].join("/"),
   );
   const poolFirst =
     pool && (pool.preferred || job.requestSource === "pool" || !job.pages);
-  // Each source has its own cursor. Their pages and additions may overlap.
+  // Comment totals already include pool pages. Timeline walks are separate.
   const regular = (
     <p className={poolFirst ? "text-secondary" : "font-medium text-content"}>
-      {pool && "主列表 · "}
+      {pool && !comments && "主列表 · "}
       <span>{progressLabel(job)}</span>
       {job.pages > 0 && (
         <>
           {" "}
-          · <span className="whitespace-nowrap">已读 {job.pages} 页</span>
+          · <span className="whitespace-nowrap">{comments && "累计"}已读 {job.pages} 页</span>
         </>
       )}
       {job.queueStage === "continue" &&
@@ -696,18 +700,24 @@ function JobProgress({ job }) {
         <span className="whitespace-nowrap">
           小号池 · 已读 {pool.pages ?? 0} 页
         </span>
-        <span className="whitespace-nowrap">本轮新增 {pool.added} 条</span>
+        <span className="whitespace-nowrap">
+          本轮新增 {pool.added ?? 0} 条{comments && "回复"}
+        </span>
       </p>
-      <p>
-        {routes[pool.route] || "账号时间线"}
-        {pool.hasMore && " · 已存断点"}
-      </p>
+      {comments ? (
+        pool.hasMore && <p>评论 · 已存断点</p>
+      ) : (
+        <p>
+          {routes[pool.route] || "账号时间线"}
+          {pool.hasMore && " · 已存断点"}
+        </p>
+      )}
     </div>
   );
   return (
     <div ref={highlight} className="mt-1 rounded tabular-nums">
       {poolFirst && pooled}
-      {(!poolFirst || job.pages > 0) && regular}
+      {(!poolFirst || job.pages > 0 || comments) && regular}
       {!poolFirst && pooled}
     </div>
   );
