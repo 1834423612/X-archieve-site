@@ -119,10 +119,8 @@ function Filters({ section, id, filters, total, loading, grid, setGrid }) {
     <>
       {showBar && (
         <div
-          className={
-            "flex h-11 items-center gap-1 border-b border-line pr-2 pl-4 text-[13px] text-secondary " +
-            (section === "authors" ? "max-[680px]:pr-20" : "")
-          }
+          id={section === "authors" ? "profile-filters" : undefined}
+          className="flex h-11 items-center gap-1 border-b border-line pr-2 pl-4 text-[13px] text-secondary"
         >
           {resultCount}
           {setGrid && (

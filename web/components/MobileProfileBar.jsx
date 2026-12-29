@@ -21,6 +21,7 @@ export function useProfileDock(id) {
     const cover = region.querySelector("[data-profile-cover]");
     const slot = bar.querySelector("[data-sync-slot]");
     const actions = region.querySelector("[data-sync-anchor]");
+    const tabs = document.querySelector("[data-profile-tabs]");
     const reduced = matchMedia("(prefers-reduced-motion: reduce)");
     let frame, lastDock;
     function update() {
@@ -36,6 +37,17 @@ export function useProfileDock(id) {
       const pinned = actions.getBoundingClientRect().bottom <= height;
       const progress = clamp((height - name.top) / Math.max(24, name.height));
       const shade = clamp(1 + (height - bottom) / 65);
+      // Keep the controls right-aligned. On short screens only the floating
+      // button yields while it would cover the tabs or the filter row.
+      const capture = document.getElementById("mobile-capture");
+      const filters = document.getElementById("profile-filters");
+      if (capture && filters && tabs) {
+        const box = capture.getBoundingClientRect();
+        const overlaps =
+          filters.getBoundingClientRect().bottom > box.top &&
+          tabs.getBoundingClientRect().top < box.bottom;
+        capture.style.visibility = overlaps ? "hidden" : "";
+      }
       bar.style.setProperty(
         "--cover",
         reduced.matches ? +(shade >= 0.5) : shade,
@@ -57,9 +69,12 @@ export function useProfileDock(id) {
     const observer = new ResizeObserver(request);
     observer.observe(region);
     observer.observe(bar);
+    window.addEventListener("resize", request);
     window.addEventListener("scroll", request, { passive: true });
     reduced.addEventListener("change", request);
     return () => {
+      document.getElementById("mobile-capture")?.style.removeProperty("visibility");
+      window.removeEventListener("resize", request);
       window.removeEventListener("scroll", request);
       reduced.removeEventListener("change", request);
       observer.disconnect();

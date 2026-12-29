@@ -66,6 +66,23 @@ async function archive(page, video = false) {
   });
 }
 
+test("矮屏作者页的悬浮按钮让开筛选区域，滚过后仍能备份", async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 540 });
+  await archive(page);
+  await page.goto("/authors/42");
+  const filter = page.getByRole("button", { name: "筛选条件" });
+  const capture = page.getByRole("button", { name: "备份帖子", exact: true });
+  await expect(filter).toBeInViewport({ ratio: 1 });
+  // Locator.tap() may scroll a covered target into the center on retry.
+  const box = await filter.boundingBox();
+  await page.touchscreen.tap(box.x + box.width / 2, box.y + box.height / 2);
+  await expect(page.getByRole("dialog", { name: "筛选条件" })).toBeVisible();
+  await page.getByRole("button", { name: "关闭筛选" }).tap();
+  await page.evaluate(() => scrollTo(0, 180));
+  await capture.tap();
+  await expect(page.getByRole("dialog", { name: "备份帖子" })).toBeVisible();
+});
+
 test("作者封面滚动后收起为带名字和存档数的吸顶栏，标签不被遮挡", async ({
   page,
 }) => {

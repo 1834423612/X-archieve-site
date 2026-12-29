@@ -177,7 +177,7 @@ test("个人页来源分区能排序、清除并返回，已删除和读取受�
   await expect(items.nth(0)).toContainText(archived[0].text);
   const filter = page.getByRole("button", { name: "筛选条件" });
   const bounds = await filter.boundingBox();
-  expect(bounds.x + bounds.width).toBeLessThanOrEqual(320 - 72);
+  expect(bounds.x + bounds.width).toBeCloseTo(320 - 8);
   await page.getByLabel("排列顺序").first().selectOption("oldest");
   await expect
     .poll(() => requests.at(-1))

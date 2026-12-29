@@ -392,6 +392,7 @@ export function Navigation({ section, id, open }) {
             "users",
           ].includes(section) && (
             <button
+              id="mobile-capture"
               aria-label="备份帖子"
               className={
                 "absolute bottom-[calc(100%+12px)] grid size-14 place-items-center rounded-full bg-accent text-white shadow-[0_5px_15px_#0003] motion-safe:transition-transform motion-safe:duration-150 motion-safe:active:scale-95 " +

@@ -170,7 +170,20 @@ for (const width of [390, 1280]) {
         await expect(tab(page, name)).toHaveAttribute("aria-current", "page");
         await expect(page.getByText("读取中…", { exact: true })).toHaveCount(0);
         await expect.poll(() => position(page)).toBe(142);
-        expect((await timeline(page).boundingBox()).y).toBeCloseTo(before);
+        const tabs = await timeline(page).boundingBox();
+        expect(tabs.y).toBeCloseTo(before);
+        const filter = await page
+          .getByRole("button", { name: "筛选条件" })
+          .boundingBox();
+        const sort = await page
+          .getByRole("combobox", { name: "排列顺序" })
+          .boundingBox();
+        expect(tabs.x + tabs.width - filter.x - filter.width).toBeCloseTo(8);
+        expect(filter.x - sort.x - sort.width).toBeCloseTo(12);
+        expect(filter.y + filter.height / 2).toBeCloseTo(
+          sort.y + sort.height / 2,
+          0,
+        );
       }
       expect(await page.evaluate(() => history.length)).toBe(length + 1);
       expect(state.navigations).toBe(0);
