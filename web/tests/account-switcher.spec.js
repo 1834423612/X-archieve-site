@@ -63,6 +63,7 @@ async function fixture(page, initial = [keeper, reader]) {
       return accounts();
     }
     if (path === "/auth/logout") {
+      if (state.logoutFailure) return ok({ error: "网络异常" }, 503);
       state.accounts.shift();
       return ok({ user: state.accounts[0] ?? null });
     }
@@ -256,12 +257,75 @@ for (const width of [320, 390]) {
       const nav = page.getByRole("navigation", { name: "底部导航" });
       await button(nav, "账号菜单").click();
       await button(group, "退出登录 @reader").click();
+      const confirm = page.getByRole("alertdialog");
+      await expect(confirm).toContainText("@reader");
+      await expect(button(confirm, "取消")).toBeFocused();
+      expect(state.calls).not.toContain("/auth/logout");
+      await button(confirm, "确认退出").click();
       await expect(page.getByText("keeper 的帖子")).toBeVisible();
+      expect(state.calls.filter((p) => p === "/auth/logout")).toHaveLength(1);
       expect(state.accounts).toEqual([keeper]);
       expect(state.bad).toEqual([]);
     },
   );
 }
+
+test.describe("手机底栏误触保护", () => {
+  test.use({ hasTouch: true, isMobile: true });
+  test("连续轻触头像原位置保持账号菜单，取消登出仍能切换账号", async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    const state = await fixture(page);
+    const trigger = button(page.getByRole("navigation", { name: "底部导航" }), "账号菜单");
+    const box = await trigger.boundingBox();
+    const tapAvatar = () =>
+      page.touchscreen.tap(box.x + box.width / 2, box.y + box.height / 2);
+    await tapAvatar();
+    const menu = page.getByRole("dialog", { name: "切换账号" });
+    await expect(menu).toBeVisible();
+    await tapAvatar();
+    const exit = button(menu, "退出登录 @keeper");
+    await expect(exit).toBeVisible();
+    expect(state.calls).not.toContain("/auth/logout");
+    await expect(page.getByRole("alertdialog")).toHaveCount(0);
+    const rect = await exit.boundingBox();
+    expect(rect.x + rect.width).toBeLessThanOrEqual(box.x);
+    const color = await exit.evaluate((el) => getComputedStyle(el).color);
+    expect(color).not.toEqual(
+      await button(menu, "管理账号").evaluate((el) => getComputedStyle(el).color),
+    );
+    await exit.tap();
+    const confirm = page.getByRole("alertdialog");
+    await expect(confirm).toContainText("@keeper");
+    await button(confirm, "取消").tap();
+    await expect(confirm).toHaveCount(0);
+    await expect(menu).toBeVisible();
+    expect(state.calls).not.toContain("/auth/logout");
+    await button(menu, "切换到 @reader").tap();
+    await expect(page.getByText("reader 的帖子")).toBeVisible();
+  });
+});
+
+test("桌面退出默认聚焦取消，Esc 返回菜单，网络错误可原地重试", async ({ page }) => {
+  const state = await fixture(page);
+  const menu = page.getByRole("dialog", { name: "切换账号" });
+  await button(page, "账号菜单").click();
+  const exit = button(menu, "退出登录 @keeper");
+  await exit.click();
+  const confirm = page.getByRole("alertdialog");
+  await expect(button(confirm, "取消")).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(exit).toBeFocused();
+  expect(state.calls).not.toContain("/auth/logout");
+  await exit.press("Enter");
+  state.logoutFailure = true;
+  await button(confirm, "确认退出").click();
+  await expect(confirm.getByRole("alert")).toBeVisible();
+  expect(state.accounts[0].username).toBe("keeper");
+  state.logoutFailure = false;
+  await button(confirm, "确认退出").click();
+  await expect(page.getByText("reader 的帖子")).toBeVisible();
+  expect(state.calls.filter((p) => p === "/auth/logout")).toHaveLength(2);
+});
 
 test("管理账号只移除本设备上的备用登录，跨标签冲突不重放切换", async ({
   page,

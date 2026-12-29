@@ -1,12 +1,13 @@
 "use client";
 
-import { useLayoutEffect, useRef, useState } from "react";
+import { useId, useLayoutEffect, useRef, useState } from "react";
 import Icon from "./Icon";
 import { mutate, useResource } from "./client";
 import { AuthForm, useSession } from "./SessionGate";
 import { button, iconButton } from "./styles";
 
 import { AccountLabel, AccountAvatar } from "./AccountIdentity";
+import { useArchiveTransfer } from "./ArchiveTransferProvider";
 
 function Identity({ account, rail }) {
   return (
@@ -72,8 +73,100 @@ function ListError({ reload }) {
   );
 }
 
+export function LogoutButton({ menu = false, disabled = false }) {
+  const { user, logout } = useSession();
+  const transfer = useArchiveTransfer();
+  const dialog = useRef(null);
+  const description = useId();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+
+  async function confirm() {
+    if (busy) return;
+    setBusy(true);
+    setError("");
+    try {
+      await logout();
+    } catch {
+      setBusy(false);
+      setError("未能确认退出，请检查网络后重试。");
+    }
+  }
+
+  return (
+    <>
+      <button
+        type="button"
+        aria-haspopup="dialog"
+        disabled={disabled}
+        className={
+          "inline-flex shrink-0 items-center gap-2 rounded-full text-danger hover:bg-danger/5 active:bg-danger/10 " +
+          (menu
+            ? "min-h-11 max-w-[80%] px-3 text-[15px] font-medium min-[680px]:max-w-full"
+            : "min-h-10 border border-danger/30 px-3 text-sm font-bold")
+        }
+        onClick={(event) => {
+          setError("");
+          event.currentTarget.focus({ preventScroll: true });
+          dialog.current.showModal();
+        }}
+      >
+        <Icon icon="lucide:log-out" size={18} />
+        <span className="truncate">退出登录{menu && " @" + user.username}</span>
+      </button>
+      <dialog
+        ref={dialog}
+        role="alertdialog"
+        aria-label="退出登录"
+        aria-describedby={description}
+        className="fixed inset-0 m-auto max-h-[90dvh] w-[min(92vw,340px)] max-w-none overflow-y-auto rounded-2xl bg-canvas p-6 text-left text-content shadow-2xl backdrop:bg-black/40"
+        onCancel={(event) => {
+          // Escape dismisses only this confirmation, not the surrounding menu.
+          event.stopPropagation();
+          if (busy) event.preventDefault();
+        }}
+        onClick={(event) => {
+          if (busy || event.target !== event.currentTarget) return;
+          const rect = event.currentTarget.getBoundingClientRect();
+          if (
+            event.clientX < rect.left || event.clientX > rect.right ||
+            event.clientY < rect.top || event.clientY > rect.bottom
+          ) dialog.current.close();
+        }}
+      >
+        <h2 className="text-xl font-bold wrap-anywhere">退出 @{user.username}？</h2>
+        <div id={description} className="mt-2 text-[15px] leading-6 text-secondary">
+          仅在此浏览器退出当前账号，已保存的归档会保留。
+          {transfer?.preview && (
+            <p className="mt-2 text-danger">退出会中断当前导入。下次续传需重新选择导出包。</p>
+          )}
+        </div>
+        {error && <p role="alert" className="mt-3 text-sm text-danger">{error}</p>}
+        <div className="mt-6 grid grid-cols-2 gap-3 text-[15px] font-bold">
+          <button
+            type="button"
+            disabled={busy}
+            className="min-h-11 rounded-full border border-outline hover:bg-surface"
+            onClick={() => dialog.current.close()}
+          >
+            取消
+          </button>
+          <button
+            type="button"
+            disabled={busy}
+            className="min-h-11 rounded-full bg-danger text-canvas hover:opacity-90 disabled:opacity-60"
+            onClick={confirm}
+          >
+            {busy ? "正在退出…" : "确认退出"}
+          </button>
+        </div>
+      </dialog>
+    </>
+  );
+}
+
 function AccountList({ add, manage, close }) {
-  const { switchAccount, logout } = useSession();
+  const { switchAccount } = useSession();
   const { user, accounts, error, reload } = useAccounts();
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
@@ -128,9 +221,10 @@ function AccountList({ add, manage, close }) {
       <button className={action} onClick={manage} disabled={busy}>
         管理账号
       </button>
-      <button className={action} disabled={busy} onClick={() => change(logout)}>
-        <span className="truncate">退出登录 @{user.username}</span>
-      </button>
+      {/* Keep the bottom-right avatar's tap target clear when the sheet opens. */}
+      <div className="mx-3 mt-1 border-t border-line pt-1">
+        <LogoutButton menu disabled={busy} />
+      </div>
       {message && (
         <p role="alert" className="px-4 py-2 text-sm text-danger">
           {message}

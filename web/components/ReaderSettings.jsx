@@ -3,11 +3,11 @@
 import Link from "next/link";
 import { useLayoutEffect, useRef, useState } from "react";
 import { AccountAvatar, AccountName, ProfilePreferences } from "./AccountIdentity";
-import { OtherAccounts } from "./AccountSwitcher";
+import { LogoutButton, OtherAccounts } from "./AccountSwitcher";
 import Icon from "./Icon";
 import { mutate } from "./client";
 import { useSession } from "./SessionGate";
-import { button, iconButton, field, primary } from "./styles";
+import { iconButton, field, primary } from "./styles";
 
 const sections = [
   [
@@ -288,9 +288,7 @@ const grants = [
   ["canViewProtected", "查看受保护归档"],
 ];
 function Account({ close, show }) {
-  const { user, admin, logout } = useSession();
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
+  const { user, admin } = useSession();
   return (
     <>
       <div className="mb-4 flex items-center gap-3">
@@ -299,27 +297,8 @@ function Account({ close, show }) {
           <strong className="block truncate"><AccountName account={user} /></strong>
           <p className={muted}>{admin ? "管理员" : "普通用户"}</p>
         </div>
-        <button
-          className={button + " shrink-0"}
-          disabled={busy}
-          onClick={async () => {
-            setBusy(true);
-            try {
-              await logout();
-            } catch {
-              setBusy(false);
-              setError("退出尚未确认，请检查连接后重试。");
-            }
-          }}
-        >
-          退出登录
-        </button>
+        <LogoutButton />
       </div>
-      {error && (
-        <p role="alert" className="text-sm text-danger">
-          {error}
-        </p>
-      )}
       <ProfilePreferences />
       <OtherAccounts />
       <Row

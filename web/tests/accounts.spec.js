@@ -197,6 +197,13 @@ test("个人注册、退出及历史恢复都不能带回旧账号数据", async
   await button(page, "账号菜单").click();
   await button(page, "管理账号").click();
   await button(page, "退出登录").click();
+  const confirm = page.getByRole("alertdialog");
+  await expect(confirm).toContainText("@reader");
+  await page.keyboard.press("Escape");
+  await expect(button(page, "退出登录")).toBeFocused();
+  expect(s.calls.some(([, path]) => path === "/auth/logout")).toBe(false);
+  await button(page, "退出登录").click();
+  await button(confirm, "确认退出").click();
   await expect(button(page, "登录")).toBeVisible();
   await expect(page.getByText(sample.text)).toHaveCount(0);
   expect(await page.evaluate(() => sessionStorage.getItem("archive.ui.crawl-pins"))).toBeNull();
