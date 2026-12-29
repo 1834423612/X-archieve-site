@@ -423,9 +423,12 @@ export default function Settings({ close, initialPage }) {
       className="fixed inset-0 m-auto h-[min(82dvh,680px)] max-h-none w-[min(96vw,960px)] max-w-none overflow-hidden rounded-2xl border border-content/15 bg-canvas text-content shadow-[0_12px_44px_#0002] backdrop:bg-black/20 max-md:h-dvh max-md:w-full max-md:rounded-none max-md:border-none"
     >
       <div className="flex h-full min-w-0 flex-col md:flex-row">
+        {/* Give showModal a non-editable initial focus target. Blurring the
+            first input after opening is too late to prevent a mobile IME. */}
         <nav
+          tabIndex={-1}
           aria-label="设置分类"
-          className="flex min-h-0 shrink-0 flex-col border-b border-line md:w-[min(31%,280px)] md:border-r md:border-b-0"
+          className="flex min-h-0 shrink-0 flex-col border-b border-line focus-visible:outline-none md:w-[min(31%,280px)] md:border-r md:border-b-0"
         >
           <div className="flex items-center gap-2 p-3 md:p-4">
             <label className="flex min-w-0 grow items-center gap-2 rounded-full bg-content/[.045] px-3 text-secondary focus-within:ring-1 focus-within:ring-accent">

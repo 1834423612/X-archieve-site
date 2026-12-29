@@ -41,8 +41,7 @@ export function Logo({ small = false }) {
 
 const secondary = new Set(["manage", "account-import", "users"]);
 
-// Use the browser's top layer so the rail can scroll on very short screens
-// without clipping the menu or intercepting a click outside it.
+// The top layer keeps the menu clear of the rail's viewport bounds.
 function RailPopover({ current, children }) {
   const id = "archive-more";
   const label = "更多";
@@ -68,19 +67,14 @@ function RailPopover({ current, children }) {
       if (event.newState === "open") place();
     }
     popup.addEventListener("beforetoggle", toggle);
-    const rail = anchor.closest("aside");
-    if (expanded) {
-      rail.addEventListener("scroll", place);
-      window.addEventListener("resize", place);
-    }
+    if (expanded) window.addEventListener("resize", place);
     return () => {
       popup.removeEventListener("beforetoggle", toggle);
-      rail.removeEventListener("scroll", place);
       window.removeEventListener("resize", place);
     };
   }, [expanded]);
   return (
-    <div className="flex justify-center xl:justify-start">
+    <div className="flex shrink-0 justify-center xl:justify-start">
       <button
         ref={trigger}
         popoverTarget={id}
@@ -187,7 +181,7 @@ function Links({ section, open, close, drawer = false, bottom = false }) {
       : compact
         ? "flex min-h-10 grow items-center gap-3 pr-2 pl-4 text-[15px] font-medium transition-colors hover:bg-content/[.06]"
         : "group flex w-full items-center " +
-          (drawer ? "" : "justify-center xl:justify-start");
+          (drawer ? "" : "shrink-0 justify-center xl:justify-start");
     const content = (
       <span
         className={
@@ -274,30 +268,41 @@ function Links({ section, open, close, drawer = false, bottom = false }) {
       : admin || !["manage", "exports", "users"].includes(path),
   );
   const stats = ["stats", "归档统计", "chart-no-axes-column"];
+  const settings = ["settings", "设置和隐私", "settings"];
   const collapsible = ([path]) =>
     admin ? secondary.has(path) : path === "media";
   const extras = [
     ...allowed.filter(collapsible),
     ...(admin ? [stats] : []),
-    ["settings", "设置和隐私", "settings"],
+    settings,
   ];
   const pinned = pins
     .map((path) => extras.find((item) => item[0] === path))
     .filter(Boolean);
   const rest = extras.filter(([path]) => !pins.includes(path));
+  const main = allowed
+    .filter((item) => !rail || !collapsible(item))
+    .map((item) => row(item));
   return (
     <nav
       aria-label={bottom ? "底部导航" : drawer ? "所有页面" : "主导航"}
       className={
-        bottom ? "flex h-16 w-full items-center justify-between" : "w-full"
+        bottom
+          ? "flex h-16 w-full items-center justify-between"
+          : rail
+            ? "flex min-h-0 w-full flex-1 flex-col"
+            : "w-full"
       }
     >
-      {allowed
-        .filter((item) => !rail || !collapsible(item))
-        .map((item) => row(item))}
+      {rail ? (
+        <div className="min-h-0 flex-1 scroll-pb-1 overflow-y-auto overscroll-y-contain border-b border-line/70 pb-1 [scrollbar-width:none]">
+          {main}
+          {pinned.filter(([path]) => path !== "settings").map((item) => row(item))}
+        </div>
+      ) : main}
       {bottom && <AccountTrigger open={open} placement="bottom" />}
       {drawer && admin && row(stats)}
-      {rail && pinned.map((item) => row(item))}
+      {rail && pins.includes("settings") && row(settings)}
       {rail && (
         <RailPopover current={rest.some(([path]) => path === section)}>
           {pinned.length > 0 && (
@@ -347,12 +352,12 @@ export function Navigation({ section, id, open }) {
     <>
       <aside
         aria-label="站点导航"
-        className="sticky top-0 hidden h-dvh w-20 shrink-0 flex-col items-center overflow-y-auto px-2 [scrollbar-width:none] min-[680px]:flex xl:w-[275px] xl:items-start xl:pr-3 xl:pl-[31px]"
+        className="sticky top-0 hidden h-dvh w-20 shrink-0 flex-col items-center overflow-clip px-2 min-[680px]:flex xl:w-[275px] xl:items-start xl:pr-3 xl:pl-[31px]"
       >
         <Link
           href={home}
           aria-label="备份站首页"
-          className="mt-1 mb-[14px] inline-flex min-h-12 items-center rounded-full px-[10px] transition-colors hover:bg-content/10"
+          className="mt-1 mb-[14px] inline-flex h-12 shrink-0 items-center rounded-full px-[10px] transition-colors hover:bg-content/10 [@media(max-height:500px)]:my-0"
         >
           <Icon icon="archive:box" size={28} />
         </Link>
@@ -360,7 +365,7 @@ export function Navigation({ section, id, open }) {
         {capture && (
           <button
             onClick={() => open("capture")}
-            className="my-3 grid min-h-12 w-12 shrink-0 place-items-center rounded-full bg-content text-[17px] font-bold text-canvas hover:opacity-90 xl:w-full"
+            className="my-3 grid min-h-12 w-12 shrink-0 place-items-center rounded-full bg-content text-[17px] font-bold text-canvas hover:opacity-90 xl:w-full [@media(max-height:500px)]:my-1"
             aria-label="备份帖子"
             title="备份帖子 (N)"
           >
@@ -370,7 +375,7 @@ export function Navigation({ section, id, open }) {
             </span>
           </button>
         )}
-        <div className="mt-auto w-full shrink-0 pt-3 pb-2">
+        <div className="w-full shrink-0 pt-3 pb-2 [@media(max-height:500px)]:py-1">
           <AccountTrigger open={open} placement="rail" />
         </div>
       </aside>

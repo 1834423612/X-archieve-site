@@ -95,6 +95,71 @@ for (const [width, height] of [
   );
 }
 
+for (const width of [680, 1440]) {
+  test(width + "px 矮屏仅中间的导航列表滚动，已固定的设置和更多留在底部", async ({ page }) => {
+    await page.setViewportSize({ width, height: 386 });
+    await open(page);
+    const rail = page.getByRole("complementary", { name: "站点导航" });
+    const nav = rail.getByRole("navigation", { name: "主导航" });
+    const more = nav.getByRole("button", { name: "更多", exact: true });
+    await expect(more).toBeInViewport({ ratio: 1 });
+    await more.click();
+    await page.getByRole("button", { name: "固定设置和隐私" }).click();
+    const settings = nav.getByRole("button", { name: "设置和隐私", exact: true });
+    const fixed = [
+      rail.getByRole("link", { name: "备份站首页" }),
+      settings,
+      more,
+      rail.getByRole("button", { name: "备份帖子" }),
+      rail.getByRole("button", { name: "账号菜单" }),
+    ];
+    for (const item of fixed) await expect(item).toBeInViewport({ ratio: 1 });
+    const boxes = () => Promise.all(fixed.map((item) => item.boundingBox()));
+    const initial = await boxes();
+    const home = nav.getByRole("link", { name: "主页", exact: true });
+    await home.hover();
+    await page.mouse.wheel(0, 840);
+    await expect(nav.getByRole("link", { name: "离线包" })).toBeInViewport({ ratio: 1 });
+    await expect(home).not.toBeInViewport();
+    expect(await boxes()).toEqual(initial);
+    expect(await page.evaluate(() => window.scrollY)).toBe(0);
+    await settings.click();
+    await expect(page.getByRole("dialog", { name: "设置" })).toBeVisible();
+    await page.keyboard.press("Escape");
+    await more.click();
+    const popup = page.getByRole("group", { name: "更多功能" });
+    await expect(popup).toBeInViewport({ ratio: 1 });
+    await popup.getByRole("button", { name: "取消固定设置和隐私" }).click();
+    await expect(settings).toBeHidden();
+  });
+}
+
+test.describe("触屏设置", () => {
+  test.use({ hasTouch: true, isMobile: true, viewport: { width: 360, height: 760 } });
+  test("打开设置时搜索框从未抢焦，轻触后仍可搜索", async ({ page }) => {
+    await open(page);
+    await page.evaluate(() => {
+      window.settingsInputs = [];
+      document.addEventListener("focusin", ({ target }) => {
+        if (target.matches('dialog[aria-label="设置"] input'))
+          window.settingsInputs.push(target.type);
+      });
+    });
+    await page.getByRole("button", { name: "打开导航" }).tap();
+    await page.getByRole("dialog", { name: "备份站导航" })
+      .getByRole("button", { name: "设置", exact: true }).tap();
+    const modal = page.getByRole("dialog", { name: "设置" });
+    const search = modal.getByRole("searchbox", { name: "搜索设置" });
+    await expect(modal).toBeVisible();
+    await expect(search).not.toBeFocused();
+    expect(await page.evaluate(() => window.settingsInputs)).toEqual([]);
+    await search.tap();
+    await expect(search).toBeFocused();
+    await search.fill("颜色");
+    await expect(modal.getByRole("button", { name: "外观", exact: true })).toBeVisible();
+  });
+});
+
 test("图钉按账号记住一级入口，取消固定后回到更多", async ({ page }) => {
   await open(page);
   const nav = page.getByRole("navigation", { name: "主导航" });
