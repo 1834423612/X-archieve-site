@@ -450,6 +450,10 @@ class AccountRuns(TestCase):
         self.assertEqual(item["run"]["state"], "waiting")
         self.assertEqual(item["run"]["noGrowthPages"], 16)
         self.assertIsNotNone(item["run"]["nextAt"])
+        self.assertTrue(self.db.execute(
+            """SELECT due_at<=now()+interval '15 seconds' AS paced
+               FROM private_fx_runs WHERE job_id=%s""", (self.jid,)
+        ).fetchone()["paced"])
         self.assertEqual(item["run"]["retries"], 0)
         calls = self.launch.call_count
         self.db.execute("""UPDATE private_fx_requests SET started_at=now()-interval '1 minute',

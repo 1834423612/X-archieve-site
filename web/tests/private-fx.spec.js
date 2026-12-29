@@ -43,6 +43,18 @@ const limits = {
 };
 const future = "2099-01-01T01:03:00Z";
 
+test("收起需登录回到之前的分类，保留当前选项", async ({ page }) => {
+  const { main, filter } = await dashboard(page);
+  const partial = main.getByRole("button", { name: /^待补齐/ }).first();
+  await partial.click();
+  await expect(partial).toHaveAttribute("aria-pressed", "true");
+  await filter.click();
+  await expect(filter).toContainText("收起");
+  await filter.click();
+  await expect(partial).toHaveAttribute("aria-pressed", "true");
+  await expect(filter).toHaveAttribute("aria-pressed", "false");
+});
+
 test("补查进度显示本人回复和独立列表，不触发额外授权", async ({ page }) => {
   await page.setViewportSize({ width: 320, height: 790 });
   const { main, filter, calls } = await dashboard(page, {
@@ -91,6 +103,26 @@ test("普通列表结束后说明回复覆盖范围，查看进度不会重新�
   expect(calls).toEqual([]);
 });
 const first = { ...profile, freeBinding: true };
+test("连续空页保留断点时可以手动继续，不把整份归档标成完成", async ({ page }) => {
+  const { main, filter, calls, dialog } = await dashboard(page, {
+    targets: [
+      {
+        ...profile,
+        author: boundAuthor,
+        action: "next",
+        run: { ...run, state: "done", listing: "profile_replies", partial: false },
+      },
+      post,
+    ],
+  });
+  await filter.click();
+  const row = account(main);
+  await expect(row).toContainText("已保留断点");
+  await row.click();
+  await expect(dialog).toContainText("从下一页继续");
+  await expect(dialog.getByRole("button", { name: "继续归档" })).toBeEnabled();
+  expect(calls).toEqual([]);
+});
 const run = {
   state: "running",
   requests: 2,

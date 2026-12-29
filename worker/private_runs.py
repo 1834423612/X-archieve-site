@@ -309,8 +309,14 @@ def _advance(db, run, payload, response, uid, more, saved, *, reposts, restart):
         dry = fx.no_growth_pages(db, run["job_id"], run["pages"] + 1, saved, recorded=False)
         if dry and dry % 16 == 0:
             state = "waiting"
-            delay = min(300, 60 * (dry // 16))
-            message = "已保存断点，稍后自动继续查找更早的帖子。"
+            if skipped == "reposts" and not reposts:
+                # A known exclusion with a new cursor is useful progress.
+                # Keep a short pacing break without escalating to five minutes.
+                delay = max(fx.INTERVAL, 12)
+                message = "已跳过转帖并保存断点，稍后继续查找更早的帖子。"
+            else:
+                delay = min(300, 60 * (dry // 16))
+                message = "已保存断点，稍后自动继续查找更早的帖子。"
         elif dry and not message:
             message = "本页没有新增，继续查看更早的帖子。"
     if state not in ("done", "failed"):

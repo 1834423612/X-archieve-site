@@ -386,6 +386,7 @@ export function Crawl({ onChange }) {
     const first = reset || next === filter || ["private", "targets", "tracked"].includes(next);
     setView({
       filter: next,
+      previousFilter: next === "private" ? filter : undefined,
       page: first ? 1 : (view.pages?.[next] ?? 1),
       pages: { ...view.pages, [filter]: page },
     });
@@ -678,7 +679,13 @@ export function Crawl({ onChange }) {
             session={session}
             providerUntil={providerUntil}
             selected={privateOnly}
-            toggle={() => switchTo(privateOnly ? "all" : "private")}
+            toggle={() => {
+              const previous = view.previousFilter;
+              const restore =
+                previous !== "private" &&
+                validQueueView({ filter: previous, page: 1 });
+              switchTo(privateOnly ? (restore ? previous : "all") : "private");
+            }}
           />
         )}
         {error && (

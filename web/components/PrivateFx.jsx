@@ -210,6 +210,18 @@ function limitedListing(item) {
   );
 }
 
+function hasContinuation(item) {
+  return (
+    item.action === "next" &&
+    item.run?.state === "done" &&
+    ["replies", "profile_replies"].includes(item.run.listing)
+  );
+}
+
+function progressLabel(item) {
+  return hasContinuation(item) ? "已保留断点" : runLabels[item.run.state];
+}
+
 function RunProgress({ item, session, providerUntil, compact }) {
   const { run } = item;
   const active = isActive(item);
@@ -242,7 +254,7 @@ function RunProgress({ item, session, providerUntil, compact }) {
               ? "已停止"
               : partial
                 ? "待补齐"
-                : (runLabels[run.state] ?? "进度更新中")}
+                : (progressLabel(item) ?? "进度更新中")}
       </span>
       {compact && (
         <>
@@ -501,7 +513,7 @@ export function PrivateFilter({ session, providerUntil, selected, toggle }) {
         {review > 0 && <span>待核实 {review} 项</span>}
       </span>
       <span className="ml-auto min-w-0 truncate text-[13px] text-secondary">
-        {selected ? "显示全部" : quotaLabel(session, providerUntil)}
+        {selected ? "收起" : quotaLabel(session, providerUntil)}
       </span>
       <Icon icon={selected ? "lucide:x" : "lucide:chevron-right"} size={16} />
     </button>
@@ -576,7 +588,7 @@ export function PrivateList({
                         item.author?.name,
                         item.author?.protected && "受保护账号",
                         reason(item),
-                        item.run && runLabels[item.run.state],
+                        item.run && progressLabel(item),
                       ]
                         .filter(Boolean)
                         .join("，") || undefined
@@ -782,8 +794,10 @@ export function PrivateDialog({
         needsRepostGrant ||
         (!binding && quota) ||
         (!!blocked && !mayWait)));
+  const resume =
+    hasContinuation(item) && includeReposts === !!item.includeReposts;
   const label =
-    item.run?.state === "quota"
+    item.run?.state === "quota" || resume
       ? "继续归档"
       : item.run?.state === "failed"
         ? "重新启动"
@@ -816,9 +830,11 @@ export function PrivateDialog({
               ? "正在更新其他任务，请稍候。"
               : item.run?.state === "failed"
                 ? "请核对上次停止原因。重新启动会保留已有归档。"
-                : item.run?.state === "done"
-                  ? "本轮已结束，无需再次确认。"
-                  : "确认一次即可，任务将在后台执行。";
+                : resume
+                  ? "可手动继续检查更早的帖子，已有内容会保留。"
+                  : item.run?.state === "done"
+                    ? "本轮已结束，无需再次确认。"
+                    : "确认一次即可，任务将在后台执行。";
 
   return (
     <ArchiveDialog name="个人会话" close={close}>
