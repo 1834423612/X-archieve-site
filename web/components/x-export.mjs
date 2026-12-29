@@ -1,7 +1,7 @@
 // Parse allowlisted data files locally. Never execute archive scripts or send
 // the original ZIP, direct messages, contact details or account credentials.
 const MB = 1024 * 1024;
-const CHUNK = 4 * MB;
+export { sendArchive } from "./archive-transfer.mjs";
 const ID = /^[1-9]\d{0,19}$/;
 const dataFile =
   /^(account|tweets?|likes?|bookmarks?)(?:-part\d+)?\.(?:js|json)$/i;
@@ -53,24 +53,36 @@ async function zipEntries(file, signal) {
       if (entry.directory) continue;
       if (files.length >= 300000)
         throw new Error("压缩包文件过多，请解压后选择数据文件。");
+      const extract = async (consume, active) => {
+        active?.throwIfAborted();
+        if (entry.encrypted) throw new Error("请先解密压缩包。");
+        let size = 0;
+        await entry.getData(
+          new WritableStream({
+            write(bytes) {
+              active?.throwIfAborted();
+              size += bytes.length;
+              if (size > entry.uncompressedSize)
+                throw new Error("导出文件大小异常。");
+              return consume(bytes);
+            },
+          }),
+          { signal: active, checkSignature: true, useWebWorkers: false },
+        );
+        active?.throwIfAborted();
+        if (size !== entry.uncompressedSize)
+          throw new Error("导出文件不完整。");
+      };
       files.push({
         name: entry.filename,
         size: entry.uncompressedSize,
-        async read() {
-          if (entry.encrypted) throw new Error("请先解密压缩包。");
+        immutable: file instanceof Blob,
+        extract,
+        async read(active = signal) {
           const chunks = [];
-          let size = 0;
-          await entry.getData(
-            new WritableStream({
-              write(bytes) {
-                size += bytes.length;
-                if (size > entry.uncompressedSize)
-                  throw new Error("导出文件大小异常。");
-                chunks.push(bytes);
-              },
-            }),
-            { signal, checkSignature: true, useWebWorkers: false },
-          );
+          await extract((bytes) => {
+            chunks.push(bytes);
+          }, active);
           return new Blob(chunks);
         },
       });
@@ -93,6 +105,7 @@ export async function inspectArchive(input, signal) {
         files: selection.map((file) => ({
           name: file.webkitRelativePath || file.name,
           size: file.size,
+          immutable: file instanceof Blob,
           read: async () => file,
         })),
         close: async () => {},
@@ -126,7 +139,9 @@ export async function inspectArchive(input, signal) {
         throw new Error(
           "文本数据过大，请解压后将 account.js 和分卷文件分批导入。",
         );
-      const rows = records(await (await file.read()).text(), name);
+      const source = await (await file.read(signal)).text();
+      signal?.throwIfAborted();
+      const rows = records(source, name);
       if (type === "account") {
         if (account || rows.length !== 1)
           throw new Error("请一次只导入一个 X 账号。");
@@ -163,6 +178,7 @@ export async function inspectArchive(input, signal) {
       entries.filter((e) => e.kind === "post").map((e) => e.id),
     );
     for (const asset of assets) {
+      signal?.throwIfAborted();
       if (!posts.has(asset.post)) continue;
       const slot = slots.get(asset.post) || 0;
       if (slot >= 4 || asset.size > 512 * MB || !asset.size) {
@@ -177,82 +193,4 @@ export async function inspectArchive(input, signal) {
     await close();
     throw error;
   }
-}
-
-export async function sendArchive(
-  bundle,
-  api,
-  progress = () => {},
-  signal,
-  withMedia = true,
-) {
-  const { account, entries, media } = bundle;
-  let added = 0,
-    updated = 0,
-    files = 0,
-    failed = 0;
-  // 100 maximum-length UTF-8 entries still fit under the proxy's 20 MiB cap.
-  for (let i = 0; i < Math.max(entries.length, 1); i += 100) {
-    signal?.throwIfAborted();
-    const rows = entries.slice(i, i + 100);
-    progress(
-      "导入记录 " + Math.min(i + 100, entries.length) + " / " + entries.length,
-    );
-    const result = await api("/personal/import", {
-      method: "POST",
-      body: JSON.stringify({ ...account, entries: rows }),
-      signal,
-    });
-    added += result.added;
-    updated += result.updated;
-  }
-  if (withMedia)
-    for (const asset of media) {
-      signal?.throwIfAborted();
-      try {
-        const blob = await asset.read();
-        let response;
-        for (let i = 0; i < blob.size; i += CHUNK) {
-          signal?.throwIfAborted();
-          progress(
-            "上传媒体 " +
-              (files + failed + 1) +
-              " / " +
-              media.length +
-              " · " +
-              Math.round((100 * i) / blob.size) +
-              "%",
-          );
-          const path =
-            "/personal/media/" +
-            account.uid +
-            "/" +
-            asset.post +
-            "/" +
-            asset.slot;
-          response = await api(path + "?offset=" + i + "&total=" + blob.size, {
-            method: "POST",
-            headers: { "Content-Type": "application/octet-stream" },
-            body: blob.slice(i, i + CHUNK),
-            signal,
-          });
-        }
-        if (response?.complete) files++;
-        else failed++;
-      } catch (err) {
-        if (err.status === 413)
-          throw new Error(
-            "上传超过媒体额度或服务器大小限制，请检查空间或仅导入文字。",
-          );
-        if (
-          signal?.aborted ||
-          err instanceof TypeError ||
-          [401, 403, 429].includes(err.status) ||
-          err.status >= 500
-        )
-          throw err;
-        failed++;
-      }
-    }
-  return { added, updated, files, failed };
 }

@@ -1,5 +1,6 @@
 """Private, user-supplied X exports. No reads or writes to the shared crawler."""
 
+import hashlib
 import os
 import re
 import secrets
@@ -10,6 +11,7 @@ from datetime import UTC, datetime
 from flask import Blueprint, abort, g, request, send_file
 from PIL import Image, ImageSequence
 from psycopg.types.json import Jsonb
+from werkzeug.exceptions import NotFound
 
 from .database import ROOT, connect
 from .video import probe_video
@@ -90,27 +92,92 @@ def import_entries():
             "body": _text(row["text"], 32768),
             "published_at": _timestamp(row["createdAt"]),
         }
+    receipt = hashlib.sha256(request.get_data()).digest()
     with connect() as db:
         # The account upsert serializes overlapping batches from this owner.
         db.execute(
             """INSERT INTO site_import_accounts(owner_id, uid, handle, name)
                VALUES (%s,%s,%s,%s) ON CONFLICT (owner_id, uid) DO UPDATE
-               SET handle=excluded.handle, name=excluded.name""",
+               SET handle=excluded.handle, name=excluded.name
+               WHERE (site_import_accounts.handle,site_import_accounts.name)
+                   IS DISTINCT FROM (excluded.handle,excluded.name)""",
             (owner, uid, handle, name),
         )
         return db.execute(
             """WITH changed AS (
-                   INSERT INTO site_import_entries AS e (owner_id,uid,kind,post_id,body,published_at)
-                   SELECT %s,%s,kind,post_id,body,published_at
+                   INSERT INTO site_import_entries AS e (owner_id,uid,kind,post_id,body,published_at,batch_hash,batch_count)
+                   SELECT %s,%s,kind,post_id,body,published_at,%s,%s
                    FROM jsonb_to_recordset(%s) AS batch(kind text,post_id text,body text,published_at timestamptz)
                    ON CONFLICT (owner_id,uid,kind,post_id) DO UPDATE
-                   SET body=excluded.body,published_at=excluded.published_at
-                   WHERE (e.body,e.published_at) IS DISTINCT FROM (excluded.body,excluded.published_at)
-                   RETURNING owner_id,uid,kind,post_id)
-               SELECT count(*) FILTER (WHERE old.post_id IS NULL) AS added, count(old.post_id) AS updated
+                   SET body=excluded.body,published_at=excluded.published_at,
+                       batch_hash=excluded.batch_hash,batch_count=excluded.batch_count
+                   WHERE e.batch_hash IS DISTINCT FROM excluded.batch_hash
+                   RETURNING owner_id,uid,kind,post_id,body,published_at)
+               SELECT count(*) FILTER (WHERE old.post_id IS NULL) AS added,
+                      count(old.post_id) FILTER (WHERE (old.body,old.published_at)
+                          IS DISTINCT FROM (changed.body,changed.published_at)) AS updated
                FROM changed LEFT JOIN site_import_entries old USING (owner_id,uid,kind,post_id)""",
-            (owner, uid, Jsonb(list(unique.values()))),
+            (owner, uid, receipt, len(unique), Jsonb(list(unique.values()))),
         ).fetchone()
+
+
+def _digest(value):
+    if not isinstance(value, str) or not re.fullmatch("[0-9a-f]{64}", value):
+        abort(400)
+    return value
+
+
+def _present(path, size):
+    try:
+        info = path.lstat()
+        return stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_size == size
+    except FileNotFoundError:
+        return False
+
+
+@imports.post("/import/progress")
+def import_progress():
+    data = request.get_json(silent=True)
+    if (request.args or not isinstance(data, dict) or set(data) - {"uid", "handle", "name", "batches", "media"}
+            or not all(isinstance(data.get(k), list) and len(data[k]) <= 200 for k in ("batches", "media"))):
+        abort(400)
+    owner, uid = g.site_user["id"], _identifier(data.get("uid"))
+    receipts = [bytes.fromhex(_digest(value)) for value in data["batches"]]
+    handle = _text(data.get("handle", ""), 15)
+    name = _text(data.get("name", ""), 100).strip()
+    for entry in data["media"]:
+        if (not isinstance(entry, dict) or set(entry) != {"post", "slot"}
+                or type(entry["slot"]) is not int or entry["slot"] not in range(4)):
+            abort(400)
+        _identifier(entry["post"])
+    result = {"batches": [], "media": []}
+    with connect() as db:
+        if receipts:
+            result["batches"] = [row["digest"] for row in db.execute(
+                """SELECT encode(batch_hash,'hex') AS digest
+                   FROM site_import_entries JOIN site_import_accounts USING(owner_id,uid)
+                   WHERE owner_id=%s AND uid=%s AND handle=%s AND name=%s AND batch_hash=ANY(%s)
+                   GROUP BY batch_hash HAVING count(*)=max(batch_count)""",
+                (owner, uid, handle, name, receipts),
+            )]
+        if not data["media"]:
+            return result
+        slots = db.execute(
+            """SELECT post_id, m.slot,object_id,size_bytes,upload_hash,pending_hash,pending_total,received
+               FROM jsonb_to_recordset(%s) AS keys(post text,slot smallint)
+               JOIN site_import_media m ON (m.owner_id,m.uid,m.post_id,m.slot)=(%s,%s,keys.post,keys.slot)""",
+            (Jsonb(data["media"]), owner, uid),
+        ).fetchall()
+    folder = _folder(owner)
+    for row in slots:
+        post, slot = row["post_id"], row["slot"]
+        record = {"post": post, "slot": slot}
+        if row["pending_hash"] and _present(folder / f"{uid}-{post}-{slot}.part", row["pending_total"]):
+            result["media"].append(dict(record, upload=row["pending_hash"], complete=False,
+                                        received=sorted(map(int, row["received"]))))
+        elif row["upload_hash"] and _present(folder / row["object_id"], row["size_bytes"]):
+            result["media"].append(dict(record, upload=row["upload_hash"], complete=True, received=[]))
+    return result
 
 
 @imports.get("/library")
@@ -230,7 +297,7 @@ def _download(key):
 def _chunk():
     if request.mimetype != "application/octet-stream":
         abort(415)
-    params = _query(("offset", "total"))
+    params = _query(("offset", "total", "upload", "part"))
     if not all(re.fullmatch("0|[1-9][0-9]{0,15}", params.get(k, "")) for k in ("offset", "total")):
         abort(400)
     offset, total = int(params["offset"]), int(params["total"])
@@ -241,10 +308,16 @@ def _chunk():
         abort(413)
     if not body or offset + len(body) > total:
         abort(400)
-    return offset, total, body
+    upload = part_hash = None
+    if "upload" in params or "part" in params:
+        upload, part_hash = _digest(params.get("upload")), _digest(params.get("part"))
+        if (offset % MAX_CHUNK or len(body) != min(total-offset, MAX_CHUNK)
+                or hashlib.sha256(body).hexdigest() != part_hash):
+            abort(400)
+    return offset, total, body, upload, part_hash
 
 
-def _reserve(db, key, offset, total):
+def _reserve(db, key, offset, total, upload=None):
     owner, uid, pid, _ = key
     # Serialize quota reservations and same-slot writes for this member only.
     db.execute("SELECT id FROM site_users WHERE id=%s FOR NO KEY UPDATE", (owner,))
@@ -255,15 +328,23 @@ def _reserve(db, key, offset, total):
     ).fetchone():
         abort(404)
     row = db.execute(
-        "SELECT object_id,pending_size,pending_total FROM site_import_media WHERE " + _SLOT, key
+        "SELECT * FROM site_import_media WHERE " + _SLOT + " FOR UPDATE", key
     ).fetchone()
+    if row and row["object_id"] and not _present(_folder(owner) / row["object_id"], row["size_bytes"]):
+        db.execute("UPDATE site_import_media SET object_id=NULL,upload_hash=NULL,size_bytes=0,mime=NULL WHERE "
+                   + _SLOT, key)
+        row["object_id"] = row["upload_hash"] = None
+    if upload and row and row["upload_hash"] == upload:
+        if row["size_bytes"] != total:
+            abort(409)
+        return row
     if offset:
-        if not row or row["pending_size"] != offset or row["pending_total"] != total:
+        if not row or row["pending_hash"] or row["pending_size"] != offset or row["pending_total"] != total:
             abort(409)
     else:
         usage = db.execute(
-            """SELECT coalesce(sum(size_bytes+pending_total),0) AS used, count(*) AS slots
-               FROM site_import_media WHERE owner_id=%s""",
+            """SELECT coalesce(sum(media_bytes),0) AS used, coalesce(sum(media_slots),0) AS slots
+               FROM site_import_accounts WHERE owner_id=%s""",
             (owner,),
         ).fetchone()
         if usage["used"] - (row["pending_total"] if row else 0) + total > MAX_USER_BYTES:
@@ -272,7 +353,55 @@ def _reserve(db, key, offset, total):
             abort(413)
     if not row:
         db.execute("INSERT INTO site_import_media(owner_id,uid,post_id,slot) VALUES (%s,%s,%s,%s)", key)
-    return row and row["object_id"]
+    return row
+
+
+def _clear_pending(db, key, old, part):
+    part.unlink(missing_ok=True)
+    if old:
+        db.execute("""UPDATE site_import_media SET pending_size=0,pending_total=0,pending_hash=NULL,
+                   received='{}',pending_at=NULL WHERE """ + _SLOT, key)
+    else:
+        db.execute("DELETE FROM site_import_media WHERE " + _SLOT, key)
+
+
+def _prepare_upload(key, upload, total, part):
+    # The member reservation is released before decoding or writing the media.
+    # Concurrent chunks for an existing upload only contend on their own slot.
+    with connect() as db:
+        row = db.execute("SELECT * FROM site_import_media WHERE " + _SLOT, key).fetchone()
+        if row and row["pending_hash"] == upload and row["pending_total"] == total and _present(part, total):
+            return False
+        if row and row["upload_hash"] == upload and _present(part.parent / row["object_id"], total):
+            return True
+        row = _reserve(db, key, 0, total, upload)
+        if row and row["upload_hash"] == upload:
+            return True
+        if row and row["pending_hash"] == upload and row["pending_total"] == total and _present(part, total):
+            return False
+        if part.is_symlink():
+            abort(409)
+        # An abandoned generation is never spliced into the next one.
+        part.unlink(missing_ok=True)
+        with os.fdopen(os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as file:
+            file.truncate(total)
+        db.execute("""UPDATE site_import_media SET pending_size=0,pending_total=%s,pending_hash=%s,
+                   received='{}',pending_at=now() WHERE """ + _SLOT, (total, upload, *key))
+        return False
+
+
+def expire_uploads(db):
+    rows = db.execute("""SELECT owner_id,uid,post_id,slot,object_id FROM site_import_media
+                         WHERE pending_at < now()-interval '7 days'
+                         ORDER BY pending_at LIMIT 50 FOR UPDATE SKIP LOCKED""").fetchall()
+    for row in rows:
+        key = tuple(row[k] for k in ("owner_id", "uid", "post_id", "slot"))
+        owner, uid, pid, slot = key
+        try:
+            _clear_pending(db, key, row["object_id"], _folder(owner) / f"{uid}-{pid}-{slot}.part")
+        except (OSError, NotFound):
+            # A temporarily unavailable owner directory must not block other accounts.
+            continue
 
 
 @imports.route("/media/<uid>/<pid>/<slot>", methods=["GET", "POST"])
@@ -282,41 +411,67 @@ def media(uid, pid, slot):
     key = g.site_user["id"], _identifier(uid), _identifier(pid), int(slot)
     if request.method != "POST":
         return _download(key)
-    offset, total, body = _chunk()
+    offset, total, body, upload, part_hash = _chunk()
+    folder = _folder(key[0], create=True)
+    part = folder / f"{uid}-{pid}-{slot}.part"
+    if upload and _prepare_upload(key, upload, total, part):
+        return {"complete": True}
     with connect() as db:
-        old = _reserve(db, key, offset, total)
-        folder = _folder(key[0], create=True)
-        part = folder / f"{uid}-{pid}-{slot}.part"
+        hashes = {}
+        if upload:
+            row = db.execute("SELECT * FROM site_import_media WHERE " + _SLOT + " FOR UPDATE", key).fetchone()
+            if row and row["upload_hash"] == upload:
+                return {"complete": True}
+            if not row or row["pending_hash"] != upload or row["pending_total"] != total:
+                abort(409)
+            hashes = row["received"]
+            index = str(offset // MAX_CHUNK)
+            if index in hashes:
+                if hashes[index] != part_hash:
+                    abort(409)
+                return {"complete": False}
+            hashes[index] = part_hash
+        else:
+            row = _reserve(db, key, offset, total)
+        old = row and row["object_id"]
         if part.is_symlink() or (offset and not part.is_file()):
             abort(409)
         with os.fdopen(os.open(part, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600), "wb") as file:
             info = os.fstat(file.fileno())
-            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or (offset and info.st_size != offset):
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                 abort(409)
-            file.truncate(offset)
+            if upload:
+                if info.st_size != total:
+                    abort(409)
+            else:
+                if offset and info.st_size != offset:
+                    abort(409)
+                file.truncate(offset)
             file.seek(offset)
             file.write(body)
-        received = offset + len(body)
+        received = (row["pending_size"] if upload else offset) + len(body)
         if received < total:
             db.execute(
-                "UPDATE site_import_media SET pending_size=%s,pending_total=%s WHERE " + _SLOT,
-                (received, total, *key),
+                """UPDATE site_import_media SET pending_size=%s,pending_total=%s,pending_hash=%s,
+                   received=%s,pending_at=now() WHERE """ + _SLOT,
+                (received, total, upload, Jsonb(hashes), *key),
             )
             return {"complete": False}
         try:
+            if upload:
+                manifest = "".join(hashes[str(i)] for i in range(len(hashes))).encode("ascii")
+                if hashlib.sha256(manifest).hexdigest() != upload:
+                    raise ValueError("Chunk manifest mismatch")
             mime = _verified_mime(part)
         except (ValueError, OSError, SyntaxError, EOFError, struct.error, Image.DecompressionBombError):
-            part.unlink(missing_ok=True)
-            if old:
-                db.execute("UPDATE site_import_media SET pending_size=0,pending_total=0 WHERE " + _SLOT, key)
-            else:
-                db.execute("DELETE FROM site_import_media WHERE " + _SLOT, key)
+            _clear_pending(db, key, old, part)
             return {"error": "文件损坏或媒体格式不受支持。"}, 400
         token = secrets.token_hex(16)
         db.execute(
-            "UPDATE site_import_media SET object_id=%s,mime=%s,size_bytes=%s,pending_size=0,pending_total=0 WHERE "
+            """UPDATE site_import_media SET object_id=%s,mime=%s,size_bytes=%s,upload_hash=%s,
+               pending_size=0,pending_total=0,pending_hash=NULL,received='{}',pending_at=NULL WHERE """
             + _SLOT,
-            (token, mime, total, *key),
+            (token, mime, total, upload, *key),
         )
         part.replace(folder / token)
     if old:

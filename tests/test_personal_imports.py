@@ -1,4 +1,7 @@
+from concurrent.futures import ThreadPoolExecutor
 import io
+import hashlib
+import json
 import os
 from contextlib import nullcontext
 from pathlib import Path
@@ -248,3 +251,170 @@ class PersonalImportTests(TestCase):
             self.client.environ_base["HTTP_SEC_FETCH_SITE"] = "cross-site"
             self.assertEqual(self.chunk(image_bytes()).status_code, 403)
             self.assertEqual(self.upload([]).status_code, 403)
+
+    def checkpoint(self, batches=None, **kw):
+        return self.client.post(BASE + "/import/progress", json={
+            **PROFILE, "batches": batches or [], "media": [{"post": "987", "slot": 0}], **kw,
+        })
+
+    def send_part(self, data, index, **override):
+        width = personal.MAX_CHUNK
+        chunks = [data[i:i + width] for i in range(0, len(data), width)]
+        parts = [hashlib.sha256(chunk).hexdigest() for chunk in chunks]
+        key = hashlib.sha256("".join(parts).encode()).hexdigest()
+        return self.client.post(MEDIA + "0", data=chunks[index], content_type="application/octet-stream",
+                                query_string={"offset": index * width, "total": len(data),
+                                              "upload": key, "part": parts[index], **override})
+
+    def test_resume_text_matches_exact_batch_and_current_account(self):
+        raw = json.dumps({**PROFILE, "entries": [POST, dict(POST, id="12")]}).encode()
+        digest = hashlib.sha256(raw).hexdigest()
+        self.assertEqual(self.checkpoint([digest]).json, {"batches": [], "media": []})
+        self.assertEqual(self.client.post(BASE + "/import", data=raw, content_type="application/json").json,
+                         {"added": 2, "updated": 0})
+        self.assertEqual(self.checkpoint([digest]).json["batches"], [digest])
+        self.assertFalse(self.checkpoint([digest], name="renamed").json["batches"])
+        self.user = self.admin
+        self.assertFalse(self.checkpoint([digest]).json["batches"])
+        self.user = self.member
+        self.assertEqual(self.upload([dict(POST, text="new")]).json["updated"], 1)
+        self.assertFalse(self.checkpoint([digest]).json["batches"])
+        for extra in ({"owner_id": 1}, {"media": [{}]}, {"media": [{"post": "1", "slot": True}]},
+                      {"batches": [digest] * 201}, {"batches": ["x"]}):
+            self.assertEqual(self.checkpoint(**extra).status_code, 400)
+        self.user = None
+        self.assertEqual(self.checkpoint([digest]).status_code, 401)
+
+    def test_resume_out_of_order_duplicate_and_last_ack_lost(self):
+        self.upload([POST])
+        data = image_bytes()
+        with patch.object(personal, "MAX_CHUNK", 32):
+            self.assertEqual(self.send_part(data, 2).json, {"complete": False})
+            self.assertEqual(self.send_part(data, 0).json, {"complete": False})
+            self.assertEqual(self.send_part(data, 0).json, {"complete": False})
+            self.assertEqual(self.checkpoint().json["media"][0]["received"], [0, 2])
+            self.user = self.admin
+            self.assertFalse(self.checkpoint().json["media"])
+            self.user = self.member
+            self.assertEqual(self.client.get(MEDIA + "0").status_code, 404)
+            self.assertEqual(self.send_part(data, 1).json, {"complete": True})
+            self.assertEqual(self.send_part(data, 1).json, {"complete": True})
+            self.assertTrue(self.checkpoint().json["media"][0]["complete"])
+            with self.client.get(MEDIA + "0") as res:
+                self.assertEqual(res.data, data)
+            self.assertEqual(len([p for p in self.root.rglob("*") if p.is_file()]), 1)
+
+    def test_resume_rejects_wrong_hash_and_preserves_old_object(self):
+        self.upload([POST])
+        data = image_bytes()
+        self.chunk(data)
+        other = image_bytes(color="pink")
+        with patch.object(personal, "MAX_CHUNK", 32):
+            for args in ({"part": "0"*64}, {"upload": "oops"}, {"offset": 1}):
+                self.assertEqual(self.send_part(other, 0, **args).status_code, 400)
+            for i in [0, 1, 2]:
+                res = self.send_part(other, i, upload="0"*64)
+            self.assertEqual(res.status_code, 400)
+            self.send_part(other, 1)
+            self.send_part(data, 2)
+            self.assertEqual(self.checkpoint().json["media"][0]["received"], [2])
+            with self.client.get(MEDIA + "0") as res:
+                self.assertEqual(res.data, data)
+            self.assertEqual(self.chunk(other[32:64], offset=32, total=len(data)).status_code, 409)
+
+    def test_resume_missing_file_recovers_and_counts_quota_only_once(self):
+        self.upload([POST])
+        data = image_bytes()
+        with patch.object(personal, "MAX_CHUNK", 32), patch.object(personal, "MAX_USER_BYTES", len(data)):
+            self.send_part(data, 0)
+            self.assertEqual(self.chunk(b"x", slot=1).status_code, 413)
+            next(self.root.rglob("*.part")).unlink()
+            self.assertFalse(self.checkpoint().json["media"])
+            for i in [2, 1, 0]:
+                result = self.send_part(data, i)
+            self.assertTrue(result.json["complete"])
+            next(p for p in self.root.rglob("*") if p.is_file()).unlink()
+            self.assertFalse(self.checkpoint().json["media"])
+            for i in [1, 0, 2]:
+                result = self.send_part(data, i)
+            self.assertTrue(result.json["complete"])
+
+    def test_only_stale_incomplete_media_expire(self):
+        self.upload([POST])
+        original = image_bytes()
+        self.chunk(original)
+        with patch.object(personal, "MAX_CHUNK", 32):
+            self.send_part(image_bytes(color="pink"), 1)
+        self.chunk(b"x", slot=1, total=55)
+        self.db.execute("UPDATE site_import_media SET pending_at=now()-interval '8 days' WHERE owner_id=%s",
+                        (self.member['id'],))
+        self.chunk(b"x", slot=2, total=65)
+        personal.expire_uploads(self.db)
+        row = self.db.execute("SELECT * FROM site_import_accounts WHERE owner_id=%s", (self.member['id'],)).fetchone()
+        self.assertEqual((row["media_bytes"], row["media_slots"]), (len(original) + 65, 2))
+        self.assertEqual(len(list(self.root.rglob("*.part"))), 1)
+        with self.client.get(MEDIA + "0") as res:
+            self.assertEqual(res.data, original)
+
+
+class ConcurrentPersonalUploadTests(TestCase):
+    def test_concurrent_http_chunks_share_one_reservation_and_reassemble_exactly(self):
+        from threading import Barrier, Thread
+        from urllib.request import Request, urlopen
+        from werkzeug.serving import make_server
+
+        with connect() as db:
+            owner = db.execute("""INSERT INTO site_users(username,password_hash,role)
+                VALUES ('import_parallel','-','user') RETURNING id""").fetchone()
+
+        def remove_owner():
+            with connect() as db:
+                db.execute("DELETE FROM site_users WHERE id=%s", (owner["id"],))
+
+        self.addCleanup(remove_owner)
+        root = Path(self.enterContext(TemporaryDirectory()))
+        self.enterContext(patch.object(personal, "ROOT", root))
+        app = Flask(__name__)
+        app.register_blueprint(personal.imports)
+
+        @app.before_request
+        def authenticate():
+            g.site_user = owner
+
+        server = make_server("127.0.0.1", 0, app, threaded=True)
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(thread.join, 3)
+        self.addCleanup(server.shutdown)
+        origin = f"http://127.0.0.1:{server.server_port}"
+
+        with app.test_client() as client:
+            self.assertEqual(client.post(BASE + "/import", json={**PROFILE, "entries": [POST]}).status_code, 200)
+        out = io.BytesIO()
+        Image.new("RGB", (2048, 2100), "navy").save(out, "PNG", compress_level=0)
+        data = out.getvalue()
+        self.enterContext(patch.object(personal, "MAX_USER_BYTES", len(data)))
+        width = personal.MAX_CHUNK
+        parts = [data[i:i+width] for i in range(0, len(data), width)]
+        self.assertEqual(len(parts), 4)
+        hashes = [hashlib.sha256(p).hexdigest() for p in parts]
+        upload = hashlib.sha256("".join(hashes).encode()).hexdigest()
+        gate = Barrier(4, timeout=10)
+
+        def submit(i):
+            url = (origin + MEDIA + f"0?offset={i*width}&total={len(data)}&upload={upload}&part={hashes[i]}")
+            request = Request(url, data=parts[i], headers={"Content-Type": "application/octet-stream"})
+            gate.wait()
+            with urlopen(request, timeout=12) as response:
+                return json.load(response)["complete"]
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            self.assertEqual(sorted(pool.map(submit, (2, 3, 0, 1))), [False, False, False, True])
+        with urlopen(origin + MEDIA + "0", timeout=5) as res:
+            self.assertEqual(res.read(), data)
+        with connect() as db:
+            usage = db.execute("SELECT media_bytes,media_slots FROM site_import_accounts WHERE owner_id=%s",
+                               (owner["id"],)).fetchone()
+        self.assertEqual(usage, {"media_bytes": len(data), "media_slots": 1})
+        self.assertEqual([p.stat().st_size for p in root.rglob("*") if p.is_file()], [len(data)])

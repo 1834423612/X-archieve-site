@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { api, mutate, dateLabel, queryPath, useResource, viewerUrl } from "./client";
 import { useSession } from "./SessionGate";
@@ -185,52 +185,73 @@ const categories = [
 function Uploader({ onImported }) {
   const fileInput = useRef(null);
   const request = useRef(null);
+  const reader = useRef(null);
   const [preview, setPreview] = useState(null);
   const [includeMedia, setIncludeMedia] = useState(true);
-  const [progress, setProgress] = useState("");
+  const [phase, setPhase] = useState("idle");
+  const [progress, setProgress] = useState(null);
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
+  const transferring = phase === "uploading" || phase === "pausing";
+  const summary = useMemo(() => {
+    if (!preview) return null;
+    const counts = { post: 0, like: 0, bookmark: 0 };
+    for (const { kind } of preview.entries) counts[kind]++;
+    const size = preview.media.reduce((bytes, item) => bytes + item.size, 0);
+    return { counts, mib: Math.ceil(size / 1048576) };
+  }, [preview]);
 
-  useEffect(
-    () => () => {
-      request.current?.abort();
-      preview?.close();
-    },
-    [preview],
-  );
+  // The ZIP reader outlives individual uploads, including paused attempts.
+  function release() {
+    request.current?.abort();
+    request.current = null;
+    reader.current?.close();
+    reader.current = null;
+  }
+  useEffect(() => release, []);
 
   function cancel() {
-    request.current?.abort();
-    setProgress("");
+    release();
+    setPhase("idle");
+    setProgress(null);
     setError("");
     setNotice(
       preview && progress
-        ? "已停止。已导入的记录仍会保留，可重新选择原包继续。"
+        ? "已取消导入。已保存的内容会保留，重新选择同一份导出包即可继续。"
         : "",
     );
     if (preview && progress) onImported(preview.account.uid);
     setPreview(null);
   }
 
+  function pause() {
+    if (phase !== "uploading" || !request.current) return;
+    setPhase("pausing");
+    request.current.abort();
+  }
+
   async function inspect(files) {
-    if (!files.length) return;
+    if (!files.length || request.current || preview) return;
     const controller = new AbortController();
     request.current = controller;
-    setProgress("在本机读取文件…");
+    setPhase("reading");
+    setProgress(null);
     setNotice("");
     setError("");
     setIncludeMedia(true);
     try {
       const result = await inspectArchive(files, controller.signal);
       if (controller.signal.aborted) return result.close();
+      reader.current = result;
       setPreview(result);
+      setPhase("ready");
     } catch (err) {
-      if (!controller.signal.aborted) setError(err.message);
-    } finally {
-      if (request.current === controller) {
-        request.current = null;
-        setProgress("");
+      if (!controller.signal.aborted) {
+        setPhase("idle");
+        setError(err.message);
       }
+    } finally {
+      if (request.current === controller) request.current = null;
     }
   }
 
@@ -239,18 +260,38 @@ function Uploader({ onImported }) {
     const controller = new AbortController();
     request.current = controller;
     const signal = controller.signal;
+    const prior = phase === "paused" ? progress.percent : 0;
+    setPhase("uploading");
+    setProgress({ text: "正在核对已导入的内容…", percent: prior });
     setError("");
     try {
       const result = await sendArchive(
         preview,
         api,
-        (text) => {
-          if (!signal.aborted) setProgress(text);
+        (text, percent) => {
+          if (!signal.aborted) {
+            const value = Math.max(prior, Math.min(99, Math.round(percent)));
+            setProgress((old) =>
+              old?.text === text && old.percent === value
+                ? old
+                : { text, percent: value },
+            );
+          }
         },
         signal,
         includeMedia,
       );
       if (signal.aborted) return;
+      if (result.failed) {
+        setPhase("failed");
+        setError(
+          result.failed +
+            " 个媒体未保存。请检查格式和可用额度后重试，已保存的内容会保留。",
+        );
+        return;
+      }
+      setPhase("done");
+      setProgress({ text: "导入完成", percent: 100 });
       setNotice(
         "已导入 @" +
           preview.account.handle +
@@ -261,19 +302,26 @@ function Uploader({ onImported }) {
           " 条，保存媒体 " +
           result.files +
           " 个。" +
-          (result.failed
-            ? result.failed + " 个媒体未保存，请检查格式和可用额度后重新导入。"
+          (result.skippedBatches
+            ? "跳过已保存的 " + result.skippedBatches + " 批记录。"
+            : "") +
+          (result.resumedParts
+            ? "复用 " + result.resumedParts + " 个已上传的分片。"
             : ""),
       );
+      reader.current.close();
+      reader.current = null;
       setPreview(null);
     } catch (err) {
-      if (!signal.aborted)
-        setError(err.message + " 已保存的记录会保留，可以重试。");
-    } finally {
       if (!signal.aborted) {
+        setPhase("failed");
+        setError(err.message + " 已保存的记录会保留，可以重试。");
+      }
+    } finally {
+      if (request.current === controller) {
         request.current = null;
-        setProgress("");
-        onImported(preview.account.uid);
+        if (signal.aborted) setPhase("paused");
+        else onImported(preview.account.uid);
       }
     }
   }
@@ -284,7 +332,7 @@ function Uploader({ onImported }) {
         <Icon icon="lucide:archive-restore" />从 X 导出包导入
       </h2>
       <p className={muted + " leading-relaxed"}>
-        选择{" "}
+        请只导入你自己的账号数据。选择{" "}
         <a
           className="text-link hover:underline"
           target="_blank"
@@ -294,7 +342,8 @@ function Uploader({ onImported }) {
           X 导出的 ZIP
         </a>
         ，或同时选择 account.js
-        和帖子、喜欢、书签数据文件。浏览器会先在本机预览，确认后只保存所列内容。不会上传原包、私信或账号邮箱。
+        和帖子、喜欢、书签数据文件。浏览器先在本机预览，确认后只上传账号标识、所列记录和勾选的媒体。不会上传
+        ZIP 原件、私信或账号邮箱。
       </p>
       <input
         ref={fileInput}
@@ -319,10 +368,7 @@ function Uploader({ onImported }) {
           <div className="flex flex-wrap gap-x-4 gap-y-1 text-sm">
             {categories.map(([kind, label]) => (
               <span key={kind}>
-                <strong>
-                  {preview.entries.filter((e) => e.kind === kind).length}
-                </strong>{" "}
-                {label}
+                <strong>{summary.counts[kind]}</strong> {label}
               </span>
             ))}
           </div>
@@ -331,14 +377,10 @@ function Uploader({ onImported }) {
               <input
                 type="checkbox"
                 checked={includeMedia}
-                disabled={!!progress}
+                disabled={transferring || phase === "paused"}
                 onChange={(e) => setIncludeMedia(e.target.checked)}
               />
-              同时导入 {preview.media.length} 个媒体（
-              {Math.ceil(
-                preview.media.reduce((s, f) => s + f.size, 0) / 1048576,
-              )}{" "}
-              MiB）
+              同时导入 {preview.media.length} 个媒体（{summary.mib} MiB）
             </label>
           )}
           {!!preview.skipped && (
@@ -352,27 +394,70 @@ function Uploader({ onImported }) {
           </p>
         </div>
       )}
+      {progress && (
+        <div className="space-y-2">
+          <div className="flex items-center justify-between gap-3 text-sm font-bold">
+            <span className="wrap-anywhere" role="status">
+              {phase === "pausing"
+                ? "正在暂停…"
+                : phase === "paused"
+                  ? "已暂停"
+                  : phase === "failed"
+                    ? "导入未完成"
+                    : progress.text}
+            </span>
+            <span className="tabular-nums">{progress.percent}%</span>
+          </div>
+          <div
+            role="progressbar"
+            aria-label="导入进度"
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-valuenow={progress.percent}
+            className="h-1.5 overflow-hidden rounded-full bg-accent/15"
+          >
+            <div
+              className="h-full rounded-full bg-accent motion-safe:transition-[width] motion-safe:duration-200"
+              style={{ width: progress.percent + "%" }}
+            />
+          </div>
+        </div>
+      )}
+      {phase !== "done" && (
+        <p className={muted}>
+          导入时可以随时暂停。刷新页面后，重新选择同一个 ZIP
+          并确认即可从上次保存的位置继续。
+        </p>
+      )}
       <div className="flex flex-wrap items-center gap-2">
-        {!progress &&
-          (preview ? (
-            <button className={primary} onClick={upload}>
-              确认导入
-            </button>
-          ) : (
-            <button
-              className={button}
-              onClick={() => fileInput.current.click()}
-            >
-              <Icon icon="lucide:file-up" size={18} />
-              选择 X 导出包
-            </button>
-          ))}
-        {progress && (
+        {phase === "reading" ? (
           <span className={muted} role="status">
-            {progress}
+            在本机读取文件…
           </span>
+        ) : transferring ? (
+          <button
+            className={button}
+            disabled={phase === "pausing"}
+            onClick={pause}
+          >
+            <Icon icon="lucide:pause" size={16} />
+            暂停
+          </button>
+        ) : preview ? (
+          <button className={primary} onClick={upload}>
+            {phase === "paused"
+              ? "继续导入"
+              : phase === "failed"
+                ? "重试导入"
+                : "确认导入"}
+          </button>
+        ) : (
+          <button className={button} onClick={() => fileInput.current.click()}>
+            <Icon icon="lucide:file-up" size={18} />
+            选择 X 导出包
+          </button>
         )}
-        {(preview || progress) && (
+        {(preview || phase === "reading") && (
           <button className={button} onClick={cancel}>
             取消
           </button>

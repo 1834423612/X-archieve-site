@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { BlobWriter, TextReader, ZipWriter } from "@zip.js/zip.js";
 import { inspectArchive, sendArchive } from "./x-export.mjs";
 
@@ -23,6 +24,11 @@ const tweet = {
 const source = (name, rows) =>
   "window.YTD." + name + ".part0 = " + JSON.stringify(rows) + ";";
 const file = (name, data) => new File([data], name);
+const sha = (bytes) => createHash("sha256").update(bytes).digest("hex");
+const MB = 1024 * 1024;
+const chunk = 4 * MB;
+const owner = { uid: "71", handle: "test", name: "小海" };
+const progressPath = "/personal/import/progress";
 
 test("only allowlisted archive data, exact string IDs and attached post media leave the browser", async () => {
   const writer = new ZipWriter(new BlobWriter(), { useWebWorkers: false });
@@ -56,6 +62,7 @@ test("only allowlisted archive data, exact string IDs and attached post media le
   assert.equal(bundle.media.length, 1);
   const calls = [];
   const result = await sendArchive(bundle, async (path, options) => {
+    if (path === progressPath) return { batches: [], media: [] };
     calls.push([path, options.body]);
     return { added: 3, updated: 0, complete: true };
   });
@@ -75,7 +82,8 @@ test("loose JS data files parse without execution and imports are chunked", asyn
     file("tweets-part1.js", source("tweets", rows)),
   ]);
   const sizes = [];
-  await sendArchive(archive, async (_, options) => {
+  await sendArchive(archive, async (path, options) => {
+    if (path === progressPath) return { batches: [], media: [] };
     const n = JSON.parse(options.body).entries.length;
     sizes.push(n);
     return { added: n, updated: 0 };
@@ -96,20 +104,369 @@ test("loose JS data files parse without execution and imports are chunked", asyn
 });
 
 test("do not repeatedly submit attachments after a full quota or lost session", async () => {
-  for (const status of [401, 403, 413, 429, 503]) {
+  for (const status of [401, 403, 413, 429]) {
     let sends = 0;
-    const file = { read: async () => new Blob(["a"]) };
+    const file = {
+      post: "1",
+      slot: 0,
+      size: 1,
+      read: async () => new Blob(["a"]),
+    };
     const send = async (path) => {
       if (path === "/personal/import") return { added: 0, updated: 0 };
+      if (path === progressPath) return { batches: [], media: [] };
       sends++;
-      throw Object.assign(new Error("cannot upload"), { status });
+      throw Object.assign(new Error("cannot upload"), {
+        status,
+        retryAfter: "90",
+      });
     };
     await assert.rejects(
-      sendArchive(
-        { account: { uid: "1" }, entries: [], media: [file, file] },
-        send,
-      ),
+      sendArchive({ account: owner, entries: [], media: [file] }, send),
     );
     assert.equal(sends, 1);
+  }
+});
+
+test("resumes UTF8 batches in order with 200 digests per check and no unbounded requests", async () => {
+  const entries = Array.from({ length: 20001 }, (_, i) => ({
+    kind: "post",
+    id: String(10001 + i),
+    text: "日期🌊" + i,
+  }));
+  const digest = (i) =>
+    sha(JSON.stringify({ ...owner, entries: entries.slice(i, i + 100) }));
+  const writes = [];
+  const result = await sendArchive(
+    { account: owner, entries, media: [] },
+    async (path, req) => {
+      const body = JSON.parse(req.body);
+      if (path === progressPath) {
+        assert.equal(body.uid, owner.uid);
+        assert.equal(body.name, owner.name);
+        assert.equal(body.handle, owner.handle);
+        assert.ok(body.batches.length > 0 && body.batches.length <= 200);
+        return {
+          batches: body.batches.filter(
+            (id) => id !== digest(100) && id !== digest(20000),
+          ),
+          media: [],
+        };
+      }
+      writes.push(sha(req.body));
+      return { added: body.entries.length, updated: 0 };
+    },
+  );
+  assert.deepEqual(writes, [digest(100), digest(20000)]);
+  assert.equal(result.skippedBatches, 199);
+  assert.equal(result.added, 101);
+});
+
+test("matches slices by whole upload, skips saved slices, accepts out-of-order completion", async () => {
+  const bytes = new Uint8Array(5 * chunk + 33);
+  for (let n = 0; n < 6; n++) bytes[n * chunk] = n + 1;
+  const hash = Array.from({ length: 6 }, (_, n) =>
+    sha(bytes.subarray(n * chunk, (n + 1) * chunk)),
+  );
+  const upload = sha(hash.join(""));
+  const media = [
+    {
+      post: "999",
+      slot: 0,
+      read: async () => new Blob([bytes]),
+      size: bytes.length,
+    },
+  ];
+  const parts = [];
+  let active = 0,
+    high = 0;
+  const values = [];
+  const result = await sendArchive(
+    { account: owner, entries: [], media },
+    async (path, req) => {
+      if (path === progressPath)
+        return {
+          batches: [],
+          media: [
+            {
+              post: "999",
+              slot: 0,
+              upload,
+              received: [2, 0, 0],
+              complete: false,
+            },
+          ],
+        };
+      if (path === "/personal/import") return { added: 0, updated: 0 };
+      high = Math.max(high, ++active);
+      const query = new URL(path, "http://localhost").searchParams;
+      const n = Number(query.get("offset")) / chunk;
+      assert.equal(query.get("total"), String(bytes.length));
+      assert.equal(query.get("upload"), upload);
+      assert.equal(query.get("part"), hash[n]);
+      assert.equal(sha(new Uint8Array(await req.body.arrayBuffer())), hash[n]);
+      await new Promise((resolve) => setTimeout(resolve, n === 5 ? 4 : 25));
+      parts.push(n);
+      active--;
+      return { complete: n === 5 };
+    },
+    (label, pct) => values.push(pct),
+  );
+  assert.deepEqual(parts.sort(), [1, 3, 4, 5]);
+  assert.equal(high, 4);
+  assert.equal(result.files, 1);
+  assert.equal(result.resumedParts, 2);
+  assert.ok(
+    values.every(
+      (value, i) =>
+        value >= 0 && value <= 100 && (!i || value >= values[i - 1]),
+    ),
+  );
+  assert.equal(values.at(-1), 100);
+});
+
+test("plain HTTP hash fallback, bounded small-file concurrency and stale slot replacement", async () => {
+  const before = Object.getOwnPropertyDescriptor(globalThis, "crypto");
+  Object.defineProperty(globalThis, "crypto", {
+    configurable: true,
+    value: {},
+  });
+  try {
+    const files = Array.from({ length: 9 }, (_, i) => ({
+      post: String(i + 1),
+      slot: 0,
+      size: 3,
+      read: async () => new Blob(["abc"]),
+    }));
+    const upload = sha(sha("abc"));
+    let active = 0,
+      high = 0;
+    const sent = new Set();
+    const result = await sendArchive(
+      { account: owner, entries: [], media: files },
+      async (path, req) => {
+        if (path === progressPath) {
+          const { batches } = JSON.parse(req.body);
+          if (batches.length)
+            assert.equal(
+              batches[0],
+              sha(JSON.stringify({ ...owner, entries: [] })),
+            );
+          return {
+            batches,
+            media: [
+              { post: "1", slot: 0, upload, complete: true, received: [] },
+              {
+                post: "2",
+                slot: 0,
+                upload: sha("other"),
+                complete: true,
+                received: [0],
+              },
+            ],
+          };
+        }
+        high = Math.max(high, ++active);
+        assert.equal(
+          new URL(path, "http://localhost").searchParams.get("upload"),
+          upload,
+        );
+        sent.add(path.split("/")[4]);
+        await new Promise((resolve) => setTimeout(resolve, 7));
+        active--;
+        return { complete: true };
+      },
+    );
+    assert.equal(high, 4);
+    assert.equal(result.files, 9);
+    assert.equal(result.resumedParts, 1);
+    assert.equal(sent.size, 8);
+    assert.equal(sent.has("1"), false);
+    assert.equal(sent.has("2"), true);
+  } finally {
+    if (before) Object.defineProperty(globalThis, "crypto", before);
+    else delete globalThis.crypto;
+  }
+});
+
+test("aborting interrupts in-flight uploads and drains workers before sendArchive settles", async () => {
+  const aborter = new AbortController();
+  const blob = new Blob([new Uint8Array(6 * chunk)]);
+  let active = 0,
+    started = 0;
+  const media = [
+    { size: blob.size, post: "99", slot: 0, read: async () => blob },
+  ];
+  await assert.rejects(
+    sendArchive(
+      { account: owner, entries: [], media },
+      async (path, req) => {
+        if (path === progressPath) return { batches: [], media: [] };
+        if (path === "/personal/import") return { added: 0, updated: 0 };
+        return new Promise((resolve, reject) => {
+          ++started;
+          ++active;
+          req.signal.addEventListener(
+            "abort",
+            () =>
+              setTimeout(() => {
+                active--;
+                reject(req.signal.reason);
+              }, 5),
+            { once: true },
+          );
+          if (started === 1) setTimeout(() => aborter.abort(), 8);
+        });
+      },
+      () => {},
+      aborter.signal,
+    ),
+    { name: "AbortError" },
+  );
+  assert.equal(active, 0);
+  assert.ok(started <= 4 && started > 0);
+});
+
+test("network and throttle retries are bounded and preserve the identical text payload", async () => {
+  const bodies = [];
+  const send = async (path, req) => {
+    if (path === progressPath) return { batches: [], media: [] };
+    bodies.push(req.body);
+    if (bodies.length === 1) throw new TypeError("offline");
+    if (bodies.length === 2)
+      throw Object.assign(new Error("wait"), { status: 429, retryAfter: "0" });
+    return { added: 1, updated: 0 };
+  };
+  const result = await sendArchive(
+    { account: owner, entries: [], media: [] },
+    send,
+  );
+  assert.equal(result.added, 1);
+  assert.equal(bodies.length, 3);
+  assert.equal(new Set(bodies).size, 1);
+});
+
+test("a repeated kind and post cannot overwrite the final value via an earlier batch", async () => {
+  const entries = Array.from({ length: 100 }, (_, i) => ({
+    kind: "post",
+    id: String(1 + i),
+    text: "old",
+  }));
+  entries.push(
+    { kind: "post", id: "1", text: "latest" },
+    { kind: "like", id: "1", text: "like" },
+  );
+  const lastHash = sha(
+    JSON.stringify({ ...owner, entries: entries.slice(100) }),
+  );
+  const writes = [];
+  await sendArchive(
+    { account: owner, entries, media: [] },
+    async (path, req) => {
+      if (path === progressPath) return { batches: [lastHash], media: [] };
+      const { entries } = JSON.parse(req.body);
+      writes.push(...entries.filter((e) => e.id === "1").map((e) => e.text));
+      return { added: entries.length, updated: 0 };
+    },
+  );
+  assert.deepEqual(writes, ["latest", "like"]);
+});
+
+test("failed MIME validation for one multipart upload does not stop other files", async () => {
+  const media = [
+    new Blob([new Uint8Array(chunk + 17)]),
+    new Blob(["valid"]),
+  ].map((blob, i) => ({
+    post: "421",
+    slot: i,
+    size: blob.size,
+    read: async () => blob,
+  }));
+  const result = await sendArchive(
+    { account: owner, entries: [], media },
+    async (path, req) => {
+      if (path === progressPath) return { batches: [], media: [] };
+      if (path === "/personal/import") return { added: 0, updated: 0 };
+      if (path.includes("/421/0?")) {
+        if (req.body.size === 17)
+          throw Object.assign(new Error("Rejected"), { status: 400 });
+        return { complete: false };
+      }
+      return { complete: true };
+    },
+  );
+  assert.equal(result.failed, 1);
+  assert.equal(result.files, 1);
+});
+
+test("large ZIP media streams with bounded buffers, resumes the same entry after abort", async () => {
+  const writer = new ZipWriter(new BlobWriter(), { useWebWorkers: false });
+  await writer.add(
+    "data/account.js",
+    new TextReader(source("account", account)),
+  );
+  await writer.add("data/tweets.js", new TextReader(source("tweets", [tweet])));
+  const size = 4 * chunk + 67;
+  await writer.add(
+    "data/tweets_media/" + tweet.tweet.id_str + "-clip.mp4",
+    new TextReader("a".repeat(size)),
+  );
+  const bundle = await inspectArchive([file("a.zip", await writer.close())]);
+  const ctrl = new AbortController();
+  let accepted;
+  const offsets = [];
+  const extract = bundle.media[0].extract;
+  let passes = 0;
+  bundle.media[0].extract = (...args) => {
+    passes++;
+    return extract(...args);
+  };
+  bundle.media[0].read = () => {
+    throw new Error("No whole-file inflation");
+  };
+  const send = async (path, req) => {
+    if (path === progressPath)
+      return { batches: [], media: accepted ? [accepted] : [] };
+    if (path === "/personal/import") return { added: 0, updated: 0 };
+    const q = new URL(path, "http://localhost").searchParams;
+    if (!accepted) {
+      accepted = {
+        post: tweet.tweet.id_str,
+        slot: 0,
+        upload: q.get("upload"),
+        received: [0],
+        complete: false,
+      };
+      ctrl.abort();
+      return { complete: false };
+    }
+    req.signal.throwIfAborted();
+    offsets.push(Number(q.get("offset")));
+    assert.equal(
+      sha(new Uint8Array(await req.body.arrayBuffer())),
+      q.get("part"),
+    );
+    return { complete: req.body.size === 67 };
+  };
+  try {
+    await assert.rejects(
+      sendArchive(bundle, send, () => {}, ctrl.signal),
+      { name: "AbortError" },
+    );
+    const result = await sendArchive(bundle, send);
+    assert.equal(result.files, 1);
+    assert.equal(result.resumedParts, 1);
+    assert.deepEqual(offsets, [chunk, 2 * chunk, 3 * chunk, 4 * chunk]);
+    assert.equal(
+      passes,
+      3,
+      "Resume streams once without re-hashing the ZIP entry",
+    );
+    accepted.complete = true;
+    const done = await sendArchive(bundle, send);
+    assert.equal(done.resumedParts, 5);
+    assert.equal(passes, 3, "Confirmed entries are not decompressed again");
+  } finally {
+    await bundle.close();
   }
 });

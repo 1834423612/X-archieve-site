@@ -1,6 +1,8 @@
 import { test, expect } from "./reader-fixture";
+import { createHash } from "node:crypto";
 import {
   ZipWriter,
+  Uint8ArrayReader,
   Uint8ArrayWriter,
   TextReader,
 } from "@zip.js/zip.js/index-native.js";
@@ -18,6 +20,8 @@ async function open(page) {
         return ok({ accounts: [] });
       case "/api/personal/bindings":
         return ok({ items: [], requests: [] });
+      case "/api/personal/import/progress":
+        return ok({ batches: [], media: [] });
       case "/api/personal/import":
         uploads.push(req.postDataJSON());
         return ok({ added: uploads.at(-1).entries.length, updated: 0 });
@@ -288,3 +292,182 @@ for (const width of [360, 1440]) {
     },
   );
 }
+
+const chunkSize = 4 * 1024 * 1024;
+
+async function mediaArchive() {
+  const writer = new ZipWriter(new Uint8ArrayWriter(), {
+    useWebWorkers: false,
+  });
+  await writer.add(
+    "data/account.js",
+    new TextReader(
+      JSON.stringify([
+        {
+          account: {
+            username: "owner",
+            accountId: "123",
+            accountDisplayName: "小明",
+          },
+        },
+      ]),
+    ),
+  );
+  await writer.add(
+    "data/tweets.js",
+    new TextReader(
+      JSON.stringify([
+        { tweet: { id_str: "100", full_text: "可重复读取的导出" } },
+      ]),
+    ),
+  );
+  await writer.add(
+    "data/tweets_media/100-video.mp4",
+    new Uint8ArrayReader(new Uint8Array(chunkSize + 12)),
+  );
+  return {
+    name: "archive.zip",
+    mimeType: "application/zip",
+    buffer: Buffer.from(await writer.close()),
+  };
+}
+
+for (const reload of [false, true]) {
+  test(
+    "ZIP 暂停会中止请求，" +
+      (reload ? "无 Web Crypto 时刷新后重选" : "保留预览后继续") +
+      "只发送未完成的分片",
+    async ({ page }) => {
+      if (reload) {
+        await page.addInitScript(() => {
+          Object.defineProperty(window.crypto, "subtle", { value: undefined });
+        });
+      }
+      const uploads = await open(page);
+      const file = await mediaArchive();
+      const offsets = [];
+      let digest, upload;
+      await page.route("**/api/personal/**", async (route) => {
+        const req = route.request();
+        const { pathname, searchParams } = new URL(req.url());
+        if (pathname === "/api/personal/import/progress") {
+          const body = req.postDataJSON();
+          return route.fulfill({
+            json: {
+              batches: body.batches.filter((key) => key === digest),
+              media: upload
+                ? body.media.map(({ post, slot }) => ({
+                    post,
+                    slot,
+                    upload,
+                    received: [0],
+                    complete: false,
+                  }))
+                : [],
+            },
+          });
+        }
+        if (pathname === "/api/personal/import") {
+          digest = createHash("sha256")
+            .update(req.postDataBuffer())
+            .digest("hex");
+        }
+        if (pathname.startsWith("/api/personal/media/")) {
+          const offset = Number(searchParams.get("offset"));
+          offsets.push(offset);
+          upload = searchParams.get("upload");
+          expect(upload).toMatch(/^[0-9a-f]{64}$/);
+          expect(searchParams.get("part")).toEqual(
+            createHash("sha256")
+              .update(Buffer.alloc(offset === 0 ? chunkSize : 12))
+              .digest("hex"),
+          );
+          return route.fulfill({ json: { complete: offset === chunkSize } });
+        }
+        return route.fallback();
+      });
+      // Hold only the first attempt at the second chunk. A pause must actually
+      // abort the transport, not merely hide the progress indicator.
+      await page.evaluate((size) => {
+        const fetch = window.fetch;
+        window.fetch = (input, init) => {
+          const url = new URL(input, location.href);
+          if (
+            !window.heldPart &&
+            url.pathname.startsWith("/api/personal/media/") &&
+            url.searchParams.get("offset") === String(size)
+          ) {
+            window.heldPart = true;
+            return new Promise((_, reject) => {
+              init.signal.addEventListener(
+                "abort",
+                () => {
+                  window.partAborted = true;
+                  reject(init.signal.reason);
+                },
+                { once: true },
+              );
+            });
+          }
+          return fetch.call(window, input, init);
+        };
+      }, chunkSize);
+      const input = page.locator('input[type="file"]').first();
+      const confirm = page.getByRole("button", { name: "确认导入" });
+      await input.setInputFiles(file);
+      await confirm.click();
+      await expect.poll(() => offsets).toEqual([0]);
+      await expect.poll(() => page.evaluate(() => window.heldPart)).toBe(true);
+      const bar = page.getByRole("progressbar", { name: "导入进度" });
+      await expect(bar).toBeVisible();
+      await page.getByRole("button", { name: "暂停", exact: true }).click();
+      const resume = page.getByRole("button", { name: "继续导入" });
+      await expect(resume).toBeVisible();
+      expect(await page.evaluate(() => window.partAborted)).toBe(true);
+      await expect(page.getByText(/小明.*@owner/).first()).toBeVisible();
+      if (reload) {
+        await page.reload();
+        await expect(
+          page.getByRole("button", { name: "选择 X 导出包" }),
+        ).toBeVisible();
+        await input.setInputFiles(file);
+        await confirm.click();
+      } else {
+        await resume.click();
+      }
+      await expect(bar).toHaveAttribute("aria-valuenow", "100");
+      await expect(page.getByText(/已导入 @owner.*复用 1 个/)).toBeVisible();
+      expect(uploads).toHaveLength(1);
+      expect(offsets).toEqual([0, chunkSize]);
+    },
+  );
+}
+
+test("取消预览不上传，进度查询失败后原地重试", async ({ page }) => {
+  const uploads = await open(page);
+  const file = await mediaArchive();
+  const input = page.locator('input[type="file"]').first();
+  const select = page.getByRole("button", { name: "选择 X 导出包" });
+  await input.setInputFiles(file);
+  const confirm = page.getByRole("button", { name: "确认导入" });
+  await expect(confirm).toBeVisible();
+  await page.getByRole("button", { name: "取消", exact: true }).click();
+  await expect(select).toBeVisible();
+  expect(uploads).toHaveLength(0);
+  await input.setInputFiles(file);
+  await page.getByRole("checkbox", { name: /同时导入/ }).uncheck();
+  await page.route(
+    "**/api/personal/import/progress",
+    (route) =>
+      route.fulfill({ status: 403, json: { error: "暂时不能查询导入进度" } }),
+    { times: 1 },
+  );
+  await confirm.click();
+  await expect(page.getByRole("main").getByRole("alert")).toContainText(
+    "暂时不能查询导入进度",
+  );
+  expect(uploads).toHaveLength(0);
+  await page.getByRole("button", { name: "重试导入" }).click();
+  await expect(page.getByText(/已导入 @owner/)).toBeVisible();
+  expect(uploads).toHaveLength(1);
+});

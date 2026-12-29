@@ -25,6 +25,7 @@ from . import (
     media_fallback,
     mirror_progress,
     pending,
+    personal_imports,
     pool_client,
     pool_progress,
     pool_transfer,
@@ -2234,6 +2235,8 @@ def _run_queue(lane, stopped):
                 if lane in ("export", "all") and not pending and monotonic() >= next_export_cleanup:
                     next_export_cleanup = monotonic() + 60
                     reap_export_objects()
+                    with connect() as db:
+                        personal_imports.expire_uploads(db)
                 if pending:
                     recover_lease(*pending)
                     pending = None

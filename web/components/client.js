@@ -60,6 +60,7 @@ export async function api(path, options = {}) {
     );
     error.status = response.status;
     error.code = data?.code;
+    error.retryAfter = response.headers.get("Retry-After");
     throw error;
   }
   return data;
