@@ -177,20 +177,32 @@ test("等待回复时可先打开历史，离开作者页后只更新已改动�
   expect(exceptions).toEqual([]);
 });
 
-test("帖子五个操作图标等距，计数不会移动图标", async ({ page }) => {
-  const footer = page.locator('article[data-post-id="108"] footer');
+test("资料流的浏览量排在喜欢和书签之间，六个图标同排且计数可见", async ({ page }) => {
+  const post = page.locator('article[data-post-id="108"]');
+  const footer = post.locator("footer");
+  const views = footer.getByTitle("抓取时的浏览量", { exact: true });
+  await expect(views).toBeVisible();
+  await expect(post.locator("header").getByTitle("抓取时的浏览量")).toHaveCount(0);
   for (const width of [320, 390, 1280]) {
     await page.setViewportSize({ width, height: 800 });
-    const centers = await footer.locator("svg:visible").evaluateAll((icons) =>
-      icons.map((el) => {
-        const { x, width } = el.getBoundingClientRect();
-        return x + width / 2;
+    const icons = await footer.locator("svg:visible").evaluateAll((nodes) =>
+      nodes.map((el) => {
+        const { x, y, width, height } = el.getBoundingClientRect();
+        return { x: x + width / 2, y: y + height / 2 };
       }),
     );
-    expect(centers).toHaveLength(5);
-    const gaps = centers.slice(1).map((x, i) => x - centers[i]);
-    expect(Math.max(...gaps) - Math.min(...gaps)).toBeLessThan(1);
-    expect(Math.min(...gaps)).toBeGreaterThan(48);
+    expect(icons).toHaveLength(6);
+    const chart = await views.locator("svg").boundingBox();
+    expect(chart.x + chart.width / 2).toBeCloseTo(icons[3].x);
+    for (const icon of icons) expect(icon.y).toBeCloseTo(icons[0].y);
+    const gaps = icons.slice(1).map(({ x }, i) => x - icons[i].x);
+    // On very narrow phones the two uncounted actions can sit closer.
+    const equal = width === 320 ? gaps.slice(0, 4) : gaps;
+    expect(Math.max(...equal) - Math.min(...equal)).toBeLessThan(1);
+    expect(Math.min(...gaps)).toBeGreaterThanOrEqual(36);
+    const count = views.getByTitle("抓取时的浏览数 1,912");
+    await expect(count).toBeVisible();
+    expect(await count.evaluate((el) => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
   }
 });
 

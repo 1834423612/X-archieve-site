@@ -3,7 +3,7 @@
 @source "../components";
 
 /* Pin each glyph to its track. Counts use only the gap to the next glyph,
-   and the five tap targets stay aligned whatever the recorded metrics. */
+   and the tap targets stay aligned whatever the recorded metrics. */
 .post-actions > :is(a, span, button) {
   display: inline-grid;
   grid-template-columns: 36px minmax(0, 1fr);
@@ -16,8 +16,9 @@
 }
 .post-actions > :is(a, span, button) > :nth-child(2) {
   justify-self: start;
-  max-width: calc(100% + 5px);
-  margin-inline-start: -5px;
+  /* Use 6px of the invisible padding on each side of the count. */
+  max-width: calc(100% + 12px);
+  margin-inline-start: -6px;
   overflow: hidden;
   text-overflow: ellipsis;
 }
@@ -88,9 +89,10 @@ article[data-post-id][data-selected="true"].aspect-square::after {
   [data-back-drag] {
     box-shadow: -6px 0 24px rgb(0 0 0 / .14);
   }
-  @media (max-width: 355px) {
+  @media (max-width: 370px) {
     .post-actions > :is(a, span, button) [title] {
       font-size: 11px;
+      letter-spacing: -0.03em;
     }
   }
   body:has([data-back-drag]) {

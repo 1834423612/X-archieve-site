@@ -552,9 +552,9 @@ function SnapshotCount({ value, label }) {
     >
       {value >= 1000 ? (
         <>
-          <span className="max-[380px]:hidden">{countLabel(value)}</span>
-          <span className="min-[381px]:hidden">
-            {new Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 1 }).format(value)}
+          <span className="max-[380px]:hidden @max-[432px]/metrics:hidden">{countLabel(value)}</span>
+          <span className="hidden max-[380px]:inline @max-[432px]/metrics:inline">
+            {new Intl.NumberFormat("en", { notation: "compact", maximumSignificantDigits: 2 }).format(value)}
           </span>
         </>
       ) : countLabel(value)}
@@ -629,6 +629,7 @@ function usePostActions({ post, detail, replyCount }) {
   const { current, toggle, error } = usePostMarks(post);
   const size = detail ? 22.5 : 18.75;
   const metrics = post.metrics || {};
+  const feedViews = !detail && metrics.views != null;
   const share = (
     <Share
       post={current}
@@ -702,9 +703,9 @@ function usePostActions({ post, detail, replyCount }) {
           active={!!current.liked}
           toggle={toggle}
         />
-        {stage && metrics.views != null && (
+        {((mode === "feed" && feedViews) || (stage && metrics.views != null)) && (
           <span
-            className="inline-flex h-9 items-center max-[420px]:hidden"
+            className={"inline-flex h-9 items-center" + (stage ? " max-[420px]:hidden" : "")}
             title="抓取时的浏览量"
           >
             <Icon icon="lucide:chart-no-axes-column" size={size} />
@@ -740,7 +741,7 @@ function usePostActions({ post, detail, replyCount }) {
     );
   }
 
-  return { renderActions, error, bookmark, share };
+  return { renderActions, error, bookmark, share, feedViews };
 }
 
 function ClipActions({ post, mode }) {
@@ -771,7 +772,7 @@ function PostCard({
     rememberPostOrigin(card, href);
     return openPost(href, post, quote, hash);
   }
-  const { renderActions, error, bookmark, share } = usePostActions({
+  const { renderActions, error, bookmark, share, feedViews } = usePostActions({
     post,
     detail,
     replyCount,
@@ -840,15 +841,6 @@ function PostCard({
                   {shortDate(createdAt)}
                 </time>
               </Link>
-              {metrics.views > 0 && (
-                <span
-                  title="抓取时的浏览量"
-                  className="inline-flex shrink-0 items-center max-[420px]:hidden"
-                >
-                  <Icon icon="lucide:chart-no-axes-column" size={15} />
-                  <SnapshotCount value={metrics.views} label="浏览" />
-                </span>
-              )}
             </>
           )}
         </div>
@@ -950,7 +942,10 @@ function PostCard({
       )}
       <footer
         className={
-          "post-actions -mx-2 grid grid-cols-[repeat(4,minmax(0,1fr))_36px] items-center text-secondary " +
+          "post-actions grid items-center text-secondary " +
+          (feedViews
+            ? "@container/metrics -mx-2 grid-cols-[repeat(5,minmax(0,1fr))_36px] max-[360px]:-mx-4 max-[360px]:grid-cols-[repeat(4,minmax(0,1fr))_36px_36px] "
+            : "-mx-2 grid-cols-[repeat(4,minmax(0,1fr))_36px] ") +
           (detail ? "mt-4 h-12 border-t border-line px-1" : "mt-3 h-5")
         }
       >

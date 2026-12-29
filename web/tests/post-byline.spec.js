@@ -68,3 +68,24 @@ for (const role of ["admin", "user"]) {
     }
   });
 }
+
+test("主页只在底栏展示浏览量，缺少浏览量时保留五项，详情只显示一次", async ({ page }) => {
+  await archive(page, "user");
+  await page.goto("/");
+  const row = page.locator('article[data-post-id="125"]');
+  const chart = row.getByTitle("抓取时的浏览量", { exact: true });
+  await expect(chart).toHaveCount(1);
+  await expect(row.locator("footer").getByTitle("抓取时的浏览量")).toBeVisible();
+  await page.setViewportSize({ width: 390, height: 810 });
+  const count = chart.getByTitle("抓取时的浏览数 12,345,678");
+  await expect(count).toBeVisible();
+  expect(await count.evaluate((el) => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
+  const plain = page.locator('article[data-post-id="124"] footer');
+  await expect(plain.locator("svg:visible")).toHaveCount(5);
+  await expect(plain.getByTitle("抓取时的浏览量")).toHaveCount(0);
+  await page.goto("/posts/125");
+  const detail = page.locator("#focused-post");
+  await expect(detail.getByTitle("抓取时的浏览量")).toHaveCount(1);
+  await expect(detail.getByTitle("抓取时的浏览量")).toContainText("次查看");
+  await expect(detail.locator("footer svg:visible")).toHaveCount(5);
+});
