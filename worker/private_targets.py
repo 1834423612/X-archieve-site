@@ -5,10 +5,11 @@ import re
 from .evidence import is_recommendation
 from .provider_limit import MIRROR, OFFICIAL, POOL
 
-# Rank all manual jobs before filtering errors. A later public success, pause,
-# deletion or ambiguous failure supersedes an older private observation.
+# Start from the few paused subjects and reject them if ANY newer manual
+# observation exists, even a public success or an ambiguous failure. Do not
+# sort all completed timeline payloads on every dashboard poll.
 _CANDIDATES = """
-WITH manual AS (
+WITH manual AS NOT MATERIALIZED (
     SELECT job_id,job_type,payload,state,last_error_code,updated_at,
            CASE WHEN job_type='timeline' THEN lower(payload->>'handle')
                 ELSE payload->>'id' END AS target
@@ -17,12 +18,9 @@ WITH manual AS (
       AND parent_job_id IS NULL AND NOT starts_with(dedupe_key,'enrich:')
       AND NOT payload ?| ARRAY['mark','recoveryRoute','replyQueue']
       AND payload->>'backlog' IS DISTINCT FROM 'true'
-), latest AS (
-    SELECT DISTINCT ON (job_type,target) * FROM manual
-    ORDER BY job_type,target,updated_at DESC,job_id DESC
 )
 SELECT j.*,t.user_id AS tracked_uid,t.capture_policy,a.user_id AS observed_uid,p.author_user_id AS author_uid
-FROM latest j
+FROM manual j
 LEFT JOIN targets t ON j.job_type='timeline' AND t.handle=j.target
 LEFT JOIN remote_accounts a ON a.handle=t.handle
     AND (a.resolved_at IS NULL OR a.resolved_at>=j.updated_at)
@@ -30,6 +28,8 @@ LEFT JOIN posts p ON j.job_type='status' AND p.post_id=j.target
 LEFT JOIN remote_posts r ON r.post_id=p.post_id
 LEFT JOIN source_progress s ON s.scope=coalesce(j.payload->>'scope',j.job_id::text)||':fxembed'
 WHERE j.state='paused' AND (%(id)s::text IS NULL OR j.job_id::text=%(id)s)
+  AND NOT EXISTS (SELECT FROM manual n WHERE n.job_type=j.job_type AND n.target=j.target
+      AND (n.updated_at,n.job_id)>(j.updated_at,j.job_id))
   AND NOT EXISTS(SELECT FROM exclusions e WHERE e.post_id IN
       (j.payload->>'id',j.payload->>'anchorPostId'))
   AND NOT j.payload ?| ARRAY['replyRechecks','replyHandle','replyOwnerId']

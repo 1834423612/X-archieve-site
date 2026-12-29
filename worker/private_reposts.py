@@ -12,11 +12,11 @@ from .sources import convert
 # Only the older adapter put "转自 @..." into a wrapper. A genuinely
 # unavailable original is never a reason to restart or request another page.
 _LEGACY = """FROM private_fx_items i
-    JOIN timeline_events e ON e.displayed_post_id=i.post_id AND e.source_event_id=i.post_id
+    JOIN timeline_events e ON e.displayed_post_id=i.post_id
     JOIN posts w ON w.post_id=i.post_id AND w.author_user_id=e.owner_user_id
     JOIN post_versions v ON v.version_id=w.selected_version_id
     JOIN private_fx_progress progress ON progress.job_id=i.job_id AND progress.author_uid=e.owner_user_id
-    WHERE progress.kind='timeline' AND e.event_kind='repost'
+    WHERE progress.kind='timeline' AND e.event_kind='repost' AND e.source_event_id=e.displayed_post_id
       AND NOT w.is_stub AND starts_with(v.full_text,'转自 @')"""
 PENDING = f"""CASE WHEN p.kind='timeline'
     AND NOT (p.parked ? 'legacy-reposts' OR p.other_mode #> '{{parked,legacy-reposts}}' IS NOT NULL)

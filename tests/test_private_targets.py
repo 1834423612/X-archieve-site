@@ -285,6 +285,21 @@ class PrivateTargets(TestCase):
         self.db.execute("UPDATE targets SET user_id='92' WHERE handle='folio'")
         self.assertIsNone(self.targets.lookup(self.db, account))
 
+    def test_dashboard_does_not_sort_entire_history_to_find_a_paused_subject(self):
+        active = self.fail(self.start("status", "77", "old"), {"code": 403, "reason": "private"})
+        self.db.execute("""INSERT INTO jobs(job_type,state,dedupe_key,payload)
+              SELECT 'status','succeeded',n::text,jsonb_build_object('source','fxembed','id',n::text)
+              FROM generate_series(200,700) n""")
+        self.assertEqual([t["id"] for t in self.targets.list_targets(self.db)], [active])
+        plan = self.db.execute(
+            "EXPLAIN (ANALYZE, FORMAT JSON) " + self.targets._CANDIDATES, {"id": None}
+        ).fetchone()["QUERY PLAN"][0]["Plan"]
+        nodes = [plan]
+        for node in nodes:
+            if node["Node Type"] in ("Sort", "Incremental Sort"):
+                self.assertLess(node["Actual Rows"], 500, "Historical jobs should not be ranked")
+            nodes.extend(node.get("Plans", []))
+
     def test_appearing_only_as_comment_or_import_never_grants_manual_access(self):
         for value, fields in (
             ("mark", {"mark": "bookmark"}),

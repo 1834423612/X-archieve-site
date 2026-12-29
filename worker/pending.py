@@ -65,33 +65,54 @@ HIDDEN = """j.payload ? 'retiredReason' OR (j.state<>'succeeded' AND (""" + TERM
 # Compute evidence for each bound identity once, not with a full job scan
 # per historical tab. An old check cannot satisfy an unrelated future scan.
 COVERAGE_HISTORY = """LEFT JOIN (
-    SELECT h.payload->>'handle' AS handle,h.payload->>'anchorUserId' AS uid,
-           max(q.last_at) AS checked,
-           max(h.job_id) FILTER (WHERE h.payload ? 'headRoute' AND h.state='succeeded'
-               AND h.payload->>'backlog' IS DISTINCT FROM 'true') AS latest_head
-    FROM jobs h LEFT JOIN queue_job_sources q ON q.job_id=h.job_id
+    -- Materialize only the narrow keys and flags. Estimating both JSON
+    -- predicates on jobs before joining severely undercounts bound owners.
+    WITH owners AS MATERIALIZED (
+        SELECT h.job_id,h.payload->>'handle' AS handle,h.payload->>'anchorUserId' AS uid,
+            h.payload->>'source'='fxembed' AND h.payload ? 'anchorUserId' AS bound,
+            h.payload ? 'headRoute' AND h.state='succeeded'
+            AND h.payload->>'backlog' IS DISTINCT FROM 'true' AS head
+        FROM jobs h WHERE h.job_type='timeline'
+    )
+    SELECT h.handle,h.uid,max(q.last_at) AS checked,max(h.job_id) FILTER (WHERE h.head) AS latest_head
+    FROM owners h LEFT JOIN queue_job_sources q ON q.job_id=h.job_id
         AND q.source IN ('pool','mirror') AND q.last_route='replies' AND q.last_ok
-    WHERE h.job_type='timeline' AND h.payload->>'source'='fxembed'
-        AND h.payload ? 'anchorUserId'
-    GROUP BY 1,2
+    WHERE h.bound GROUP BY h.handle,h.uid
 ) checks ON j.job_type='timeline' AND checks.handle=j.payload->>'handle'
      AND checks.uid=j.payload->>'anchorUserId'"""
 
+_LISTING = "{p}.state IN ('media_only','posts_only')"
+_PARTIAL = """{p}.state='partial_scan' OR {p}.reply_state='partial'
+    OR ({p}.reply_state='status_only' AND {p}.reported_replies IS DISTINCT FROM 0)"""
 
-def needs_coverage(progress):
+# Project just the incomplete keys once. A join on the full progress table
+# otherwise does a primary-key lookup for every historical task.
+GAPS = f"""gaps AS MATERIALIZED (
+    SELECT scope, ({_LISTING.format(p="sp")}) AS listing, cursor IS NULL AS ended
+    FROM source_progress sp WHERE {_LISTING.format(p="sp")} OR {_PARTIAL.format(p="sp")}
+)"""
+
+
+def needs_coverage(progress=None):
     # An exhausted tab with a bounded cross-check is still *partial* in
     # source_progress. It is no longer an actionable repair. Keep true
     # continuation checkpoints, including historical partial_scan cursors.
+    if progress:
+        listing = _LISTING.format(p=progress)
+        ended = f"{progress}.cursor IS NULL"
+        partial = _PARTIAL.format(p=progress)
+    else:
+        listing = "t.scope IN (SELECT scope FROM gaps WHERE listing)"
+        ended = "t.scope IN (SELECT scope FROM gaps WHERE ended)"
+        partial = "t.scope IN (SELECT scope FROM gaps)"
     return f"""NOT j.payload ? 'coverageFollowup' AND CASE
-        WHEN {progress}.state IN ('media_only','posts_only') THEN
+        WHEN {listing} THEN
             NOT j.payload ? 'coverageReview'
             AND (checks.checked IS NULL OR checks.checked<j.created_at-interval '10 minutes')
-            AND NOT (coalesce(j.payload->>'backlog'='true',false) AND {progress}.cursor IS NULL
+            AND NOT (coalesce(j.payload->>'backlog'='true',false) AND {ended}
                 AND coalesce(checks.latest_head>j.job_id,false))
             AND NOT ({SUSPENDED})
-        WHEN {progress}.state='partial_scan' OR {progress}.reply_state='partial'
-            OR ({progress}.reply_state='status_only' AND {progress}.reported_replies IS DISTINCT FROM 0)
-            THEN NOT ({TERMINAL})
+        WHEN {partial} THEN NOT ({TERMINAL})
         ELSE false END"""
 
 

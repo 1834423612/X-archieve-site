@@ -506,44 +506,52 @@ def dashboard(db, args, *, private=None):
     activity = {"running": 0, "queued": 0, "retrying": 0, "nextRetryAt": None, "nextQueuedAt": None}
     pool_enabled = pool_client.enabled()
     mirror_enabled = bool(secondary_origin())
-    breakdown = dict(fresh=0, continuing=0, queuedCooling=0, retryCooling=0, retryScheduled=0,
-                     retryDue=0, queuedDue=0, history=0, replies=0, accounts=0, timelines=0)
-    # Compute the latest ordinary job on narrow keys. Sorting the joined
-    # payloads for row_number() spills to disk on both dashboard queries.
-    visible = """WITH classified AS MATERIALIZED (
-        SELECT t.*,
+    breakdown = {
+        "fresh": 0, "continuing": 0, "queuedCooling": 0, "retryCooling": 0, "retryScheduled": 0,
+        "retryDue": 0, "queuedDue": 0, "history": 0, "replies": 0, "accounts": 0, "timelines": 0,
+    }
+    # Scan jobs directly. Joining collection_tasks (a view of jobs) back to
+    # jobs caused a second heap lookup per archived task. Retain narrow keys
+    # for eligibility and paging, and read the full view only for listed IDs.
+    advanced = """(coalesce(p.pages,0)>0 OR p.cursor IS NOT NULL
+        OR coalesce(j.payload->'pool' ?| ARRAY['pages','profile'],false)
+        OR coalesce(j.payload->'mirror'->>'state' IN ('profile','supplement'),false))"""
+    visible = "WITH " + pending.GAPS + """, classified AS MATERIALIZED (
+        SELECT j.job_id,j.updated_at,j.state AS job_state,t.provider,t.mode,t.target,
+            CASE WHEN j.state='ready' THEN t.scope END AS scope,
             gate.preferred,
-            (coalesce(sp.pages,0)>0 OR sp.cursor IS NOT NULL
-                OR coalesce(j.payload->'pool' ?| ARRAY['pages','profile'],false)
-                OR coalesce(j.payload->'mirror'->>'state' IN ('profile','supplement'),false)) AS advanced,
             -- The public pool can page its own post and media lists.
             -- Conversation work uses the pool only for the first page.
-            CASE WHEN gate.preferred OR (t.provider='fxembed' AND t.job_state='leased' AND starts_with(j.lease_owner,'pool-'))
+            CASE WHEN gate.preferred OR (t.provider='fxembed' AND j.state='leased' AND starts_with(j.lease_owner,'pool-'))
                 THEN 'fxembed_pool'
             WHEN t.provider='fxembed' AND (
-                (t.job_state='leased' AND starts_with(j.lease_owner,'mirror-'))
+                (j.state='leased' AND starts_with(j.lease_owner,'mirror-'))
                 OR (%s AND t.mode='status' AND j.payload->>'mirrorCursor'='true'
-                    AND sp.cursor IS NOT NULL AND t.job_state<>'succeeded'))
+                    AND j.state<>'succeeded' AND EXISTS (
+                        SELECT FROM source_progress pin WHERE pin.scope=t.scope AND pin.cursor IS NOT NULL)))
                 THEN 'fxembed_mirror' ELSE t.provider END AS active_provider,
-            (t.job_state='ready' AND NOT gate.preferred AND t.last_error_code IS NOT NULL AND j.attempts>0
-                AND t.last_error_code NOT IN ('page_budget','route_cooling')) AS retry,
-            CASE WHEN t.job_state='succeeded' AND (""" + pending.needs_coverage("sp") + """)
-                 THEN 'partial' ELSE t.job_state END AS bucket,
+            (j.state='ready' AND NOT gate.preferred AND j.last_error_code IS NOT NULL AND j.attempts>0
+                AND j.last_error_code NOT IN ('page_budget','route_cooling')) AS retry,
+            CASE WHEN j.state='succeeded' AND (""" + pending.needs_coverage() + """)
+                 THEN 'partial' ELSE j.state END AS bucket,
             coalesce(j.payload->>'backlog'='true',false) OR t.mode='window' AS independent
-        FROM collection_tasks t JOIN jobs j USING(job_id)
-        LEFT JOIN source_progress sp ON sp.scope=t.scope
+        FROM jobs j
+        CROSS JOIN LATERAL (SELECT j.job_type AS mode,j.payload->>'source' AS provider,
+            coalesce(j.payload->>'handle',j.payload->>'id') AS target,
+            coalesce(j.payload->>'scope',j.job_id::text)||':'||(j.payload->>'source') AS scope) t
         """ + pending.COVERAGE_HISTORY + """
-        CROSS JOIN LATERAL (SELECT coalesce(%s AND t.provider='fxembed' AND t.job_state='ready'
+        CROSS JOIN LATERAL (SELECT coalesce(%s AND j.state='ready' AND t.provider='fxembed'
             AND t.mode='timeline' AND j.payload->'pool' ? 'next'
             AND j.payload->'pool'->>'route'=coalesce(j.payload->>'profileRoute','replies')
             AND CASE WHEN j.payload->'pool'->>'holdUntil' ~ '^[0-9]{1,12}$'
                      THEN (j.payload->'pool'->>'holdUntil')::bigint>extract(epoch FROM now())
                      ELSE false END
             AND NOT EXISTS (SELECT FROM provider_cooldowns WHERE provider='fxembed_pool' AND retry_at>now())
-            AND t.last_error_code IS DISTINCT FROM 'http_403',false) AS preferred) gate
-        WHERE t.last_error_code IS DISTINCT FROM 'merged_sweep'
+            AND j.last_error_code IS DISTINCT FROM 'http_403',false) AS preferred) gate
+        WHERE j.job_type IN ('timeline','window','status')
+          AND j.last_error_code IS DISTINCT FROM 'merged_sweep'
           AND NOT (""" + pending.HIDDEN + """)
-          AND NOT t.job_id=ANY(%s::bigint[])
+          AND NOT j.job_id=ANY(%s::bigint[])
           AND NOT (t.mode='timeline' AND lower(t.target)=ANY(%s::text[]))
           AND NOT (t.mode='status' AND EXISTS (SELECT FROM exclusions e WHERE e.post_id=t.target))
     ), visible AS MATERIALIZED (
@@ -561,11 +569,11 @@ def dashboard(db, args, *, private=None):
     hidden = (mirror_enabled, pool_enabled, *hidden)
     waits = "greatest(c.retry_at,h.retry_at,public_hold_until(j.payload))"
     run_after = f"greatest(CASE WHEN r.preferred THEN now() ELSE j.run_after END,{waits})"
-    # Only ready jobs need progress and cooldown lookups. Keep both groups in
-    # one snapshot so a lease change cannot count a task twice.
-    for row in db.execute(
+    # Both totals and page selection consume one classification. Clamp the
+    # offset in SQL so a shrinking queue never needs a second page request.
+    jobs = db.execute(
         visible
-        + f"""
+        + f""", summary AS (
         SELECT bucket AS job_state,false AS retry,count(*) n,NULL AS next_at,
                count(*) FILTER (WHERE active_provider='fxembed') AS official,
                count(*) FILTER (WHERE active_provider='fxembed_mirror') AS mirror,
@@ -574,18 +582,111 @@ def dashboard(db, args, *, private=None):
         FROM visible WHERE job_state<>'ready' GROUP BY bucket
         UNION ALL
         SELECT r.job_state,r.retry,count(*) n,min({run_after}) AS next_at,0,0,0,
-               count(*) FILTER (WHERE r.advanced),
+               count(*) FILTER (WHERE {advanced}),
                count(*) FILTER (WHERE {waits}>now()),
                count(*) FILTER (WHERE {run_after}<=now()),
                count(*) FILTER (WHERE j.payload->>'backlog'='true'),
                count(*) FILTER (WHERE j.payload ?| ARRAY['replyQueue','replyRechecks']),
                count(DISTINCT r.target) FILTER (WHERE r.mode='timeline'),count(*) FILTER (WHERE r.mode='timeline')
         FROM visible r JOIN jobs j ON j.job_id=r.job_id AND j.state='ready'
-        LEFT JOIN source_progress p ON p.scope=r.scope AND r.mode='timeline' AND p.cursor IS NOT NULL
+        LEFT JOIN source_progress p ON p.scope=r.scope
         {cooldowns}
-        WHERE r.job_state='ready' GROUP BY GROUPING SETS ((r.job_state,r.retry),())""",
-        hidden,
-    ):
+        WHERE r.job_state='ready' GROUP BY GROUPING SETS ((r.job_state,r.retry),())
+      ), matching AS MATERIALIZED (
+        SELECT job_id,updated_at FROM visible
+        WHERE (%s OR bucket=ANY(%s) OR (%s AND retry) OR (%s AND job_state='leased')
+               OR (%s AND job_state='ready' AND NOT retry))
+      ), recent AS (
+        SELECT job_id FROM matching ORDER BY updated_at DESC,job_id DESC LIMIT %s
+        OFFSET (SELECT least(%s,greatest(count(*)-1,0)/%s*%s) FROM matching)
+      ), current_work AS (
+        SELECT DISTINCT ON (active_provider) job_id FROM visible
+        WHERE job_state='leased' AND active_provider IN ('fxembed','fxembed_pool','fxembed_mirror')
+        ORDER BY active_provider,updated_at DESC,job_id DESC
+      ), listed AS MATERIALIZED (
+        SELECT v.*,recent.job_id IS NOT NULL AS on_page FROM visible v LEFT JOIN recent USING(job_id)
+        WHERE recent.job_id IS NOT NULL OR v.job_id=ANY(%s::bigint[]) OR v.job_id IN (SELECT job_id FROM current_work)
+        -- Tell the planner the bound before joining profiles, posts and progress.
+        -- At most one page, every watched ID and one row per public source.
+        LIMIT %s
+      ), details AS (
+      SELECT r.job_id::text id,r.mode,r.target,r.provider,r.job_state state,j.last_error_code error,
+             j.payload->'publicReview'->'denied' AS review_denied,
+             CASE WHEN j.last_error_code='reply_scope_changed' AND j.payload ? 'replyQueue'
+               THEN CASE
+                 WHEN EXISTS (SELECT FROM remote_posts rp WHERE rp.post_id=r.target AND rp.resolved_at IS NULL)
+                   THEN 'unavailable'
+                 WHEN EXISTS (SELECT FROM public_reply_targets rp WHERE rp.post_id=r.target
+                      AND rp.user_id=j.payload->>'userId' AND rp.handle=j.payload->>'replyHandle')
+                   THEN 'eligible'
+                 ELSE 'inactive' END END AS "replyScope",
+             public_hold_until(j.payload) IS NOT NULL AS "targetLimited",
+             (j.last_error_code='source_check' AND
+                 (j.payload->'publicReview'->>'until')::bigint>extract(epoch FROM now())) AS checking,
+             r.on_page,r.preferred,{advanced} AS "hasProgress",
+             {run_after}>now() AS waiting,coalesce({waits}>now(),false) AS blocked,
+             j.payload->'pool'->>'route' AS pool_route,coalesce(j.payload->'pool' ? 'next',false) AS pool_more,
+             (j.payload->'pool'->>'pages')::int AS pool_pages,coalesce((j.payload->'pool'->>'added')::int,0) AS pool_added,
+             CASE WHEN j.payload->'pool'->>'retryAt' ~ '^[0-9]{{1,12}}$'
+                  THEN to_timestamp((j.payload->'pool'->>'retryAt')::bigint) END AS pool_retry,
+             CASE r.active_provider WHEN 'fxembed_pool' THEN 'pool'
+                 WHEN 'fxembed_mirror' THEN 'mirror'
+                 WHEN 'fxembed' THEN 'official' END AS "requestSource",
+             r.retry AS "autoRetry", j.payload->'mirror' AS mirror,
+             r.bucket='partial' AS "needsCoverage",
+             CASE WHEN r.bucket='partial' AND t.state='waiting' THEN t.next_sync END AS "nextSync",
+             j.payload->'replyRechecks' AS "replyRechecks",
+             j.payload->>'coverageCheck' AS "coverageCheck",
+             NULL::timestamptz AS "recheckAfter",
+             j.payload ? 'replyQueue' AS "replyQueue", j.payload->'replyExpected' AS "replyExpected",
+             h.retry_at AS "routeCoolingUntil",
+             r.updated_at AS "updatedAt",{run_after} AS "runAfter",j.attempts,j.max_attempts AS "maxAttempts",
+             task.requested_from AS "requestedFrom",task.requested_until AS "requestedUntil",
+             p.state AS progress,coalesce(p.pages,0) pages,p.observed_from AS "observedFrom",p.observed_until AS "observedUntil",
+             p.endpoint,p.reply_count AS "replyCount",p.direct_reply_count AS "directReplyCount",
+             p.reported_replies AS "reportedReplies",p.reply_state AS "replyState",
+             j.payload->'reportedStatuses' AS "reportedStatuses",
+             j.payload->'reportedMedia' AS "reportedMedia",
+             j.payload->>'recoveryRoute' AS "recoveryRoute",
+             a.id author_id,a.handle author_handle,a.name author_name,profile_media(a.id,'avatar') author_avatar,
+             a.profile author_profile,
+             (EXISTS(SELECT FROM protected_authors pa WHERE pa.user_id=coalesce(a.id,t.user_id))
+              OR (t.user_id IS NULL AND EXISTS(SELECT FROM remote_accounts ra
+                  WHERE ra.handle=t.handle AND ra.reason='protected' AND ra.resolved_at IS NULL))) author_protected,
+             CASE WHEN r.mode='timeline' AND j.payload ? 'anchorUserId' THEN
+               (SELECT count(DISTINCT displayed_post_id) FROM timeline_events
+                 WHERE owner_user_id=(j.payload->>'anchorUserId')) END AS "archivedPosts",
+             root.post_id IS NOT NULL AS saved
+      FROM listed r JOIN jobs j USING(job_id) JOIN collection_tasks task USING(job_id)
+      LEFT JOIN source_progress p ON p.scope=task.scope
+      {cooldowns}
+      LEFT JOIN posts root ON r.mode='status' AND root.post_id=r.target AND NOT root.is_stub
+      LEFT JOIN targets t ON r.mode<>'status' AND t.handle=r.target
+      LEFT JOIN current_authors a ON a.id=CASE WHEN r.mode='status' THEN root.author_user_id
+          ELSE coalesce(j.payload->>'anchorUserId',j.payload->>'userId',t.user_id) END
+      )
+      SELECT CASE WHEN row_number() OVER by_recency=1 THEN (SELECT json_agg(summary) FROM summary) END AS totals,
+             details.*
+      FROM (VALUES (1)) AS always(one) LEFT JOIN details ON true
+      WINDOW by_recency AS (ORDER BY details."updatedAt" DESC,details.id::bigint DESC)
+      ORDER BY details."updatedAt" DESC,details.id::bigint DESC""",
+        (
+            *hidden,
+            selected == "all",
+            STATES.get(selected, []),
+            selected == "retry",
+            selected == "running",
+            selected == "queued",
+            PAGE_SIZE,
+            (int(page) - 1) * PAGE_SIZE,
+            PAGE_SIZE,
+            PAGE_SIZE,
+            watch,
+            PAGE_SIZE + len(watch) + len(running_sources),
+        ),
+    ).fetchall()
+    # Send the aggregate exactly once, even for a filter with no matching row.
+    for row in jobs[0]["totals"]:
         if row["job_state"] is None:
             breakdown.update(accounts=row["accounts"], timelines=row["timelines"])
             continue
@@ -602,7 +703,7 @@ def dashboard(db, args, *, private=None):
                 breakdown.update(continuing=row["advanced"], fresh=row["n"]-row["advanced"],
                                  queuedCooling=row["cooling"], queuedDue=row["due"])
             activity["retrying" if row["retry"] else "queued"] = row["n"]
-            activity["nextRetryAt" if row["retry"] else "nextQueuedAt"] = row["next_at"].isoformat()
+            activity["nextRetryAt" if row["retry"] else "nextQueuedAt"] = datetime.fromisoformat(row["next_at"]).isoformat()
         for key, states in STATES.items():
             if row["job_state"] in states:
                 counts[key] += row["n"]
@@ -611,87 +712,12 @@ def dashboard(db, args, *, private=None):
     total = activity[partial_tabs[selected]] if selected in partial_tabs else counts[selected]
     pages = max(1, (total + PAGE_SIZE - 1) // PAGE_SIZE)
     page = min(int(page), pages)
-    jobs = db.execute(
-        sql.SQL("{visible}"
-        + f""", recent AS (SELECT * FROM visible
-        WHERE (%s OR bucket=ANY(%s) OR (%s AND retry) OR (%s AND job_state='leased')
-               OR (%s AND job_state='ready' AND NOT retry))
-        ORDER BY updated_at DESC,job_id DESC LIMIT %s OFFSET %s), current_work AS (
-           SELECT DISTINCT ON (active_provider) job_id FROM visible WHERE job_state='leased'
-           ORDER BY active_provider,updated_at DESC,job_id DESC
-        ), listed AS (
-           SELECT *,true AS on_page FROM recent UNION ALL
-           SELECT *,false FROM visible v WHERE (job_id=ANY(%s::bigint[]) OR job_id IN (SELECT job_id FROM current_work))
-              AND NOT EXISTS (SELECT FROM recent z WHERE z.job_id=v.job_id))
-      SELECT r.job_id::text id,r.mode,r.target,r.provider,r.job_state state,r.last_error_code error,
-             j.payload->'publicReview'->'denied' AS review_denied,
-             CASE WHEN r.last_error_code='reply_scope_changed' AND j.payload ? 'replyQueue'
-               THEN CASE
-                 WHEN EXISTS (SELECT FROM remote_posts rp WHERE rp.post_id=r.target AND rp.resolved_at IS NULL)
-                   THEN 'unavailable'
-                 WHEN EXISTS (SELECT FROM public_reply_targets rp WHERE rp.post_id=r.target
-                      AND rp.user_id=j.payload->>'userId' AND rp.handle=j.payload->>'replyHandle')
-                   THEN 'eligible'
-                 ELSE 'inactive' END END AS "replyScope",
-             public_hold_until(j.payload) IS NOT NULL AS "targetLimited",
-             (r.last_error_code='source_check' AND
-                 (j.payload->'publicReview'->>'until')::bigint>extract(epoch FROM now())) AS checking,
-             r.on_page,r.preferred,r.advanced AS "hasProgress",
-             {run_after}>now() AS waiting,coalesce({waits}>now(),false) AS blocked,
-             j.payload->'pool'->>'route' AS pool_route,coalesce(j.payload->'pool' ? 'next',false) AS pool_more,
-             (j.payload->'pool'->>'pages')::int AS pool_pages,coalesce((j.payload->'pool'->>'added')::int,0) AS pool_added,
-             CASE WHEN j.payload->'pool'->>'retryAt' ~ '^[0-9]{{{{1,12}}}}$'
-                  THEN to_timestamp((j.payload->'pool'->>'retryAt')::bigint) END AS pool_retry,
-             CASE r.active_provider WHEN 'fxembed_pool' THEN 'pool'
-                 WHEN 'fxembed_mirror' THEN 'mirror'
-                 WHEN 'fxembed' THEN 'official' END AS "requestSource",
-             r.retry AS "autoRetry", j.payload->'mirror' AS mirror,
-             r.bucket='partial' AS "needsCoverage",
-             CASE WHEN r.bucket='partial' AND t.state='waiting' THEN t.next_sync END AS "nextSync",
-             j.payload->'replyRechecks' AS "replyRechecks",
-             j.payload->>'coverageCheck' AS "coverageCheck",
-             NULL::timestamptz AS "recheckAfter",
-             j.payload ? 'replyQueue' AS "replyQueue", j.payload->'replyExpected' AS "replyExpected",
-             h.retry_at AS "routeCoolingUntil",
-             r.updated_at AS "updatedAt",{run_after} AS "runAfter",j.attempts,j.max_attempts AS "maxAttempts",
-             r.requested_from AS "requestedFrom",r.requested_until AS "requestedUntil",
-             p.state AS progress,coalesce(p.pages,0) pages,p.observed_from AS "observedFrom",p.observed_until AS "observedUntil",
-             p.endpoint,p.reply_count AS "replyCount",p.direct_reply_count AS "directReplyCount",
-             p.reported_replies AS "reportedReplies",p.reply_state AS "replyState",
-             j.payload->'reportedStatuses' AS "reportedStatuses",
-             j.payload->'reportedMedia' AS "reportedMedia",
-             j.payload->>'recoveryRoute' AS "recoveryRoute",
-             a.id author_id,a.handle author_handle,a.name author_name,profile_media(a.id,'avatar') author_avatar,
-             a.profile author_profile,
-             (EXISTS(SELECT FROM protected_authors pa WHERE pa.user_id=coalesce(a.id,t.user_id))
-              OR (t.user_id IS NULL AND EXISTS(SELECT FROM remote_accounts ra
-                  WHERE ra.handle=t.handle AND ra.reason='protected' AND ra.resolved_at IS NULL))) author_protected,
-             CASE WHEN r.mode='timeline' AND j.payload ? 'anchorUserId' THEN
-               (SELECT count(DISTINCT displayed_post_id) FROM timeline_events
-                 WHERE owner_user_id=(j.payload->>'anchorUserId')) END AS "archivedPosts",
-             root.post_id IS NOT NULL AS saved
-      FROM listed r JOIN jobs j USING(job_id) LEFT JOIN source_progress p ON p.scope=r.scope
-      {cooldowns}
-      LEFT JOIN posts root ON r.mode='status' AND root.post_id=r.target AND NOT root.is_stub
-      LEFT JOIN targets t ON r.mode<>'status' AND t.handle=r.target
-      LEFT JOIN current_authors a ON a.id=CASE WHEN r.mode='status' THEN root.author_user_id
-          ELSE coalesce(j.payload->>'anchorUserId',j.payload->>'userId',t.user_id) END
-      ORDER BY r.updated_at DESC,r.job_id DESC""").format(visible=sql.SQL(visible)),
-        (
-            *hidden,
-            selected == "all",
-            STATES.get(selected, []),
-            selected == "retry",
-            selected == "running",
-            selected == "queued",
-            PAGE_SIZE,
-            (page - 1) * PAGE_SIZE,
-            watch,
-        ),
-    ).fetchall()
     primary, watched = [], []
     current_work = {}
     for job in jobs:
+        if job["id"] is None:
+            continue
+        del job["totals"]
         _describe_job(job)
         source = job["requestSource"]
         if job["state"] == "leased" and source and source not in current_work:
