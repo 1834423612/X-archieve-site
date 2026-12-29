@@ -337,11 +337,18 @@ def _totals():
 
 def _accumulate(total, row, minute=None):
     source = total["sources"][row["source"]]
+    succeeded = row["requests"] - row["failed"]
+    if minute is not None:
+        # queue_source_minutes has one row per (minute, source). Expose
+        # only bar counts, not the last request or task details.
+        minute["sources"][row["source"]] = {
+            "requests": row["requests"], "succeeded": succeeded, "failed": row["failed"]
+        }
     for counts in (total, source, minute):
         if counts is None:
             continue
         counts["requests"] += row["requests"]
-        counts["succeeded"] += row["requests"] - row["failed"]
+        counts["succeeded"] += succeeded
         counts["failed"] += row["failed"]
         counts["limited"] += row["limited"]
         for column, field in _LISTING.items():
@@ -367,7 +374,7 @@ def dashboard(db, jobs):
     trend = {}
     for n in range(WINDOW):
         at = (data["since"] + timedelta(minutes=n)).isoformat()
-        trend[at] = {"at": at, **_counts(), "created": 0, "completed": 0}
+        trend[at] = {"at": at, **_counts(), "sources": {}, "created": 0, "completed": 0}
     totals = _totals()
     for row in data["sources"] or []:
         _accumulate(totals, row, trend[row["minute"]])

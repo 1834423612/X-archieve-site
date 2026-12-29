@@ -68,6 +68,32 @@ class QueueMetrics(TestCase):
         queue_metrics.flush(force=True)
         return queue_metrics.dashboard(self.db, self.rows)
 
+    def test_minute_trend_breaks_down_reads_by_source_without_doubling_totals(self):
+        self.db.execute("""
+            INSERT INTO queue_source_minutes
+                (minute,source,requests,failed,limited,saved_pages,added,last_at,last_route,last_status,last_ok)
+            SELECT date_trunc('minute',now()) - age * interval '1 minute',
+                source,requests,failed,0,0,0,now(),'media',200,true
+            FROM (VALUES (2,'official',4,1),(2,'pool',2,0),(2,'mirror',1,1),
+                         (1,'official',5,2)) AS readings(age,source,requests,failed)
+        """)
+        data = self.read()
+        older, newer = [minute for minute in data["trend"] if minute["requests"]]
+        self.assertEqual(older["sources"], {
+            "official": {"requests": 4, "succeeded": 3, "failed": 1},
+            "pool": {"requests": 2, "succeeded": 2, "failed": 0},
+            "mirror": {"requests": 1, "succeeded": 0, "failed": 1},
+        })
+        self.assertEqual(newer["sources"], {
+            "official": {"requests": 5, "succeeded": 3, "failed": 2},
+        })
+        self.assertEqual((data["requests"], data["succeeded"], data["failed"]), (12, 8, 4))
+        for minute in data["trend"]:
+            if not minute["requests"]:
+                self.assertEqual(minute["sources"], {})
+            for field in ("requests", "succeeded", "failed"):
+                self.assertEqual(minute[field], sum(s[field] for s in minute["sources"].values()))
+
     def test_pool_article_pages_count_empty_and_new_separately(self):
         with queue_metrics.track(self.job):
             for added in (0, 2):

@@ -598,3 +598,104 @@ test("跟踪上限、短暂刷新失败与取消操作不会遗留过时的行",
   );
   await expect(rows.first()).toHaveAttribute("data-job-id", "2");
 });
+
+for (const width of [320, 1376]) {
+  test.describe("来源表现图表 " + width, () => {
+    test.use({ hasTouch: width === 320 });
+    test("每分钟按来源堆叠，明细、颜色和请求数一致", async ({ page }) => {
+      await page.setViewportSize({ width, height: 900 });
+      await page.emulateMedia({ reducedMotion: "reduce" });
+      const { live } = await setup(page);
+      if (width === 320)
+        await page.getByRole("button", { name: "查看来源表现" }).click();
+      const report = page.getByRole("region", { name: "来源表现" });
+      const graph = report.getByRole("group", { name: "逐分钟查看请求结果" });
+      const legend = report.getByRole("group", { name: "各来源请求数" });
+      // A cached response without per-minute data must not fabricate a split.
+      await expect(graph.getByRole("button")).toHaveCount(15);
+      await expect(legend).toHaveCount(0);
+      live.dualSource = false;
+      const { trend, sources } = live.metrics;
+      Object.assign(trend[0], {
+        requests: 0, succeeded: 0, failed: 0, sources: {},
+      });
+      Object.assign(trend[1], {
+        requests: 30, succeeded: 29, failed: 1,
+        sources: { pool: { requests: 30, succeeded: 29, failed: 1 } },
+      });
+      Object.assign(trend[2], {
+        requests: 60, succeeded: 54, failed: 6,
+        sources: {
+          pool: { requests: 15, succeeded: 13, failed: 2 },
+          mirror: { requests: 15, succeeded: 14, failed: 1 },
+          official: { requests: 30, succeeded: 27, failed: 3 },
+        },
+      });
+      Object.assign(trend[3], {
+        requests: 30, succeeded: 0, failed: 30,
+        sources: { official: { requests: 30, succeeded: 0, failed: 30 } },
+      });
+      Object.assign(trend[4], {
+        requests: 30, succeeded: 30, failed: 0,
+        sources: { official: { requests: 30, succeeded: 30, failed: 0 } },
+      });
+      await page.getByRole("button", { name: "刷新抓取状态" }).click();
+      const minute = graph.getByRole("button").nth(2);
+      await expect(minute).toHaveAccessibleName(
+        /成功 54 次，失败 6 次.*官方 30 次，失败 3.*自建 15 次，失败 1.*小号池 15 次，失败 2/,
+      );
+      await expect(legend).toContainText("官方 " + sources.official.requests);
+      await expect(legend).toContainText("小号池 " + sources.pool.requests);
+      if (width === 320) {
+        await page.evaluate(() => (document.documentElement.dataset.theme = "dark"));
+        await minute.tap();
+      } else {
+        await minute.hover();
+      }
+      await expect(legend).toContainText("官方 30");
+      await expect(legend).toContainText("自建 15");
+      await expect(legend).toContainText("小号池 15");
+      await expect(legend).toContainText(/官方 30\s*失败 3.*自建 15\s*失败 1.*小号池 15\s*失败 2/);
+      const failures = minute.locator("[data-request-failed]");
+      await expect(failures).toHaveCount(3);
+      const failedParts = await failures.evaluateAll((spans) =>
+        spans.map((part) => ({
+          percent: Math.round(100 * part.getBoundingClientRect().height / part.parentElement.getBoundingClientRect().height),
+          pattern: getComputedStyle(part).backgroundImage,
+          color: getComputedStyle(part).backgroundColor,
+        })),
+      );
+      expect(failedParts.map((part) => part.percent)).toEqual([10, 7, 13]);
+      expect(failedParts.every((part) => part.pattern.includes("repeating-linear-gradient"))).toBe(true);
+      await expect(graph.getByRole("button").nth(3).locator("[data-request-failed]")).toBeVisible();
+      await expect(graph.getByRole("button").nth(4).locator("[data-request-failed]")).toHaveCount(0);
+      const segments = (node) =>
+        node.locator("[data-request-source]").evaluateAll((elements) =>
+          elements.map((e) => ({
+            source: e.dataset.requestSource,
+            color: getComputedStyle(e).backgroundColor,
+            height: e.offsetHeight,
+          })),
+        );
+      const columns = await segments(minute);
+      expect(columns.map((s) => s.height)).toEqual([40, 20, 20]);
+      expect(columns.some((s) => s.color === failedParts[0].color)).toBe(false);
+      const rgb = (s) => s.color.match(/\d+/g).map(Number);
+      for (const [i, column] of columns.entries()) {
+        for (const other of columns.slice(i + 1)) {
+          expect(Math.hypot(...rgb(column).map((n, j) => n - rgb(other)[j]))).toBeGreaterThan(145);
+        }
+      }
+      expect(new Set(columns.map((s) => s.color)).size).toBe(3);
+      const markers = await segments(legend);
+      expect(markers.map((s) => s.color)).toEqual(columns.map((s) => s.color));
+      const single = await segments(graph.getByRole("button").nth(1));
+      expect(single).toEqual([{ ...columns[2], height: 40 }]);
+      expect(await segments(graph.getByRole("button").first())).toEqual([]);
+      await minute.focus();
+      await minute.press("Escape");
+      await expect(legend).toContainText("官方 " + sources.official.requests);
+      expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
+    });
+  });
+}

@@ -6,6 +6,15 @@ import { createPortal } from "react-dom";
 import Icon from "./Icon";
 
 const names = { official: "官方", mirror: "自建", pool: "小号池" };
+// Keep series independent of theme accents and of which sources are active.
+const sourceColors = {
+  official: "bg-[#0066ee] [[data-theme=dark]_&]:bg-[#479bff]",
+  mirror: "bg-[#f59a00] [[data-theme=dark]_&]:bg-[#ffb522]",
+  pool: "bg-[#00954d] [[data-theme=dark]_&]:bg-[#00d679]",
+};
+const failurePattern =
+  "bg-[#dc1747] [[data-theme=dark]_&]:bg-[#ff4164] bg-[repeating-linear-gradient(135deg,transparent_0_2px,rgba(255,255,255,0.65)_2px_3px)]";
+const failureText = "text-[#bf123c] [[data-theme=dark]_&]:text-[#ff829c]";
 const number = (n) => (n ?? 0).toLocaleString("zh-CN");
 const percent = ({ requests, succeeded }) =>
   requests
@@ -58,69 +67,132 @@ export function Value({ children }) {
   );
 }
 
-function RequestHistory({ metrics }) {
+function RequestHistory({ metrics, sources }) {
   const [at, setAt] = useState(null);
   const list = metrics.trend ?? [];
   const pick = list.find((x) => x.at === at);
   const max = Math.max(1, ...list.map((x) => x.requests));
   if (!list.length) return null;
+  const selected = pick ?? metrics;
+  // Older cached minutes have totals only. Never apportion those requests
+  // using the window-wide source ratios.
+  const split = pick ? pick.sources : list.some((m) => m.sources);
   return (
-    <div className="mt-3" onMouseLeave={() => setAt(null)}>
+    <div
+      className="mt-3"
+      onPointerLeave={(event) => {
+        // A touchscreen synthesizes mouseleave after a tap. Keep its
+        // selected minute until the next tap, blur or keyboard dismissal.
+        if (event.pointerType === "mouse") setAt(null);
+      }}
+    >
       <div
-        className="flex h-16 items-end gap-0.5"
+        className="flex h-20 items-end gap-0.5"
         role="group"
         aria-label="逐分钟查看请求结果"
       >
-        {list.map((m) => (
-          <button
-            type="button"
-            key={m.at}
-            onMouseEnter={() => setAt(m.at)}
-            onFocus={() => setAt(m.at)}
-            onClick={() => setAt(m.at)}
-            onBlur={() => setAt(null)}
-            onKeyDown={(e) => {
-              if (e.key === "Escape") setAt(null);
-            }}
-            aria-label={
-              clock(m.at) +
-              " 成功 " +
-              m.succeeded +
-              " 次，失败 " +
-              m.failed +
-              " 次"
-            }
-            className={
-              "flex h-full min-w-0 flex-1 flex-col justify-end rounded-sm px-0.5 motion-safe:transition-colors hover:bg-surface " +
-              (pick && m.at !== at ? "opacity-50" : "")
-            }
-          >
-            <span
-              className="w-full rounded-t-sm bg-amber-500 motion-safe:transition-[height] motion-safe:duration-200"
-              style={{ height: (100 * m.failed) / max + "%" }}
-            />
-            <span
-              className={
-                "w-full motion-safe:transition-[height] motion-safe:duration-200 " +
-                (m.requests > 0 ? "bg-accent" : "bg-outline min-h-0.5") +
-                (m.failed ? "" : " rounded-t-sm")
+        {list.map((m) => {
+          const series = m.sources
+            ? sources.filter((k) => m.sources[k]?.requests)
+            : [];
+          return (
+            <button
+              type="button"
+              key={m.at}
+              onPointerEnter={(event) => {
+                if (event.pointerType === "mouse") setAt(m.at);
+              }}
+              onFocus={() => setAt(m.at)}
+              onClick={() => setAt(m.at)}
+              onBlur={() => setAt(null)}
+              onKeyDown={(e) => {
+                if (e.key === "Escape") setAt(null);
+              }}
+              aria-label={
+                clock(m.at) + " 成功 " + m.succeeded + " 次，失败 " + m.failed + " 次" +
+                series.map((k) =>
+                  "，" + names[k] + " " + m.sources[k].requests + " 次，失败 " + (m.sources[k].failed ?? 0) + " 次"
+                ).join("")
               }
-              style={{ height: (100 * m.succeeded) / max + "%" }}
-            />
-          </button>
-        ))}
+              className={
+                "flex h-full min-w-0 flex-1 flex-col justify-end rounded-sm px-0.5 motion-safe:transition-opacity hover:bg-surface " +
+                (pick && m.at !== at ? "opacity-75" : "")
+              }
+            >
+              <span
+                aria-hidden="true"
+                className={
+                  "flex w-full flex-col-reverse overflow-hidden rounded-t-sm motion-safe:transition-[height] motion-safe:duration-200 " +
+                  (m.requests ? "" : "min-h-0.5 bg-outline")
+                }
+                style={{ height: (100 * m.requests) / max + "%" }}
+              >
+                {series.length ? (
+                  series.map((k) => (
+                    <span
+                      key={k}
+                      data-request-source={k}
+                      className={"relative min-h-0 basis-0 " + sourceColors[k]}
+                      style={{ flexGrow: m.sources[k].requests }}
+                    >
+                      {m.sources[k].failed > 0 && (
+                        // Preserve a source-colored edge even if every request failed.
+                        <span
+                          data-request-failed=""
+                          className={"absolute top-0 right-0 left-0.5 min-h-px max-h-full " + failurePattern}
+                          style={{ height: (100 * m.sources[k].failed) / m.sources[k].requests + "%" }}
+                        />
+                      )}
+                    </span>
+                  ))
+                ) : (
+                  <>
+                    <span className="bg-accent" style={{ flexGrow: m.succeeded }} />
+                    <span className={failurePattern} style={{ flexGrow: m.failed }} />
+                  </>
+                )}
+              </span>
+            </button>
+          );
+        })}
       </div>
-      <div className="mt-2 flex min-h-5 items-center justify-between gap-2 text-xs text-secondary tabular-nums">
+      <div className="mt-2 flex min-h-5 flex-wrap items-center justify-between gap-x-2 text-xs text-secondary tabular-nums">
         <span>{pick ? clock(pick.at).slice(0, 5) : "时段合计"}</span>
         <span className="ml-auto inline-flex items-center gap-1.5">
-          <span className="size-2 rounded-sm bg-accent" />
-          成功 {number((pick ?? metrics).succeeded)}
+          {!split && <span className="size-2 rounded-sm bg-accent" />}
+          成功 {number(selected.succeeded)}
         </span>
-        <span className="inline-flex items-center gap-1.5">
-          <span className="size-2 rounded-sm bg-amber-500" />
-          失败 {number((pick ?? metrics).failed)}
+        <span className={"inline-flex items-center gap-1.5 " + (selected.failed ? failureText : "")}>
+          <span aria-hidden="true" className={"size-2.5 rounded-xs " + failurePattern} />
+          失败 {number(selected.failed)}
         </span>
       </div>
+      {split && (
+        <div
+          role="group"
+          aria-label="各来源请求数"
+          className="mt-2 flex flex-wrap justify-between gap-x-2 gap-y-1 text-xs text-secondary"
+        >
+          {sources.map((k) => {
+            const counts = selected.sources[k];
+            return (
+              <span key={k} className="grid grid-cols-[auto_1fr] items-center gap-x-1.5 gap-y-0.5">
+                <span
+                  aria-hidden="true"
+                  data-request-source={k}
+                  className={"size-2.5 rounded-xs " + sourceColors[k]}
+                />
+                <span className="whitespace-nowrap">
+                  {names[k]} <b className="text-content">{number(counts?.requests)}</b>
+                </span>
+                <span className={"col-start-2 " + (counts?.failed ? failureText : "")}>
+                  失败 {number(counts?.failed)}
+                </span>
+              </span>
+            );
+          })}
+        </div>
+      )}
     </div>
   );
 }
@@ -140,6 +212,11 @@ function Report({ data, stale, children }) {
   const { pool } = m.sources;
   const [source, setSource] = useViewState("crawl-source", null);
   const detail = m.sources[source];
+  const visibleSources = Object.keys(names).filter((k) => {
+    const counts = m.sources[k];
+    const enabled = k === "official" || (k === "mirror" ? data.dualSource : data.poolEnabled);
+    return counts && (enabled || counts.requests > 0);
+  });
   return (
     <section aria-label="来源表现" className="text-sm tabular-nums">
       <div className="p-4">
@@ -160,7 +237,7 @@ function Report({ data, stale, children }) {
             成功率 <b className="text-content">{percent(m)}</b>
           </span>
         </div>
-        <RequestHistory metrics={m} />
+        <RequestHistory metrics={m} sources={visibleSources} />
         <table className="mt-4 w-full text-right text-[13px]">
           <thead className="text-secondary">
             <tr>
@@ -176,20 +253,14 @@ function Report({ data, stale, children }) {
             </tr>
           </thead>
           <tbody className="divide-y divide-line border-y border-line">
-            {["official", "mirror", "pool"].map((k) => {
+            {visibleSources.map((k) => {
               const s = m.sources[k];
-              if (
-                !s ||
-                (k === "mirror" && !data.dualSource && !s.requests) ||
-                (k === "pool" && !data.poolEnabled && !s.requests)
-              )
-                return null;
               return (
                 <tr key={k}>
                   <th
                     className={
                       "text-left font-bold " +
-                      (k === source || k === "pool" ? "text-link" : "")
+                      (k === source ? "text-link" : "")
                     }
                     scope="row"
                   >
