@@ -20,6 +20,18 @@ function write(key, value) {
   }
 }
 
+export const speeds = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2];
+const speedKey = "archive.viewer.speed";
+
+export function viewerSpeed(initial) {
+  const saved = Number(read(speedKey));
+  return speeds.includes(saved) ? saved : initial;
+}
+
+export function rememberSpeed(speed) {
+  if (speeds.includes(speed)) write(speedKey, String(speed));
+}
+
 const audioKey = "archive.viewer.sound";
 
 export function viewerMuted(initial) {
@@ -45,7 +57,12 @@ export function jumpSeconds() {
     : [10, 10];
 }
 
-export function rememberJumps(pair) {
-  if (pair.length === 2 && pair.every(validSeconds))
-    write(jumpsKey, pair.join(","));
+// Commit each valid field separately. An empty draft on the other side
+// must not discard a change when the sheet closes or the tab reloads.
+export function rememberJump(index, value) {
+  if (!validSeconds(value)) return;
+  const pair = jumpSeconds();
+  if (pair[index] === Number(value)) return;
+  pair[index] = Number(value);
+  write(jumpsKey, pair.join(","));
 }

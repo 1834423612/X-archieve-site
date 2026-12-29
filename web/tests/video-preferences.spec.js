@@ -139,6 +139,105 @@ test.describe("触屏预览的声音偏好", () => {
     viewport: { width: 390, height: 844 },
   });
 
+  test("列表音量跟随本标签内的最后一次操作，换帖、返回和重新加载", async ({ page }) => {
+    // Ensure the last clip can become the only fully visible row.
+    await page.setViewportSize({ width: 390, height: 570 });
+    const viewer = await feed(page);
+    const first = page.locator("article").first();
+    const last = page.locator("article").last();
+    const move = (row) => row.evaluate((el) => el.scrollIntoView({ block: "center" }));
+    await playing(page, 201, false, true);
+    await first.locator("[data-preview-mute]").tap();
+    await playing(page, 201, false, false);
+    await move(last);
+    await playing(page, 204, false, false);
+    await last.locator("[data-preview-mute]").tap();
+    await playing(page, 204, false, true);
+    await move(first);
+    await playing(page, 201, false, true);
+    await first.locator("[data-preview-mute]").tap();
+    await playing(page, 201, false, false);
+    await first.locator("video").first().tap();
+    await playing(page, 201, true, false);
+    await viewer.getByRole("button", { name: "静音", exact: true }).tap();
+    await playing(page, 201, true, true);
+    await viewer.getByRole("button", { name: "关闭媒体" }).tap();
+    await playing(page, 201, false, false);
+    await page.reload();
+    await playing(page, 201, false, true);
+  });
+
+  test("浏览器限制自动播放只静音被阻止的列表片段", async ({ page }) => {
+    // Ensure the last clip can become the only fully visible row.
+    await page.setViewportSize({ width: 390, height: 570 });
+    await feed(page);
+    await playing(page, 201, false, true);
+    await page.locator("[data-preview-mute]").first().tap();
+    await playing(page, 201, false, false);
+    const calls = await page.evaluateHandle(() => {
+      const play = HTMLMediaElement.prototype.play;
+      const recordings = [];
+      HTMLMediaElement.prototype.play = function () {
+        if (this.getAttribute("src") === "/api/media/204?viewer=1") {
+          recordings.push(this.muted);
+          if (!this.muted)
+            return Promise.reject(new DOMException("Blocked", "NotAllowedError"));
+        }
+        return play.call(this);
+      };
+      return recordings;
+    });
+    await page.locator("article").last().evaluate((el) => el.scrollIntoView({ block:"center" }));
+    await playing(page, 204, false, true);
+    expect(await calls.jsonValue()).toEqual([false, true]);
+    await calls.dispose();
+    await page.evaluate(() => scrollTo(0,0));
+    await playing(page, 201, false, false);
+  });
+
+  test("快进快退随输入独立保存，返回、点遮罩和刷新不丢失", async ({ page }) => {
+    const viewer = await feed(page);
+    const settings = () => viewer.getByRole("button", { name: "更多媒体操作" }).tap();
+    const back = page.getByRole("spinbutton", { name: "双击左侧快退秒数" });
+    const forward = page.getByRole("spinbutton", { name: "双击右侧快进秒数" });
+    await page.locator("article video").first().tap();
+    await settings();
+    await back.fill("6");
+    await forward.fill("");
+    await page.keyboard.press("Escape");
+    await settings();
+    await expect(back).toHaveValue("6");
+    await expect(forward).toHaveValue("10");
+    await forward.fill("17");
+    await back.fill("0");
+    await page.touchscreen.tap(150, 40);
+    await expect(back).toBeHidden();
+    await settings();
+    await expect(back).toHaveValue("6");
+    await expect(forward).toHaveValue("17");
+    await back.fill("9");
+    await page.reload();
+    if (!(await viewer.isVisible())) await page.locator("article video").first().tap();
+    await settings();
+    await expect(back).toHaveValue("9");
+    await expect(forward).toHaveValue("17");
+  });
+
+  test("放大预览主动选择的倍速在切片和刷新后保留", async ({page}) => {
+    const viewer = await feed(page);
+    await page.locator("article video").first().tap();
+    await viewer.getByRole("button", { name: "更多媒体操作" }).tap();
+    await viewer.getByRole("button", { name: "1.5 倍速", exact: true }).tap();
+    await expect(viewer.locator("video")).toHaveJSProperty("playbackRate",1.5);
+    await viewer.getByRole("button", { name: "下一个媒体" }).click();
+    await playing(page, 202, true, true);
+    await expect(viewer.locator("video")).toHaveJSProperty("playbackRate",1.5);
+    await viewer.getByRole("button", { name: "关闭媒体" }).tap();
+    await page.reload();
+    await page.locator("article video").first().tap();
+    await expect(viewer.locator("video")).toHaveJSProperty("playbackRate",1.5);
+  });
+
   test("退出、重新进入和刷新保留用户上次的开关，信息流仍静音自动播放", async ({
     page,
   }) => {

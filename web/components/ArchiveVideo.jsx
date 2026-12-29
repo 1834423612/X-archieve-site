@@ -4,7 +4,12 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { enterView } from "./reading-position";
 import { localMedia } from "./client";
 import { mediaStatusLabel } from "./useMediaAvailability";
-import { rememberMuted, viewerMuted } from "./viewerPreferences";
+import {
+  rememberMuted,
+  speeds,
+  viewerMuted,
+  viewerSpeed,
+} from "./viewerPreferences";
 import useVideoTap from "./useVideoTap";
 import VideoSettings from "./VideoSettings";
 import Icon from "./Icon";
@@ -12,7 +17,8 @@ import Icon from "./Icon";
 const clamp = (n, max = 1) => Math.min(max, Math.max(0, n));
 const percent = (n) => clamp(n) * 100 + "%";
 const motion = "(prefers-reduced-motion: reduce)";
-const speeds = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2];
+// Deliberately document-local. sessionStorage would also survive a reload.
+let feedMuted;
 
 function clock(seconds, padded = false) {
   const s = Math.floor(seconds || 0);
@@ -45,13 +51,16 @@ function play(video, manual = false) {
   // A manual pause or losing the viewport must always win over replay.
   video.loop = autoplayEnabled();
   const expanded = state.full || document.fullscreenElement?.contains(video);
-  if (!manual && !expanded) video.muted = true;
+  if (!expanded && (!manual || feedMuted !== undefined)) {
+    video.muted = feedMuted ?? true;
+    if (!video.muted && !video.volume) video.volume = 1;
+  }
   video.play().catch((error) => {
     if (players.get(video) !== state || active !== video || state.paused)
       return;
     // Some browsers require another user gesture for each audible video.
     // Fall back for this element only, without changing the saved choice.
-    if (expanded && !video.muted && error.name === "NotAllowedError") {
+    if (!video.muted && error.name === "NotAllowedError") {
       video.muted = true;
       video.play().catch(() => players.get(video)?.ready());
     } else state.ready();
@@ -91,7 +100,7 @@ function choosePlayer() {
   if (next === active) return;
   const item = players.get(next);
   if (item?.resume) {
-    // This is the same playback session. Never apply its audio to a fresh autoplay.
+    // Preserve the position when a player returns from the viewer.
     if (!next.readyState) return play(null);
     item.resume = false;
     return play(next, true);
@@ -456,15 +465,18 @@ function Player({ src, item, viewer, compact, onExpand, suspended, playback }) {
     const previous = playback?.current ?? memory?.get(key);
     const saved = previous?.src === src ? previous : null;
     if (playback) playback.current = null;
+    const initialRate = full ? viewerSpeed(saved?.rate ?? 1) : saved?.rate ?? 1;
     function restorePosition() {
       v.currentTime = Number.isFinite(v.duration)
         ? clamp(saved.time, v.duration)
         : saved.time;
-      v.playbackRate = saved.rate;
+      v.playbackRate = initialRate;
       choosePlayer();
     }
     const initialMute = saved?.muted ?? true;
-    v.muted = full ? viewerMuted(initialMute) : initialMute;
+    v.muted = full ? viewerMuted(initialMute) : (feedMuted ?? initialMute);
+    v.defaultPlaybackRate = v.playbackRate = initialRate;
+    setRate(initialRate);
     v.volume = saved && (v.muted || saved.volume) ? saved.volume : 1;
     setMuted(v.muted);
     setVolume(v.volume);
@@ -472,7 +484,6 @@ function Player({ src, item, viewer, compact, onExpand, suspended, playback }) {
       pausedByUser.current = saved.paused;
       setHeld(saved.paused);
       setTime(saved.time);
-      setRate(saved.rate);
       if (v.readyState) restorePosition();
       else
         v.addEventListener("loadedmetadata", restorePosition, { once: true });
@@ -499,7 +510,7 @@ function Player({ src, item, viewer, compact, onExpand, suspended, playback }) {
                 muted: v.muted || (full && initialMute),
                 volume: v.volume,
               };
-        // A new visit should never resume with sound or force autoplay.
+        // The feed owns sound. A position snapshot cannot opt in to audio.
         if (memory && playback.current.time > 0)
           memory.set(key, { ...playback.current, muted: true, playing: false });
       }
@@ -515,7 +526,7 @@ function Player({ src, item, viewer, compact, onExpand, suspended, playback }) {
       setFullscreen(entered);
       if (!entered) {
         if (inlineMuted !== undefined) {
-          if (inlineMuted) v.muted = true;
+          v.muted = feedMuted ?? inlineMuted;
           inlineMuted = undefined;
           setLocalSettings(false);
           setVisible(false);
@@ -527,6 +538,7 @@ function Player({ src, item, viewer, compact, onExpand, suspended, playback }) {
       if (!full) {
         inlineMuted = v.muted;
         v.muted = viewerMuted(v.muted);
+        v.playbackRate = viewerSpeed(v.playbackRate);
         if (!v.muted && !v.volume) v.volume = 1;
       }
     };
@@ -592,6 +604,7 @@ function Player({ src, item, viewer, compact, onExpand, suspended, playback }) {
     if (!v.volume) v.volume = 1;
     v.muted = !silent;
     if (expanded) rememberMuted(v.muted);
+    else feedMuted = v.muted;
   }
 
   function seek(seconds) {
@@ -606,6 +619,7 @@ function Player({ src, item, viewer, compact, onExpand, suspended, playback }) {
     video.current.volume = clamp(value);
     video.current.muted = value <= 0;
     if (expanded) rememberMuted(video.current.muted);
+    else if (feedMuted !== undefined) feedMuted = video.current.muted;
   }
 
   async function display(mode) {

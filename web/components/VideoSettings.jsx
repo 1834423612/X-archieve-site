@@ -1,7 +1,12 @@
 import { useLayoutEffect, useRef, useState } from "react";
 import { downloadUrl } from "./client";
 import Icon from "./Icon";
-import { jumpSeconds, rememberJumps, validSeconds } from "./viewerPreferences";
+import {
+  jumpSeconds,
+  rememberJump,
+  rememberSpeed,
+  validSeconds,
+} from "./viewerPreferences";
 
 const row = "flex min-h-14 items-center gap-4 px-2 text-[15px] font-medium";
 
@@ -32,11 +37,6 @@ export default function VideoSettings({
       v.removeEventListener("resize", update);
     };
   }, [video]);
-
-  function finish() {
-    if (valid) rememberJumps(pair);
-    close();
-  }
 
   return (
     <dialog
@@ -84,7 +84,8 @@ export default function VideoSettings({
             }
             onClick={() => {
               video.current.playbackRate = speed;
-              finish();
+              rememberSpeed(speed);
+              close();
             }}
           >
             {speed}x
@@ -110,7 +111,11 @@ export default function VideoSettings({
               max={120}
               value={pair[i]}
               className="h-9 w-16 appearance-none rounded-xl bg-[#f1f1f1] text-center text-base tabular-nums aria-invalid:outline-2 aria-invalid:outline-red-600"
-              onChange={(e) => setPair(pair.with(i, e.target.value))}
+              onChange={(e) => {
+                const value = e.target.value;
+                setPair(pair.with(i, value));
+                rememberJump(i, value);
+              }}
             />
             秒
           </span>
@@ -119,6 +124,11 @@ export default function VideoSettings({
       {!valid && (
         <p role="alert" className="p-2 text-sm text-red-700">
           请输入 1 到 120 的整数秒数
+        </p>
+      )}
+      {valid && (
+        <p className="px-2 pb-2 text-[13px] text-neutral-600">
+          倍速和快进、快退秒数自动保存在此浏览器。
         </p>
       )}
       {postHref && (
@@ -140,7 +150,7 @@ export default function VideoSettings({
         type="button"
         disabled={!valid}
         className="mt-1 h-11 w-full rounded-full bg-black font-bold text-white disabled:opacity-40"
-        onClick={finish}
+        onClick={close}
       >
         完成
       </button>

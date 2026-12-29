@@ -395,7 +395,7 @@ test("单个可见视频静音自动播放，手动暂停和键盘操作不会�
   await expect(video).toHaveJSProperty("paused", false);
   await players.last().scrollIntoViewIfNeeded();
   await expect(video).toHaveJSProperty("paused", true);
-  await expect.poll(playing).toEqual([true]);
+  await expect.poll(playing).toEqual([false]);
   await expect(page).toHaveURL(/\/$/);
 });
 
@@ -604,7 +604,7 @@ test("浏览器原生倍速和暂停操作同步到控制栏，离开视野后�
   await expect(player.getByRole("button", { name: "暂停" })).toBeVisible();
 });
 
-test("打开图片查看器时暂停后台视频，离开后自动播放保持静音", async ({
+test("打开图片查看器时暂停后台视频，离开后沿用列表手动开启的声音", async ({
   page,
 }) => {
   const player = (await feed(page, true)).first();
@@ -621,7 +621,7 @@ test("打开图片查看器时暂停后台视频，离开后自动播放保持�
   );
   await viewer.getByRole("button", { name: "关闭媒体" }).click();
   await expect(video).toHaveJSProperty("paused", false);
-  await expect(video).toHaveJSProperty("muted", true);
+  await expect(video).toHaveJSProperty("muted", false);
 });
 
 test("短暂等待后标明缓冲状态，进度条可以用键盘定位", async ({ page }) => {
