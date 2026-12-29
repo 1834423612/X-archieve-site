@@ -215,11 +215,15 @@ set -a; source .env; set +a
 
 **默认使用私有 R2 直读**　设置 `ARCHIVE_STORAGE=r2` 并填写原桶的四项配置后，`R2_READ_MODE=direct` 自动生效。保持桶和 `r2.dev` 关闭公开访问。数据库只保存对象键。用户打开站内媒体地址时，后端核对登录状态、访问权限和副本状态，在本地生成单个文件的 [R2 预签名 GET 链接](https://developers.cloudflare.com/r2/api/s3/presigned-urls/)。浏览器随后直接读图片或视频分段，预览不调用读取 Worker。下载按钮仍通过站内代理。
 
-同一后端进程按 5 分钟窗口复用签名。浏览器可私有缓存至该窗口结束后 5 分钟，站内授权跳转禁止缓存。命中浏览器缓存可省去 R2 读取，新分段和不同设备的读取仍可能产生 [B 类操作](https://developers.cloudflare.com/r2/pricing/)。不要分享或记录带查询串的链接。持有者在签发后 15 分钟内仍可能读到文件，包括原用户退出或被撤权后。需要每次网络读取都重新鉴权时，改用 `R2_READ_MODE=proxy`，媒体流量将经过服务器。
+**时效与用量**　直读签名默认 1 小时。若接受已发出的链接最长一天都可读取文件，将 `.env` 中的 `R2_PREVIEW_TTL_SECONDS` 设置为 `86400` 并重启后端。允许 60 至 86400 秒，未设置或超出范围时使用 3600 秒。不要分享或记录带查询串的链接。持有者在链接过期前仍可能读到文件，包括原用户退出或被撤权后。需要每次网络读取都重新鉴权时，改用 `R2_READ_MODE=proxy`，媒体流量将经过服务器。
+
+每次请求站内地址都检查权限。站内授权跳转禁止缓存，权限检查与签名均不调用 Cloudflare Worker，也不读取 R2。每个后端进程最多复用 16,384 个已签名的对象地址，按首次签发时间计算，访问不会延长有效期。到期前最多 60 秒停止复用，下次访问再签发，不会定时刷新。重启、凭据变更或缓存淘汰也可能提前生成新链接。
+
+浏览器可私有缓存到同一截止时间。命中缓存可省去 R2 读取。新设备、缓存被清理或视频请求新分段时仍可能发生 [B 类操作](https://developers.cloudflare.com/r2/pricing/)，一天有效的签名不保证每天只读一次。
 
 **部署**　`./scripts/run` 会给前端传入准确的 R2 域名。生产环境更换账户或读取方式后，执行 `./scripts/run --build` 并重启后端和网页。独立构建 Next.js 时，直读模式需要在构建和运行环境都设置 `R2_DIRECT_ORIGIN=https://<账户 ID>.r2.cloudflarestorage.com`，仅传域名，禁止向前端提供密钥。使用独立 HTTP 后端时另设 `ARCHIVE_API_ORIGIN`。
 
-**可选的自定义域名**　设为 `R2_READ_MODE=worker` 时，管理员预览使用[媒体 Worker](cloudflare/media.mjs)，普通用户仍通过站内代理。将 `ARCHIVE` 绑定到同一私有桶，`ORIGIN` 设置为 HTTPS 域名，`SIGNING_SECRET` 作为 Worker 密钥保存。将相同的域名和密钥写入后端的 `R2_SIGNED_ORIGIN` 和 `R2_SIGNING_SECRET`。使用独立随机密钥，不要复用 R2 写入凭据。Worker 每次校验签名，再通过 [Workers Cache API](https://developers.cloudflare.com/workers/runtime-apis/cache/) 复用同一对象的内容、元数据或分段。边缘缓存最长 30 天，节点可能提前驱逐内容。`X-Archive-Cache` 显示命中状态。命中边缘缓存仍会调用 Worker，浏览器收到 `private, no-store`。
+**可选的自定义域名**　设为 `R2_READ_MODE=worker` 时，管理员预览使用[媒体 Worker](cloudflare/media.mjs)，签名固定 15 分钟，普通用户仍通过站内代理。将 `ARCHIVE` 绑定到同一私有桶，`ORIGIN` 设置为 HTTPS 域名，`SIGNING_SECRET` 作为 Worker 密钥保存。将相同的域名和密钥写入后端的 `R2_SIGNED_ORIGIN` 和 `R2_SIGNING_SECRET`。使用独立随机密钥，不要复用 R2 写入凭据。Worker 每次校验签名，再通过 [Workers Cache API](https://developers.cloudflare.com/workers/runtime-apis/cache/) 复用同一对象的内容、元数据或分段。边缘缓存最长 30 天，节点可能提前驱逐内容。`X-Archive-Cache` 显示命中状态。命中边缘缓存仍会调用 Worker，浏览器收到 `private, no-store`。
 
 ### 写入与校验
 

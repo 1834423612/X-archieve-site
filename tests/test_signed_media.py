@@ -1,6 +1,8 @@
 import hashlib
 import hmac
 import unittest
+from email.utils import parsedate_to_datetime
+from urllib.parse import parse_qs, urlsplit
 from contextlib import nullcontext
 from unittest.mock import patch
 
@@ -68,7 +70,6 @@ class SignedMediaTest(unittest.TestCase):
             self.assertEqual(self.client.head("/api/media/12?signed=1").status_code, 200)
 
     def test_direct_r2_read_reuses_one_link_but_rechecks_access_and_signs_only_get(self):
-        from urllib.parse import parse_qs, urlsplit
         config = {"R2_ACCOUNT_ID": "a"*32, "R2_ACCESS_KEY_ID": "b"*32, "R2_SECRET_ACCESS_KEY": "c"*64,
                   "ARCHIVE_STORAGE": "r2"}
         with patch.dict("os.environ", config), patch("worker.signed_media.time.time", return_value=1800000000) as now:
@@ -80,16 +81,19 @@ class SignedMediaTest(unittest.TestCase):
             self.assertEqual(url.hostname, "a"*32 + ".r2.cloudflarestorage.com")
             self.assertEqual(url.path, "/private/" + self.key)
             query = parse_qs(url.query)
-            self.assertEqual(query["X-Amz-Expires"], ["900"])
+            self.assertEqual(query["X-Amz-Expires"], ["3600"])
             self.assertEqual(query["X-Amz-SignedHeaders"], ["host"])
             self.assertEqual(query["response-cache-control"], ["private, must-revalidate"])
-            self.assertIn("response-expires", query)
-            now.return_value += 179
+            cache_until = parsedate_to_datetime(query["response-expires"][0]).timestamp()
+            self.assertEqual(cache_until, now.return_value + 3540)
+            now.return_value = cache_until - 1
             second = self.client.get(path, headers={"Range": "bytes=10-"})
             self.assertEqual(first.location, second.location)
             self.assertEqual(self.read.call_count, 2)
-            now.return_value += 122
-            self.assertNotEqual(first.location, self.client.get(path).location)
+            now.return_value = cache_until
+            refreshed = self.client.get(path)
+            self.assertNotEqual(first.location, refreshed.location)
+            self.assertEqual(self.read.call_count, 3)
             self.assertEqual(self.client.head(path).status_code, 200)
             with patch.dict("os.environ", R2_READ_MODE="worker"):
                 self.assertTrue(self.client.get(path).location.startswith(self.url + "/"))
@@ -98,3 +102,39 @@ class SignedMediaTest(unittest.TestCase):
                 self.assertIsNone(self.client.get(path).location)
             self.read.return_value = None
             self.assertEqual(self.client.get(path).status_code, 404)
+
+    def test_direct_ttl_can_be_one_day_and_does_not_extend_on_cache_hits(self):
+        config = {"R2_ACCOUNT_ID": "d"*32, "R2_ACCESS_KEY_ID": "b"*32, "R2_SECRET_ACCESS_KEY": "c"*64,
+                  "ARCHIVE_STORAGE": "r2", "R2_PREVIEW_TTL_SECONDS": "86400"}
+        path = "/api/media/12?signed=1"
+        with patch.dict("os.environ", config), patch("worker.signed_media.time.time", return_value=1800000280) as now:
+            first = self.client.get(path).location
+            query = parse_qs(urlsplit(first).query)
+            self.assertEqual(query["X-Amz-Expires"], ["86400"])
+            self.assertEqual(parsedate_to_datetime(query["response-expires"][0]).timestamp(), now.return_value + 86340)
+            now.return_value += 86339
+            self.assertEqual(first, self.client.get(path).location)
+            now.return_value += 1
+            self.assertNotEqual(first, self.client.get(path).location)
+            for value in ("0", "-1", "86401", "invalid", "9"*5000):
+                with patch.dict("os.environ", R2_PREVIEW_TTL_SECONDS=value):
+                    url = self.client.get(path).location
+                    self.assertEqual(parse_qs(urlsplit(url).query)["X-Amz-Expires"], ["3600"])
+
+    def test_direct_concurrent_reads_share_one_signature_per_ttl(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from worker.signed_media import signed_url
+
+        config = {"R2_ACCOUNT_ID": "e"*32, "R2_ACCESS_KEY_ID": "b"*32, "R2_SECRET_ACCESS_KEY": "c"*64,
+                  "ARCHIVE_STORAGE": "r2"}
+        with patch.dict("os.environ", config), patch("worker.signed_media.bucket_client") as factory:
+            sign = factory.return_value.generate_presigned_url
+            sign.return_value = "https://example.org/signed"
+            with ThreadPoolExecutor(max_workers=12) as pool:
+                urls = list(pool.map(signed_url, [self.replica] * 40))
+            self.assertEqual(set(urls), {sign.return_value})
+            self.assertEqual(sign.call_count, 1)
+            with patch.dict("os.environ", R2_PREVIEW_TTL_SECONDS="900"):
+                signed_url(self.replica)
+                self.assertEqual(sign.call_args.kwargs["ExpiresIn"], 900)
+            self.assertEqual(sign.call_count, 2)

@@ -39,6 +39,8 @@ SETUP
 
 确认显示 `v24.x` 并且构建成功。若提示找不到 Node，在宝塔终端用 `command -v node` 找到安装位置，把包含 `node` 的目录加入两个项目的 PATH，后台生成离线包也会用它。
 
+**调整预览时效**　在「文件」里打开项目根目录的 `.env`。R2 直读默认 1 小时。需要一天时，加入 `R2_PREVIEW_TTL_SECONDS=86400`，保存后重启 Python 项目即可。每次访问站内媒体地址仍会检查权限，已复制的直链在过期前仍可能可用。
+
 **从旧版升级**　在下面的更新流程中，先用项目虚拟环境执行 `.venv/bin/python -m pip install -r requirements.txt`，再执行 `./scripts/run --build` 并重启 Python 和 Node 项目。切换读取方式后，已打开的网页请刷新一次，以载入新的媒体域名策略。
 
 **媒体下载方式**　希望节省服务器流量时，在「文件」编辑 `.env`，按[采集 Worker 指南](../cloudflare/ingest/README.md)填好 R2、Worker 地址和令牌。`ARCHIVE_MEDIA_WORKERS` 建议先填 `4`，有余量再调高，最高 `40`。修改后重启 Python 项目。地址和令牌都留空会让服务器直接下载所有媒体。
