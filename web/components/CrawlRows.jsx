@@ -33,6 +33,7 @@ const states = {
   waiting: "等待同步",
   syncing: "已安排同步",
   disabled: "已暂停",
+  suspended: "原站已停用",
   endpoint_exhausted: "已读至来源末尾",
   recent_scan: "已衔接上次同步",
   media_only: "媒体已单独补抓，纯文字帖和回复可能缺失。后续同步会再查时间线。",
@@ -946,6 +947,7 @@ export function TargetRow({
   providerUntil,
 }) {
   const prefix = "/targets/" + encodeURIComponent(target.handle) + "/";
+  const suspended = target.remoteState === "suspended";
   const disabled = target.state === "disabled";
   const failed = ["paused", "dead_letter"].includes(target.state);
   const pending = ["waiting", "ready"].includes(target.state);
@@ -968,7 +970,7 @@ export function TargetRow({
         href={authorHref(target.author)}
         trailing={
           <State
-            value={limited ? "limited" : target.state}
+            value={suspended ? "suspended" : limited ? "limited" : target.state}
             source={dualSource && "官方"}
           />
         }
@@ -980,7 +982,9 @@ export function TargetRow({
             ? "上次同步 " + dateLabel(target.lastSuccess, true)
             : "尚无同步记录"}
         </p>
-        {disabled ? (
+        {suspended ? (
+          <p>已停止抓取，仍可查看归档。</p>
+        ) : disabled ? (
           <p>已停止定时检查新帖，恢复同步后继续。</p>
         ) : failed ? (
           <p>上次同步中断，请查看待处理任务。</p>
@@ -997,7 +1001,7 @@ export function TargetRow({
         ) : (
           <p>已到同步时间，等待安排任务。</p>
         )}
-        <div className="mt-2 flex flex-wrap items-center justify-end gap-4">
+        {!suspended && <div className="mt-2 flex flex-wrap items-center justify-end gap-4">
           <CaptureSettings compact target={target} refresh={onPolicyChange} />
           {failed ? (
             <button className={textButton} onClick={onFailures}>
@@ -1028,7 +1032,7 @@ export function TargetRow({
               </button>
             </>
           )}
-        </div>
+        </div>}
       </AuthorIdentity>
     </li>
   );

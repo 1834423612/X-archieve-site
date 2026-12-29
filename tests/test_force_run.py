@@ -103,6 +103,28 @@ class ForceRunTests(TestCase):
             "succeeded",
         )
 
+    def test_partial_head_does_not_resume_stale_media_cursor(self):
+        old = self.seed(
+            "retained",
+            state="succeeded",
+            progress="media_only",
+            cursor="media-old",
+            handle="sample",
+            anchorUserId="37",
+            profileRoute="media",
+            headRoute="media",
+            forceNext="single",
+        )
+        self.assertEqual(self.request("partial", old)["queued"], 1)
+        task = jobs.claim(self.db, lane="source")
+        self.assertNotEqual(task["job_id"], old)
+        self.assertEqual(task["payload"]["coverageCheck"], "media_only")
+        self.assertNotIn("profileRoute", task["payload"])
+        self.assertEqual(
+            self.db.execute("SELECT cursor FROM source_progress WHERE scope='retained:fxembed'").fetchone()["cursor"],
+            "media-old",
+        )
+
     def test_partial_scan_keeps_the_saved_cursor_and_backlog_scope(self):
         job_id = self.seed(
             "scan",
@@ -256,47 +278,57 @@ class ForceRunTests(TestCase):
             self.db.execute("INSERT INTO remote_posts(post_id,reason) VALUES (%s,%s)", (pid, reason))
         return self.seed(pid, state="paused", error=error, replyQueue=True, replyHandle="artist", userId="18")
 
-    def test_manual_missing_reply_rechecks_at_dispatch_and_before_commit(self):
-        from worker import reply_queue
+    def test_tagged_replies_are_not_offered_for_retry_even_before_scheduler_cleanup(self):
+        from worker import crawl
 
-        jid = self.missing_comment("54")
-        self.assertEqual(self.request("paused", jid)["queued"], 1)
-        job = jobs.claim(self.db, lane="source")
-        self.assertEqual(job["job_id"], jid)
-        self.assertTrue(reply_queue.allowed(self.db, job["payload"], jid))
-        self.db.execute("UPDATE remote_posts SET reason='restricted'")
-        self.assertFalse(reply_queue.allowed(self.db, job["payload"], jid))
-        with patch.object(jobs, "fetch_page") as read:
-            jobs.collect_page(self.db, job)
-            read.assert_not_called()
-        self.assertEqual(
-            self.db.execute("SELECT resolved_at FROM remote_posts").fetchone()["resolved_at"], None
-        )
+        ids = [self.missing_comment(str(n), reason) for n, reason in
+               enumerate(("unavailable", "deleted", "restricted"), 54)]
+        self.db.execute("""UPDATE jobs SET payload=payload||'{"verifyMissing":true}'""")
+        self.assertEqual(self.request("paused")["queued"], 0)
+        for jid in ids:
+            self.assertFalse(crawl.retry_job(self.db, jid))
+        self.assertEqual(crawl.dashboard(self.db, {"filter": "paused"})["counts"]["paused"], 0)
+        jobs.schedule(self.db)
+        self.assertFalse(self.db.execute("SELECT FROM jobs WHERE state<>'succeeded' AND job_type='status'").fetchall())
+        self.assertEqual(self.db.execute("SELECT count(*) n FROM remote_posts").fetchone()["n"], 3)
+        self.assertEqual(self.db.execute("SELECT count(*) n FROM posts WHERE NOT is_stub").fetchone()["n"], 3)
 
-    def test_manual_missing_reply_matches_only_public_and_current_owner(self):
-        for pid in ["54", "55", "56"]:
-            self.missing_comment(pid)
-        self.missing_comment("57", "restricted")
-        self.missing_comment("58", "deleted")
-        self.missing_comment("59", None, "timeline_owner_mismatch")
-        self.db.execute("""UPDATE jobs SET payload=payload||'{"userId":"19"}' WHERE dedupe_key='56'""")
-        self.db.execute("""UPDATE jobs SET payload=payload||'{"forceNext":"batch"}' WHERE dedupe_key='55'""")
-        self.db.execute("""UPDATE targets SET capture_policy='{"comments":false}'""")
-        self.assertEqual(self.request("paused")["queued"], 0)
-        self.db.execute("""UPDATE targets SET capture_policy='{}'""")
-        result = self.request("paused")
-        self.assertEqual(result["queued"], 3)
-        self.assertEqual(sum(result["blocked"].values()), result["skipped"])
-        self.assertEqual(self.request("paused")["queued"], 0)
-        self.assertEqual(
-            {
-                r["dedupe_key"]
-                for r in self.db.execute(
-                    "SELECT dedupe_key FROM jobs WHERE state='ready' AND job_type='status'"
-                )
-            },
-            {"54", "55", "59"},
-        )
+    def test_gone_anchor_never_fetches_the_archived_post_or_strands_its_account(self):
+        from worker import crawl
+
+        self.missing_comment("54")
+        self.assertEqual(crawl.enqueue_anchor(self.db, [("handle","another")], "54")["excluded"], 1)
+        jid = self.seed("anchored", handle="another", anchorPostId="54")
+        jobs.schedule(self.db)
+        self.assertEqual(self.db.execute("SELECT state FROM jobs WHERE job_id=%s",(jid,)).fetchone()["state"],
+                         "succeeded")
+        other = self.db.execute("""SELECT payload FROM jobs WHERE state='ready'
+                                 AND payload->>'handle'='another'""").fetchone()
+        self.assertNotIn("anchorPostId", other["payload"])
+
+    def test_confirmed_suspension_retires_only_bound_public_work(self):
+        from worker import account_review, crawl
+
+        jid = self.seed("park", handle="artist", anchorUserId="18", state="paused",
+                        error="profile_suspected", reviewParked=True)
+        self.seed("history", handle="artist", anchorUserId="18", backlog=True, state="ready")
+        self.seed("other", handle="another", anchorUserId="19", state="ready")
+        self.db.execute("UPDATE targets SET state='paused' WHERE handle='artist'")
+        self.assertFalse(account_review.confirm_suspension(self.db, "artist", "19"))
+        self.assertTrue(account_review.confirm_suspension(self.db, "artist", "18"))
+        self.assertFalse(crawl.retry_job(self.db, jid))
+        self.assertFalse(crawl.control_target(self.db, "artist", "resume"))
+        jobs.schedule(self.db)
+        self.assertEqual(crawl.dashboard(self.db, {"filter":"paused"})["counts"]["paused"], 0)
+        self.assertEqual([r["dedupe_key"] for r in self.db.execute(
+            "SELECT dedupe_key FROM jobs WHERE state='ready'")], ["other"])
+        self.assertEqual(self.db.execute("SELECT reason FROM remote_accounts").fetchone()["reason"], "suspended")
+
+    def test_finished_secondary_check_is_not_another_coverage_request(self):
+        self.seed("limited", state="succeeded", progress="media_only", handle="sample", anchorUserId="37",
+                  coverageReview={"source":"pool","route":"replies","outcome":"empty"})
+        self.assertEqual(self.client.get("/api/crawl?filter=partial").json["counts"]["partial"], 0)
+        self.assertEqual(self.request("partial")["queued"], 0)
 
     def test_stale_checkpoint_cannot_block_active_one_or_reappear_in_pending(self):
         from worker import crawl
@@ -316,25 +348,19 @@ class ForceRunTests(TestCase):
         mark_protected(self.db, "18", "artist")
         self.assertEqual(self.request("paused")["queued"], 0)
 
-    def test_recheck_resolves_only_after_matching_public_root(self):
-        from test_reply_queue import row
+    def test_auto_lease_cannot_bypass_remote_tag_added_during_wait(self):
+        from worker import crawl
 
-        jid = self.missing_comment("54")
-        self.assertEqual(self.request("paused", jid)["queued"], 1)
+        jid = self.missing_comment("54", None)
+        self.assertTrue(crawl.retry_job(self.db, jid))
         task = jobs.claim(self.db, lane="source")
-        with patch(
-            "worker.sources.request_json",
-            return_value={"status": row("54", count=0, author="18"), "replies": []},
-        ) as read:
+        self.db.execute("INSERT INTO remote_posts(post_id,reason) VALUES ('54','deleted')")
+        with patch.object(jobs, "fetch_page") as read:
             jobs.collect_page(self.db, task)
-        self.assertTrue(read.called)
-        self.assertIsNotNone(
-            self.db.execute("SELECT resolved_at FROM remote_posts").fetchone()["resolved_at"]
-        )
-        self.assertNotIn(
-            "verifyMissing",
-            self.db.execute("SELECT payload FROM jobs WHERE job_id=%s", (jid,)).fetchone()["payload"],
-        )
+            read.assert_not_called()
+        self.assertEqual(self.db.execute("SELECT state FROM jobs WHERE job_id=%s", (jid,)).fetchone()["state"],
+                         "succeeded")
+        self.assertEqual(crawl.enqueue(self.db, [("status","54")])["queued"], 0)
 
     def test_profile_check_park_and_recheck_without_overwriting_checkpoint(self):
         from worker import crawl, sources

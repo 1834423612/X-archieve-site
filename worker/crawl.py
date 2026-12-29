@@ -143,6 +143,11 @@ def enqueue(db, items, *, refresh=False, policies=None):
     blocked = {
         r["post_id"] for r in db.execute("SELECT post_id FROM exclusions WHERE post_id=ANY(%s)", (ids,))
     }
+    if ids:
+        blocked.update(r["post_id"] for r in db.execute(
+            """SELECT post_id FROM remote_posts WHERE post_id=ANY(%s) AND resolved_at IS NULL
+               AND (NOT %s OR reason<>'unavailable')""", (ids, refresh)
+        ))
     # A timeline item or a bookmark enrichment alone does not establish that
     # the user requested a conversation. A released exclusion leaves a stub.
     duplicates = {
@@ -183,6 +188,8 @@ def enqueue(db, items, *, refresh=False, policies=None):
         else:
             scope = uuid.uuid4().hex
             payload = {"id": value, "source": "fxembed", "scope": scope}
+            if refresh:
+                payload["manualSnapshot"] = True
             if policy:
                 payload["capturePolicy"] = policy
             queue(db, "status", scope, payload)
@@ -209,7 +216,8 @@ def enqueue_anchor(db, items, pid):
     _, name = items[0]
     guard(db)
     result = {"queued": 0, "added": 0, "duplicates": 0, "excluded": 0}
-    if db.execute("SELECT 1 FROM exclusions WHERE post_id=%s", (pid,)).fetchone():
+    if db.execute("""SELECT 1 FROM exclusions WHERE post_id=%s UNION ALL
+                  SELECT 1 FROM remote_posts WHERE post_id=%s AND resolved_at IS NULL""", (pid, pid)).fetchone():
         result["excluded"] = 1
         return result
     if name in _tracked_aliases(db, [name]):
@@ -296,6 +304,7 @@ def retry_job(db, jid):
              last_error_code=CASE WHEN last_error_code IN ('manual_pause','sources_forbidden','reply_scope_changed')
                                   THEN NULL ELSE last_error_code END
           WHERE job_id=%s AND state IN ('paused','dead_letter')
+          AND NOT EXISTS (SELECT FROM jobs j WHERE j.job_id=jobs.job_id AND ({terminal}))
           AND last_error_code IS DISTINCT FROM 'merged_sweep'
           AND (last_error_code IS NULL OR last_error_code NOT IN ('profile_suspended','profile_suspected')
               OR NOT EXISTS (SELECT FROM targets WHERE handle=jobs.payload->>'handle'
@@ -328,6 +337,7 @@ def retry_job(db, jid):
                                             coalesce(jobs.payload->>'scope',jobs.job_id::text)||':fxembed')))))
           AND NOT (job_type='status' AND EXISTS (SELECT FROM exclusions e WHERE e.post_id=jobs.payload->>'id'))
           RETURNING job_type,payload""").format(
+            terminal=sql.SQL(pending.TERMINAL),
             payload=retry_scope.retry_payload(sql.SQL("jobs.payload"), job_id=sql.SQL("jobs.job_id"))
         ),
         (jid,),
@@ -359,6 +369,10 @@ def control_target(db, name, action):
         )
         return True
     if action == "resume" and target["state"] == "disabled":
+        if db.execute("""SELECT 1 FROM targets t JOIN remote_accounts r ON r.user_id=t.user_id
+                         WHERE t.handle=%s AND r.reason='suspended' AND r.resolved_at IS NULL""",
+                      (name,)).fetchone():
+            return False
         job = db.execute(
             """SELECT job_id FROM jobs WHERE job_type='timeline' AND payload->>'handle'=%s
                  AND (payload->>'backlog') IS DISTINCT FROM 'true' AND state='paused'
@@ -401,6 +415,9 @@ def attach_author(row, requested_handle):
 def targets(db):
     rows = db.execute(
         """SELECT t.handle,t.source,t.state,t.capture_policy AS "capturePolicy",t.last_success AS "lastSuccess",t.next_sync AS "nextSync",
+                  (SELECT ra.reason FROM remote_accounts ra WHERE ra.resolved_at IS NULL AND
+                      (ra.user_id=t.user_id OR (t.user_id IS NULL AND ra.handle=t.handle
+                       AND (ra.user_id IS NULL OR t.state='disabled'))) ORDER BY observed_at DESC LIMIT 1) AS "remoteState",
                   a.id author_id,a.handle author_handle,a.name author_name,profile_media(a.id,'avatar') author_avatar,
                   a.profile author_profile,
                   (EXISTS(SELECT FROM protected_authors pa WHERE pa.user_id=t.user_id)
@@ -510,14 +527,12 @@ def dashboard(db, args, *, private=None):
                 THEN 'fxembed_mirror' ELSE t.provider END AS active_provider,
             (t.job_state='ready' AND NOT gate.preferred AND t.last_error_code IS NOT NULL AND j.attempts>0
                 AND t.last_error_code NOT IN ('page_budget','route_cooling')) AS retry,
-            CASE WHEN t.job_state='succeeded' AND NOT j.payload ? 'coverageFollowup' AND (
-                    sp.state IN ('media_only','posts_only','partial_scan')
-                    OR sp.reply_state='partial'
-                    OR (sp.reply_state='status_only' AND sp.reported_replies IS DISTINCT FROM 0))
+            CASE WHEN t.job_state='succeeded' AND (""" + pending.needs_coverage("sp") + """)
                  THEN 'partial' ELSE t.job_state END AS bucket,
             coalesce(j.payload->>'backlog'='true',false) OR t.mode='window' AS independent
         FROM collection_tasks t JOIN jobs j USING(job_id)
         LEFT JOIN source_progress sp ON sp.scope=t.scope
+        """ + pending.COVERAGE_HISTORY + """
         CROSS JOIN LATERAL (SELECT coalesce(%s AND t.provider='fxembed' AND t.job_state='ready'
             AND t.mode='timeline' AND j.payload->'pool' ? 'next'
             AND j.payload->'pool'->>'route'=coalesce(j.payload->>'profileRoute','replies')
@@ -527,7 +542,7 @@ def dashboard(db, args, *, private=None):
             AND NOT EXISTS (SELECT FROM provider_cooldowns WHERE provider='fxembed_pool' AND retry_at>now())
             AND t.last_error_code IS DISTINCT FROM 'http_403',false) AS preferred) gate
         WHERE t.last_error_code IS DISTINCT FROM 'merged_sweep'
-          AND NOT (""" + pending.SUPERSEDED + """)
+          AND NOT (""" + pending.HIDDEN + """)
           AND NOT t.job_id=ANY(%s::bigint[])
           AND NOT (t.mode='timeline' AND lower(t.target)=ANY(%s::text[]))
           AND NOT (t.mode='status' AND EXISTS (SELECT FROM exclusions e WHERE e.post_id=t.target))

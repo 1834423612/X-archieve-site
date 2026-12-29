@@ -1,6 +1,7 @@
 """Check a failing public timeline once before spending its remaining attempts."""
 
-from . import sources
+from . import pending, sources
+from .ingest import guard
 
 CODES = ("profile_suspected", "profile_suspended")
 
@@ -78,6 +79,38 @@ def park(db, name, uid, code):
             (name, uid),
         )
     return parked
+
+
+def confirm_suspension(db, name, uid):
+    """Operator confirmation of an existing parked identity, never a loose handle match."""
+    guard(db)
+    if not permitted(db, name, uid):
+        return False
+    confirmed = db.execute(
+        """INSERT INTO remote_accounts(handle,user_id,reason)
+           SELECT t.handle,t.user_id,'suspended' FROM targets t WHERE t.handle=%s AND t.user_id=%s
+             AND t.state='paused' AND EXISTS (
+               SELECT FROM jobs j WHERE j.job_type='timeline' AND j.state='paused'
+                 AND j.payload->>'handle'=t.handle
+                 AND coalesce(j.payload->>'anchorUserId',j.payload->>'userId')=t.user_id
+                 AND j.payload->>'backlog' IS DISTINCT FROM 'true'
+                 AND NOT j.payload ?| ARRAY['mark','privateUid','requiresLogin','loginRequired','sourceRefused']
+                 AND NOT EXISTS (SELECT FROM jobs n WHERE n.job_type='timeline' AND n.job_id>j.job_id
+                    AND n.payload->>'handle'=t.handle AND n.payload->>'source'='fxembed'
+                    AND n.payload->>'backlog' IS DISTINCT FROM 'true')
+                 AND j.payload->>'reviewParked'='true' AND j.last_error_code='profile_suspected'
+                 AND j.payload->>'source'='fxembed')
+           ON CONFLICT(handle) DO UPDATE SET reason='suspended',observed_at=clock_timestamp(),
+             resolved_at=NULL,user_id=excluded.user_id
+           WHERE remote_accounts.user_id=excluded.user_id OR remote_accounts.resolved_at IS NOT NULL
+           RETURNING user_id""",
+        (name, uid),
+    ).fetchone()
+    if not confirmed:
+        return False
+    pending.stop_target(db, name, uid)
+    pending.retire(db)
+    return True
 
 
 def recover(db, name, uid, job, payload):

@@ -30,12 +30,11 @@ _MATCHES = sql.SQL("""
                           ELSE false END
                  AND NOT EXISTS (SELECT FROM provider_cooldowns WHERE provider='fxembed_pool' AND retry_at>now())
                  AND j.last_error_code IS DISTINCT FROM 'http_403',false)) AS retry,
-            (NOT j.payload ? 'coverageFollowup' AND (p.state IN ('media_only','posts_only','partial_scan')
-             OR p.reply_state='partial' OR (p.reply_state='status_only' AND p.reported_replies IS DISTINCT FROM 0)))
-                AS partial,
+            ({coverage}) AS partial,
             row_number() OVER (PARTITION BY t.mode,t.target,
                 CASE WHEN j.payload->>'backlog'='true' THEN t.job_id END ORDER BY t.job_id DESC) AS recency
         FROM collection_tasks t JOIN jobs j USING(job_id) LEFT JOIN source_progress p ON p.scope=t.scope
+        {checks}
         WHERE t.provider='fxembed' AND t.mode IN ('timeline','status')
           AND t.last_error_code IS DISTINCT FROM 'merged_sweep'
           AND NOT ({superseded})
@@ -51,8 +50,9 @@ _MATCHES = sql.SQL("""
 # lease token and every issuer-specific continuation untouched.
 _DUE = sql.SQL("""
     SELECT jobs.job_id,jobs.job_type,subject.handle,subject.uid,sp.state AS coverage,sp.cursor,
-           ({missing}) AS verify_missing,
-           jobs.state='succeeded' AND sp.cursor IS NULL AS fresh,
+           jobs.state='succeeded' AND (sp.cursor IS NULL OR (
+               jobs.job_type='timeline' AND jobs.payload->>'backlog' IS DISTINCT FROM 'true'
+               AND sp.state IN ('media_only','posts_only'))) AS fresh,
            (public_hold_until(jobs.payload) IS NOT NULL
             OR (jobs.last_error_code IS NOT DISTINCT FROM 'http_429' AND jobs.run_after>now())
             OR EXISTS (SELECT FROM provider_cooldowns WHERE retry_at>now()
@@ -67,7 +67,7 @@ _DUE = sql.SQL("""
     LEFT JOIN source_progress sp ON sp.scope=coalesce(jobs.payload->>'scope',jobs.job_id::text)||':fxembed'
     WHERE jobs.job_id=ANY(%s::bigint[]) AND jobs.state=ANY(%s::text[])
       AND jobs.payload->>'source'='fxembed' AND NOT starts_with(jobs.dedupe_key,'enrich:')
-      AND (jobs.state IN ('paused','dead_letter') OR NOT jobs.payload ? 'forceNext'
+      AND (jobs.state IN ('paused','dead_letter','succeeded') OR NOT jobs.payload ? 'forceNext'
            OR (%s AND jobs.payload->>'forceNext'='batch'))
       AND NOT jobs.payload ?| ARRAY['mark','privateUid','loginRequired','requiresLogin','mergedInto']
       AND (subject.uid IS NULL OR NOT subject.uid=ANY(%s::text[]))
@@ -129,8 +129,6 @@ _PROMOTE = sql.SQL("""
             last_error_code=CASE WHEN j.state='ready' THEN j.last_error_code END,
             payload=(CASE WHEN j.state='ready' THEN {retry_payload}
                      ELSE {retry_payload}-'publicReview'-'publicHandoff'-'verifyMissing' END)
-                     || CASE WHEN d.verify_missing THEN jsonb_build_object('verifyMissing',true)
-                             ELSE '{{}}'::jsonb END
                      ||jsonb_build_object('forceNext',%s::text)
           FROM due d WHERE d.job_id=j.job_id AND NOT (d.fresh AND d.job_type='timeline')
         RETURNING j.job_id,j.job_type,j.payload
@@ -158,7 +156,9 @@ def force_run(db, data):
     names = [i["target"].lower() for i in private if i["kind"] == "timeline"]
     owners = [i["uid"] for i in private if i["kind"] == "timeline" and i["uid"]]
     matched = db.execute(
-        _MATCHES.format(sql.SQL(_FILTERS[category]), superseded=sql.SQL(pending.SUPERSEDED)),
+        _MATCHES.format(sql.SQL(_FILTERS[category]), superseded=sql.SQL(pending.HIDDEN),
+                        checks=sql.SQL(pending.COVERAGE_HISTORY),
+                        coverage=sql.SQL(pending.needs_coverage("p"))),
         (pool_client.enabled(), [int(i["id"]) for i in private], names, jid, jid),
     ).fetchall()
     states = {"paused": ["paused", "dead_letter"], "partial": ["succeeded"]}.get(category, ["ready"])
@@ -196,19 +196,12 @@ def force_run(db, data):
             ]
         else:
             stages = [bulk_retry._FOREGROUND, bulk_retry._FOLLOWUPS]
-        missing = sql.SQL("false")
-        if category == "paused":
-            missing = sql.SQL("""jobs.last_error_code IN ('http_404','post_unavailable','status_unavailable',
-                               'reply_scope_changed') AND sp.cursor IS NULL AND ({})""").format(
-                sql.SQL(pending.MISSING_REPLY)
-            )
-            stages[1] = sql.SQL("({}) OR ({})").format(stages[1], missing)
         mirror_enabled = sql.Literal(bool(secondary_origin()))
         for stage in stages:
             promoted.extend(
                 db.execute(
                     _PROMOTE.format(
-                        due=_DUE.format(stage=stage, mirror_enabled=mirror_enabled, missing=missing),
+                        due=_DUE.format(stage=stage, mirror_enabled=mirror_enabled),
                         retry_payload=retry_scope.retry_payload(sql.SQL("j.payload")),
                     ),
                     args,

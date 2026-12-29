@@ -28,25 +28,106 @@ SUPERSEDED = """CASE
            AND sp2.cursor IS NULL)
     ELSE false END"""
 
-# A missing post is excluded from automatic replies. Only a manual check can
-# ignore that observation, with the other scope checks still in force.
-MISSING_REPLY = """jobs.job_type='status' AND jobs.payload->>'replyQueue'='true'
-  AND jobs.payload->>'source'='fxembed'
-  AND NOT jobs.payload ?| ARRAY['replyRechecks','checkpointOwner','privateUid','loginRequired',
-                                'requiresLogin','sourceRefused','mark','publicReview']
-  AND EXISTS (
-      SELECT FROM posts root JOIN targets t ON t.user_id=root.author_user_id
-        JOIN remote_posts r ON r.post_id=root.post_id AND r.reason='unavailable' AND r.resolved_at IS NULL
-      WHERE root.post_id=jobs.payload->>'id' AND NOT root.is_stub AND root.selected_version_id IS NOT NULL
-        AND root.availability IN ('available','unknown') AND t.user_id=jobs.payload->>'userId'
-        AND t.handle=jobs.payload->>'replyHandle' AND t.source='fxembed'
-        AND t.state IN ('syncing','waiting','ready') AND t.capture_policy->>'comments' IS DISTINCT FROM 'false'
-        AND NOT public_post_locked(root.post_id,t.user_id)
-        AND NOT EXISTS (SELECT FROM protected_authors pa WHERE pa.handle=t.handle)
-        AND NOT EXISTS (SELECT FROM exclusions e WHERE e.post_id=root.post_id)
-        AND NOT EXISTS (SELECT FROM remote_accounts a WHERE a.resolved_at IS NULL
-                        AND (a.user_id=t.user_id OR a.handle=t.handle))
-        AND NOT EXISTS (SELECT FROM targets d WHERE d.user_id=t.user_id AND d.state='disabled')
-        AND NOT EXISTS (SELECT FROM jobs newer WHERE newer.job_type='status'
-            AND newer.payload->>'id'=root.post_id AND newer.job_id<>jobs.job_id
-            AND (newer.state IN ('ready','leased') OR newer.job_id>jobs.job_id)))"""
+# The task row is also the provenance for archive membership, children and
+# exports. Close it in place, separate from both the retry queue and successes.
+# A manual snapshot is a new, explicit one-post request, never an automatic
+# conversation retry. Only a soft missing observation permits this exception.
+SUSPENDED = """EXISTS (SELECT FROM remote_accounts ban
+    WHERE ban.reason='suspended' AND ban.resolved_at IS NULL AND ban.user_id IS NOT NULL
+      AND ban.user_id=coalesce(j.payload->>'anchorUserId',j.payload->>'userId',
+          j.payload->>'checkpointOwner',
+          CASE WHEN j.job_type='status' THEN (SELECT a.author_user_id FROM posts a
+              WHERE a.post_id=j.payload->>'id') ELSE (SELECT t.user_id FROM targets t
+              WHERE t.handle=j.payload->>'handle') END))"""
+
+TERMINAL = """j.job_type IN ('timeline','status') AND j.payload->>'source'='fxembed'
+    AND j.last_error_code IS DISTINCT FROM 'manual_pause'
+    AND NOT (j.job_type='status' AND NOT j.payload ?| ARRAY['replyQueue','replyRechecks']
+             AND coalesce(j.last_error_code IN ('post_login_required','post_protected'),false))
+    AND NOT j.payload ?| ARRAY['privateUid','loginRequired','requiresLogin']
+    AND (
+      (j.job_type='status' AND EXISTS (
+          SELECT FROM remote_posts r WHERE r.post_id=j.payload->>'id' AND r.resolved_at IS NULL
+            AND NOT (r.reason='unavailable' AND j.payload->>'manualSnapshot' IS NOT DISTINCT FROM 'true'
+                     AND j.state IN ('ready','leased') AND NOT j.payload ?| ARRAY['replyQueue','replyRechecks'])))
+      OR (j.job_type='timeline' AND NOT j.payload ? 'anchorUserId' AND EXISTS (
+          SELECT FROM remote_posts r WHERE r.post_id=j.payload->>'anchorPostId' AND r.resolved_at IS NULL))
+      OR (j.job_type='status' AND j.payload ? 'replyQueue'
+           AND j.last_error_code IS NOT DISTINCT FROM 'root_author_mismatch')
+      OR (""" + SUSPENDED + """))
+    AND NOT EXISTS (SELECT FROM private_fx_runs pr WHERE pr.job_id=j.job_id)
+    AND NOT EXISTS (SELECT FROM private_fx_progress pp WHERE pp.job_id=j.job_id)"""
+
+HIDDEN = """j.payload ? 'retiredReason' OR (j.state<>'succeeded' AND (""" + TERMINAL + """))
+    OR (""" + SUPERSEDED + """)"""
+
+
+# Compute evidence for each bound identity once, not with a full job scan
+# per historical tab. An old check cannot satisfy an unrelated future scan.
+COVERAGE_HISTORY = """LEFT JOIN (
+    SELECT h.payload->>'handle' AS handle,h.payload->>'anchorUserId' AS uid,
+           max(q.last_at) AS checked,
+           max(h.job_id) FILTER (WHERE h.payload ? 'headRoute' AND h.state='succeeded'
+               AND h.payload->>'backlog' IS DISTINCT FROM 'true') AS latest_head
+    FROM jobs h LEFT JOIN queue_job_sources q ON q.job_id=h.job_id
+        AND q.source IN ('pool','mirror') AND q.last_route='replies' AND q.last_ok
+    WHERE h.job_type='timeline' AND h.payload->>'source'='fxembed'
+        AND h.payload ? 'anchorUserId'
+    GROUP BY 1,2
+) checks ON j.job_type='timeline' AND checks.handle=j.payload->>'handle'
+     AND checks.uid=j.payload->>'anchorUserId'"""
+
+
+def needs_coverage(progress):
+    # An exhausted tab with a bounded cross-check is still *partial* in
+    # source_progress. It is no longer an actionable repair. Keep true
+    # continuation checkpoints, including historical partial_scan cursors.
+    return f"""NOT j.payload ? 'coverageFollowup' AND CASE
+        WHEN {progress}.state IN ('media_only','posts_only') THEN
+            NOT j.payload ? 'coverageReview'
+            AND (checks.checked IS NULL OR checks.checked<j.created_at-interval '10 minutes')
+            AND NOT (coalesce(j.payload->>'backlog'='true',false) AND {progress}.cursor IS NULL
+                AND coalesce(checks.latest_head>j.job_id,false))
+            AND NOT ({SUSPENDED})
+        WHEN {progress}.state='partial_scan' OR {progress}.reply_state='partial'
+            OR ({progress}.reply_state='status_only' AND {progress}.reported_replies IS DISTINCT FROM 0)
+            THEN NOT ({TERMINAL})
+        ELSE false END"""
+
+
+def retire(db, job_id=None):
+    """Under the writer lock. Keep source evidence, identifiers and cursors."""
+    closed = db.execute(
+        """UPDATE jobs j SET state='succeeded',lease_owner=NULL,lease_until=NULL,
+              lease_token=lease_token+1,updated_at=clock_timestamp(),last_error_code=NULL,
+              payload=(j.payload-'verifyMissing'-'reviewParked'-'forceNext') ||
+                jsonb_strip_nulls(jsonb_build_object(
+                  'retiredReason',CASE WHEN j.last_error_code='root_author_mismatch' THEN 'root_author_mismatch'
+                        WHEN """ + SUSPENDED + """ THEN 'account_suspended' ELSE 'remote_post' END,
+                  'retiredFrom',j.last_error_code))
+           WHERE (j.state IN ('ready','dead_letter','paused') OR
+                   (j.state='leased' AND (j.job_id=%s OR j.lease_until<=now())))
+             AND (%s::bigint IS NULL OR j.job_id=%s)
+             AND (""" + TERMINAL + """)
+           RETURNING j.job_type,j.payload->>'handle' AS handle,j.payload->>'retiredReason' AS reason""",
+        (job_id, job_id, job_id),
+    ).fetchall()
+    for row in closed:
+        if row["job_type"] == "timeline" and row["reason"] == "remote_post":
+            # A failed identity hint must not strand the account in syncing.
+            db.execute("""UPDATE targets t SET state='ready',next_sync=now()
+                       WHERE handle=%s AND source='fxembed' AND state='syncing'
+                         AND NOT EXISTS (SELECT FROM jobs h WHERE h.job_type='timeline'
+                             AND h.payload->>'handle'=t.handle AND h.state IN ('ready','leased')
+                             AND h.payload->>'backlog' IS DISTINCT FROM 'true')""", (row["handle"],))
+    return len(closed)
+
+
+def stop_target(db, name, uid):
+    db.execute(
+        """UPDATE targets SET state='disabled' WHERE source='fxembed' AND handle=%s
+              AND (user_id=%s OR user_id IS NULL)
+              AND EXISTS (SELECT FROM remote_accounts WHERE handle=%s AND user_id=%s
+                    AND reason='suspended' AND resolved_at IS NULL)""",
+        (name, uid, name, uid),
+    )

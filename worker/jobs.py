@@ -18,11 +18,13 @@ from psycopg.types.json import Jsonb
 from . import (
     account_review,
     capture_plan,
+    coverage_review,
     edge_media,
     handoff,
     media,
     media_fallback,
     mirror_progress,
+    pending,
     pool_client,
     pool_progress,
     pool_transfer,
@@ -48,7 +50,13 @@ from .media import (
     reap_uploads,
     variant_info,
 )
-from .media_queue import DownloadWindow, lane_count, media_sessions, pool_workers, source_workers
+from .media_queue import (
+    DownloadWindow,
+    lane_count,
+    media_sessions,
+    pool_workers,
+    source_workers,
+)
 from .remote_state import record_failure, record_success
 from .sources import (
     Conversation,
@@ -290,6 +298,8 @@ def release(db, j, state, delay=0, error=None, reset=False, *, partial=False):
     )
     if check_reply:
         public_recovery.finish_unavailable_replies(db, j["job_id"])
+    if state in ("paused", "dead_letter") and j["job_type"] in ("status", "timeline"):
+        pending.retire(db, j["job_id"])
     handle = j["payload"].get("handle")
     if handle and j["job_type"] == "timeline" and not j["payload"].get("backlog"):
         target_state = {"ready": "syncing", "succeeded": "waiting"}.get(state, state)
@@ -308,6 +318,7 @@ def release(db, j, state, delay=0, error=None, reset=False, *, partial=False):
 
 def schedule(db):
     guard(db)
+    pending.retire(db)
     # Reuse the same lease history, scope, cursor and provider. Only extend the
     # default five attempts once, including jobs stranded by earlier workers.
     # A 429 always passes through the provider cooldown before it can be claimed.
@@ -373,6 +384,8 @@ def schedule(db):
     # finish before launching another scheduled head for the same account.
     for target in db.execute("""
         SELECT * FROM targets t WHERE t.state IN ('ready','waiting') AND t.next_sync<=now()
+        AND NOT EXISTS (SELECT FROM remote_accounts a WHERE a.user_id=t.user_id
+                        AND a.reason='suspended' AND a.resolved_at IS NULL)
         AND NOT EXISTS (
             SELECT FROM jobs j JOIN source_progress s
               ON s.scope=coalesce(j.payload->>'scope',j.job_id::text)||':fxembed'
@@ -730,6 +743,19 @@ def checkpoint_identity(db, j, payload):
 
 
 def checkpoint_stopped(db, j):
+    # Recheck after a lease is granted and again before committing its result.
+    # A concurrent visibility change must beat a stale promotion or cursor.
+    if j["payload"].get("source") == "fxembed" and db.execute(
+        "SELECT 1 FROM jobs j WHERE j.job_id=%s AND (" + pending.TERMINAL + ")",
+        (j["job_id"],),
+    ).fetchone():
+        guard(db)
+        fence(db, j)
+        if j["payload"].get("replyQueue"):
+            release(db, j, "paused", error="reply_scope_changed")
+            return True
+        if pending.retire(db, j["job_id"]):
+            return True
     # Auto-resumed jobs can wait for 30 minutes before their first probe.
     # Keep the cursor intact if the subject changed during the wait or I/O.
     if "checkpointOwner" not in j["payload"]:
@@ -941,7 +967,12 @@ def collect_page(db, j, *, early_profile=False):
             mirror=bool(request_cursor and p.get("mirrorCursor")),
             prefer_mirror=bool((j.get("lease_owner") or "").startswith("mirror-") and not request_cursor),
             single_source=bool(source_review.current(j)),
-            verify_missing=bool(p.get("verifyMissing") and p.get("replyQueue")),
+            pool_missing=bool(not request_cursor and p.get("replyQueue") and p.get("pool", {}).get("missing")),
+            verify_missing=bool(
+                not request_cursor and p.get("replyQueue") and not j.get("_poolLease")
+                and not p.get("pool", {}).get("status") and not p.get("sourceRefused")
+                and not p.get("mirrorCursor") and not p.get("privateUid")
+            ),
         )
         if mode == "status" and p["source"] == "fxembed" and policy.get("comments", True)
         else None
@@ -950,17 +981,20 @@ def collect_page(db, j, *, early_profile=False):
         [secondary_origin(), target, conversation.ranking]
     ):
         raise SourceError("Conversation origin changed", "profile_origin_invalid")
+    review = None
     failed = []
     try:
         if mode == "status" and p["source"] == "fxembed" and not policy.get("comments", True):
             items, cursor = sources.single_public_status(target), None
         elif anchored or verify_owner:
+            review = coverage_review.prepare(db, j, p, progress, uid)
             items, cursor, route = anchored_page(
                 uid,
                 progress.get("cursor"),
                 p.get("profileRoute"),
                 by_handle=p["handle"] if p.get("byHandle") else None,
                 expect_items=bool(p.get("reportedStatuses") or p.get("anchors")),
+                **({"review": review} if review else {}),
             )
         else:
             items, cursor = fetch_page(
@@ -985,11 +1019,14 @@ def collect_page(db, j, *, early_profile=False):
             release(db, j, "paused", error="reply_scope_changed")
             return
         expected_owner = p.get("checkpointOwner") or p.get("replyOwnerId", uid)
+        # Replies may quote the focal post under the same ID with a different
+        # author. Only the direct record is authoritative, including on resumes.
+        items = [i for i in items if i["id"] != target or not i.get("_context")]
         if any(
             item["id"] == target and (item.get("author") or {}).get("id") != expected_owner
             for item in items
         ):
-            raise SourceError("Conversation owner changed", "timeline_owner_mismatch")
+            raise SourceError("Conversation owner changed", "root_author_mismatch")
     if (
         mode == "status"
         and db.execute("SELECT 1 FROM exclusions WHERE post_id=%s", (target,)).fetchone()
@@ -1132,6 +1169,8 @@ def collect_page(db, j, *, early_profile=False):
             "UPDATE targets SET user_id=%s WHERE handle=%s AND user_id IS NULL",
             (uid, p["handle"]),
         )
+    if review:
+        coverage_review.save(db, j, p, review, policy, items)
     if mode == "status" and p.get("mark"):
         for item in items:
             if item["id"] == p["id"]:
@@ -1184,6 +1223,7 @@ def collect_page(db, j, *, early_profile=False):
             not cursor
             and not invalid_cursor
             and route != "media"
+            and not (review and review.supplement_only)
             and not p.get("mediaSweepQueued")
             and not p.get("recent")
             and not p.get("recoveryRoute")
@@ -1274,7 +1314,7 @@ def collect_page(db, j, *, early_profile=False):
         release(db, j, "paused", error=state)
     elif not more or recent_end:
         release(db, j, "succeeded", partial=state in ("media_only", "posts_only"))
-        if anchored and p.get("recheckPartial") and not p.get("backlog"):
+        if anchored and p.get("recheckPartial") and not p.get("backlog") and not p.get("coverageReview"):
             # One early retry per degraded period. Schedule relative to completion,
             # preserving shorter custom intervals and all provider cooldowns.
             db.execute(
@@ -1681,6 +1721,9 @@ def return_pool_lease(db, j, exc):
         p["pool"] = pool_transfer.interrupted(
             p.get("pool", {}), phase, transient, status == 429 or delay > 0,
         )
+        if (phase == "status" and p.get("replyQueue") and status == 404 and not delay
+                and not getattr(exc, "pool_blocked", False)):
+            p["pool"]["missing"] = True
     handoff.carry_unused(j, exc)
     db.execute(
         """UPDATE jobs SET payload=%s, attempts=greatest(0,attempts-%s),
@@ -1739,6 +1782,7 @@ def handle_failure(db, j, exc):
     ) and getattr(exc, "code", None) not in {
         "profile_protected", "profile_login_required", "profile_restricted",
         "post_protected", "post_login_required", "post_restricted",
+        "root_author_mismatch", "profile_suspended",
     }:
         return return_pool_lease(db, j, exc)
     if isinstance(exc, provider_limit.Waiting) and exc.previous is not None:
@@ -1797,6 +1841,14 @@ def handle_failure(db, j, exc):
         ):
             exc = SourceError("Unverified suspension", "profile_unconfirmed")
         record_failure(db, j, exc)
+        if j["job_type"] == "timeline" and getattr(exc, "code", None) == "profile_suspended":
+            db.execute("""UPDATE jobs SET payload=payload||jsonb_build_object('userId',%s::text)
+                          WHERE job_id=%s AND NOT payload ?| ARRAY['userId','anchorUserId']""",
+                       (exc.remote_uid, j["job_id"]))
+            release(db, j, "paused", error="profile_suspended")
+            pending.stop_target(db, j["payload"]["handle"], exc.remote_uid)
+            pending.retire(db)
+            return
         if j["job_type"] == "timeline" and getattr(exc,"reviewed_owner",None):
             name, uid = exc.reviewed_owner
             account_review.park(db, name, uid, exc.code)
@@ -1819,6 +1871,11 @@ def handle_failure(db, j, exc):
                RETURNING endpoint IS NOT NULL AS saved""",
             (scope, p["id"], error),
         ).fetchone()["saved"]
+        if error == "root_author_mismatch" and p.get("replyQueue"):
+            db.execute("""UPDATE source_progress SET reply_state='visible_only'
+                        WHERE scope=%s AND cursor IS NULL""", (scope,))
+            release(db, j, "paused", error=error)
+            return
     explicit_wait = getattr(exc, "retry_after", 0)
     delay = explicit_wait or min(3600, 15 * 2 ** min(j["attempts"], 8))
     provider = getattr(exc, "provider", None) or j["payload"].get("source")

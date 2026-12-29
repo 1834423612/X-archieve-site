@@ -204,6 +204,8 @@ def import_collection_text(db, text, enrich=False):
         skipped += result["excluded"]
         if result["saved"]:
             db.execute(f"UPDATE marks SET {mark}=true WHERE post_id=%s", (pid,))
-            if enrich:
+            if enrich and not db.execute(
+                "SELECT 1 FROM remote_posts WHERE post_id=%s AND resolved_at IS NULL", (pid,)
+            ).fetchone():
                 queue(db, "status", "enrich:" + pid, {"id": pid, "source": "fxembed", "mark": mark})
     return {"saved": saved, "excluded": skipped}

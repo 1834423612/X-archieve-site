@@ -81,6 +81,7 @@ class Conversation:
     single_source: bool = False
     pool_supplement: bool = False
     verify_missing: bool = False
+    pool_missing: bool = False
 
 
 PARSE_ERRORS = (ValueError, TypeError, KeyError, AttributeError, OverflowError, OSError)
@@ -1163,14 +1164,16 @@ def public_status(target, cursor, conversation):
         routes = routes[:1]
     transient = failure = None
     pool_candidate = None
-    # Only an administrator's explicit recheck of a known public comment
-    # parent can supplement a bare 404. Cursors and denials never transfer.
+    # The queue authorizes exact public parents. Cursors and denials never transfer.
     verify_missing = conversation.verify_missing and cursor is None and not conversation.single_source
+    pool_missing = conversation.pool_missing and cursor is None and not conversation.single_source
     remaining = 6  # Preserve the former three endpoint / two host ceiling.
     for index, (name, path, key) in enumerate(routes):
         origins = (OFFICIAL, mirror) if mirror else (OFFICIAL,)
         if cursor:
             origins = (mirror if conversation.mirror else OFFICIAL,)
+        elif pool_missing and index == 0:
+            origins = (OFFICIAL,)
         elif conversation.single_source:
             origins = (mirror if mirror and conversation.prefer_mirror else OFFICIAL,)
         elif index == 0 and mirror and conversation.prefer_mirror:
@@ -1219,6 +1222,16 @@ def public_status(target, cursor, conversation):
                         unconfirmed.provider = provider_limit.MIRROR
                         raise unconfirmed from exc
                     raise
+                if pool_missing and index == 0 and getattr(exc, "status", None) == 404:
+                    raise
+                if (
+                    verify_missing and index == 0 and getattr(exc, "status", None) == 404
+                    and getattr(failure, "status", None) == 404
+                    and not getattr(exc, "pool_blocked", False) and not getattr(failure, "pool_blocked", False)
+                ):
+                    # Both independent anonymous hosts agree. Preserve the
+                    # official response regardless of the order of the reads.
+                    raise exc if origin == OFFICIAL else failure
                 failure = exc
                 if getattr(exc, "pool_blocked", False):
                     pool_candidate = False
@@ -1246,6 +1259,23 @@ def public_status(target, cursor, conversation):
             conversation.mirror = origin == mirror
             conversation.pool_supplement = False
             return data, items
+        # A status-only fallback can silently lose all accessible replies.
+        # Verify the same public conversation before downgrading the route.
+        if (
+            index == 0 and verify_missing and pool_candidate and remaining > 0
+            and _pool_mode.get() == "optional" and _pool_recorder.get() is not _POOL_SPENT
+            and pool_client.enabled()
+        ):
+            first = pool_candidate[0]
+            try:
+                with _public_origin(pool_client.ORIGIN):
+                    return _primary_conversation(target, None, conversation)
+            except UpstreamError as exc:
+                if getattr(exc, "retry_after", 0) or getattr(exc, "pool_blocked", False):
+                    raise
+                if exc.status == 404:
+                    raise transient or first from exc
+                raise
     if pool_candidate:
         exc, name, path, key, params = pool_candidate
         recovered = _pool_status(
@@ -1315,7 +1345,7 @@ def resolve_anchor(name, pid, pinned_id=None):
     return uid, items
 
 
-def anchored_page(uid, cursor, route, *, by_handle=None, expect_items=False):
+def anchored_page(uid, cursor, route, *, by_handle=None, expect_items=False, review=None):
     """Each listing owns its cursor. Switch only on an unavailable first page."""
     candidates = (route,) if route else timeline_routes()
     target = by_handle or "id:" + uid
@@ -1328,7 +1358,9 @@ def anchored_page(uid, cursor, route, *, by_handle=None, expect_items=False):
             # Only a contradictory, terminal first page justifies another
             # listing. An empty page with a live cursor still belongs to it.
             if expect_items and not (items or cursor or next_cursor) and variant != candidates[-1]:
-                raise SourceError("Empty timeline despite prior posts", "invalid_response", retryable=True)
+                empty = SourceError("Empty timeline despite prior posts", "invalid_response", retryable=True)
+                empty.empty_head = True
+                raise empty
         except route_health.Cooling as exc:
             if route or cursor:
                 raise
@@ -1338,6 +1370,8 @@ def anchored_page(uid, cursor, route, *, by_handle=None, expect_items=False):
         except (UpstreamError, SourceError, OSError, urllib3.exceptions.HTTPError) as exc:
             if route or cursor or not can_try_alternative(exc):
                 raise
+            if review and variant == "replies" and not by_handle:
+                review.check(exc)
             attempted = exc
             if not isinstance(exc, UpstreamError) or exc.status != 404:
                 transient = exc
@@ -1346,6 +1380,11 @@ def anchored_page(uid, cursor, route, *, by_handle=None, expect_items=False):
     # Only return the attempt to the queue if we actually skipped every call.
     # A miss on one listing says nothing about the ones we couldn't query.
     if attempted is not None:
+        if review and review.items:
+            # Save the independent public head under the writer fence, without
+            # promoting its items or ticket to the official pagination stream.
+            review.supplement_only = True
+            return [], None, "statuses"
         if deferred and transient is None:
             raise SourceError("Incomplete timeline lookup", "invalid_response", retryable=True)
         raise transient or attempted
@@ -1385,6 +1424,19 @@ def _pool_rows(data, target):
     if data["results"] and not rows:
         raise SourceError("Pool timeline owner mismatched", "timeline_owner_mismatch")
     return rows
+
+
+def review_pool_head(uid):
+    """One optional listing. The standalone pool lane alone can own its ticket."""
+    if _pool_mode.get() != "optional" or _pool_recorder.get() is _POOL_SPENT:
+        return None
+    recorder = _pool_recorder.get()
+    if callable(recorder):
+        _pool_recorder.set(_POOL_SPENT)
+        recorder("/2/profile/id:" + uid + "/statuses")
+    with pool_primary():
+        rows, _ = fetch_page("fxembed", "timeline", "id:" + uid, None, profile="replies", secondary=True)
+        return rows
 
 
 def fetch_page(

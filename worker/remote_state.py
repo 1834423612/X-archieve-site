@@ -155,10 +155,14 @@ def record_success(db, job, items, profile):
         if item.get("complete", True)
         and (item.get("text") or item.get("media") or item.get("article"))
     ]
-    if ids:
+    # A feed can replay stale rows long after a tombstone. Only a direct
+    # complete observation of the focal post can reopen automated capture.
+    if job["job_type"] == "status" and p.get("id") in ids:
         db.execute(
-            "UPDATE remote_posts SET resolved_at=clock_timestamp() WHERE resolved_at IS NULL AND post_id=ANY(%s)",
-            (ids,),
+            """UPDATE remote_posts r SET resolved_at=clock_timestamp() FROM posts a
+               WHERE r.resolved_at IS NULL AND r.post_id=%s AND a.post_id=r.post_id
+                 AND a.author_user_id=%s""",
+            (p["id"], next((i.get("author") or {}).get("id") for i in originals if i["id"] == p["id"])),
         )
     if job["job_type"] != "timeline":
         return
@@ -190,6 +194,8 @@ def record_success(db, job, items, profile):
     db.execute(
         """UPDATE remote_accounts SET resolved_at=clock_timestamp()
         WHERE handle=%s AND (user_id IS NULL OR user_id=%s) AND resolved_at IS NULL
-          AND (reason<>'protected' OR %s)""",
+          AND (reason<>'protected' OR %s)
+          AND (reason<>'suspended' OR NOT EXISTS (SELECT FROM targets t
+               WHERE t.handle=remote_accounts.handle AND t.state='disabled'))""",
         (handle, uid, public),
     )

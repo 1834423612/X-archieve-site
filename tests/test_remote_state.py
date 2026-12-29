@@ -81,6 +81,8 @@ class RemoteStateTests(TestCase):
         record_success(self.db, self.account, [], None)
         self.assertEqual(reader.accounts(self.db, "999")["remoteState"], "suspended")
         record_success(self.db, self.account, [self.post], None)
+        self.assertEqual(reader.feed(self.db, {"remote": "unavailable"})["total"], 1)
+        record_success(self.db, self.single, [self.post], None)
         self.assertEqual(reader.feed(self.db, {"remote": "unavailable"})["total"], 0)
         self.assertIsNone(reader.accounts(self.db, "999")["remoteState"])
 

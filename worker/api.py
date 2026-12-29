@@ -615,7 +615,8 @@ def status():
                 ).fetchone()["n"],
             }
         jobs = db.execute(
-            """SELECT job_id::text id,job_type type,state,last_error_code error FROM jobs ORDER BY updated_at DESC,job_id DESC LIMIT 100"""
+            """SELECT job_id::text id,job_type type,state,last_error_code error FROM jobs
+               WHERE NOT payload ? 'retiredReason' ORDER BY updated_at DESC,job_id DESC LIMIT 100"""
         ).fetchall()
         windows = db.execute("""
             WITH history AS (SELECT coalesce(p.scope,t.scope) scope, coalesce(p.provider,t.provider) provider,
@@ -625,7 +626,8 @@ def status():
                 coalesce(p.requested_until,t.requested_until) AS "requestedUntil",
                 p.observed_from AS "observedFrom",p.observed_until AS "observedUntil",
                 greatest(p.updated_at,t.updated_at) AS "updatedAt"
-            FROM source_progress p FULL JOIN collection_tasks t USING(scope))
+            FROM source_progress p FULL JOIN collection_tasks t USING(scope)
+            WHERE NOT EXISTS (SELECT FROM jobs j WHERE j.job_id=t.job_id AND j.payload ? 'retiredReason'))
             SELECT * FROM history WHERE "jobState" IS NOT NULL AND "jobState"<>'succeeded'
             UNION ALL (SELECT * FROM history WHERE "jobState" IS NULL OR "jobState"='succeeded'
                        ORDER BY "updatedAt" DESC,scope LIMIT 100)

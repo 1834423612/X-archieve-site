@@ -289,7 +289,8 @@ class ReplyQueueTest(TestCase):
             jobs.process(self.db, job)
         jobs.handle_failure(self.db, job, error.exception)
         self.assertEqual(self.http.call_count, 1)
-        self.assertEqual(self.children()[0]["state"], "paused")
+        self.assertEqual(self.children()[0]["state"], "succeeded")
+        self.assertEqual(self.children()[0]["payload"]["retiredReason"], "remote_post")
         self.assertFalse(list_targets(self.db))
 
     def test_protected_owner_stops_historical_and_manual_retries(self):
@@ -356,7 +357,7 @@ class ReplyQueueTest(TestCase):
         self.db.execute("UPDATE jobs SET run_after=now() WHERE job_type='status'")
         jobs.handle_failure(self.db, self.lease(), SourceError("restricted", "post_protected"))
         self.assertEqual(list_targets(self.db), [])
-        self.assertEqual(crawl.enqueue(self.db, [("status", "10")])["queued"], 1)
+        self.assertEqual(crawl.enqueue(self.db, [("status", "10")])["queued"], 0)
 
     def test_manual_paused_or_queued_job_is_not_replaced_by_automatic_work(self):
         self.publish(row(count=0))
@@ -429,15 +430,33 @@ class ReplyQueueTest(TestCase):
         self.publish(row(), row("11"))
         self.assertEqual([j["payload"]["id"] for j in self.children()], ["11"])
 
+    def test_inconsistent_nested_copy_does_not_override_the_verified_root(self):
+        self.publish(row())
+        self.http.return_value = {
+            "status": row(),
+            "replies": [row("12", author="8", replying_to={"status":"10"}, quote=row(author="4"))],
+        }
+        jobs.process(self.db, self.lease())
+        self.assertEqual(self.db.execute("SELECT author_user_id FROM posts WHERE post_id='10'").fetchone()
+                         ["author_user_id"], "9")
+        self.assertTrue(self.db.execute("SELECT FROM posts WHERE post_id='12'").fetchall())
+
     def test_owner_mismatch_cannot_attach_other_accounts_conversation(self):
         self.publish(row())
         self.http.return_value = {
             "status": row(author="4"),
             "replies": [row("12", author="8", replying_to={"status": "10"})],
         }
-        with self.assertRaises(SourceError):
-            jobs.process(self.db, self.lease())
-        self.assertFalse(self.db.execute("SELECT FROM posts WHERE post_id='12'").fetchone())
+        job = self.lease()
+        with self.assertRaises(SourceError) as err:
+            jobs.process(self.db, job)
+        jobs.handle_failure(self.db, job, err.exception)
+        self.assertEqual(self.children()[0]["payload"]["retiredReason"], "root_author_mismatch")
+        self.assertFalse(self.db.execute("SELECT FROM remote_posts WHERE post_id='10'").fetchall())
+        self.db.execute("UPDATE jobs SET run_after=now() WHERE job_type='timeline'")
+        self.publish(row(count=5))
+        self.assertEqual(len(self.children()), 1)
+        self.assertIsNone(self.db.execute("SELECT FROM posts WHERE post_id='12'").fetchone())
 
     def test_zero_conversation_limit_disables_creation(self):
         with patch.dict("os.environ", {"ARCHIVE_REPLY_QUEUE_LIMIT": "0"}):

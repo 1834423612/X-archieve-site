@@ -276,7 +276,7 @@ _READ = """
         LEFT JOIN targets t ON j.payload->>'id' IS NULL AND t.handle=j.payload->>'handle'
         WHERE j.job_type IN ('timeline','status') AND (j.updated_at>=b.since OR j.job_id=ANY(%(ids)s::bigint[]))
             AND j.payload->>'source'='fxembed'
-            AND NOT j.payload ?| ARRAY['privateUid','requiresLogin','loginRequired']
+            AND NOT j.payload ?| ARRAY['privateUid','requiresLogin','loginRequired','retiredReason']
             AND coalesce(j.last_error_code,'') NOT IN ('merged_sweep','profile_protected','post_protected',
                 'profile_login_required','post_login_required')
             AND NOT EXISTS (SELECT FROM protected a WHERE a.user_id=coalesce(
