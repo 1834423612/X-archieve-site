@@ -7,7 +7,62 @@ import { enterView } from "./reading-position";
 const ease = "cubic-bezier(.2,.78,.26,1)";
 const ignore =
   "dialog,button,input,select,textarea,video,[role=slider],[contenteditable=true],[data-count],[aria-label=帖子媒体]";
-let lastView;
+let lastView, postOrigin;
+const expanding = new WeakMap();
+
+// Capture viewport coordinates before the list unmounts. They never belong
+// to the URL or history, especially when visiting the same post twice.
+export function rememberPostOrigin(card, href) {
+  const { top, bottom } = card.getBoundingClientRect();
+  postOrigin = {
+    href,
+    from: history.state?.archiveView,
+    top: Math.max(0, top),
+    bottom: Math.min(innerHeight, bottom),
+  };
+}
+
+function unfold(main, origin) {
+  // Only the mask moves over the thread. Transforming the whole page also
+  // shifts scrollIntoView and all reply anchors during a fast navigation.
+  const box = main.getBoundingClientRect();
+  const top = Math.max(0, origin.top - box.top);
+  const bottom = Math.max(top + 1, origin.bottom - box.top);
+  const motion = main.animate(
+    [
+      {
+        clipPath: `inset(${top}px 2% calc(100% - ${bottom}px) 2% round 16px)`,
+        opacity: 0.65,
+      },
+      { clipPath: "inset(0px 0% 0px 0% round 0px)", opacity: 1 },
+    ],
+    { duration: 245, easing: ease },
+  );
+  expanding.set(main, { motion, top });
+  return motion;
+}
+
+// The post can arrive after its skeleton. Join the in-flight reveal exactly
+// where it is, or leave the final position alone if the reveal has finished.
+export function revealPost(hasParent) {
+  const post = document.getElementById("focused-post");
+  const main = post?.closest("main");
+  const pending = expanding.get(main);
+  if (!pending) return;
+  expanding.delete(main);
+  const { motion, top } = pending;
+  if (hasParent) return motion.cancel();
+  if (motion.playState === "finished" || motion.playState === "idle") return;
+  const card = post.animate(
+    [
+      { transform: `translateY(${top}px)`, zIndex: 1 },
+      { transform: "translateY(0)", zIndex: 1 },
+    ],
+    { duration: 245, easing: ease },
+  );
+  card.currentTime = motion.currentTime;
+  return () => card.cancel();
+}
 
 // Keep the bottom navigation still. Only the reading column moves, and its
 // transform is released after each animation so sticky menus remain usable.
@@ -21,6 +76,8 @@ export function useReaderMotion(scope, canGoBack) {
     const view = enterView();
     const from = lastView;
     lastView = view;
+    const origin = postOrigin;
+    postOrigin = null;
     const returning = from?.previous === view.key;
     const nativeEdge =
       /iPhone|iPad|iPod/.test(navigator.userAgent) ||
@@ -42,8 +99,17 @@ export function useReaderMotion(scope, canGoBack) {
     const sameProfile =
       view.profileRoot && view.profileRoot === from?.profileRoot;
     if (from && from !== view && !sameProfile && !(nativeEdge && returning)) {
-      const slide = mobile.matches && from.route !== view.route;
-      if (slide) settle(returning ? -27 : 50, 225, 0.86);
+      // Never move a list's hit area during navigation. A quick repeat tap
+      // on its left padding used to land outside the card or on the avatar.
+      if (
+        !returning &&
+        !reduced.matches &&
+        origin?.from === from.key &&
+        origin.href === location.pathname + location.search &&
+        origin.bottom > origin.top &&
+        el.animate
+      )
+        animation = unfold(el.querySelector("main"), origin);
       else if (!reduced.matches)
         animation = el.animate?.([{ opacity: 0.86 }, { opacity: 1 }], {
           duration: 135,

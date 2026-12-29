@@ -15,6 +15,9 @@ import { clearReadingHistory } from "./reading-position";
 import { button, field, primary } from "./styles";
 
 const Session = createContext(null);
+const AuthorAliases = createContext(null);
+const noAliases = Object.freeze({});
+export const useAuthorAliases = () => useContext(AuthorAliases) || noAliases;
 const sessionEvent = "archive.session.changed";
 export const useSession = () => useContext(Session);
 
@@ -202,6 +205,17 @@ export default function SessionGate({ children }) {
     probe.remove();
   }, []);
   const [session, setSession] = useState(null);
+  const edits = useRef(0);
+  const setAuthorAlias = useCallback(({ id, alias }) => {
+    edits.current++;
+    setSession((current) => {
+      if (!current?.user) return current;
+      const authorAliases = { ...current.authorAliases };
+      if (alias) authorAliases[id] = alias;
+      else delete authorAliases[id];
+      return { ...current, authorAliases };
+    });
+  }, []);
   const [attempt, retry] = useState(0);
   const scope = useRef();
   const setXProfile = useCallback((xProfile) => {
@@ -225,6 +239,7 @@ export default function SessionGate({ children }) {
       const { signal } = request;
       const deadline = setTimeout(() => request.abort("timeout"), 20_000);
       try {
+        const generation = edits.current;
         const result = await api("/auth/session", { signal });
         if (signal.aborted) return;
         if (result.user !== null && !validUser(result.user))
@@ -237,7 +252,12 @@ export default function SessionGate({ children }) {
         scope.current = next;
         setViewer(user);
         if (!user) clearReaderState();
-        setSession(result);
+        const stale = generation !== edits.current;
+        setSession((current) =>
+          stale && user && current?.user?.id === user.id
+            ? { ...result, authorAliases: current.authorAliases }
+            : result,
+        );
       } catch {
         if (!signal.aborted || signal.reason === "timeout")
           setSession({ failed: true });
@@ -312,10 +332,13 @@ export default function SessionGate({ children }) {
           signedOut,
           switchAccount,
           setXProfile,
+          setAuthorAlias,
           refreshSession,
         }}
       >
-        {children}
+        <AuthorAliases.Provider value={session.authorAliases}>
+          {children}
+        </AuthorAliases.Provider>
       </Session.Provider>
     );
   }

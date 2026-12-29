@@ -28,6 +28,7 @@ import { useConfirmedMarks, usePostMarks } from "./usePostMarks";
 import { useSession } from "./SessionGate";
 import { PostCleanupButton, useInlineCleanup } from "./InlineCleanup";
 import { useViewState } from "./useViewMemory";
+import { rememberPostOrigin, revealPost } from "./useReaderMotion";
 import { useReadingResource } from "./useReadingResource";
 import ReadingUpdates from "./ReadingUpdates";
 import {
@@ -675,7 +676,7 @@ function usePostActions({ post, detail, replyCount }) {
           active={!!current.liked}
           toggle={toggle}
         />
-        {(stage || (!detail && !panel)) && metrics.views != null && (
+        {stage && metrics.views != null && (
           <span
             className="inline-flex h-9 items-center max-[420px]:hidden"
             title="抓取时的浏览量"
@@ -684,24 +685,31 @@ function usePostActions({ post, detail, replyCount }) {
             <SnapshotCount value={metrics.views} label="浏览" />
           </span>
         )}
-        <div className="flex items-center">
-          {!stage && (
-            <MarkButton
-              type="bookmarked"
-              count={detail || panel ? metrics.bookmarks : undefined}
-              size={size}
-              active={!!current.bookmarked}
+        {mode === "feed" ? (
+          <>
+            {bookmark}
+            {share}
+          </>
+        ) : (
+          <div className="flex items-center">
+            {!stage && (
+              <MarkButton
+                type="bookmarked"
+                count={detail || panel ? metrics.bookmarks : undefined}
+                size={size}
+                active={!!current.bookmarked}
+                toggle={toggle}
+              />
+            )}
+            <Share
+              post={current}
+              panel={panel}
               toggle={toggle}
+              size={size}
+              error={error}
             />
-          )}
-          <Share
-            post={current}
-            panel={panel}
-            toggle={toggle}
-            size={size}
-            error={error}
-          />
-        </div>
+          </div>
+        )}
       </>
     );
   }
@@ -806,6 +814,15 @@ function PostCard({
                 {shortDate(createdAt)}
               </time>
             </Link>
+            {metrics.views > 0 && (
+              <span
+                title="抓取时的浏览量"
+                className="inline-flex shrink-0 items-center text-secondary max-[420px]:hidden"
+              >
+                <Icon icon="lucide:chart-no-axes-column" size={15} />
+                <SnapshotCount value={metrics.views} label="浏览" />
+              </span>
+            )}
           </>
         )}
       </div>
@@ -903,7 +920,7 @@ function PostCard({
       )}
       <footer
         className={
-          "post-actions flex items-center justify-between gap-1 text-secondary " +
+          "post-actions -mx-2 grid grid-cols-[repeat(4,minmax(0,1fr))_36px] items-center text-secondary " +
           (detail ? "mt-4 h-12 border-t border-line px-1" : "mt-3 h-5")
         }
       >
@@ -926,18 +943,29 @@ function PostCard({
               ? "scroll-mt-[53px] border-b border-line"
               : "cursor-pointer pb-3 transition-colors duration-200 hover:bg-hover")
       }
+      onClickCapture={(e) => {
+        if (e.target.closest("a")?.getAttribute("href") === href && !detail &&
+          !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey)
+          rememberPostOrigin(e.currentTarget, href);
+      }}
       onClick={(e) => {
+        const selection = window.getSelection();
         if (
           e.defaultPrevented ||
           !e.currentTarget.contains(e.target) ||
           e.target.closest(
             "a,button,input,dialog,video,label,summary,select,textarea,[role=button]",
           ) ||
-          window.getSelection()?.toString()
+          (selection?.type === "Range" &&
+            selection.containsNode(e.currentTarget, true) &&
+            selection.toString())
         )
           return;
         if (cleanup?.active) cleanup.toggle(post);
-        else if (!detail) router.push(href);
+        else if (!detail) {
+          rememberPostOrigin(e.currentTarget, href);
+          router.push(href);
+        }
       }}
     >
       {linkedAbove && parent && (
@@ -998,7 +1026,7 @@ function PostCard({
                   <div className="mt-1 -mb-3 w-0.5 grow bg-outline" />
                 )}
               </div>
-              <div className="min-w-0">{body}</div>
+              <div data-post-body="" className="min-w-0">{body}</div>
             </div>
           )}
         </>
@@ -1187,6 +1215,7 @@ function FeedResults({
           </Link>
         )}
       <div
+        data-feed-rows=""
         className={
           grid
             ? "grid grid-cols-3 gap-1 p-1"
@@ -1251,6 +1280,19 @@ export function Feed({ section, id, filters, revision, retry }) {
       /* Keep the last confirmed count while offline. */
     }
   }
+  const results = first.view ? (
+    <FeedResults
+      grid={media && grid}
+      updateCount={updateCount}
+      first={first}
+      key={first.view.key + ":" + first.generation}
+      endpoint={endpoint}
+      section={section}
+      filters={filters}
+      path={path}
+      retry={retry}
+    />
+  ) : <Loading />;
   return (
     <>
       <Filters
@@ -1272,17 +1314,7 @@ export function Feed({ section, id, filters, revision, retry }) {
         loading={!first.data && !first.error}
       />
       <ReadingUpdates resource={first} home={!section} profile={section === "authors"} />
-      {first.view ? <FeedResults
-        grid={media && grid}
-        updateCount={updateCount}
-        first={first}
-        key={first.view.key + ":" + first.generation}
-        endpoint={endpoint}
-        section={section}
-        filters={filters}
-        path={path}
-        retry={retry}
-      /> : <Loading />}
+      {section === "authors" ? <div data-profile-feed="">{results}</div> : results}
     </>
   );
 }
@@ -1318,6 +1350,9 @@ export function PostDetail({ id, eventId, revision, retry }) {
     ? null
     : (data?.parent ?? fallback.data?.post);
   const positioned = useRef(false);
+  useLayoutEffect(() => {
+    if (original && !restored) return revealPost(!!parentId);
+  }, [original, restored, parentId]);
   useLayoutEffect(() => {
     if (!parent || restored || positioned.current || window.location.hash) return;
     positioned.current = true;

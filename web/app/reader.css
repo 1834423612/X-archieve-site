@@ -2,6 +2,29 @@
 @import "tailwindcss";
 @source "../components";
 
+/* Pin each glyph to its track. Counts use only the gap to the next glyph,
+   and the five tap targets stay aligned whatever the recorded metrics. */
+.post-actions > :is(a, span, button) {
+  display: inline-grid;
+  grid-template-columns: 36px minmax(0, 1fr);
+  justify-items: center;
+  justify-self: start;
+  min-width: 36px;
+  max-width: 100%;
+  margin: 0;
+  padding: 0;
+}
+.post-actions > :is(a, span, button) > :nth-child(2) {
+  justify-self: start;
+  max-width: calc(100% + 5px);
+  margin-inline-start: -5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.post-actions > button > span:nth-child(2) [title] {
+  margin: 0;
+}
+
 article[data-post-id][data-selected="true"] {
   background-color: color-mix(in srgb, var(--color-accent) 11%, var(--color-canvas));
   box-shadow: inset 4px 0 var(--color-accent), inset 0 0 0 1px color-mix(in srgb, var(--color-accent) 32%, transparent);
@@ -19,7 +42,7 @@ article[data-post-id][data-selected="true"].aspect-square::after {
     from { opacity: 0.45; }
     to { opacity: 1; }
   }
-  main article[data-post-id]:nth-child(-n + 12),
+  main article[data-post-id]:not(#focused-post):nth-child(-n + 12),
   [aria-label="作者资料"] [data-profile-cover] img {
     animation: archive-reveal 160ms ease-out;
   }
@@ -65,21 +88,9 @@ article[data-post-id][data-selected="true"].aspect-square::after {
   [data-back-drag] {
     box-shadow: -6px 0 24px rgb(0 0 0 / .14);
   }
-  @media (max-width: 420px) {
-    .post-actions > :is(a, span, button) { min-width: 0; }
-    .post-actions > :is(a, span, button) [title] {
-      margin-inline-start: 2px;
-      font-size: 12px;
-    }
-  }
   @media (max-width: 355px) {
-    .post-actions { margin-inline-end: -8px; }
-    .post-actions > button { flex-shrink: 1; }
     .post-actions > :is(a, span, button) [title] {
       font-size: 11px;
-      white-space: nowrap;
-      text-overflow: ellipsis;
-      overflow: hidden;
     }
   }
   body:has([data-back-drag]) {
@@ -257,7 +268,7 @@ html[data-size="5"] { --reading-adjust: 4px; }
       transform: translateY(-7px) scale(.96);
     }
   }
-  .tab-line {
+  .tab-line:not([data-profile-tabs] *) {
     animation: archive-tab 0.2s cubic-bezier(0.16, 1, 0.3, 1);
   }
   @keyframes archive-tab {

@@ -22,7 +22,6 @@ import { hasPreviousView, switchTab } from "./reading-position";
 import { useReadingHistory } from "./useViewMemory";
 import { useReaderMotion } from "./useReaderMotion";
 import { useReadingResource } from "./useReadingResource";
-import ReadingUpdates from "./ReadingUpdates";
 import { iconButton } from "./styles";
 import { ArchiveDialog } from "./ArchiveDialog";
 import { AccountAvatar } from "./AccountIdentity";
@@ -519,10 +518,7 @@ export default function Reader({ section, id, filters }) {
               id ? (
                 <Profile {...{ id, profile, filters, revision, actions }} />
               ) : (
-                <>
-                  <ReadingUpdates resource={accounts} />
-                  <Authors {...{ accounts, actions, filters }} />
-                </>
+                <Authors {...{ accounts, actions, filters }} />
               )
             ) : section === "posts" ? (
               <PostDetail

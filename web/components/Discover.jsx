@@ -10,6 +10,7 @@ import { useRouter } from "next/navigation";
 import { memo, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useProfileDock } from "./MobileProfileBar";
+import { useProfileMotion } from "./useProfileMotion";
 import {
   AuthorIdentity,
   organizationAvatar,
@@ -24,7 +25,9 @@ import Icon from "./Icon";
 import { primary, button, iconButton } from "./styles";
 import AuthorExport from "./AuthorExport";
 import AuthorIndex from "./AuthorIndex";
-import { useSession } from "./SessionGate";
+import ReadingUpdates from "./ReadingUpdates";
+import { useAuthorAliases, useSession } from "./SessionGate";
+import { AnnotationActions, AnnotationPanel } from "./AuthorAnnotations";
 import AuthorCleanupButton from "./AuthorCleanupButton";
 import { Feed } from "./Timeline";
 import { useViewState, usePanelTabs } from "./useViewMemory";
@@ -33,6 +36,7 @@ import { switchProfileTab, switchTab } from "./reading-position";
 const authorPath = (a) =>
   a.id ? "/authors/" + encodeURIComponent(a.id) : "/crawl";
 export function SearchBox({ filters, accounts, scoped = false }) {
+  const aliases = useAuthorAliases();
   const router = useRouter();
   const [value, setValue] = useState(filters.q || "");
   const [open, setOpen] = useState(false);
@@ -41,7 +45,7 @@ export function SearchBox({ filters, accounts, scoped = false }) {
   const matches =
     query && query !== "@"
       ? (accounts.data?.accounts || [])
-          .filter((a) => matchesAuthor(a, query))
+          .filter((a) => matchesAuthor(a, query, aliases))
           .slice(0, 3)
       : [];
   const destination = queryPath("/search", {
@@ -166,8 +170,9 @@ export function SearchBox({ filters, accounts, scoped = false }) {
 
 export function Tabs({ label, tabs, active, profile = false }) {
   const router = useRouter();
+  const nav = useProfileMotion(profile ? active : null);
   return (
-    <nav aria-label={label} className="flex h-[53px] min-w-0 flex-1">
+    <nav ref={nav} aria-label={label} className="flex h-[53px] min-w-0 flex-1">
       {tabs.map(([id, name, url], i) => (
         <Link
           key={id}
@@ -227,13 +232,14 @@ export function Tabs({ label, tabs, active, profile = false }) {
   );
 }
 
-function matchesAuthor(a, q) {
+function matchesAuthor(a, q, aliases) {
   const query = q.trim().normalize("NFKC").toLowerCase();
   if (!query) return true;
   const handle = (a.handle || "").replace(/^@/, "").toLowerCase();
   if (query.startsWith("@")) return !!handle && handle.includes(query.slice(1));
   return (
     handle.includes(query) ||
+    (aliases[a.id] || "").normalize("NFKC").toLowerCase().includes(query) ||
     (a.name || "").normalize("NFKC").toLowerCase().includes(query)
   );
 }
@@ -415,13 +421,13 @@ const AuthorRow = memo(function AuthorRow({ a }) {
   );
 });
 
-function directoryGroups(accounts, value, status, order) {
+function directoryGroups(accounts, value, status, order, aliases) {
   const counts = { all: accounts.length };
   const groups = new Map();
   for (const author of accounts) {
     const state = accountStatus(author);
     counts[state] = (counts[state] || 0) + 1;
-    if ((status !== "all" && state !== status) || !matchesAuthor(author, value))
+    if ((status !== "all" && state !== status) || !matchesAuthor(author, value, aliases))
       continue;
     const initial = (author.handle || author.name || "")
       .replace(/^@/, "")[0]
@@ -444,19 +450,45 @@ function directoryGroups(accounts, value, status, order) {
   return { counts, letters, groups };
 }
 
-function Directory({ all, remote }) {
+function Directory({ all, remote, resource }) {
+  const aliases = useAuthorAliases();
   const [value, setValue] = useViewState("author-query", "");
   const [order, changeOrder] = useViewState("author-order", "az", isOrder);
   const status = remote === "unavailable" ? "suspended" : remote || "all";
   const search = useRef(null);
   const headings = useRef([]);
   const tabs = useRef(null);
+  const jump = useRef(null);
+  const additions = useMemo(() => {
+    if (!resource.notice || !resource.pending) return [];
+    const known = new Set(all.map((a) => a.id || a.handle));
+    return resource.pending.accounts.filter(
+      (a) =>
+        !known.has(a.id || a.handle) &&
+        (status === "all" || accountStatus(a) === status),
+    );
+  }, [resource.notice, resource.pending, all, status]);
   const { counts, letters, groups } = useMemo(
-    () => directoryGroups(all, value, status, order),
-    [all, value, status, order],
+    () => directoryGroups(all, value, status, order, aliases),
+    [all, value, status, order, aliases],
   );
   useLayoutEffect(() => {
     revealTab(tabs.current.querySelector("a[aria-current]"));
+    if (!jump.current) return;
+    const item = document.querySelector(
+      '[data-reading-item="author-' + CSS.escape(jump.current) + '"]',
+    );
+    jump.current = null;
+    if (!item) return;
+    item.scrollIntoView({ block: "center", behavior: "instant" });
+    if (!matchMedia("(prefers-reduced-motion: reduce)").matches)
+      item.animate(
+        [
+          { backgroundColor: "color-mix(in srgb, var(--color-accent) 18%, transparent)" },
+          { backgroundColor: "transparent" },
+        ],
+        { duration: 1600, easing: "ease-out" },
+      );
   }, [status, all]);
   function revealTab(link) {
     if (!link) return;
@@ -472,6 +504,24 @@ function Directory({ all, remote }) {
   }
   return (
     <>
+      {additions.length > 0 && (
+        <ReadingUpdates
+          resource={{
+            path: resource.path,
+            notice: {
+              label: "显示 " + additions.length + " 位作者",
+              authors: additions.slice(0, 3),
+            },
+            accept() {
+              const match = additions.find((a) => matchesAuthor(a, value, aliases));
+              if (!match) setValue("");
+              const first = match || additions[0];
+              jump.current = first.id || first.handle;
+              resource.accept(window.scrollY);
+            },
+          }}
+        />
+      )}
       <div className="sticky top-[53px] z-20 border-b border-line bg-canvas/95 backdrop-blur-md">
         <div className="flex h-16 items-center gap-2 pr-2 pl-4">
           <div className="flex h-11 min-w-0 flex-1 items-center gap-2 rounded-full border border-transparent bg-surface pr-1 pl-4 text-secondary focus-within:border-accent focus-within:bg-canvas">
@@ -612,7 +662,7 @@ export function Authors({ accounts, actions, filters }) {
   if (accounts.error)
     return <ErrorBox text={accounts.error} retry={actions.refresh} />;
   if (!accounts.data) return <Loading />;
-  if (!accounts.data.accounts.length)
+  if (!accounts.data.accounts.length && !accounts.pending?.accounts?.length)
     return (
       <Empty
         title="还没有归档作者"
@@ -620,7 +670,7 @@ export function Authors({ accounts, actions, filters }) {
         manage
       />
     );
-  return <Directory all={accounts.data.accounts} remote={filters.remote} />;
+  return <Directory all={accounts.data.accounts} remote={filters.remote} resource={accounts} />;
 }
 
 export function Profile({ id, profile, filters, revision, actions }) {
@@ -722,6 +772,7 @@ export function Profile({ id, profile, filters, revision, actions }) {
                       <Icon icon="lucide:info" />
                       关于此账号
                     </button>
+                    <AnnotationActions author={a} close={close} open={switchPanel} />
                     <Link
                       className={menuItem}
                       href={queryPath("/search", { author: a.handle || a.id })}
@@ -760,6 +811,14 @@ export function Profile({ id, profile, filters, revision, actions }) {
             </p>
           )}
           <ProfileFacts author={a} onAbout={about} />
+          {(panel === "alias" || panel === "history") && (
+            <AnnotationPanel
+              key={a.id + panel}
+              author={a}
+              panel={panel}
+              close={() => switchPanel("all")}
+            />
+          )}
           {panel === "about" && (
             <ProfileAbout
               author={a}

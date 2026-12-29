@@ -3,7 +3,7 @@
 import Link from "next/link";
 import { useState } from "react";
 import Icon from "./Icon";
-import { useSession } from "./SessionGate";
+import { useAuthorAliases, useSession } from "./SessionGate";
 import { button, primary, textButton } from "./styles";
 import { localMedia } from "./client";
 
@@ -66,7 +66,12 @@ function VerifiedBadge({ author }) {
 }
 
 export function AuthorName({ author, children, wrap = false }) {
-  const name = children ?? author?.name;
+  const aliases = useAuthorAliases();
+  const note = author?.id && aliases[author.id];
+  const original = children ?? author?.name;
+  const name = note && original && !Array.isArray(original)
+    ? <>[<bdi>{note}</bdi>]（{original}）</>
+    : original;
   const locked = author?.accountStatus
     ? author.accountStatus === "protected"
     : author?.protected === true || author?.remoteState === "protected";
