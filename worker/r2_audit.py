@@ -7,6 +7,7 @@ from datetime import UTC, datetime
 from typing import NamedTuple
 
 from .database import connect
+from .export_storage import KEY as EXPORT_KEY
 from .media import bucket_client
 
 
@@ -95,7 +96,7 @@ def _path_hash(key):
 
 
 def _compare(before, listed, after):
-    # Listed objects partition into the first eight categories. Discrepancies
+    # Listed objects partition into the first nine categories. Discrepancies
     # and duplicate path digests overlap them. Missing bytes use expected sizes.
     categories = (
         "referenced",
@@ -106,6 +107,7 @@ def _compare(before, listed, after):
         "unknown",
         "changedDuringScan",
         "workerTemporary",
+        "offlinePackages",
         "listed",
         "registered",
         "unknownCanonical",
@@ -135,6 +137,9 @@ def _compare(before, listed, after):
             continue
         if not row and re.fullmatch(r"__xmedia_tmp/[0-9a-f]{32}", key):
             add("workerTemporary", size)
+            continue
+        if not row and EXPORT_KEY.fullmatch(key):
+            add("offlinePackages", size)
             continue
         digest = _path_hash(key)
         if row:

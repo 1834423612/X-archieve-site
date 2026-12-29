@@ -38,7 +38,7 @@ from . import (
     supervisor,
 )
 from .database import ROOT, connect, migrate
-from .export_jobs import build_export, reap_exports, wait_for_export
+from .export_jobs import build_export, reap_export_objects, reap_exports, wait_for_export
 from .ingest import LOCK, digest, guard, ingest_page, queue, save_public_profile
 from .media import (
     UpstreamError,
@@ -2222,6 +2222,7 @@ def _download_window(count):
 def _run_queue(lane, stopped):
     # A database outage affects this lane's next poll, never the API or peers.
     delay = 1
+    next_export_cleanup = 0
     pending = None
     window = _download_window(lane_count()) if lane == "download" and edge_media.configured() else None
     try:
@@ -2230,6 +2231,9 @@ def _run_queue(lane, stopped):
             if lane in ("download", "archive", "all"):
                 edge_media.expire_channel()
             try:
+                if lane in ("export", "all") and not pending and monotonic() >= next_export_cleanup:
+                    next_export_cleanup = monotonic() + 60
+                    reap_export_objects()
                 if pending:
                     recover_lease(*pending)
                     pending = None
