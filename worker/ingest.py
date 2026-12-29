@@ -200,7 +200,7 @@ _USER_UPSERT = f"""INSERT INTO users(user_id,source_created_at,fx_profile,fx_ses
         ELSE users.fx_session_profile END"""
 
 
-def upsert_author(db, a, rid, *, promote=False, raw_profile=None, private=False):
+def upsert_author(db, a, rid, *, promote=False, raw_profile=None, private=False, observed_at=None):
     uid = a["id"]
     raw = raw_profile or {}
     fields = projection(raw)
@@ -215,7 +215,7 @@ def upsert_author(db, a, rid, *, promote=False, raw_profile=None, private=False)
     db.execute(
         f"""INSERT INTO user_snapshots(user_id,response_id,observed_at,handle,display_name,biography,
                   location_text,external_url,followers_count,following_count,source_post_count,raw_profile,private_profile)
-           VALUES (%s,%s,now(),%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+           VALUES (%s,%s,coalesce(%s::timestamptz,now()),%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
            ON CONFLICT(user_id,response_id) DO UPDATE SET
                handle=coalesce(excluded.handle,user_snapshots.handle),
                display_name=coalesce(excluded.display_name,user_snapshots.display_name),
@@ -228,7 +228,7 @@ def upsert_author(db, a, rid, *, promote=False, raw_profile=None, private=False)
                source_post_count=coalesce(excluded.source_post_count,user_snapshots.source_post_count),
                raw_profile={_merge_profile("user_snapshots.raw_profile", "excluded.raw_profile")},
                private_profile=user_snapshots.private_profile OR excluded.private_profile""",
-        (uid, rid, a["handle"], a["name"], a["bio"], raw.get("location"),
+        (uid, rid, observed_at, a["handle"], a["name"], a["bio"], raw.get("location"),
          (raw.get("website") or {}).get("url"), raw.get("followers"), raw.get("following"),
          raw.get("statuses"), Jsonb(raw), private),
     )
@@ -294,6 +294,12 @@ def queue(db, job, key, payload, variant=None, *, priority=100):
 
 
 def observe_author(db, author, rid, authors, profile_ids):
+    # New logical backups include the complete observation sequence separately.
+    # Replaying every post as a new profile would invent changes and dates.
+    if authors is None:
+        if author:
+            db.execute("INSERT INTO users(user_id) VALUES (%s) ON CONFLICT DO NOTHING", (author["id"],))
+        return
     # Only consecutive identical observations for this user are redundant.
     # A -> B -> A must still produce three entries in handle history.
     if author and authors.get(author["id"]) != author:
@@ -521,6 +527,7 @@ def ingest_page(
     endpoint=None,
     profile_ids=None,
     preserve_snapshots=False,
+    restore_profiles_separately=False,
 ):
     if (
         not isinstance(page, dict)
@@ -546,7 +553,7 @@ def ingest_page(
         for row in db.execute("SELECT post_id FROM exclusions WHERE post_id=ANY(%s)", (ids,))
     }
     saved = 0
-    authors = {}
+    authors = None if restore_profiles_separately else {}
     # The transaction guard remains held across all batches. Pipeline exits
     # surface any deferred SQL errors before the caller advances a checkpoint.
     batch_size = 64

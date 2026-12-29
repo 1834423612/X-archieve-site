@@ -1,6 +1,6 @@
 """Share authorized rows within a single SELECT. No cross-request identity cache."""
 
-from .fx_profile import VISIBLE_BIO
+from .fx_profile import VISIBLE_BIO, VISIBLE_NAME
 
 # site_reader.posts applies all grants, exclusions, private repost and visibility
 # checks. Repeating that view within each author/quote join can make the planner
@@ -14,7 +14,7 @@ WITH RECURSIVE posts AS MATERIALIZED (
 ), timeline_events AS MATERIALIZED (
     SELECT e.* FROM site_reader.event_candidates e JOIN posts p ON p.post_id=e.displayed_post_id
 ), current_authors AS MATERIALIZED (
-    SELECT a.id,a.handle,a.name,b.biography AS bio,
+    SELECT a.id,a.handle,({VISIBLE_NAME}) AS name,b.biography AS bio,
            CASE WHEN EXISTS (SELECT FROM xarchive.site_users v
                              WHERE v.id=site_reader.viewer() AND (v.role='admin' OR v.can_view_protected))
                 THEN a.profile ELSE u.fx_profile END AS profile

@@ -14,7 +14,7 @@ from threading import BoundedSemaphore
 from flask import Blueprint, g, jsonify, request
 from werkzeug.security import check_password_hash, generate_password_hash
 
-from . import site_profile
+from . import author_annotations, site_profile
 from .database import ROOT, connect
 
 auth = Blueprint("site_auth", __name__, url_prefix="/api/auth")
@@ -295,10 +295,13 @@ def _validate_request():
 def session():
     user = current_user()
     with connect() as db:
-        return {
+        result = {
             "user": site_profile.display(db, user),
             "setupRequired": not _has_admin(db),
         }
+        if notes := author_annotations.aliases(db, user):
+            result["authorAliases"] = notes
+        return result
 
 
 @auth.route("/profile", methods=["GET", "PATCH"])

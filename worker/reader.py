@@ -202,7 +202,7 @@ def _attach_context(db, rows):
         row["parentAuthor"] = parent["author"] if parent else None
 
 
-def feed(db, args):
+def feed(db, args, *, viewer=None):
     # Keep both scoped relations in the page and count queries. The selected
     # version FK guarantees a matching version for each non-null selection.
     selection = " FROM timeline_events e" + POST_JOIN
@@ -215,10 +215,15 @@ def feed(db, args):
 
     if query := args.get("q"):
         selection += VERSION_JOIN
-        clause(
-            "strpos(lower(concat_ws(' ',v.full_text,v.rich_text->>'article',a.name,a.handle)),lower(%s))>0",
-            query[:1000],
-        )
+        text = "strpos(lower(concat_ws(' ',v.full_text,v.rich_text->>'article',a.name,a.handle)),lower(%s))>0"
+        if viewer is None:
+            clause(text, query[:1000])
+        else:
+            clause(
+                "(" + text + """ OR a.id IN (SELECT user_id FROM xarchive.site_author_aliases
+                WHERE owner_id=%s AND strpos(lower(alias),lower(%s))>0))""",
+                query[:1000], viewer, query[:1000],
+            )
     if query or args.get("author"):
         selection += AUTHOR_JOIN
     if author := args.get("author"):

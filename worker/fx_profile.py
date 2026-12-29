@@ -22,14 +22,22 @@ READER_KEYS = (
 
 # A private session can observe the same UID as an earlier public capture.
 # Older snapshots predate private_profile, so check the endpoint as well.
-VISIBLE_BIO = """SELECT s.biography, s.raw_profile, s.response_id
-    FROM xarchive.user_snapshots s JOIN xarchive.raw_responses r USING(response_id)
-    WHERE s.user_id=a.id AND s.biography IS NOT NULL AND (
+VISIBLE_PROFILE = """(
         site_reader.viewer() IS NULL OR EXISTS (
             SELECT FROM xarchive.site_users v WHERE v.id=site_reader.viewer()
                 AND (v.role='admin' OR v.can_view_protected))
         OR (NOT s.private_profile AND r.endpoint_name NOT IN ('fxembed-session','fxembed-session-profile'))
-    ) ORDER BY s.snapshot_id DESC LIMIT 1"""
+    )"""
+
+VISIBLE_BIO = f"""SELECT s.biography, s.raw_profile, s.response_id
+    FROM xarchive.user_snapshots s JOIN xarchive.raw_responses r USING(response_id)
+    WHERE s.user_id=a.id AND s.biography IS NOT NULL AND {VISIBLE_PROFILE}
+    ORDER BY s.snapshot_id DESC LIMIT 1"""
+
+VISIBLE_NAME = f"""SELECT s.display_name
+    FROM xarchive.user_snapshots s JOIN xarchive.raw_responses r USING(response_id)
+    WHERE s.user_id=a.id AND s.display_name IS NOT NULL AND {VISIBLE_PROFILE}
+    ORDER BY s.snapshot_id DESC LIMIT 1"""
 
 
 def _text(value, limit=1024):

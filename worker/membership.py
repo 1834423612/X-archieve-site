@@ -219,6 +219,8 @@ def check_access(user):
         "feed",
         "all_accounts",
         "account",
+        "author_alias",
+        "author_history",
         "detail",
         "marks",
         "status",

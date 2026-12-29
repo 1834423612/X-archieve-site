@@ -17,6 +17,7 @@ from waitress import serve
 from werkzeug.exceptions import HTTPException
 
 from . import (
+    author_annotations,
     bulk_retry,
     capture_plan,
     crawl,
@@ -45,8 +46,8 @@ from .personal_imports import imports as personal_imports
 from .signed_media import signed_url
 from .site_password import change_password
 from .site_roles import change_role
-from .xkit_import import import_document
 from .streaming import serve_bytes
+from .xkit_import import import_document
 
 app = Flask(__name__)
 
@@ -167,7 +168,8 @@ def private():
         ) != "same-origin":
             abort(403)
         if request.endpoint in {
-            "feed", "all_accounts", "account", "detail", "marks", "status", "media_status", "media",
+            "feed", "all_accounts", "account", "author_alias", "author_history",
+            "detail", "marks", "status", "media_status", "media",
         }:
             request.environ["xarchive.reader_stack"] = contextlib.ExitStack()
         if mismatch := site_auth.check_viewer():
@@ -253,7 +255,7 @@ def health():
 @app.get("/api/feed")
 def feed():
     with reader_connection() as db:
-        return reader.feed(db, request.args)
+        return reader.feed(db, request.args, viewer=g.site_user["id"] if g.site_user else None)
 
 
 @app.get("/api/accounts")
@@ -274,6 +276,22 @@ def account(uid):
     with reader_connection() as db:
         result = reader.accounts(db, uid)
         return {"account": result} if result else abort(404)
+
+
+@app.put("/api/accounts/<uid>/alias")
+def author_alias(uid):
+    if not g.site_user:
+        abort(401)
+    with reader_connection() as db:
+        return author_annotations.save(db, g.site_user["id"], identifier(uid), body())
+
+
+@app.get("/api/accounts/<uid>/history")
+def author_history(uid):
+    if not g.site_user:
+        abort(401)
+    with reader_connection() as db:
+        return author_annotations.history(db, identifier(uid), request.args.get("before"))
 
 
 @app.get("/api/posts/<pid>")

@@ -21,6 +21,7 @@ from .ingest import (
     guard,
     identifier,
     ingest_page,
+    timestamp,
     upsert_author,
 )
 from .journal import apply_exclusions, restore_decisions, retain_restored_decisions
@@ -135,10 +136,21 @@ def export_bundle(db, path, database_dump=False):
                 archive,
                 "authors.jsonl",
                 db.execute("""SELECT u.user_id id,u.handle,u.display_name name,u.biography bio,
-                u.raw_profile,u.private_profile,
+                u.raw_profile,u.observed_at,
+                u.private_profile OR r.endpoint_name IN ('fxembed-session','fxembed-session-profile') AS private_profile,
+                changes.edits,
                 (SELECT source_url FROM profile_assets a JOIN media_slots s USING(slot_id) WHERE s.user_snapshot_id=u.snapshot_id AND a.role='avatar' LIMIT 1) avatar,
                 (SELECT source_url FROM profile_assets a JOIN media_slots s USING(slot_id) WHERE s.user_snapshot_id=u.snapshot_id AND a.role='banner' LIMIT 1) banner
-                FROM user_snapshots u ORDER BY u.snapshot_id"""),
+                FROM user_snapshots u JOIN raw_responses r USING(response_id)
+                LEFT JOIN (
+                  SELECT snapshot_id,jsonb_agg(jsonb_build_object(
+                    'name',e.display_name,'bio',e.biography,
+                    'private',e.private_profile OR rr.endpoint_name IN ('fxembed-session','fxembed-session-profile')
+                  ) ORDER BY e.revision) AS edits
+                  FROM user_snapshot_edits e JOIN user_snapshots s USING(snapshot_id)
+                  JOIN raw_responses rr USING(response_id) GROUP BY snapshot_id
+                ) changes USING(snapshot_id)
+                ORDER BY u.snapshot_id"""),
             )
             lines(
                 archive,
@@ -183,6 +195,7 @@ def export_bundle(db, path, database_dump=False):
              WHERE r.state='verified' AND NOT r.retired AND EXISTS(SELECT 1 FROM media_variants v WHERE v.object_sha256=o.sha256)
              ORDER BY o.sha256,r.replica_id""")
             manifest = {"format": 3, "capturedAtNs": time.time_ns(), "objects": {}, "metadata": {}}
+            manifest["authorHistory"] = True
             for r in objects:
                 sha = r["object_sha256"]
                 total = 0
@@ -350,7 +363,8 @@ def restore_bundle(db, path, latest_journal):
             # Older bundles may hold several complete versions of a repost.
             # Keep their media slots without expanding sparse event references.
             count += ingest_page(
-                db, {"posts": [row]}, source, endpoint=endpoint, preserve_snapshots=True
+                db, {"posts": [row]}, source, endpoint=endpoint, preserve_snapshots=True,
+                restore_profiles_separately="authors" in files and manifest.get("authorHistory") is True,
             )["saved"]
         for row in records("versionTimes"):
             db.execute(
@@ -367,10 +381,16 @@ def restore_bundle(db, path, latest_journal):
                        VALUES (%s,'profile','normalized-record-v1',true,'parsed',now()) RETURNING response_id""",
                 (run,),
             ).fetchone()["response_id"]
+            observed_at = timestamp(profile.get("observed_at"))
+            for edit in profile.get("edits") or []:
+                upsert_author(
+                    db, clean_author({"id": profile["id"], "name": edit.get("name"), "bio": edit.get("bio")}),
+                    rid, observed_at=observed_at, private=edit.get("private") is True,
+                )
             upsert_author(
                 db, clean_author(profile), rid,
                 raw_profile=snapshot_profile(profile.get("raw_profile"), profile["id"]),
-                private=profile.get("private_profile") is True,
+                private=profile.get("private_profile") is True, observed_at=observed_at,
             )
         for row in records("relations"):
             source, target = identifier(row["source_post_id"]), identifier(row["target_post_id"])
