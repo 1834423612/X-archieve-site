@@ -1,32 +1,35 @@
 "use client";
 
-import { useId, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import Icon from "./Icon";
-import { mutate, useResource } from "./client";
-import { AuthForm, useSession } from "./SessionGate";
+import { AuthForm, useDeviceAccounts, useSession } from "./SessionGate";
 import { button, iconButton } from "./styles";
 
 import { AccountLabel, AccountAvatar } from "./AccountIdentity";
 import { useArchiveTransfer } from "./ArchiveTransferProvider";
 
-function Identity({ account, rail }) {
+function Identity({ account }) {
   return (
     <>
       <AccountAvatar account={account} />
-      <AccountLabel account={account} rail={rail} />
+      <AccountLabel account={account} />
     </>
   );
 }
 
 export function AccountTrigger({ open, placement }) {
   const { user } = useSession();
+  const { accounts } = useDeviceAccounts();
+  const count = accounts.length + 1;
+  const description = "当前账号 @" + user.username + (count > 1 ? "，已登录 " + count + " 个账号" : "");
   const compact = placement === "bottom";
   const rail = placement === "rail";
   return (
     <button
       aria-label="账号菜单"
       aria-haspopup="dialog"
-      title={"切换账号 @" + user.username}
+      aria-description={description}
+      title={description}
       onClick={(event) => open("switcher", rail ? event.currentTarget : null)}
       className={
         compact
@@ -37,13 +40,28 @@ export function AccountTrigger({ open, placement }) {
               : "min-h-14")
       }
     >
-      {compact ? (
-        <AccountAvatar account={user} small />
-      ) : (
+      <span className="relative shrink-0">
+        <AccountAvatar account={user} small={compact} />
+        {count > 1 && (compact || rail) && (
+          <span
+            aria-hidden
+            className={
+              "absolute -top-1 -right-1.5 grid size-4 place-items-center rounded-full bg-link text-[11px] leading-none font-bold text-canvas ring-2 ring-canvas " +
+              (rail ? "xl:hidden" : "")
+            }
+          >
+            {count}
+          </span>
+        )}
+      </span>
+      {!compact && (
         <>
-          <Identity account={user} rail={rail} />
-          <span className={rail ? "hidden xl:block" : ""}>
+          <AccountLabel account={user} rail={rail} accountCount={count} />
+          <span className={"relative shrink-0 " + (rail ? "hidden xl:block" : "")}>
             <Icon icon="lucide:ellipsis" />
+            {count > 1 && (
+              <span aria-hidden className="absolute -top-0.5 -right-0.5 size-2 rounded-full bg-accent ring-2 ring-canvas" />
+            )}
           </span>
         </>
       )}
@@ -53,13 +71,9 @@ export function AccountTrigger({ open, placement }) {
 
 function useAccounts() {
   const { user } = useSession();
-  const [version, refresh] = useState(0);
-  const { data, error } = useResource("/auth/accounts", version);
-  const accounts =
-    data?.currentId === user.id && Array.isArray(data.accounts)
-      ? data.accounts.filter((account) => account.id !== user.id)
-      : [];
-  return { user, accounts, error, reload: () => refresh((n) => n + 1) };
+  const { accounts, error, load, removeAccount } = useDeviceAccounts();
+  useEffect(() => load(), [load]);
+  return { user, accounts, error, reload: () => load(true), removeAccount };
 }
 
 function ListError({ reload }) {
@@ -185,7 +199,7 @@ function AccountList({ add, manage, close }) {
     }
   }
   const action =
-    "flex min-h-11 w-full items-center px-4 py-2 text-left text-[15px] font-medium hover:bg-hover active:bg-content/10";
+    "flex min-h-11 w-full items-center px-4 py-2 text-left text-[15px] font-bold hover:bg-hover active:bg-content/10";
   return (
     <div role="group" aria-label="当前账号" className="min-h-0 overflow-y-auto overscroll-contain py-1.5">
       {[user, ...accounts].map((account) => {
@@ -198,7 +212,7 @@ function AccountList({ add, manage, close }) {
             aria-label={
               (current ? "当前账号 @" : "切换到 @") + account.username
             }
-            className={action + " gap-3 py-2.5"}
+            className={action + " min-h-16 gap-3 font-normal"}
             disabled={busy}
             onClick={() =>
               current ? close() : change(() => switchAccount(account.id))
@@ -206,7 +220,9 @@ function AccountList({ add, manage, close }) {
           >
             <Identity account={account} />
             {current && (
-              <Icon icon="lucide:check" size={18} strokeWidth={2.4} />
+              <span aria-hidden className="grid size-4 shrink-0 place-items-center rounded-full bg-[#39b878] text-white">
+                <Icon icon="lucide:check" size={12} strokeWidth={3.2} />
+              </span>
             )}
           </button>
         );
@@ -244,7 +260,7 @@ export function AccountSwitcher({ anchor, close, open }) {
       const box = anchor.getBoundingClientRect();
       if (!box.width) return close();
       el.style.left =
-        Math.max(8, Math.min(box.left - 16, innerWidth - 304)) + "px";
+        Math.max(8, Math.min(box.left + box.width / 2 - 150, innerWidth - 308)) + "px";
       el.style.bottom = Math.max(8, innerHeight - box.top + 8) + "px";
       el.style.maxHeight = Math.max(96, box.top - 16) + "px";
     }
@@ -286,7 +302,7 @@ export function AccountSwitcher({ anchor, close, open }) {
         (adding
           ? "!inset-0 m-auto !max-h-[92dvh] w-[min(94vw,408px)] max-w-none overflow-y-auto rounded-2xl p-6 backdrop:bg-black/25"
           : anchor
-            ? "inset-auto m-0 w-[288px] overflow-y-auto rounded-[18px] backdrop:bg-transparent"
+            ? "inset-auto m-0 w-[300px] overflow-y-auto rounded-2xl backdrop:bg-transparent"
             // Keep the whole bottom bar (4rem + 4px), safe inset and 8px
             // entrance motion outside the scrolling list, even on short screens.
             : "inset-x-0 top-auto bottom-0 mx-auto mb-0 max-h-[calc(100dvh-12px)] w-full max-w-none flex-col overflow-hidden rounded-t-3xl px-1 pb-[calc(4rem+12px+env(safe-area-inset-bottom))] open:flex backdrop:bg-black/30")
@@ -332,16 +348,15 @@ export function AccountSwitcher({ anchor, close, open }) {
 }
 
 export function OtherAccounts() {
-  const { accounts, error, reload } = useAccounts();
+  const { accounts, error, reload, removeAccount } = useAccounts();
   const [selected, select] = useState(null);
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
   async function remove() {
     setBusy(true);
     try {
-      await mutate("/auth/remove", "POST", { id: selected });
+      await removeAccount(selected);
       select(null);
-      reload();
     } catch (e) {
       setMessage(
         e instanceof TypeError ? "未能移除，请检查网络后重试。" : e.message,

@@ -67,7 +67,7 @@ export function AccountName({ account }) {
   );
 }
 
-export function AccountLabel({ account, rail, pending = 0 }) {
+export function AccountLabel({ account, rail, pending = 0, accountCount = 1 }) {
   return (
     <span
       className={"min-w-0 flex-1 text-left " + (rail ? "hidden xl:block" : "")}
@@ -77,6 +77,9 @@ export function AccountLabel({ account, rail, pending = 0 }) {
       </strong>
       <span className="block text-sm text-secondary">
         {account.role === "admin" ? "管理员" : "普通用户"}
+        {accountCount > 1 && (
+          <> · <span className="whitespace-nowrap">{accountCount} 个账号</span></>
+        )}
         {pending > 0 && (
           <span className="ml-2 text-[13px] font-semibold text-link">
             {pending} 项待审批

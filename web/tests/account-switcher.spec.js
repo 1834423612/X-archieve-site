@@ -38,7 +38,10 @@ async function fixture(page, initial = [keeper, reader]) {
       }
       return ok({ ...state.profile, xProfile: user.xProfile });
     }
-    if (path === "/auth/accounts") return accounts();
+    if (path === "/auth/accounts") {
+      if (state.deviceResponse) return ok(state.deviceResponse);
+      return accounts();
+    }
     if (path === "/personal/bindings") return ok({ items: [], requests: [] });
     if (path === "/personal/library") return ok({ accounts: [] });
     if (path === "/auth/add") {
@@ -104,6 +107,52 @@ const beach = {
   avatar: "/api/media/92",
   source: "binding",
 };
+test("多账号用户条在桌面、窄栏和手机共享同一次会话查询", async ({ page }) => {
+  const state = await fixture(page, [keeper, reader, { id: 9, role: "user", username: "river" }]);
+  const trigger = button(page, "账号菜单");
+  await expect(trigger).toHaveAccessibleDescription("当前账号 @keeper，已登录 3 个账号");
+  await expect(trigger.getByText("3 个账号", { exact: true })).toBeVisible();
+  await trigger.click();
+  const menu = page.getByRole("dialog", { name: "切换账号" });
+  await expect(button(menu, "当前账号 @keeper")).toHaveAttribute("aria-current", "true");
+  await expect(button(menu, "切换到 @reader")).toBeVisible();
+  await expect(button(menu, "切换到 @river")).toBeVisible();
+  await page.keyboard.press("Escape");
+  for (const width of [840, 390]) {
+    await page.setViewportSize({ width, height: 844 });
+    await expect(trigger.getByText("3", { exact: true })).toBeVisible();
+  }
+  await button(page, "打开导航").click();
+  const drawer = page.getByRole("dialog", { name: "备份站导航" });
+  const row = button(drawer, "账号菜单");
+  await expect(row.getByText("3 个账号", { exact: true })).toBeVisible();
+  await row.click();
+  await expect(button(menu, "切换到 @river")).toBeVisible();
+  expect(state.calls.filter((p) => p === "/auth/accounts")).toHaveLength(1);
+  expect(state.bad).toEqual([]);
+});
+
+test("其他标签移除账号后清除用户条计数，身份不匹配不暴露备用账号", async ({ page }) => {
+  const state = await fixture(page);
+  const trigger = button(page, "账号菜单");
+  await expect(trigger).toContainText("2 个账号");
+  state.deviceResponse = { currentId: 99, accounts: [{ id: 99, username: "someone", role: "user" }] };
+  await page.evaluate(() => window.dispatchEvent(new StorageEvent("storage", {
+    key: "archive.accounts.changed", newValue: "1",
+  })));
+  await expect(trigger).not.toContainText("2 个账号");
+  await trigger.click();
+  const menu = page.getByRole("dialog", { name: "切换账号" });
+  await expect(menu).not.toContainText("someone");
+  await expect(button(menu, "切换到 @reader")).toHaveCount(0);
+  state.deviceResponse = null;
+  state.accounts = [keeper];
+  await button(menu, "重试").click();
+  await expect(menu.getByRole("alert")).toHaveCount(0);
+  await expect(button(menu, "当前账号 @keeper")).toBeVisible();
+  expect(state.bad).toEqual([]);
+});
+
 test("解绑保留可选的 X 资料，单个账号也能从绑定页重新选用", async ({
   page,
 }) => {
@@ -374,6 +423,8 @@ test("管理账号只移除本设备上的备用登录，跨标签冲突不重�
   await button(page, "移除 @reader").click();
   await button(page, "确认移除").click();
   await expect(button(page, "移除 @reader")).toHaveCount(0);
+  await expect(button(page, "账号菜单")).not.toContainText("2 个账号");
+  expect(state.calls.filter((p) => p === "/auth/accounts")).toHaveLength(1);
   expect(state.accounts).toEqual([keeper]);
   await page.keyboard.press("Escape");
   state.accounts.push(reader);

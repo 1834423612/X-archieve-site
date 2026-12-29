@@ -38,7 +38,7 @@ function clearReaderState() {
       if (key.startsWith("archive.ui.")) sessionStorage.removeItem(key);
     }
     localStorage.removeItem("archive.viewer.sound");
-    localStorage.removeItem("archive.viewer.seek");
+    // Seek intervals and playback speed are browser settings, not account data.
   } catch {
     // Access to browser storage may be blocked.
   }
@@ -65,6 +65,81 @@ function validUser(user) {
     ["admin", "user"].includes(user.role) &&
     typeof user.username === "string" &&
     !!user.id
+  );
+}
+
+// One in-memory list per authenticated document, shared by the desktop
+// rail, compact bar, drawer and settings. Never cache other logins on disk.
+const DeviceAccounts = createContext(null);
+const accountsEvent = "archive.accounts.changed";
+export const useDeviceAccounts = () => useContext(DeviceAccounts);
+
+function DeviceAccountsProvider({ currentId, children }) {
+  const [list, setList] = useState({ accounts: [], error: false });
+  const request = useRef(null);
+  const freshUntil = useRef(0);
+
+  const accept = useCallback((result) => {
+    const rows = result?.accounts;
+    if (
+      result?.currentId !== currentId || !Array.isArray(rows) ||
+      !rows.some((a) => a?.id === currentId) || !rows.every(validUser)
+    ) {
+      setList({ accounts: [], error: true });
+      return;
+    }
+    setList({ accounts: rows.filter((a) => a.id !== currentId), error: false });
+  }, [currentId]);
+
+  const load = useCallback((force = false) => {
+    if (!force && (request.current || Date.now() < freshUntil.current)) return;
+    request.current?.abort();
+    const controller = new AbortController();
+    request.current = controller;
+    function finish(result) {
+      if (controller.signal.aborted) return;
+      request.current = null;
+      freshUntil.current = Date.now() + 60_000;
+      accept(result);
+    }
+    api("/auth/accounts", { signal: controller.signal }).then(finish, () => finish(null));
+  }, [accept]);
+
+  useEffect(() => {
+    load();
+    function changed(event) {
+      if (event.key === accountsEvent) load(true);
+    }
+    function visible() {
+      if (!document.hidden) load();
+    }
+    window.addEventListener("storage", changed);
+    document.addEventListener("visibilitychange", visible);
+    return () => {
+      request.current?.abort();
+      request.current = null;
+      window.removeEventListener("storage", changed);
+      document.removeEventListener("visibilitychange", visible);
+    };
+  }, [load]);
+
+  async function removeAccount(id) {
+    const result = await mutate("/auth/remove", "POST", { id });
+    request.current?.abort();
+    request.current = null;
+    freshUntil.current = 0;
+    accept(result);
+    try {
+      localStorage.setItem(accountsEvent, String(Date.now()));
+    } catch {
+      // A later menu open can refresh the list without storage access.
+    }
+  }
+
+  return (
+    <DeviceAccounts.Provider value={{ ...list, load, removeAccount }}>
+      {children}
+    </DeviceAccounts.Provider>
   );
 }
 
@@ -386,7 +461,11 @@ export default function SessionGate({ children }) {
       >
         <AuthorAliases.Provider value={session.authorAliases}>
           <ArchiveTransferProvider key={user.id} suspended={session.failed}>
-            {session.failed ? gate : children}
+            {session.failed ? gate : (
+              <DeviceAccountsProvider currentId={user.id}>
+                {children}
+              </DeviceAccountsProvider>
+            )}
           </ArchiveTransferProvider>
         </AuthorAliases.Provider>
       </Session.Provider>

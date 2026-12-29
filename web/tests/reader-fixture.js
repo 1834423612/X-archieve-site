@@ -7,6 +7,11 @@ export async function signedIn(page) {
   await page.addInitScript(() => {
     const fetch = window.fetch;
     window.fetch = (resource, options) => {
+      if (resource === "/api/auth/accounts" && (!options?.method || options.method === "GET"))
+        return Promise.resolve(Response.json({
+          accounts: [{ id: 1, username: "tester", role: "admin" }],
+          currentId: 1,
+        }));
       if (resource === "/api/auth/session" && (!options?.method || options.method === "GET"))
         return Promise.resolve(Response.json({
           user: { id: 1, username: "tester", role: "admin" },
