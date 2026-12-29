@@ -4,6 +4,28 @@ from psycopg import sql
 
 from .pool_client import articles_enabled
 
+
+def batch_candidates(eligible, order, slots):
+    # The active-lease guard only sees previous transactions. Within this
+    # statement also keep the highest-priority job per *known* identity.
+    # Skip a concurrently edited row instead of leasing its new payload.
+    return sql.SQL("""ranked AS (
+        SELECT jobs.job_id, jobs.xmin AS revision, subject.uid, subject.handle,
+               jobs.payload->>'id' AS pid, jobs.payload->>'scope' AS scope,
+               row_number() OVER (ORDER BY {}) AS pos {}
+    ), firsts AS (
+        SELECT *, min(pos) OVER (PARTITION BY uid) AS by_uid,
+                  min(pos) OVER (PARTITION BY handle) AS by_handle,
+                  min(pos) OVER (PARTITION BY pid) AS by_post,
+                  min(pos) OVER (PARTITION BY scope) AS by_scope
+        FROM ranked
+    ), candidate AS (
+        SELECT jobs.job_id FROM firsts f JOIN jobs ON jobs.job_id=f.job_id AND jobs.xmin=f.revision
+        WHERE (f.uid IS NULL OR f.pos=f.by_uid) AND (f.handle IS NULL OR f.pos=f.by_handle)
+          AND (f.pid IS NULL OR f.pos=f.by_post) AND (f.scope IS NULL OR f.pos=f.by_scope)
+        ORDER BY f.pos FOR UPDATE OF jobs SKIP LOCKED LIMIT {})""").format(order, eligible, sql.Literal(slots))
+
+
 # Also used by expired lease cleanup, where only jobs is in scope.
 CANDIDATES = sql.SQL("""jobs.job_type IN ('timeline','status') AND jobs.payload->>'source'='fxembed'
     AND (jobs.state='ready' OR (jobs.state='leased' AND starts_with(jobs.lease_owner,'pool-')))

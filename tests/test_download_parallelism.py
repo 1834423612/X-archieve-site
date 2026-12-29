@@ -129,6 +129,84 @@ class ParallelDownloads(TestCase):
             self.assertFalse(jobs.tick(lane="pool"))
             self.assertEqual(claim.call_count, 3)
 
+    def test_pool_workers_share_one_committed_claim_for_six_waiters(self):
+        start, running = threading.Barrier(6), threading.Barrier(6)
+        stopped = threading.Event()
+        committed = threading.Event()
+        seen = []
+
+        @contextmanager
+        def connection():
+            with connect() as db:
+                yield db
+            committed.set()
+
+        def lease(db, *, pool_slots=1, **kwargs):
+            return [{"job_type": "timeline", "payload": {}, "job_id": i} for i in range(pool_slots)]
+
+        def run(db, job, *, pool):
+            seen.append((job["job_id"], pool, committed.is_set()))
+            running.wait(timeout=4)
+
+        def work():
+            start.wait(timeout=4)
+            return jobs.tick(lane="pool", stopped=stopped)
+
+        with (
+            patch.dict(os.environ, ARCHIVE_POOL_WORKERS="6"),
+            patch.object(jobs, "_pool_idle_until", 0),
+            patch.object(jobs, "connect", connection),
+            patch.object(jobs, "claim", side_effect=lease) as claims,
+            patch.object(jobs, "process_mirror", side_effect=run),
+            ThreadPoolExecutor(6) as pool,
+        ):
+            tasks = [pool.submit(work) for _ in range(6)]
+            self.assertTrue(all(t.result(timeout=6) for t in tasks))
+            self.assertEqual(sorted(seen), [(i, True, True) for i in range(6)])
+            self.assertEqual(claims.call_count, 1)
+
+    def test_six_waiters_share_checkout_failure_even_during_shutdown(self):
+        def unavailable():
+            if checkout.call_count == 1:
+                with jobs._pool_claim:
+                    self.assertTrue(jobs._pool_claim.wait_for(lambda: len(jobs._pool_waiters) == 6, 4))
+                if stopping:
+                    stopped.set()
+            raise jobs.OperationalError("checkout failed")
+
+        for stopping in (False, True):
+            stopped = threading.Event()
+            with (
+                self.subTest(stopping=stopping),
+                patch.dict(os.environ, ARCHIVE_POOL_WORKERS="6"),
+                patch.object(jobs, "_pool_idle_until", 0),
+                patch.object(jobs, "connect", side_effect=unavailable) as checkout,
+                ThreadPoolExecutor(6) as pool,
+            ):
+                tasks = [pool.submit(jobs._take_pool_job, stopped) for _ in range(6)]
+                for task in tasks:
+                    with self.assertRaisesRegex(jobs.OperationalError, "checkout failed"):
+                        task.result(timeout=6)
+                self.assertEqual(checkout.call_count, 1)
+                self.assertFalse(jobs._pool_waiters)
+
+    def test_pool_stop_rolls_back_pending_batch_before_distribution(self):
+        stopped = threading.Event()
+
+        def lease(*args, **kwargs):
+            stopped.set()
+            return [{"job_type": "timeline"}]
+
+        with (
+            patch.object(jobs, "_pool_idle_until", 0),
+            patch.object(jobs, "connect") as connection,
+            patch.object(jobs, "claim", side_effect=lease),
+            patch.object(jobs, "process_mirror") as run,
+        ):
+            self.assertFalse(jobs.tick(lane="pool", stopped=stopped))
+            connection.return_value.__enter__.return_value.rollback.assert_called_once()
+            run.assert_not_called()
+
     def test_background_lanes_share_due_scans_but_keep_claiming_and_dispatching(self):
         stopped = threading.Event()
         with (

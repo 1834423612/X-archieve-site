@@ -37,6 +37,40 @@ class PoolClaimTests(TestCase):
                 return self.db.execute(stmt, args)
         self.assertIsNone(jobs.claim(Trace(), lane="pool"))
 
+    def test_bulk_claim_fills_only_idle_slots_and_fences_parallel_owners(self):
+        for uid in range(1, 10):
+            self.timeline(handle=f"reader{uid}", uid=str(uid), anchorUserId=str(uid))
+        self.db.execute("UPDATE targets SET state='disabled' WHERE handle='reader9'")
+        self.db.execute("UPDATE jobs SET payload=payload||'{\"forceNext\":\"single\"}' WHERE payload->>'handle'='reader8'")
+        self.db.execute("UPDATE jobs SET payload=payload||'{\"privateUid\":\"7\"}' WHERE payload->>'handle'='reader7'")
+        for pid in range(11, 23):
+            self.status(str(pid), userId="8", replyHandle="reader8")
+        batch = jobs.claim(self.db, lane="pool", pool_slots=6)
+        self.assertEqual(len(batch), 6)
+        self.assertEqual(len({j["lease_owner"] for j in batch}), 6)
+        for j in batch:
+            self.assertTrue(j["lease_owner"].startswith("pool-"))
+            self.assertEqual(j["attempts"], 0)
+            self.assertNotIn("forceNext", j["payload"])
+        handles = {j["payload"]["handle"] for j in batch}
+        self.assertEqual(len(handles), 6)
+        self.assertIn("reader8", handles)
+        rest = jobs.claim(self.db, lane="pool", pool_slots=2)
+        self.assertEqual(len(rest), 1)
+        self.assertEqual(handles | {rest[0]["payload"]["handle"]}, {f"reader{i}" for i in (1,2,3,4,5,6,8)})
+        self.assertIsNone(self.take())
+
+    def test_bulk_claim_preserves_independent_unbound_posts_and_scope_exclusion(self):
+        for pid in range(201, 210):
+            self.status(str(pid), **({"scope": "shared"} if pid < 205 else {}))
+        picked = jobs.claim(self.db, lane="pool", pool_slots=4)
+        self.assertEqual(len(picked), 4)
+        picked += jobs.claim(self.db, lane="pool", pool_slots=6)
+        self.assertEqual(len(picked), 6)
+        self.assertEqual(len({j["payload"]["scope"] for j in picked}), 6)
+        self.assertTrue(all(j["attempts"] == 1 for j in picked))
+        self.assertEqual(jobs.claim(self.db, lane="pool", pool_slots=6), [])
+
     def test_short_worker_wait_does_not_burn_a_retry_or_block_another_source(self):
         self.status()
         job = self.take()

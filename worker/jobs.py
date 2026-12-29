@@ -4,6 +4,7 @@ import signal
 import tempfile
 import threading
 import uuid
+from concurrent.futures import Future
 from contextlib import contextmanager, nullcontext
 from datetime import datetime
 from functools import lru_cache
@@ -107,13 +108,16 @@ _LANES = {
 }
 
 
-def claim(db, *, lane="all", allow_recovery=True, promote_replies=False, prefer_articles=False):
+def claim(db, *, lane="all", allow_recovery=True, promote_replies=False, prefer_articles=False,
+          pool_slots=None):
+    if pool_slots is not None and (lane != "pool" or not 1 <= pool_slots <= 6):
+        raise ValueError("Invalid pool claim size")
     jobs = _LANES[lane]
     active = sql.SQL("")
     if lane == "mirror" and not secondary_origin():
         return None
     if lane == "pool" and not pool_client.enabled():
-        return None
+        return [] if pool_slots is not None else None
     # Other processes may already own an author even with one local lane.
     if lane in ("pool", "mirror", "source", "archive", "all"):
         if lane in ("pool", "mirror") or promote_replies:
@@ -220,12 +224,10 @@ def claim(db, *, lane="all", allow_recovery=True, promote_replies=False, prefer_
         group_rank = sql.SQL("CASE WHEN job_type IN ('download','gc') THEN 0 ELSE 1 END,")
         reply_rank = sql.SQL("""WHEN jobs.job_type='status' AND jobs.payload ?| ARRAY['replyQueue','replyRechecks']
               AND jobs.run_after<=now()-interval '5 minutes' THEN least(priority,99)""")
-    return db.execute(
-        sql.SQL("""WITH {}candidate AS (
-        SELECT jobs.job_id FROM jobs {} WHERE {} AND attempts<max_attempts AND {}
+    eligible = sql.SQL("""FROM jobs {} WHERE {} AND attempts<max_attempts AND {}
           AND NOT EXISTS (SELECT FROM provider_cooldowns WHERE provider={}
-                          AND retry_at>now())
-        ORDER BY {}
+                          AND retry_at>now())""").format(health_join, jobs, due, provider)
+    order = sql.SQL("""{}
           CASE
             WHEN jobs.payload->>'forceNext'='single' THEN least(priority,70)
             WHEN jobs.payload->>'forceNext'='batch' THEN least(priority,80)
@@ -237,16 +239,25 @@ def claim(db, *, lane="all", allow_recovery=True, promote_replies=False, prefer_
             -- A steady stream of account syncs must not starve the bounded
             -- comment queue. Only age due work, never relax admission gates.
             {}
-            ELSE priority END,{} run_after,job_id
-        FOR UPDATE OF jobs SKIP LOCKED LIMIT 1)
+            ELSE priority END,{} run_after,job_id""").format(group_rank, article_rank, reply_rank, health_rank)
+    owner = sql.SQL("%s")
+    if pool_slots and pool_slots > 1:
+        candidate = pool_progress.batch_candidates(eligible, order, pool_slots)
+        owner = sql.SQL("%s || '-' || j.job_id::text")
+    else:
+        candidate = sql.SQL("""candidate AS (
+            SELECT jobs.job_id {} ORDER BY {} FOR UPDATE OF jobs SKIP LOCKED LIMIT 1)""").format(eligible, order)
+    result = db.execute(
+        sql.SQL("""WITH {}{}
         UPDATE jobs j SET state='leased',lease_token=lease_token+1,lease_until=now()+interval '15 minutes',
           payload=CASE WHEN j.payload ? 'forceNext' THEN j.payload-'forceNext' ELSE j.payload END,
-          lease_owner=%s,attempts=attempts+CASE WHEN %s AND j.job_type='timeline' THEN 0 ELSE 1 END,updated_at=now()
+          lease_owner={},attempts=attempts+CASE WHEN %s AND j.job_type='timeline' THEN 0 ELSE 1 END,updated_at=now()
         FROM candidate c WHERE j.job_id=c.job_id RETURNING j.*""").format(
-            active, health_join, jobs, due, provider, group_rank, article_rank, reply_rank, health_rank
+            active, candidate, owner
         ),
         ((lane + "-" if lane in ("mirror", "pool") else "") + uuid.uuid4().hex, lane in ("mirror", "pool")),
-    ).fetchone()
+    )
+    return result.fetchall() if pool_slots is not None else result.fetchone()
 
 
 def renew(db, j):
@@ -2018,7 +2029,8 @@ _maintenance_lock = threading.Lock()
 _next_maintenance = 0.0
 _next_schedule = 0.0
 _pool_idle_until = 0.0
-_pool_claim = threading.Lock()
+_pool_claim = threading.Condition()
+_pool_waiters = []
 _source_claims = threading.BoundedSemaphore(2)
 # Count turns independently for each provider. A preferred turn still
 # picks ordinary work when no article list is currently readable.
@@ -2026,18 +2038,64 @@ _official_turns = cycle((True, False, False))
 _pool_turns = cycle((True, False, False))
 
 
-@contextmanager
-def _claim_connection(lane, stopped, scan):
-    # Limit the local queue for the cross-process author lock *before*
-    # checking out sessions. Never hold these slots during upstream I/O.
-    background_pool = lane == "pool" and stopped is not None
-    gate = _pool_claim if background_pool else _source_claims if not scan else nullcontext()
-    with gate:
-        if background_pool and monotonic() < _pool_idle_until:
-            yield None
-            return
-        with connect() as db:
-            yield db
+def _take_pool_job(stopped):
+    """Only idle workers request leases. Deliver them after commit, never prefetch."""
+    global _pool_idle_until
+    capacity = pool_workers()
+    ticket = Future()
+    with _pool_claim:
+        if stopped.is_set() or monotonic() < _pool_idle_until:
+            return None
+        _pool_waiters.append(ticket)
+        _pool_claim.notify_all()
+        _pool_claim.wait_for(lambda: ticket.done() or _pool_waiters[0] is ticket)
+        if ticket.done():
+            return ticket.result()
+        # The first waiter leads one transaction. Finish gathering the group
+        # during checkout so even a burst doesn't queue six DB connections.
+        _pool_claim.wait_for(lambda: len(_pool_waiters) >= capacity or stopped.is_set(), 0.025)
+
+    count = 0
+    batch = []
+    error = None
+    try:
+        if not stopped.is_set():
+            with connect() as db:
+                with _pool_claim:
+                    count = min(capacity, len(_pool_waiters))
+                if not stopped.is_set():
+                    with db.pipeline() if Pipeline.is_supported() else nullcontext():
+                        batch = claim(db, lane="pool", pool_slots=count, prefer_articles=next(_pool_turns)) or []
+                    if stopped.is_set():
+                        db.rollback()
+                        batch = []
+    except BaseException as exc:
+        error = exc
+
+    with _pool_claim:
+        if error or stopped.is_set():
+            # Checkout itself may have failed. Wake everyone instead of
+            # making each remaining waiter repeat the same timeout.
+            count = len(_pool_waiters)
+        elif not batch:
+            # One empty scan is enough for peers that arrived during SQL too.
+            _pool_idle_until = monotonic() + 2.5
+            count = len(_pool_waiters)
+        for i, waiting in enumerate(_pool_waiters[:count]):
+            job = batch[i] if i < len(batch) else None
+            if job:
+                job["_poolLease"] = True
+            if job and isinstance(error, OperationalError):
+                # A missing COMMIT acknowledgement is ambiguous. Let each
+                # worker return just its own fenced lease after reconnect.
+                waiting.set_exception(InterruptedLease(job, None))
+            elif error:
+                waiting.set_exception(error)
+            else:
+                waiting.set_result(job)
+        del _pool_waiters[:count]
+        _pool_claim.notify_all()
+    return ticket.result()
 
 
 @contextmanager
@@ -2077,18 +2135,17 @@ def _maintenance_due():
         return True
 
 
-def tick(*, lane="all", stopped=None, window=None, allow_recovery=True):
-    global _pool_idle_until
-    job = failure = variant = None
-    edge = lane == "download" and edge_media.configured()
+def _take_job(lane, stopped, edge, allow_recovery):
+    if lane == "pool" and stopped is not None:
+        return _take_pool_job(stopped), None
+    job = variant = None
     try:
         with (
             media_sessions if edge else nullcontext(),
             _schedule_slot(lane, stopped) as scan,
-            _claim_connection(lane, stopped, scan) as db,
+            _source_claims if not scan else nullcontext(),
+            connect() as db,
         ):
-            if db is None:
-                return False
             # Send adjacent statements without holding the archive writer lock
             # for a network round trip per statement. Leases and claims still
             # run on every poll, even while another reader scans due targets.
@@ -2099,16 +2156,12 @@ def tick(*, lane="all", stopped=None, window=None, allow_recovery=True):
                         reap_uploads(db)
                         reap_exports(db)
                 if stopped is not None and stopped.is_set():
-                    return False
+                    return None, None
                 prefer_articles = False
-                if stopped is not None and lane in ("source", "archive", "pool"):
-                    prefer_articles = next(_pool_turns if lane == "pool" else _official_turns)
+                if stopped is not None and lane in ("source", "archive"):
+                    prefer_articles = next(_official_turns)
                 job = claim(db, lane=lane, allow_recovery=allow_recovery,
                             promote_replies=not scan, prefer_articles=prefer_articles)
-                if not job and lane == "pool" and stopped is not None:
-                    # One empty scan answers all six workers until the next
-                    # normal poll. An occupied lane never delays other work.
-                    _pool_idle_until = monotonic() + 2.5
                 if edge and job:
                     variant = variant_info(db, job["media_variant_id"])
             if job and lane == "pool":
@@ -2118,7 +2171,19 @@ def tick(*, lane="all", stopped=None, window=None, allow_recovery=True):
             if stopped is not None and stopped.is_set():
                 # The stop may have arrived while the claim was waiting on a lock.
                 db.rollback()
-                return False
+                return None, None
+    except OperationalError as exc:
+        if job:
+            raise InterruptedLease(job, None) from exc
+        raise
+    return job, variant
+
+
+def tick(*, lane="all", stopped=None, window=None, allow_recovery=True):
+    job = failure = None
+    edge = lane == "download" and edge_media.configured()
+    try:
+        job, variant = _take_job(lane, stopped, edge, allow_recovery)
         if not job:
             if lane in ("mirror", "source", "pool", "archive", "all"):
                 queue_metrics.flush()
@@ -2264,6 +2329,10 @@ def _run_queue(lane, stopped):
                 elif not tick(lane=lane, stopped=stopped):
                     if lane == "export":
                         wait_for_export(stopped)
+                    elif lane == "pool":
+                        # A partially occupied pool can refill promptly. Truly
+                        # empty scans are shared for the full idle interval.
+                        stopped.wait(max(0.5, _pool_idle_until - monotonic()))
                     else:
                         stopped.wait(3)
                 delay = 1

@@ -1,6 +1,6 @@
 import threading
 import unittest
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from unittest.mock import patch
 
 from psycopg import OperationalError
@@ -14,6 +14,30 @@ from worker.media import UpstreamError
 
 
 class ReconnectTests(unittest.TestCase):
+    def test_lost_claim_commit_releases_exact_lease_before_next_poll(self):
+        @contextmanager
+        def interrupted():
+            with connect() as db:
+                yield db
+            raise ConnectionTimeout()
+
+        for lane in ("source", "pool"):
+            job = {"job_type": "timeline", "job_id": 9, "lease_token": 4, "lease_owner": "owner"}
+            with (
+                self.subTest(lane=lane),
+                patch.object(jobs, "_pool_idle_until", 0),
+                patch.object(jobs, "connect", interrupted),
+                patch.object(jobs, "schedule"),
+                patch.object(jobs, "_maintenance_due", return_value=False),
+                patch.object(jobs, "claim", return_value=[job] if lane == "pool" else job),
+                patch.object(jobs, "process_mirror") as run,
+            ):
+                with self.assertRaises(jobs.InterruptedLease) as lost:
+                    jobs.tick(lane=lane, stopped=threading.Event())
+                run.assert_not_called()
+                self.assertIs(lost.exception.job, job)
+                self.assertEqual(bool(job.get("_poolLease")), lane == "pool")
+
     def test_database_backoff_is_interruptible_bounded_and_resets_after_success(self):
         stopped = threading.Event()
         delays = []
