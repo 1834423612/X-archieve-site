@@ -292,3 +292,36 @@ test("另一个管理员在同一标签页重新登录，不能沿用上一人�
   expect(state.queries.at(-1)).toEqual(["all", 1]);
   state.read.resolve();
 });
+
+test("账号与需登录直接使用最近一页快照，手动刷新后也不重复查询", async ({ page }) => {
+  const state = await visit(page);
+  state.privateFx = {
+    enabled: true,
+    interval: 3,
+    used: 0,
+    limit: 20,
+    targets: [],
+  };
+  await tab(page, "已完成").click();
+  await expect(row(page, 1100)).toBeVisible();
+  state.title = "已刷新";
+  await page.getByRole("button", { name: "刷新抓取状态" }).click();
+  await expect(row(page, 1100)).toContainText("已刷新");
+  const before = [...state.queries];
+  state.read = Promise.withResolvers();
+  try {
+    await tab(page, "账号").click();
+    await expect(page.locator("[data-reading-item='crawl-account-sample']")).toBeVisible({
+      timeout: 1500,
+    });
+    const button = page.getByRole("button", { name: /需登录 0 项/ });
+    await button.click();
+    await expect(button).toHaveAttribute("aria-pressed", "true");
+    await expect(page.locator("[data-reading-item='crawl-account-sample']")).toHaveCount(0);
+    await tab(page, "已完成").click();
+    await expect(row(page, 1100)).toContainText("已刷新");
+    expect(state.queries).toEqual(before);
+  } finally {
+    state.read.resolve();
+  }
+});

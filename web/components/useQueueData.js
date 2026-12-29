@@ -52,6 +52,14 @@ function expandedIds() {
     .map((el) => el.closest("[data-job-id]").dataset.jobId);
 }
 
+function cachedPage(pages, key) {
+  // Every filter includes the full target list and private session. Use the
+  // latest successful snapshot without changing which jobs a filter shows.
+  if (key !== "targets/1" && key !== "private/1") return pages.get(key);
+  const latest = [...pages.values()].at(-1);
+  return latest && { ...latest, key };
+}
+
 function nextPoll(data) {
   let delay = data.activity?.running || data.privateFx?.activeId ? 3500 : 7500;
   if (
@@ -93,7 +101,7 @@ export function useQueueData(filter, page, ready, pins, scope) {
   const pinKey = filter === "tracked" ? pins.join(",") : "";
   useLayoutEffect(() => {
     if (!ready) return;
-    const previous = pages.get(key);
+    const previous = cachedPage(pages, key);
     if (!previous) return;
     current.current = previous;
     opening.current ??= previous.opening;
@@ -192,8 +200,11 @@ export function useQueueData(filter, page, ready, pins, scope) {
           refreshAt: Date.now() + delay,
           opening: opening.current,
         };
-        pages.delete(key);
-        pages.set(key, current.current);
+        // The auxiliary views request the unfiltered first page, so a return
+        // to All can reuse that response. Tracked jobs are a projection only.
+        const cacheKey = filter === "targets" || filter === "private" ? "all/1" : key;
+        pages.delete(cacheKey);
+        pages.set(cacheKey, { ...current.current, key: cacheKey });
         if (pages.size > 8) pages.delete(pages.keys().next().value);
         setSnapshot(current.current);
       } catch (error) {
@@ -242,12 +253,13 @@ export function useQueueData(filter, page, ready, pins, scope) {
     };
     // On a quick return, keep the original polling deadline. Never delay
     // explicit refreshes, mutations, watch-list changes or a stale page.
-    const cached = pages.get(key);
-    const remaining = cached && !revision && filter !== "tracked"
+    const cached = cachedPage(pages, key);
+    const remaining = cached && filter !== "tracked"
       ? cached.refreshAt - Date.now()
       : 0;
-    if (remaining > 0) timer = setTimeout(load, remaining);
-    else load();
+    // A synchronous remount or a superseding filter can cancel before
+    // dispatch. Aborting after fetch starts can leave a full DB read running.
+    timer = setTimeout(load, Math.max(0, remaining));
     document.addEventListener("visibilitychange", resume);
     for (const [event, handler] of Object.entries(events))
       window.addEventListener(event, handler);
@@ -260,6 +272,9 @@ export function useQueueData(filter, page, ready, pins, scope) {
   }, [key, revision, ready, page, filter, pinKey, pages]);
   const refresh = (latest = false) => {
     if (latest === true) jumpToLatest.current = true;
+    // A write may move jobs between filters. Keep rows visible, but expire
+    // only snapshots that predate this refresh, not each subsequent visit.
+    for (const [id, entry] of pages) pages.set(id, { ...entry, refreshAt: 0 });
     setRefreshing(true);
     reload((n) => n + 1);
   };
