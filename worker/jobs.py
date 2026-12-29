@@ -789,15 +789,18 @@ def collect_page(db, j, *, early_profile=False):
                     fence(db, j)
                     if db.execute("SELECT 1 FROM exclusions WHERE post_id=%s", (pid,)).fetchone():
                         raise SourceError("Excluded account anchor", "anchor_mismatch")
-                    if not db.execute(
+                    # A policy change during the anchor lookup applies to this
+                    # early checkpoint too, before the first timeline request.
+                    current = db.execute(
                         """UPDATE targets SET user_id=%s WHERE handle=%s AND state<>'disabled'
-                           AND (user_id IS NULL OR user_id=%s) RETURNING handle""",
+                           AND (user_id IS NULL OR user_id=%s) RETURNING capture_policy""",
                         (uid, target, uid),
-                    ).fetchone():
+                    ).fetchone()
+                    if not current:
                         raise SourceError("Account identity changed", "profile_mismatch")
                     ingest_page(
                         db,
-                        {"posts": capture_plan.selected(anchor_items, policy)},
+                        {"posts": capture_plan.selected(anchor_items, current["capture_policy"])},
                         "fxembed",
                         endpoint="fxembed-profile-anchor",
                         profile_ids={uid},

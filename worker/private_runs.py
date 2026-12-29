@@ -21,6 +21,7 @@ OCCUPIED = "state IN ('queued','running','waiting')"
 ACTIVE = "state IN ('queued','running','waiting','retry')"
 RETRY_DELAYS = (60, 300, 900, 3600, 21600)
 LOCAL_DELAYS = (5, 15, 30, 60, 120)
+POLICY_RESTART = "抓取范围已更新，任务已从断点重启。"
 log = logging.getLogger(__name__)
 
 
@@ -30,6 +31,19 @@ def _digest(value):
 
 def _lock(db):
     db.execute("SELECT pg_advisory_xact_lock(%s)", (fx.LOCK,))
+
+
+def restart_for_policy(db, handle):
+    # Only local pacing waits are interruptible. In-flight requests commit
+    # once under the intersection of both policies and requeue in _advance.
+    # Leave provider backoff, quota stops and revoked grants untouched.
+    return db.execute(
+        """UPDATE private_fx_runs SET state='queued', due_at=NULL, repeats=0,
+             page_tag=NULL, message=%s, changed_at=clock_timestamp()
+           WHERE kind='timeline' AND subject=%s AND state IN ('queued','waiting')
+           RETURNING run_id""",
+        (POLICY_RESTART, handle),
+    ).fetchone() is not None
 
 
 @admin.post("/run")
@@ -171,7 +185,7 @@ def _retry(db, run, message, seconds=0, *, switch_profile=False):
     )
 
 
-def _advance(db, run, payload, response, uid, more):
+def _advance(db, run, payload, response, uid, more, saved, *, reposts, restart):
     # A stop during the request also rolls back the archived page.
     profile = payload["kind"] == "profile"
     timeline = payload["kind"] == "timeline"
@@ -202,7 +216,7 @@ def _advance(db, run, payload, response, uid, more):
             page_tag = skipped
         else:
             page_tag = "filtered"
-        if run["page_tag"] == page_tag:
+        if not restart and run["page_tag"] == page_tag:
             repeat = run["repeats"] + 1
         bottom = (response.get("cursor") or {}).get("bottom")
         # A cycle is not evidence of a completed non-empty timeline. Retain
@@ -233,7 +247,7 @@ def _advance(db, run, payload, response, uid, more):
         has_posts = bool(updated and updated["has_posts"])
     state = "queued" if profile or (timeline and more) else "done"
     message = None
-    if profile and not run["include_reposts"] and routing.empty_profile(
+    if profile and not reposts and routing.empty_profile(
         response.get("user") or response["profile"]
     ):
         state, message = "done", "账号资料显示当前帖子数为 0，本轮结束。"
@@ -286,6 +300,19 @@ def _advance(db, run, payload, response, uid, more):
         state, message = "failed", stop
     delay = fx.INTERVAL
     quota = None
+    if restart and state == "queued":
+        repeat, page_tag, message = 0, None, POLICY_RESTART
+    elif timeline and more and state == "queued":
+        # Unchanged counts can be real progress through excluded posts.
+        # Pace long dry stretches, keeping the verified next cursor and the
+        # original grant. Never shorten a provider pause or spend a retry.
+        dry = fx.no_growth_pages(db, run["job_id"], run["pages"] + 1, saved, recorded=False)
+        if dry and dry % 16 == 0:
+            state = "waiting"
+            delay = min(300, 60 * (dry // 16))
+            message = "已保存断点，稍后自动继续查找更早的帖子。"
+        elif dry and not message:
+            message = "本页没有新增，继续查看更早的帖子。"
     if state not in ("done", "failed"):
         budget = fx._budget(db, run["session_tag"])
         quota = budget["quotaAt"]
@@ -313,7 +340,7 @@ def _advance(db, run, payload, response, uid, more):
             retries,
             profile or empty,
             quota,
-            state in ("queued", "retry"),
+            state in ("queued", "waiting", "retry"),
             delay,
             run["run_id"],
             run["changed_at"],
@@ -389,13 +416,22 @@ def _request(run, prepared):
         wire = {**payload, "listing": "profile_result"}
     elif payload["kind"] != "profile" and run["listing"] not in ("replies", "status"):
         wire = {**payload, "listing": run["listing"]}
+    # includeReposts controls local conversion only. The upstream listing,
+    # cursor, and payload used for the in-flight integrity check stay intact.
+    reposts = run["include_reposts"] and target.get("capturePolicy", {}).get("repost", True)
+    if not reposts and wire.get("includeReposts"):
+        wire = {k: v for k, v in wire.items() if k != "includeReposts"}
     try:
         response = fx.launch(wire)
     except Exception:
         response = {"code": 502, "reason": "transport"}
 
-    def progress(db, uid, count, more):
-        _advance(db, run, payload, response, uid, more)
+    def progress(db, uid, count, more, policy):
+        _advance(
+            db, run, payload, response, uid, more, count,
+            reposts=run["include_reposts"] and policy.get("repost", True),
+            restart=policy != target.get("capturePolicy", {}),
+        )
 
     try:
         fx._finish(

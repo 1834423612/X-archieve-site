@@ -335,6 +335,160 @@ class AccountRuns(TestCase):
         runs.tick()
         self.assertEqual(self.summary()["run"]["state"], "queued")
 
+    def test_live_policy_narrows_the_existing_grant_without_replaying_or_changing_routes(self):
+        self.start_reposts()
+        self.respond({"code": 404, "reason": "route_not_found"})
+        self.page("a", "content", [self.repost()])
+        before = self.summary()
+        self.db.execute("""UPDATE targets SET capture_policy='{"repost":false}' WHERE handle='example'""")
+        wire = self.respond({
+            "code": 200, "results": [], "pageState": "filtered",
+            "filterKind": "reposts", "cursor": {"bottom": "b"},
+        })
+        self.assertEqual(wire, {"kind": "timeline", "target": "id:42", "listing": "profile_replies", "cursor": "a"})
+        item = self.summary()
+        self.assertEqual(item["run"]["runId"], before["run"]["runId"])
+        self.assertEqual(item["capturePolicy"], {"repost": False})
+        self.assertFalse(item["includeReposts"])
+        self.assertTrue(item["run"]["includeReposts"])
+        self.assertEqual(item["run"]["noGrowthPages"], 1)
+        self.assertEqual(item["saved"], 1)
+        self.page("c", "content", [post("95")])
+        self.assertEqual(self.launch.call_args.args[0]["cursor"], "b")
+        self.assertEqual(self.summary()["saved"], 2)
+        self.assertEqual(self.summary()["run"]["noGrowthPages"], 0)
+
+    def test_private_policy_has_no_implicit_authorization(self):
+        self.db.execute("""UPDATE targets SET capture_policy='{"original":false,"reply":false}'
+                         WHERE handle='example'""")
+        self.assertEqual(self.send("run", id=self.jid, action="profile", confirm=True).status_code, 409)
+        self.launch.assert_not_called()
+        self.start_reposts()
+        self.assertTrue(self.summary()["includeReposts"])
+
+    def change_policy(self, policy, handle="example"):
+        result = self.client.post(
+            f"/api/targets/{handle}/policy",
+            headers={**ORIGIN, "X-Archive-User": str(self.admin_id)},
+            json={"strategy": policy},
+        )
+        self.assertEqual(result.status_code, 200, result.json)
+
+    def test_policy_change_restarts_only_this_active_job_without_a_second_grant(self):
+        self.start_reposts()
+        self.page("a", "content", [self.repost()])
+        self.advance()
+        self.db.execute("""UPDATE private_fx_runs SET state='waiting',due_at=now()+interval '4 minutes',
+                         page_tag='reposts',repeats=15""")
+        before = self.summary()["run"]
+        self.change_policy({})
+        self.change_policy({"repost": False}, "second")
+        self.assertEqual(self.summary()["run"], before)
+        self.change_policy({"repost": False})
+        after = self.summary()["run"]
+        self.assertEqual(after["runId"], before["runId"])
+        self.assertEqual(after["state"], "queued")
+        self.assertIn("重启", after["message"])
+        self.launch.return_value = {"code": 200, "results": [post("95")], "cursor": {"bottom": "b"}}
+        runs.tick()
+        wire = self.launch.call_args.args[0]
+        self.assertEqual(wire["cursor"], "a")
+        self.assertNotIn("includeReposts", wire)
+        self.assertEqual(self.summary()["saved"], 2)
+        self.assertEqual(self.send("stop", id=self.jid).status_code, 200)
+        self.change_policy({})
+        self.assertEqual(self.summary()["run"]["state"], "stopped")
+
+    def test_inflight_policy_change_saves_only_allowed_items_before_restarting(self):
+        self.start_reposts()
+        self.page("a", "content", [self.repost()])
+        self.advance()
+
+        def narrow(wire):
+            self.assertTrue(wire["includeReposts"])
+            self.change_policy({"repost": False})
+            return {"code": 200, "results": [self.repost("78"), post("95")], "cursor": {"bottom": "b"}}
+
+        with patch.object(fx, "launch", side_effect=narrow):
+            runs.tick()
+        item = self.summary()
+        self.assertEqual(item["saved"], 2)
+        self.assertEqual(item["run"]["state"], "queued")
+        self.assertIn("重启", item["run"]["message"])
+        wire = self.respond({"code": 200, "results": [post("96")]})
+        self.assertEqual(wire["cursor"], "b")
+        self.assertNotIn("includeReposts", wire)
+        self.assertEqual(self.summary()["saved"], 3)
+
+    def test_restart_never_expands_a_grant_or_shortens_a_provider_pause(self):
+        self.change_policy({"repost": False})
+        denied = self.send("run", id=self.jid, action="profile", includeReposts=True, confirm=True)
+        self.assertEqual(denied.status_code, 409)
+        self.start()
+        runs.tick()
+        self.change_policy({})
+        wire = self.respond({"code": 429, "retryAfter": 300})
+        self.assertNotIn("includeReposts", wire)
+        before = self.summary()["run"]
+        self.assertEqual(before["state"], "retry")
+        self.change_policy({"reply": False})
+        calls = self.launch.call_count
+        runs.tick()
+        self.assertEqual(self.summary()["run"], before)
+        self.assertEqual(self.launch.call_count, calls)
+
+    def test_private_dry_pages_slow_down_then_resume_automatically_from_last_cursor(self):
+        self.start()
+        runs.tick()
+        self.page("a", "content", [post("95")])
+        for i in range(16):
+            self.respond({
+                "code": 200, "results": [], "pageState": "filtered",
+                "filterKind": "reposts", "cursor": {"bottom": "r" + str(i)},
+            })
+        item = self.summary()
+        self.assertEqual(item["run"]["state"], "waiting")
+        self.assertEqual(item["run"]["noGrowthPages"], 16)
+        self.assertIsNotNone(item["run"]["nextAt"])
+        self.assertEqual(item["run"]["retries"], 0)
+        calls = self.launch.call_count
+        self.db.execute("""UPDATE private_fx_requests SET started_at=now()-interval '1 minute',
+                          finished_at=now()-interval '1 minute'""")
+        runs.tick()
+        self.assertEqual(self.launch.call_count, calls)
+        self.page("tail", "content", [post("96")])
+        self.assertEqual(self.launch.call_args.args[0]["cursor"], "r15")
+        self.assertEqual(self.summary()["run"]["state"], "queued")
+        self.assertEqual(self.summary()["run"]["noGrowthPages"], 0)
+        self.assertEqual(self.summary()["saved"], 2)
+
+    def test_successful_duplicate_pages_also_back_off_with_a_five_minute_cap(self):
+        self.start()
+        runs.tick()
+        self.page("a", "content", [post("95"), post("96")])
+        # Replay cumulative totals, interspersed with failures which must
+        # neither count as pages nor reset this grant's no-growth streak.
+        previous = 0
+        for pages, seconds, pid in ((32, 120, "95"), (96, 300, "96")):
+            self.db.execute(
+                """INSERT INTO private_fx_requests(job_id,session_tag,result,saved)
+                   SELECT %s,'offline',CASE WHEN i%%2=0 THEN 'ok' ELSE 'failed' END,
+                     CASE WHEN i%%2=0 THEN 2 ELSE 0 END FROM generate_series(1,%s) i""",
+                (self.jid, (pages - previous - 1) * 2),
+            )
+            self.db.execute("UPDATE private_fx_runs SET pages=%s", (pages,))
+            # Distinct IDs exercise the no-growth rule, not the separate
+            # protection against an upstream repeating the exact same page.
+            self.page(str(pages), "content", [post(pid)])
+            previous = pages
+            run = self.summary()["run"]
+            self.assertEqual(run["state"], "waiting")
+            self.assertEqual(run["noGrowthPages"], pages)
+            delay = self.db.execute(
+                "SELECT extract(epoch FROM due_at-changed_at) AS seconds FROM private_fx_runs"
+            ).fetchone()["seconds"]
+            self.assertAlmostEqual(float(delay), seconds, delta=1)
+
     def test_repost_mode_keeps_the_owner_above_a_single_canonical_original(self):
         self.start_reposts()
         data = {"code": 200, "results": [self.repost(), self.repost()]}

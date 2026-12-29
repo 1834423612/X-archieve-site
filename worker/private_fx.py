@@ -308,7 +308,7 @@ def _include_pin(db, target, snap, raw, items):
     return author
 
 
-def _archive(db, target, snap, payload, data):
+def _archive(db, target, snap, payload, data, *, current_policy=None):
     profile = payload["kind"] == "profile"
     timeline = target["kind"] == "timeline"
     items = []
@@ -360,11 +360,9 @@ def _archive(db, target, snap, payload, data):
             _advance(snap, data, payload)
             # The session grant remains mandatory. A per-target selection may
             # only narrow it, never grant permission to read private reposts.
-            selected = db.execute(
-                "SELECT capture_policy FROM targets WHERE handle=lower(%s)", (name,)
-            ).fetchone()
-            if selected:
-                items = capture_plan.selected(items, selected["capture_policy"])
+            items = capture_plan.selected(items, target.get("capturePolicy", {}))
+            if current_policy is not None:
+                items = capture_plan.selected(items, current_policy)
         if items:
             # Validate and bind the outer identity above. Only now select the
             # independently verified original as the body of each repost.
@@ -502,6 +500,25 @@ def _bound_handles(db, names):
     }
 
 
+def no_growth_pages(db, job_id, pages, saved, *, recorded):
+    """Count unchanged totals, ignoring retries. Bound by this grant's pages.
+
+    The current result is already in history for the dashboard but is still
+    reserved during _finish. Older grants only supply the starting baseline.
+    """
+    if not pages:
+        return 0
+    return db.execute(
+        """SELECT coalesce(min(n) FILTER (WHERE saved<>%s)-1,
+                         CASE WHEN %s=0 THEN %s ELSE count(*) END) AS streak
+           FROM (SELECT saved,row_number() OVER (ORDER BY seq DESC) AS n
+                 FROM (SELECT seq,saved FROM private_fx_requests
+                       WHERE job_id=%s AND result IN ('ok','empty')
+                       ORDER BY seq DESC LIMIT %s OFFSET %s) recent) totals""",
+        (saved, saved, pages, job_id, pages, int(recorded)),
+    ).fetchone()["streak"]
+
+
 def dashboard(db):
     items = list_targets(db)
     info = _budget(db, session_tag())
@@ -589,6 +606,12 @@ def dashboard(db):
         if result == "running" and row["expired"]:
             result = "failed"
         action = _action(t, uid or t["uid"], row.get("more"))
+        run = runs.get(t["id"])
+        policy = t.get("capturePolicy", {})
+        if run and t["kind"] == "timeline" and run["state"] in ("queued", "waiting", "running"):
+            run["noGrowthPages"] = no_growth_pages(
+                db, int(t["id"]), run["pages"], row.get("saved", 0), recorded=True
+            )
         author = authors.get(uid or t["uid"])
         if (
             author
@@ -599,8 +622,9 @@ def dashboard(db):
         visible.append(
             {k: v for k, v in t.items() if k != "uid"}
             | {
-                "run": runs.get(t["id"]),
+                "run": run,
                 "includeReposts": t["kind"] == "timeline"
+                and policy.get("repost", True)
                 and runs.get(t["id"], {}).get("includeReposts", False),
                 "canRetryPublic": (
                     t["reason"] == "sources_forbidden"
@@ -706,6 +730,12 @@ def authorize_page(db, data, *, auto=False, preview=False):
     if "includeReposts" in data and target["kind"] != "timeline":
         raise Refused("仅账号查询可选择是否包含转帖。", 400)
     include_reposts = data.get("includeReposts", False)
+    if target["kind"] == "timeline":
+        policy = target.get("capturePolicy", {})
+        if include_reposts and not policy.get("repost", True) and not auto:
+            raise Refused("该账号的抓取设置已关闭转帖，请取消包含转帖后再确认。")
+        if not any(policy.get(k, True) and (k != "repost" or include_reposts) for k in capture_plan.KINDS):
+            raise Refused("当前抓取设置与本轮授权没有共同的帖子类型。请调整设置后重新确认。")
     # A refreshed public review of the same job must not inherit an older
     # confirmation. Background pages already revalidate the stored observed_at.
     if not auto:
@@ -849,7 +879,13 @@ def _finish(seq, target, tag, payload, data, *, actor_id, include_reposts=False,
     def save(db):
         guard(db)
         check_authority(db, actor_id)
-        if lookup(db, target["id"]) != target:
+        # Changing content filters in flight does not change the subject.
+        # _archive intersects the dispatch and save policies.
+        def identity(item):
+            return {k: v for k, v in item.items() if k != "capturePolicy"}
+
+        current = lookup(db, target["id"])
+        if not current or identity(current) != identity(target):
             raise Refused("查询期间目标账号或任务已变化。本页未保存，请刷新进度再确认。")
         if tag != session_tag():
             raise Refused("查询期间个人会话已变化。本页未保存，请重新确认。")
@@ -858,14 +894,15 @@ def _finish(seq, target, tag, payload, data, *, actor_id, include_reposts=False,
             raise Refused("归档范围已变化。本页未保存，请刷新进度再确认。")
         if _payload(target, snap, _action(target, snap["uid"], snap["cursor"])) != payload:
             raise Refused("查询期间分页断点已更新。已保留新进度，请刷新后核对。")
-        result, uid, count, more = _archive(db, target, snap, payload, data)
+        policy = current.get("capturePolicy", {})
+        result, uid, count, more = _archive(db, target, snap, payload, data, current_policy=policy)
         if snap["new"] and include_reposts and uid:
             db.execute(
                 "UPDATE private_fx_progress SET include_reposts=true WHERE job_id=%s",
                 (target["id"],),
             )
         if on_success:
-            on_success(db, uid, count, more)
+            on_success(db, uid, count, more, policy)
         db.execute(
             """UPDATE private_fx_requests SET result=%s,finished_at=clock_timestamp(),
                 saved=%s,identified=%s,has_more=%s WHERE seq=%s""",

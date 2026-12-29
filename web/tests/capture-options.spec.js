@@ -77,6 +77,10 @@ for (const width of [360, 1360]) {
       await page.goto("/authors/41");
       await page.getByRole("button", { name: "抓取设置 @alpha" }).click();
       const dialog = page.getByRole("dialog", { name: "抓取设置 @alpha" });
+      await expect(dialog).toContainText("正在运行的任务会按新范围从断点自动重启");
+      await expect(dialog).toContainText("已发出的请求可能完成");
+      await expect(dialog).toContainText("已归档内容会保留");
+      await expect(dialog).toContainText("私密任务仍限于本轮授权");
       await expect(
         dialog.getByRole("switch", { name: "转帖" }),
       ).not.toBeChecked();
@@ -89,6 +93,15 @@ for (const width of [360, 1360]) {
       await expect
         .poll(() => page.evaluate(() => document.documentElement.scrollWidth))
         .toBe(width);
+
+      targets.length = 0;
+      author.protected = true;
+      await page.reload();
+      await page.getByRole("button", { name: "抓取设置 @alpha" }).click();
+      await expect(dialog).toContainText("此账号尚未定期同步");
+      await expect(dialog).toContainText("私密内容仍需单独授权");
+      await expect(dialog).not.toContainText("重启");
+      await expect(dialog.getByRole("button", { name: "加入同步" })).toBeVisible();
     },
   );
 }

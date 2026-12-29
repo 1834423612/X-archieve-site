@@ -82,7 +82,68 @@ class CapturePlan(TestCase):
             [r["post_id"] for r in self.db.execute("SELECT post_id FROM posts")], ["31"]
         )
 
-    def test_change_policy_does_not_restart_or_remove_posts(self):
+    def test_anchor_checkpoint_honors_policy_changed_during_the_lookup(self):
+        response = self.client.post(
+            "/api/crawl", json={"text": "@alpha", "anchorPostId": "21"}
+        )
+        self.assertEqual(response.status_code, 202)
+        job = jobs.claim(self.db, lane="source")
+        author = {"id": "88", "handle": "alpha"}
+
+        def resolve(name, pid, uid):
+            self.db.execute(
+                """UPDATE targets SET capture_policy='{"original":false}' WHERE handle=%s""",
+                (name,),
+            )
+            return author["id"], [{"id": pid, "author": author, "text": "seed"}]
+
+        reply = {"id": "22", "author": author, "text": "reply", "kind": "reply"}
+        with (
+            patch.object(self.db, "commit") as checkpoint,
+            patch("worker.jobs.resolve_anchor", side_effect=resolve),
+            patch("worker.jobs.anchored_page", return_value=([reply], "next", "replies")),
+        ):
+            jobs.process(self.db, job, early_profile=True)
+        checkpoint.assert_called_once()
+        self.assertEqual(job["payload"]["anchorUserId"], "88")
+        self.assertEqual(
+            self.db.execute("SELECT post_id FROM posts").fetchall(), [{"post_id": "22"}]
+        )
+
+    def test_reclaimed_timeline_keeps_cursor_and_uses_changed_policy(self):
+        self.assertEqual(self.add("@alpha", {"reply": False}).status_code, 202)
+        self.db.execute("UPDATE targets SET user_id='88' WHERE handle='alpha'")
+        jobs.schedule(self.db)
+        job = jobs.claim(self.db, lane="source")
+        author = {"id": "88", "handle": "alpha"}
+        first = {"id": "31", "author": author, "text": "saved"}
+        with patch("worker.jobs.anchored_page", return_value=([first], "next", "replies")):
+            jobs.process(self.db, job)
+        response = self.client.post(
+            "/api/targets/alpha/policy", json={"strategy": {"original": False, "comments": False}}
+        )
+        self.assertEqual(response.status_code, 200)
+        self.db.execute("UPDATE jobs SET run_after=now() WHERE job_id=%s", (job["job_id"],))
+        resumed = jobs.claim(self.db, lane="source")
+        self.assertEqual(resumed["job_id"], job["job_id"])
+        self.assertGreater(resumed["lease_token"], job["lease_token"])
+        page = [
+            {"id": "32", "author": author, "text": "skip"},
+            {"id": "33", "author": author, "text": "save", "kind": "reply"},
+        ]
+        with (
+            patch("worker.jobs.anchored_page", return_value=(page, "older", "replies")) as fetch,
+            patch("worker.jobs.reply_queue.observe") as observe,
+        ):
+            jobs.process(self.db, resumed)
+        self.assertEqual(fetch.call_args.args, ("88", "next", "replies"))
+        observe.assert_not_called()
+        self.assertEqual(
+            self.db.execute("SELECT post_id FROM posts ORDER BY post_id").fetchall(),
+            [{"post_id": "31"}, {"post_id": "33"}],
+        )
+
+    def test_change_policy_preserves_archived_posts(self):
         self.add("@alpha", {})
         ingest_page(
             self.db, {"posts": [{"id": "12", "author": {"id": "1"}, "text": "keep"}]}

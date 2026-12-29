@@ -21,7 +21,7 @@ WITH manual AS (
     SELECT DISTINCT ON (job_type,target) * FROM manual
     ORDER BY job_type,target,updated_at DESC,job_id DESC
 )
-SELECT j.*,t.user_id AS tracked_uid,a.user_id AS observed_uid,p.author_user_id AS author_uid
+SELECT j.*,t.user_id AS tracked_uid,t.capture_policy,a.user_id AS observed_uid,p.author_user_id AS author_uid
 FROM latest j
 LEFT JOIN targets t ON j.job_type='timeline' AND t.handle=j.target
 LEFT JOIN remote_accounts a ON a.handle=t.handle
@@ -111,6 +111,7 @@ def _candidates(db, job_id=None):
         ):
             continue
         yield {
+            "capturePolicy": row["capture_policy"] or {},
             "id": str(row["job_id"]),
             "kind": row["job_type"],
             "target": row["target"],

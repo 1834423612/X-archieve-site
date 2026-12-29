@@ -174,7 +174,8 @@ class PrivateTargets(TestCase):
         job = self.start("timeline", "folio", "first")
         jid = self.fail(job, {"profile": {"screen_name": "folio", "id": "91", "protected": True}})
         row = self.targets.lookup(self.db, jid)
-        self.assertEqual(set(row), {"id", "kind", "target", "uid", "reason", "observedAt"})
+        self.assertEqual(set(row), {"id", "kind", "target", "uid", "reason", "observedAt", "capturePolicy"})
+        self.assertEqual(row["capturePolicy"], {})
         self.assertEqual(
             (row["id"], row["kind"], row["target"], row["reason"], row["uid"]),
             (jid, "timeline", "folio", "protected", "91"),

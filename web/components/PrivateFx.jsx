@@ -49,6 +49,11 @@ const runLabels = {
 };
 const isActive = (item) =>
   ["queued", "running", "waiting", "retry"].includes(item.run?.state);
+const skipsReposts = (item) =>
+  item.kind === "timeline" && item.capturePolicy?.repost === false;
+const skipsRepostsLabel = "按账号抓取设置跳过转帖";
+const savedLabel = (item) =>
+  (item.kind === "timeline" ? "累计已存 " : "已存 ") + item.saved + " 条";
 
 // A refresh may be older than the POST response. Keep the acknowledgement
 // until the dashboard sees that run, including jobs which finish in one tick.
@@ -207,6 +212,7 @@ function limitedListing(item) {
 
 function RunProgress({ item, session, providerUntil, compact }) {
   const { run } = item;
+  const active = isActive(item);
   const binding = firstBinding(item);
   const { blocked, nextAt } = cooldown(session, binding);
   const resumeAt = quotaRecovery(item, session);
@@ -222,13 +228,13 @@ function RunProgress({ item, session, providerUntil, compact }) {
   const tone =
     partial || ["failed", "quota"].includes(run.state)
       ? "text-amber-700 dark:text-amber-400"
-      : isActive(item)
+      : active
         ? "text-link"
         : "text-content";
   return (
     <span className="block text-[13px] leading-5 tabular-nums text-secondary">
       <span className={"font-semibold " + tone}>
-        {run.rechecking && isActive(item)
+        {run.rechecking && active
           ? "复查本人回复"
           : run.state === "retry" && run.retries > 0
             ? "等待第 " + run.retries + " 次重试"
@@ -241,7 +247,7 @@ function RunProgress({ item, session, providerUntil, compact }) {
       {compact && (
         <>
           {" "}
-          · <span className="whitespace-nowrap">已存 {item.saved} 条</span>
+          · <span className="whitespace-nowrap">{savedLabel(item)}</span>
         </>
       )}
       {" · "}
@@ -250,6 +256,12 @@ function RunProgress({ item, session, providerUntil, compact }) {
         <>
           {" "}
           · <span className="whitespace-nowrap">{run.pages} 页</span>
+          {active && run.noGrowthPages > 0 && (
+            <span className="whitespace-nowrap">
+              {" "}
+              · 连续 {run.noGrowthPages} 页无新增
+            </span>
+          )}
           {Number.isInteger(item.savedReplies) && (
             <span className="whitespace-nowrap">
               {" "}
@@ -261,7 +273,13 @@ function RunProgress({ item, session, providerUntil, compact }) {
       {listingNames[run.listing] && (
         <span className="block">{listingNames[run.listing]}</span>
       )}
-      {run.includeReposts && <span className="block">包含转推</span>}
+      {(compact || active) && item.kind === "timeline" && (
+        <span className="block empty:hidden">
+          {skipsReposts(item)
+            ? skipsRepostsLabel
+            : item.includeReposts && "包含转推"}
+        </span>
+      )}
       {partial && automatic && run.recoveryRound > 0 && (
         <span className="block text-link">
           已保存可见内容 · 第 {run.recoveryRound} 轮补查
@@ -576,7 +594,7 @@ export function PrivateList({
                       >
                         {reason(item)}
                       </span>
-                      {!item.run && <> · 已存 {item.saved} 条</>}
+                      {!item.run && <> · {savedLabel(item)}</>}
                     </span>
                     {firstBinding(item) && (
                       <span className="block text-link">
@@ -662,7 +680,7 @@ function Review({
           aria-label="包含转推"
           aria-checked={includeReposts}
           type="button"
-          disabled={pending}
+          disabled={pending || skipsReposts(item)}
           onClick={() => setIncludeReposts(!includeReposts)}
           className="flex w-full items-start gap-3 rounded-xl py-2 text-left disabled:opacity-60"
         >
@@ -670,11 +688,13 @@ function Review({
           <span className="min-w-0 flex-1">
             <span className="block text-[15px] font-semibold">包含转推</span>
             <span className="mt-1 block text-[13px] text-secondary">
-              {includeReposts
-                ? "只对 @" +
-                  item.target +
-                  " 生效。归档后在作者页「转帖」查看，受限原帖仅留转推记录。"
-                : "默认跳过转推。确认后只为 @" + item.target + " 记住选择。"}
+              {skipsReposts(item)
+                ? skipsRepostsLabel + "。如需归档，请先修改该账号的抓取设置。"
+                : includeReposts
+                  ? "只对 @" +
+                    item.target +
+                    " 生效。归档后在作者页「转帖」查看，受限原帖仅留转推记录。"
+                  : "默认跳过转推。确认后只为 @" + item.target + " 记住选择。"}
             </span>
           </span>
           <span
@@ -734,7 +754,13 @@ export function PrivateDialog({
 }) {
   const { send, pending, responses, refresh } = actions;
   const [choice, setChoice] = useState(null);
-  const includeReposts = choice ?? !!item.includeReposts;
+  const includeReposts =
+    !skipsReposts(item) && (choice ?? !!item.includeReposts);
+  const needsRepostGrant =
+    item.kind === "timeline" &&
+    item.capturePolicy?.original === false &&
+    item.capturePolicy?.reply === false &&
+    !includeReposts;
   const response = responses[item.id];
   const waiting = response?.accepted;
   const active = session.activeId === item.id || isActive(item);
@@ -751,7 +777,11 @@ export function PrivateDialog({
     !!pending ||
     !!waiting ||
     (!active &&
-      (other || !action || (!binding && quota) || (!!blocked && !mayWait)));
+      (other ||
+        !action ||
+        needsRepostGrant ||
+        (!binding && quota) ||
+        (!!blocked && !mayWait)));
   const label =
     item.run?.state === "quota"
       ? "继续归档"
@@ -804,7 +834,7 @@ export function PrivateDialog({
         )}
         <div role="status" className="rounded-2xl bg-surface px-4 py-3 text-sm">
           <div className="flex flex-wrap items-center justify-between gap-x-2">
-            <span className="font-semibold">本任务已存 {item.saved} 条</span>
+            <span className="font-semibold">{savedLabel(item)}</span>
             <ArchiveLink item={item} />
           </div>
           {item.run && !waiting && (
@@ -860,7 +890,9 @@ export function PrivateDialog({
               >
                 {pending?.id === item.id
                   ? "等待服务器确认，请勿重复点击。"
-                  : hint}
+                  : !active && needsRepostGrant
+                    ? "此账号只抓取转帖，请先开启「包含转推」。"
+                    : hint}
               </span>
               {active ? (
                 <button

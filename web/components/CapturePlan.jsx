@@ -326,11 +326,21 @@ export function CaptureSettings({
         <ArchiveDialog name={title} close={() => setDraft(null)}>
           <AuthorIdentity author={author || target?.author} handle={handle} />
           <p className="mt-3 mb-1 text-[13px] text-secondary">
-            {target
-              ? "这些设置只影响此账号以后的抓取。已归档的帖子和媒体会保留。"
-              : "此账号尚未定期同步。确认后按以下选项加入队列。"}
-            {(target?.author?.protected || author?.protected) &&
-              "私密内容仍需单独授权，转帖还需在私密任务中开启。"}
+            {target ? (
+              <>
+                修改范围并保存后，正在运行的任务会按新范围从断点自动重启。
+                已发出的请求可能完成，已归档内容会保留。
+                <span className="mt-1 block">
+                  私密任务仍限于本轮授权。若未授权转帖，需在个人会话中开启「包含转推」。
+                </span>
+              </>
+            ) : (
+              <>
+                此账号尚未定期同步。确认后按以下选项加入队列。
+                {author?.protected &&
+                  "私密内容仍需单独授权，转帖还需在私密任务中开启。"}
+              </>
+            )}
           </p>
           {Object.entries(fields).map(([key, label]) => {
             const enabled = draft[key] !== false;

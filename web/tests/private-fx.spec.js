@@ -380,6 +380,89 @@ const runCall = [
   { id: profile.id, action: "profile", confirm: true, freeBinding: true },
 ];
 
+test("账号策略关闭转帖时，私密确认页不可重新授权转帖", async ({ page }) => {
+  const { main, filter, dialog, calls } = await dashboard(page, {
+    targets: [{ ...first, capturePolicy: { repost: false } }, post],
+  });
+  await filter.click();
+  await account(main).click();
+  const toggle = dialog.getByRole("switch", { name: "包含转推" });
+  await expect(toggle).toBeDisabled();
+  await expect(toggle).not.toBeChecked();
+  await expect(toggle).toContainText("按账号抓取设置跳过转帖");
+  await confirm(dialog).click();
+  await expect(dialog.getByRole("button", { name: "停止任务" })).toBeVisible();
+  expect(calls).toEqual([runCall]);
+});
+
+test("账号仅抓取转帖时必须先主动授权，未授权不提交", async ({ page }) => {
+  const { main, filter, dialog, calls } = await dashboard(page, {
+    targets: [
+      { ...first, capturePolicy: { original: false, reply: false } },
+      post,
+    ],
+  });
+  await filter.click();
+  await account(main).click();
+  const toggle = dialog.getByRole("switch", { name: "包含转推" });
+  await expect(toggle).not.toBeChecked();
+  await expect(confirm(dialog)).toBeDisabled();
+  await expect(dialog).toContainText("请先开启「包含转推」");
+  await toggle.click();
+  await expect(confirm(dialog)).toBeEnabled();
+  await expect(dialog).not.toContainText("请先开启「包含转推」");
+  expect(calls).toEqual([]);
+  await confirm(dialog).click();
+  await expect(dialog.getByRole("button", { name: "停止任务" })).toBeVisible();
+  expect(calls).toEqual([
+    [...runCall.slice(0, 2), { ...runCall[2], includeReposts: true }],
+  ]);
+});
+
+test("账号策略变更后私密列表与弹窗显示实际范围、累计已存和连续无新增页数", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 320, height: 740 });
+  const message = "已保留断点，继续检查更早的帖子。";
+  const { main, filter, dialog, calls, session } = await dashboard(page, {
+    activeId: first.id,
+    targets: [
+      {
+        ...profile,
+        action: "next",
+        capturePolicy: { repost: false },
+        includeReposts: false,
+        saved: 83,
+        run: { ...run, pages: 10, includeReposts: true, noGrowthPages: 6, message },
+      },
+      post,
+    ],
+  });
+  await filter.click();
+  const row = account(main);
+  await row.click();
+  for (const scope of [row, dialog]) {
+    await expect(scope).toContainText("累计已存 83 条");
+    await expect(scope).toContainText("按账号抓取设置跳过转帖");
+    await expect(scope).not.toContainText("包含转推");
+    await expect(scope).toContainText(message);
+    expect((await scope.textContent()).match(/连续 6 页无新增/g)).toHaveLength(1);
+  }
+  session.targets[0] = {
+    ...session.targets[0],
+    capturePolicy: {},
+    includeReposts: true,
+    saved: 84,
+    run: { ...run, includeReposts: true, noGrowthPages: 0 },
+  };
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await expect(dialog).toContainText("累计已存 84 条");
+  await expect(dialog).toContainText("包含转推");
+  await expect(dialog).not.toContainText("无新增");
+  await expect(dialog.getByRole("button", { name: "停止任务" })).toBeEnabled();
+  expect(calls).toEqual([]);
+});
+
 test("转推只对当前账号生效，重新打开可取消，单帖没有这个选项", async ({
   page,
 }) => {

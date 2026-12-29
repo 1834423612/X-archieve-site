@@ -405,6 +405,8 @@ def target_control(name, action):
                 raise ValueError("请提交抓取选项。")
             item = ("handle", name)
             policy = capture_plan.policies([item], [data["strategy"]])[item]
+            # Same lock order as the page scheduler: session, then ingest.
+            private_runs._lock(db)
             guard(db)
             result = db.execute(
                 """UPDATE targets SET capture_policy=%s WHERE handle=%s
@@ -413,10 +415,24 @@ def target_control(name, action):
             ).fetchone()
             if not result and not db.execute("SELECT 1 FROM targets WHERE handle=%s", (name,)).fetchone():
                 abort(404)
-            return {"handle": name, "capturePolicy": policy}
-        if not crawl.control_target(db, name, action):
+            wake = result and private_runs.restart_for_policy(db, name)
+            if result:
+                # A leased public page already re-reads the filter on save.
+                # Reclaim only due work, preserving its scope and rate limits.
+                db.execute(
+                    """UPDATE jobs SET payload=payload||'{"forceNext":"single"}'::jsonb
+                        WHERE job_type='timeline' AND state='ready'
+                        AND payload->>'handle'=%s AND payload->>'source'='fxembed'
+                        AND parent_job_id IS NULL AND NOT payload ? 'mark'""",
+                    (name,),
+                )
+        elif not crawl.control_target(db, name, action):
             return jsonify(error="账号状态已变化，请刷新后再操作。"), 409
-        return {"handle": name}
+    if action == "policy":
+        if wake:
+            private_runs.WAKE.set()
+        return {"handle": name, "capturePolicy": policy}
+    return {"handle": name}
 
 
 @app.post("/api/jobs/<int:jid>/pause")
