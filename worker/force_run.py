@@ -6,6 +6,7 @@ from psycopg import sql
 
 from . import bulk_retry, handoff, pool_client, private_targets
 from .ingest import guard
+from .sources import secondary_origin
 
 # Mirror the dashboard's pre-pagination predicates. The client can name a
 # category, never supply a provider, privilege, cursor, or arbitrary list.
@@ -53,7 +54,7 @@ _DUE = sql.SQL("""
            (public_hold_until(jobs.payload) IS NOT NULL
             OR (jobs.last_error_code IS NOT DISTINCT FROM 'http_429' AND jobs.run_after>now())
             OR EXISTS (SELECT FROM provider_cooldowns WHERE retry_at>now()
-                AND provider=CASE WHEN jobs.job_type='status' AND sp.cursor IS NOT NULL
+                AND provider=CASE WHEN {mirror_enabled} AND jobs.job_type='status' AND sp.cursor IS NOT NULL
                        AND jobs.payload->>'mirrorCursor'='true' THEN 'fxembed_mirror' ELSE 'fxembed' END)
             OR EXISTS (SELECT FROM timeline_health h WHERE h.source='official' AND h.retry_at>now()
                 AND jobs.job_type='timeline' AND h.route=jobs.payload->>'profileRoute'
@@ -193,10 +194,11 @@ def force_run(db, data):
             ]
         else:
             stages = [bulk_retry._FOREGROUND, bulk_retry._FOLLOWUPS]
+        mirror_enabled = sql.Literal(bool(secondary_origin()))
         for stage in stages:
             promoted.extend(
                 db.execute(
-                    _PROMOTE.format(due=_DUE.format(stage=stage)), args
+                    _PROMOTE.format(due=_DUE.format(stage=stage, mirror_enabled=mirror_enabled)), args
                 ).fetchall()
             )
     if single and not promoted:

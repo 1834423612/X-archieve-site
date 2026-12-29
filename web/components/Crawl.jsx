@@ -166,9 +166,9 @@ function Intake({ data, busy, submit }) {
         </summary>
         <div className="space-y-1.5 py-2">
           <p>
-            抓取时向 FxEmbed 提交帖子 ID
-            或账号，下载媒体时内容分发服务会收到服务器
-            IP。查看本页只读取本地记录。
+            公开抓取会向 FxEmbed 提交帖子 ID 或账号。官方直连使用
+            api.fxtwitter.com。启用限流协调后，会另向 Worker 查询冷却状态。
+            媒体来源会收到下载端的 IP。查看本页只读取本地记录。
           </p>
           {data?.paidFallback && (
             <p>公开来源持续出错时，服务器可能改用 TwitterAPI.io，产生费用。</p>
@@ -189,7 +189,7 @@ function Intake({ data, busy, submit }) {
           )}
           {data?.poolEnabled && (
             <p>
-              小号池会主动分担日常公开查询，可读取账号资料和单帖，并独立翻页抓取账号的帖子和媒体列表。会话只读取第一页。池内任一账号收到限流提示，整个池暂停。
+              小号池会主动分担日常公开查询，最多两路并行。可读取账号资料和单帖，并独立翻页抓取账号的帖子和媒体列表。会话只读取第一页。池内任一账号收到限流提示，整个池暂停。
             </p>
           )}
           {data && (

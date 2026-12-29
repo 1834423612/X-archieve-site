@@ -112,6 +112,14 @@ class CrawlActivityTests(TestCase):
             self.assertEqual(actual[key]["provider"], "fxembed")
         self.assertNotIn("SECRET", str(data))
         self.assertNotIn("PRIVATE-CURSOR", str(data))
+        with patch.dict("os.environ", {"FXEMBED_MIRROR_ENABLED": "0"}):
+            switched = self.dashboard()
+        rows = {row["target"]: row for row in switched["jobs"]}
+        self.assertEqual(rows["10"]["requestSource"], "official")
+        self.assertEqual(rows["10"]["runAfter"], official)
+        self.assertEqual(rows["12"]["requestSource"], "mirror")
+        self.assertEqual(switched["activity"]["nextQueuedAt"], official)
+        self.assertFalse(switched["dualSource"])
         self.db.execute("DELETE FROM provider_cooldowns WHERE provider='fxembed'")
         data = self.dashboard()
         self.assertIsNone(data["providerCoolingUntil"])

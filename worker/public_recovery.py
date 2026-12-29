@@ -156,7 +156,7 @@ def resume_checkpoints(db):
                     AND NOT j.payload ? 'cursorProbe'))
               AND public_hold_until(j.payload) IS NULL
               AND NOT EXISTS (SELECT FROM provider_cooldowns WHERE retry_at>now()
-                  AND provider=CASE WHEN j.job_type='status' AND j.payload->>'mirrorCursor'='true'
+                  AND provider=CASE WHEN {mirror_enabled} AND j.job_type='status' AND j.payload->>'mirrorCursor'='true'
                       AND p.cursor IS NOT NULL THEN 'fxembed_mirror' ELSE 'fxembed' END)
               AND ((j.job_type='timeline' AND j.payload->>'backlog'='true' AND p.cursor IS NOT NULL
                     AND {}
@@ -181,7 +181,7 @@ def resume_checkpoints(db):
                 THEN interval '1 minute' ELSE interval '30 minutes' END),
             updated_at=clock_timestamp()
         FROM due WHERE j.job_id=due.job_id
-        """).format(_PUBLIC_TIMELINE, _PUBLIC_POST)
+        """).format(_PUBLIC_TIMELINE, _PUBLIC_POST, mirror_enabled=sql.Literal(bool(secondary_origin())))
     )
 
 

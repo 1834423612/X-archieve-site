@@ -422,6 +422,18 @@ for (const width of [320, 390, 1376]) {
   });
 }
 
+test("匿名镜像停用后保留历史请求，同时标注当前状态", async ({ page }) => {
+  const { live } = await setup(page);
+  live.dualSource = false;
+  live.metrics.sources.mirror = { requests: 10, succeeded: 2, failed: 8, limited: 0 };
+  await page.getByRole("button", { name: "刷新抓取状态" }).click();
+  const report = page.getByRole("region", { name: "来源表现" });
+  const row = report.getByRole("row").filter({ hasText: "自建" });
+  await expect(row).toContainText("已停用");
+  await expect(row).toContainText("20%");
+  await expect(report).toContainText("官方直连");
+});
+
 test("补查关闭和旧版统计都不展示虚构的补位额度或来源", async ({ page }) => {
   const { live } = await setup(page);
   const report = page.getByRole("region", { name: "来源表现" });

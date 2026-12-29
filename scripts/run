@@ -23,8 +23,8 @@ if [[ -f .env ]]; then
     key=${BASH_REMATCH[2]}
     value=${BASH_REMATCH[3]}
     case "$key" in
-      ARCHIVE_MEDIA_WORKER_URL|ARCHIVE_MEDIA_WORKER_TOKEN)
-        # The development child reloads these as a pair when .env changes.
+      ARCHIVE_MEDIA_WORKER_URL|ARCHIVE_MEDIA_WORKER_TOKEN|FXEMBED_MIRROR_ENABLED)
+        # The development child reloads the mirror switch and the ingest pair.
         if [[ -z ${1:-} || ${1:-} == --backend-only ]]; then continue; fi ;;
       ARCHIVE_*|R2_*|FXEMBED_*|TWITTERAPI_IO_KEY|DATABASE_URL) ;;
       *) continue ;;

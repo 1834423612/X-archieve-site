@@ -200,6 +200,12 @@ function Report({ data, stale, children }) {
                       onClick={() => setSource(source === k ? null : k)}
                     >
                       {names[k]}
+                      {((k === "mirror" && data.dualSource === false) ||
+                        (k === "pool" && data.poolEnabled === false)) && (
+                        <span className="ml-1 text-xs font-normal text-secondary">
+                          已停用
+                        </span>
+                      )}
                       <Icon
                         icon="lucide:chevron-down"
                         size={13}
@@ -360,6 +366,10 @@ function Report({ data, stale, children }) {
             />
           </summary>
           <p>
+            官方直连 FxEmbed 公共 API。自建指匿名镜像，小号池使用独立的
+            Worker。已停用来源的历史请求仍计入所选时段。限流协调请求另计，不包含在此表。
+          </p>
+          <p className="mt-1">
             按分钟统计归档站已返回结果的公开请求。一次请求可能触发多次上游读取，限流属于失败。成功返回不代表有新帖。新增只计小号池在列表中首次保存的帖子，含本人回复。
           </p>
           <p className="mt-1">

@@ -159,9 +159,10 @@ def claim(db, *, lane="all", allow_recovery=True):
                 OR avail.blocked OR jobs.last_error_code='source_check')""")
         provider = sql.SQL("'fxembed_mirror'")
     elif lane in ("source", "archive", "all"):
-        provider = sql.SQL("CASE WHEN {} THEN 'fxembed_mirror' ELSE jobs.payload->>'source' END").format(
-            mirror_progress.PINNED
-        )
+        if secondary_origin():
+            provider = sql.SQL("CASE WHEN {} THEN 'fxembed_mirror' ELSE jobs.payload->>'source' END").format(
+                mirror_progress.PINNED
+            )
         # Skip an entire failing list before the lease or attempts change.
         # A first page with no fixed route can still use a healthy alternative.
         health_join = sql.SQL(""" LEFT JOIN timeline_health h ON h.source='official'
@@ -891,14 +892,17 @@ def collect_page(db, j, *, early_profile=False):
                 checkpoint_identity(db, j, p)
         if uid:
             target = "id:" + uid
+    # A disabled issuer's opaque cursor cannot be sent to the official endpoint.
+    restart = mode == "status" and p["source"] == "fxembed" and p.get("mirrorCursor") and not secondary_origin()
+    request_cursor = None if restart else progress.get("cursor")
     conversation = (
         Conversation(
             p.get("ranking", "likes"),
             # Keep the timeline count for history if the conversation omits it.
             reported=p.get("replyExpected") if p.get("replyQueue") else None,
             previous=set(progress.get("reply_ids") or []),
-            mirror=bool(progress.get("cursor") and p.get("mirrorCursor")),
-            prefer_mirror=bool((j.get("lease_owner") or "").startswith("mirror-") and not progress.get("cursor")),
+            mirror=bool(request_cursor and p.get("mirrorCursor")),
+            prefer_mirror=bool((j.get("lease_owner") or "").startswith("mirror-") and not request_cursor),
             single_source=bool(source_review.current(j)),
         )
         if mode == "status" and p["source"] == "fxembed" and policy.get("comments", True)
@@ -925,7 +929,7 @@ def collect_page(db, j, *, early_profile=False):
                 p["source"],
                 mode,
                 target,
-                progress.get("cursor"),
+                request_cursor,
                 p.get("window"),
                 conversation=conversation,
             )
@@ -993,6 +997,11 @@ def collect_page(db, j, *, early_profile=False):
     if conversation:
         # Exclusions may have changed while the network request was in flight.
         progress = db.execute("SELECT * FROM source_progress WHERE scope=%s", (scope,)).fetchone() or {}
+        if restart:
+            # Reset pagination only after a successful read. Retain all saved
+            # reply IDs and let the new traversal cross overlapping pages once.
+            progress.update(cursor=None, seen=[])
+            p["replyTraversal"] = []
     if anchored:
         if (
             anchor_items
@@ -1101,7 +1110,7 @@ def collect_page(db, j, *, early_profile=False):
             "INSERT INTO source_progress(scope,state) VALUES (%s,'in_progress') ON CONFLICT DO NOTHING",
             (scope,),
         )
-        traversed = set(p.pop("replyTraversal", [])) if p.get("replyRechecks") else None
+        traversed = set(p.pop("replyTraversal", [])) if p.get("replyRechecks") or "replyTraversal" in p else None
         cursor = capture_replies(
             db, scope, target, conversation, progress, items, cursor, profile_ids=profile_ids,
             traversed=traversed,

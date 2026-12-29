@@ -236,6 +236,7 @@ test("小号池只分担公开查询，独立显示运行、冷却和未启用",
   const scope = main.getByText(/小号池会主动分担日常公开查询/);
   await expect(scope).toBeVisible();
   await expect(scope).toContainText("独立翻页抓取账号的帖子和媒体列表");
+  await expect(scope).toContainText("最多两路并行");
   await expect(scope).toContainText("会话只读取第一页");
   await expect(scope).not.toContainText("后续翻页由原来源继续");
   settings.activity = { running: 1, queued: 0, retrying: 0 };

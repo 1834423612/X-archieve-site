@@ -22,15 +22,20 @@ from .database import ROOT, migrate, service_connections
 
 
 def load_dev_ingest(root):
-    """Reload only the transfer settings. Never combine a shell URL with a file token."""
+    """Reload the mirror switch and transfer pair. Keep shell overrides intact."""
     keys = ("ARCHIVE_MEDIA_WORKER_URL", "ARCHIVE_MEDIA_WORKER_TOKEN")
-    if os.getenv("ARCHIVE_PRODUCTION") == "1" or any(key in os.environ for key in keys):
+    if os.getenv("ARCHIVE_PRODUCTION") == "1":
         return
+    read_pair = not any(key in os.environ for key in keys)
     with suppress(FileNotFoundError):
         for line in (root / ".env").read_text().splitlines():
-            match = re.fullmatch(r"\s*(?:export\s+)?(ARCHIVE_MEDIA_WORKER_(?:URL|TOKEN))=(.*)", line)
+            match = re.fullmatch(
+                r"\s*(?:export\s+)?(ARCHIVE_MEDIA_WORKER_(?:URL|TOKEN)|FXEMBED_MIRROR_ENABLED)=(.*)", line
+            )
             if match:
                 key, value = match.groups()
+                if key in keys and not read_pair:
+                    continue
                 if len(value) >= 2 and value[0] in ("'", '"') and value[-1] == value[0]:
                     value = value[1:-1]
                 os.environ.setdefault(key, value)

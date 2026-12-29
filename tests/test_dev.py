@@ -29,6 +29,35 @@ class DevTests(unittest.TestCase):
             with patch.dict(os.environ, {"ARCHIVE_API_SOCKET": value}), self.assertRaises(SystemExit):
                 dev.main()
 
+    def test_mirror_can_stop_without_stopping_pool_or_official_coordination(self):
+        from worker import official_gate, pool_client, sources
+
+        key = "FXEMBED_MIRROR_ENABLED"
+        (self.root / ".env").write_text(f"{key}=0\nDATABASE_URL=ignored\n")
+        settings = {
+            "FXEMBED_SECONDARY_ORIGIN": "https://mirror.example.org",
+            "FXEMBED_PROFILE_ORIGIN": "https://fallback.example.org",
+            "FXEMBED_POOL_ORIGIN": pool_client.ORIGIN,
+            "FXEMBED_GATE_TOKEN_FILE": str(self.root / "gate"),
+            "ARCHIVE_MEDIA_WORKER_URL": "https://ingest.example.org",
+        }
+        with patch.dict(os.environ, settings, clear=True):
+            dev.load_dev_ingest(self.root)
+            self.assertIsNone(sources.secondary_origin())
+            self.assertIsNone(sources.profile_mirror_origin())
+            self.assertNotIn("mirror", jobs.queue_lanes())
+            self.assertEqual(jobs.queue_lanes().count("pool"), 2)
+            self.assertEqual(official_gate._path(), self.root / "gate")
+            self.assertNotIn("DATABASE_URL", os.environ)
+        with patch.dict(os.environ, {**settings, key: "1"}, clear=True):
+            dev.load_dev_ingest(self.root)
+            self.assertEqual(sources.secondary_origin(), settings["FXEMBED_SECONDARY_ORIGIN"])
+            os.environ.pop("FXEMBED_SECONDARY_ORIGIN")
+            self.assertEqual(sources.profile_mirror_origin(), settings["FXEMBED_PROFILE_ORIGIN"])
+        with patch.dict(os.environ, {**settings, "ARCHIVE_PRODUCTION": "1"}, clear=True):
+            dev.load_dev_ingest(self.root)
+            self.assertNotIn(key, os.environ)
+
     def test_reload_reads_only_the_ingest_pair_and_respects_process_overrides(self):
         url, token = "ARCHIVE_MEDIA_WORKER_URL", "ARCHIVE_MEDIA_WORKER_TOKEN"
         before = dev.snapshot(self.root)

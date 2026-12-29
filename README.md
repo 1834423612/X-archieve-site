@@ -117,9 +117,11 @@ DATABASE_URL='postgresql://user:password@db.example.com:5432/archive?sslmode=ver
 
 [双源与个人账号配置指南](docs/fxembed-access.md)说明了公开来源、手动查询和 X 用户权限的区别。不要把带个人登录态的实例配置为公开队列的备用源。
 
-### 公开双源
+### 公开来源
 
-在 `.env` 配置 `FXEMBED_SECONDARY_ORIGIN=https://你的匿名实例域名`，重启 `./scripts/run` 后在「抓取管理」确认「双源并行」。留空会关闭并行补抓。原来的 `FXEMBED_PROFILE_ORIGIN` 仅用于单源模式下的账号资料回退。两个域名必须独立，请勿将自建地址指回官方接口或附上 `?fallback=fxembed`。
+推荐使用官方直连和已启用的[独立小号池](docs/fxembed-pool.md)。在 `.env` 设置 `FXEMBED_MIRROR_ENABLED=0` 可同时停用普通自建抓取和资料回退，保留限流协调。旧部署未设置此开关时沿用原配置。
+
+需要匿名镜像时，设置 `FXEMBED_MIRROR_ENABLED=1` 和 `FXEMBED_SECONDARY_ORIGIN=https://你的匿名实例域名`，重启后端后在「抓取管理」核对来源。未指定列表镜像时，可用 `FXEMBED_PROFILE_ORIGIN` 单独配置账号资料回退。两个域名必须独立，请勿将自建地址指回官方接口或附上 `?fallback=fxembed`。
 
 - 两个来源都可用时，各自领取不同账号或单帖。官方优先处理完整时间线，自建源可核实新账号、检查已绑定账号的公开列表、读取单帖和评论。两边都能接手首次公开查询，已开始的评论翻页固定到原来源。账号和单帖共用队列互斥，已知作者的不同帖子也不能同时领取。
 - 公开会话首页、单帖或账号资料遇到临时网络故障、408、5xx 或没有明确拒绝原因的接口缺失时，可换用允许的等价入口。公开单帖的第一轮最多尝试 6 次。旧游标只交给签发它的来源和列表。明确拒绝、账号不符、受保护或要求等待时停止切换。

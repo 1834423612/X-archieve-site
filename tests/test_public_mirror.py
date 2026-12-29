@@ -754,6 +754,77 @@ class MirrorTests(TestCase):
         self.assertEqual(denied.exception.code, "profile_origin_invalid")
         self.transport.assert_called_once()
 
+    def _disable_mirror_with_pending_replies(self):
+        self.transport.return_value = {
+            "status": {**row("71"), "replies": 3},
+            "replies": [{**row(pid), "replying_to": {"status": "71"}} for pid in ("72", "73")],
+            "cursor": {"bottom": "mirror-token"},
+        }
+        queue(self.db, "status", "post", {"source": "fxembed", "id": "71"})
+        jobs.process(self.db, self.take())
+        self.assertEqual(self.transport.call_args.args[0], MIRROR + "/2/conversation/71")
+        self.transport.reset_mock()
+        self.db.execute("UPDATE jobs SET run_after=now()")
+        self.enterContext(patch.dict("os.environ", {"FXEMBED_MIRROR_ENABLED": "0"}))
+
+    def test_disabled_mirror_restarts_on_official_without_losing_saved_replies(self):
+        self._disable_mirror_with_pending_replies()
+        self.transport.side_effect = [
+            {"status": {**row("71"), "replies": 3},
+             "replies": [{**row("72"), "replying_to": {"status": "71"}}], "cursor": {"bottom": "one"}},
+            {"status": None,
+             "replies": [{**row("73"), "replying_to": {"status": "71"}}], "cursor": {"bottom": "two"}},
+            {"status": None, "replies": [{**row("74"), "replying_to": {"status": "71"}}]},
+        ]
+        for cursor in (None, "one", "two"):
+            jobs.process(self.db, jobs.claim(self.db, lane="source"))
+            url, params = self.transport.call_args.args[:2]
+            self.assertEqual(url, PRIMARY + "/2/conversation/71")
+            self.assertEqual(params.get("cursor"), cursor)
+            self.db.execute("UPDATE jobs SET run_after=now()")
+        progress = self.db.execute("SELECT * FROM source_progress").fetchone()
+        self.assertEqual(progress["reply_ids"], ["72", "73", "74"])
+        self.assertEqual(progress["seen"], ["one", "two"])
+        job = self.db.execute("SELECT state,payload FROM jobs WHERE job_type='status'").fetchone()
+        self.assertEqual(job["state"], "succeeded")
+        self.assertFalse(job["payload"].get("mirrorCursor"))
+        self.assertNotIn("mirrorIssuer", job["payload"])
+        self.assertNotIn("replyTraversal", job["payload"])
+
+    def test_disabled_mirror_checks_official_cooldown_before_resume(self):
+        self._disable_mirror_with_pending_replies()
+        self.db.execute("INSERT INTO provider_cooldowns VALUES ('fxembed',now()+interval '1 hour')")
+        self.assertIsNone(jobs.claim(self.db, lane="source"))
+        self.assertIsNone(jobs.claim(self.db, lane="mirror"))
+        self.db.execute("UPDATE provider_cooldowns SET provider='fxembed_mirror'")
+        self.assertIsNotNone(jobs.claim(self.db, lane="source"))
+
+    def test_failed_official_restart_keeps_the_mirror_checkpoint(self):
+        self._disable_mirror_with_pending_replies()
+        self.transport.side_effect = UpstreamError(429)
+        with patch.dict("os.environ", {"FXEMBED_MIRROR_ENABLED": "1", "FXEMBED_SECONDARY_ORIGIN": ""}):
+            with self.assertRaises(UpstreamError):
+                jobs.process(self.db, jobs.claim(self.db, lane="source"))
+        self.transport.assert_called_once()
+        self.assertIsNone(self.transport.call_args.args[1].get("cursor"))
+        progress = self.db.execute("SELECT cursor,reply_ids FROM source_progress").fetchone()
+        self.assertEqual(progress, {"cursor": "mirror-token", "reply_ids": ["72", "73"]})
+        job = self.db.execute("SELECT payload FROM jobs WHERE job_type='status'").fetchone()
+        self.assertTrue(job["payload"]["mirrorCursor"])
+        self.assertIn("mirrorIssuer", job["payload"])
+
+    def test_disabled_mirror_does_not_delay_checkpoint_recovery_or_manual_promotion(self):
+        from worker.force_run import force_run
+
+        self._disable_mirror_with_pending_replies()
+        self.db.execute("INSERT INTO provider_cooldowns VALUES ('fxembed_mirror',now()+interval '1 hour')")
+        self.db.execute("UPDATE jobs SET state='paused',last_error_code='page_budget' WHERE job_type='status'")
+        jobs.public_recovery.resume_checkpoints(self.db)
+        job = self.db.execute("SELECT state FROM jobs WHERE job_type='status'").fetchone()
+        self.assertEqual(job["state"], "ready")
+        result = force_run(self.db, {"filter": "queued"})
+        self.assertEqual(result, {"queued": 1, "waiting": 0, "skipped": 0})
+
     def test_mirrored_reply_cursor_stays_with_its_issuer(self):
         self.transport.side_effect = [
             UpstreamError(500),

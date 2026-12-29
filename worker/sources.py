@@ -86,6 +86,8 @@ _next_request = {}
 _pace_lock = threading.Lock()
 _host_locks = {}
 _dispatch_locks = {}
+_pool_slots = threading.BoundedSemaphore(2)
+_pool_dispatch = threading.local()
 _client = ContextVar("public_api_pool", default=None)
 _pause_until = {}
 _attempt = ContextVar("public_provider_attempt", default=None)
@@ -153,12 +155,21 @@ def _public_origin(origin):
 
 
 def secondary_origin():
+    if os.getenv("FXEMBED_MIRROR_ENABLED", "1") != "1":
+        return None
     origin = os.getenv("FXEMBED_SECONDARY_ORIGIN", "").rstrip("/")
     if not origin or origin == OFFICIAL:
         return None
     if origin == pool_client.ORIGIN or not re.fullmatch(r"https://[a-z0-9-]+(?:\.[a-z0-9-]+)+", origin):
         raise SourceError("Invalid secondary public origin", "profile_origin_invalid")
     return origin
+
+
+def profile_mirror_origin():
+    # Legacy deployments configured the profile-only fallback separately.
+    if os.getenv("FXEMBED_MIRROR_ENABLED", "1") != "1":
+        return None
+    return secondary_origin() or os.getenv("FXEMBED_PROFILE_ORIGIN", "").rstrip("/") or None
 
 
 def public_interval(official):
@@ -190,27 +201,36 @@ def pace(endpoint):
         gate = _host_locks.setdefault(host, threading.Lock())
     # A waiting fallback must not block the independent host.
     with gate:
-        delay = _next_request.get(host, 0) - time.monotonic()
-        if delay > 12 and _client.get() is not None:
-            # A long remaining-budget interval must not hold a lease or
-            # block graceful shutdown. The queue refunds an unsent request.
-            if endpoint.startswith(pool_client.ORIGIN + "/"):
-                provider = provider_limit.POOL
-            else:
-                provider = (
-                    provider_limit.OFFICIAL if endpoint.startswith(OFFICIAL + "/") else provider_limit.MIRROR
+        with _pace_lock:
+            deadline = _next_request.get(host, 0)
+        while True:
+            delay = deadline - time.monotonic()
+            if delay > 12 and _client.get() is not None:
+                # Long waits return an unsent queue lease without spending a retry.
+                if endpoint.startswith(pool_client.ORIGIN + "/"):
+                    provider = provider_limit.POOL
+                else:
+                    provider = (
+                        provider_limit.OFFICIAL if endpoint.startswith(OFFICIAL + "/") else provider_limit.MIRROR
+                    )
+                raise provider_limit.Waiting(
+                    datetime.now(UTC) + timedelta(seconds=delay), provider
                 )
-            raise provider_limit.Waiting(
-                datetime.now(UTC) + timedelta(seconds=delay), provider
-            )
-        if delay > 0:
-            time.sleep(delay)
-        interval = (
-            pool_client.REQUEST_INTERVAL
-            if endpoint.startswith(pool_client.ORIGIN + "/")
-            else public_interval(endpoint.startswith(OFFICIAL + "/"))
-        )
-        _next_request[host] = time.monotonic() + interval
+            if delay > 0:
+                time.sleep(delay)
+            with _pace_lock:
+                # A response on the other pool slot may lower the available
+                # budget while we sleep. Recheck before starting this request.
+                if _next_request.get(host, 0) > deadline:
+                    deadline = _next_request[host]
+                    continue
+                interval = (
+                    pool_client.REQUEST_INTERVAL
+                    if endpoint.startswith(pool_client.ORIGIN + "/")
+                    else public_interval(endpoint.startswith(OFFICIAL + "/"))
+                )
+                _next_request[host] = time.monotonic() + interval
+                return
 
 
 def _observe_budget(endpoint, headers):
@@ -219,8 +239,6 @@ def _observe_budget(endpoint, headers):
         return
     host = urlsplit(endpoint).hostname
     with _pace_lock:
-        gate = _host_locks.setdefault(host, threading.Lock())
-    with gate:
         _next_request[host] = max(_next_request.get(host, 0), time.monotonic() + interval)
 
 
@@ -351,6 +369,17 @@ def _check_conversation_access(endpoint, data):
 
 
 def request_json(endpoint, params, headers):
+    if endpoint.startswith(pool_client.ORIGIN + "/"):
+        # All primary and supplemental reads share the same two service slots.
+        # Never wait for a second slot from a nested fallback on the same lane.
+        if getattr(_pool_dispatch, "active", False):
+            raise SourceError("Nested pool request", "pool_scope")
+        with _pool_slots:
+            _pool_dispatch.active = True
+            try:
+                return _dispatch(endpoint, params, headers)
+            finally:
+                _pool_dispatch.active = False
     # Reserve through receipt of headers, so a second lane cannot race a
     # newly reported 429 / exhausted window. Different hosts stay independent.
     host = urlsplit(endpoint).hostname
@@ -368,7 +397,7 @@ def _dispatch(endpoint, params, headers):
         raise SourceError("Unexpected pool request", "pool_scope")
     pace(endpoint)
     if not pool and not official:
-        mirror = secondary_origin() or os.getenv("FXEMBED_PROFILE_ORIGIN", "").rstrip("/")
+        mirror = profile_mirror_origin()
         if not (mirror and endpoint.startswith(mirror + "/")):
             return _request_json(endpoint, params, headers)
     attempt = _attempt.get()
@@ -859,7 +888,7 @@ def public_profile(name, *, secondary_only=False, official_only=False, prior_uid
             path = "/2/profile/" + name
             return _parse_profile(_read_pool(path, {}), path, name, prior_uid)
     primary = OFFICIAL
-    mirror = secondary_origin() or os.getenv("FXEMBED_PROFILE_ORIGIN", "").rstrip("/")
+    mirror = profile_mirror_origin()
     origins = [primary]
     if mirror and mirror != primary and not official_only:
         if mirror == pool_client.ORIGIN or not re.fullmatch(r"https://[a-z0-9-]+(?:\.[a-z0-9-]+)+", mirror):

@@ -480,6 +480,7 @@ def dashboard(db, args, *, private=None):
     running_sources = {"official": 0, "mirror": 0, "pool": 0}
     activity = {"running": 0, "queued": 0, "retrying": 0, "nextRetryAt": None, "nextQueuedAt": None}
     pool_enabled = pool_client.enabled()
+    mirror_enabled = bool(secondary_origin())
     breakdown = dict(fresh=0, continuing=0, queuedCooling=0, retryCooling=0, retryScheduled=0,
                      retryDue=0, queuedDue=0, history=0, replies=0, accounts=0, timelines=0)
     # Compute the latest ordinary job on narrow keys. Sorting the joined
@@ -496,7 +497,7 @@ def dashboard(db, args, *, private=None):
                 THEN 'fxembed_pool'
             WHEN t.provider='fxembed' AND (
                 (t.job_state='leased' AND starts_with(j.lease_owner,'mirror-'))
-                OR (t.mode='status' AND j.payload->>'mirrorCursor'='true'
+                OR (%s AND t.mode='status' AND j.payload->>'mirrorCursor'='true'
                     AND sp.cursor IS NOT NULL AND t.job_state<>'succeeded'))
                 THEN 'fxembed_mirror' ELSE t.provider END AS active_provider,
             (t.job_state='ready' AND NOT gate.preferred AND t.last_error_code IS NOT NULL AND j.attempts>0
@@ -533,7 +534,7 @@ def dashboard(db, args, *, private=None):
       LEFT JOIN timeline_health h ON h.source='official' AND h.retry_at>now()
           AND h.route=j.payload->>'profileRoute' AND h.pagination=(p.cursor IS NOT NULL)
           AND r.active_provider='fxembed' AND r.mode='timeline' AND r.job_state='ready'"""
-    hidden = (pool_enabled, *hidden)
+    hidden = (mirror_enabled, pool_enabled, *hidden)
     waits = "greatest(c.retry_at,h.retry_at,public_hold_until(j.payload))"
     run_after = f"greatest(CASE WHEN r.preferred THEN now() ELSE j.run_after END,{waits})"
     # Only ready jobs need progress and cooldown lookups. Keep both groups in
@@ -702,12 +703,12 @@ def dashboard(db, args, *, private=None):
         "interval": interval(),
         "timelineRequests": source_diagnostics.recent()[:16],
         "officialInterval": public_interval(True),
-        "mirrorInterval": public_interval(False) if secondary_origin() else None,
-        "dualSource": bool(secondary_origin()),
+        "mirrorInterval": public_interval(False) if mirror_enabled else None,
+        "dualSource": mirror_enabled,
         "poolEnabled": pool_enabled,
         "runningSources": running_sources,
         "providerCoolingUntil": limits.get("fxembed"),
-        "mirrorCoolingUntil": limits.get("fxembed_mirror"),
+        "mirrorCoolingUntil": limits.get("fxembed_mirror") if mirror_enabled else None,
         "poolCoolingUntil": limits.get("fxembed_pool"),
         "routeCooldowns": timestamps(db.execute(
             """SELECT source,route,pagination,retry_at AS "until",level,
