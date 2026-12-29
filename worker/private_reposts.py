@@ -3,10 +3,11 @@
 import re
 
 from .evidence import is_recommendation
+from .fx_profile import snapshot_profile
 from .ingest import guard, handle, identifier, ingest_page, string
-from .media import attach as attach_media, validated_url
+from .media import attach as attach_media
+from .media import validated_url
 from .sources import convert
-
 
 # Only the older adapter put "转自 @..." into a wrapper. A genuinely
 # unavailable original is never a reason to restart or request another page.
@@ -61,6 +62,7 @@ def wrapper(row):
     event.update(
         kind="repost",
         owner=event["author"],
+        _ownerProfile=snapshot_profile(author, event["author"]["id"]),
         eventId=event["id"],
         eventAt=event["createdAt"],
         text="原帖不可用，仅保留转推记录。",
@@ -183,6 +185,7 @@ def attach(db, items, rows):
             continue
         event = events[rid]
         original.update(kind="repost", owner=event["owner"], eventId=rid, eventAt=event["eventAt"])
+        original["_ownerProfile"] = event["_ownerProfile"]
         if known and known["displayed_post_id"] == rid:
             original["_upgrade"] = True
         event["_original"] = original

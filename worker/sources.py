@@ -702,6 +702,7 @@ def convert(row, paid, depth=0, *, include_context=True):
             items[0].update(
                 kind="repost",
                 owner=a,
+                _ownerProfile=sanitize(author),
                 eventId=identifier(row["id"]),
                 eventAt=iso_time(row.get("createdAt") or row.get("created_timestamp")),
             )
@@ -769,8 +770,15 @@ def convert(row, paid, depth=0, *, include_context=True):
 
 def _read_profile(origin, name, expected=None):
     path = "/2/profile/" + ("id:" + identifier(expected) if expected else name)
-    body = request_json(origin + path, {}, {})
+    # FxEmbed returns the same optional object as /about in this response.
+    body = request_json(origin + path, {"about_account": "1"}, {})
     return _parse_profile(body, path, name, expected)
+
+
+@_public_origin(OFFICIAL)
+def refresh_profile(name, uid):
+    """One public numeric read only. Keep the target bound to its verified owner."""
+    return _read_profile(OFFICIAL, handle(name), identifier(uid))
 
 
 def _parse_profile(body, path, name, expected=None):
@@ -932,6 +940,18 @@ def resolve_account(source, name):
         )
         profile = body.get("data") or {}
     return identifier(profile.get("id"))
+
+
+def single_public_status(target):
+    """Read only the requested post and its quote, without conversation pagination."""
+    identifier(target)
+    origin = pool_client.ORIGIN if _pool_mode.get() == "primary" else OFFICIAL
+    with _public_origin(origin):
+        path = "2/status/"
+        if origin == pool_client.ORIGIN:
+            data = _read_pool("/" + path + target, {})
+            return _parse_status(data, origin, path, "status", target, {})[1]
+        return _status_request(origin, path, "status", target, {})[1]
 
 
 def _status_request(origin, path, key, target, params):

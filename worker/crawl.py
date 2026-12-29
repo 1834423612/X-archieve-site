@@ -128,7 +128,7 @@ def _tracked_aliases(db, handles):
     }
 
 
-def enqueue(db, items, *, refresh=False):
+def enqueue(db, items, *, refresh=False, policies=None):
     if type(refresh) is not bool or (refresh and (len(items) != 1 or items[0][0] != "status")):
         raise ValueError("更新快照只适用于一条帖子。")
     # Serialize the lookup with other submitters and reply_queue.dispatch().
@@ -158,6 +158,7 @@ def enqueue(db, items, *, refresh=False):
         )
     }
     for kind, value in items:
+        policy = (policies or {}).get((kind, value), {})
         slots = summary["added"] // 2 if secondary_origin() else summary["added"]
         delay = (summary["queued"] + slots) * interval()
         if kind == "handle":
@@ -166,10 +167,10 @@ def enqueue(db, items, *, refresh=False):
                 summary["duplicates"] += 1
                 continue
             inserted = db.execute(
-                """INSERT INTO targets(handle,source,next_sync)
-                VALUES (%s,'fxembed',now()+make_interval(secs=>%s))
+                """INSERT INTO targets(handle,source,next_sync,capture_policy)
+                VALUES (%s,'fxembed',now()+make_interval(secs=>%s),%s)
                 ON CONFLICT DO NOTHING RETURNING handle""",
-                (value, delay),
+                (value, delay, Jsonb(policy)),
             ).fetchone()
             summary["added" if inserted else "duplicates"] += 1
         elif value in blocked:
@@ -178,7 +179,10 @@ def enqueue(db, items, *, refresh=False):
             summary["duplicates"] += 1
         else:
             scope = uuid.uuid4().hex
-            queue(db, "status", scope, {"id": value, "source": "fxembed", "scope": scope})
+            payload = {"id": value, "source": "fxembed", "scope": scope}
+            if policy:
+                payload["capturePolicy"] = policy
+            queue(db, "status", scope, payload)
             if delay:
                 db.execute(
                     """UPDATE jobs SET run_after=now()+make_interval(secs=>%s)
@@ -370,6 +374,7 @@ def attach_author(row, requested_handle):
     name = row.pop("author_name")
     handle = row.pop("author_handle") or requested_handle
     avatar = row.pop("author_avatar")
+    profile = row.pop("author_profile", None)
     protected = row.pop("author_protected", False)
     row["author"] = (
         {
@@ -377,6 +382,7 @@ def attach_author(row, requested_handle):
             "handle": handle,
             "name": name or ("@" + handle if handle else uid),
             "avatar": avatar,
+            **({"profile": profile} if profile else {}),
             **({"protected": True} if protected else {}),
         }
         if uid or handle
@@ -386,8 +392,9 @@ def attach_author(row, requested_handle):
 
 def targets(db):
     rows = db.execute(
-        """SELECT t.handle,t.source,t.state,t.last_success AS "lastSuccess",t.next_sync AS "nextSync",
+        """SELECT t.handle,t.source,t.state,t.capture_policy AS "capturePolicy",t.last_success AS "lastSuccess",t.next_sync AS "nextSync",
                   a.id author_id,a.handle author_handle,a.name author_name,profile_media(a.id,'avatar') author_avatar,
+                  a.profile author_profile,
                   (EXISTS(SELECT FROM protected_authors pa WHERE pa.user_id=t.user_id)
                    OR (t.user_id IS NULL AND EXISTS(SELECT FROM remote_accounts ra
                        WHERE ra.handle=t.handle AND ra.reason='protected' AND ra.resolved_at IS NULL))) author_protected
@@ -630,6 +637,7 @@ def dashboard(db, args, *, private=None):
              j.payload->'reportedMedia' AS "reportedMedia",
              j.payload->>'recoveryRoute' AS "recoveryRoute",
              a.id author_id,a.handle author_handle,a.name author_name,profile_media(a.id,'avatar') author_avatar,
+             a.profile author_profile,
              (EXISTS(SELECT FROM protected_authors pa WHERE pa.user_id=coalesce(a.id,t.user_id))
               OR (t.user_id IS NULL AND EXISTS(SELECT FROM remote_accounts ra
                   WHERE ra.handle=t.handle AND ra.reason='protected' AND ra.resolved_at IS NULL))) author_protected,
@@ -674,13 +682,18 @@ def dashboard(db, args, *, private=None):
         elif int(job["id"]) in watch:
             watched.append(job)
     metrics = queue_metrics.dashboard(db, primary + watched)
+    tracked = targets(db)
     return {
         "jobs": timestamps(primary),
         "currentWork": current_work,
         "watched": timestamps(watched),
         "breakdown": breakdown,
         "metrics": metrics,
-        "targets": [row for row in targets(db) if row["handle"].lower() not in private_handles],
+        "targets": [row for row in tracked if row["handle"].lower() not in private_handles],
+        "privatePolicies": {
+            row["handle"].lower(): row["capturePolicy"]
+            for row in tracked if row["handle"].lower() in private_handles
+        },
         "counts": counts,
         "retryCount": activity["retrying"],
         "activity": activity,

@@ -88,6 +88,21 @@ class MirrorTests(TestCase):
                 from jobs join source_progress on scope='abc:fxembed' where dedupe_key='abc'""").fetchone()
         self.assertEqual(checkpoint, dict(attempts=3, deferred=True, cursor="private-cursor"))
 
+    def test_entirely_filtered_page_preserves_cursor_and_skips_writes(self):
+        self.stalled()
+        self.db.execute("insert into provider_cooldowns values ('fxembed',now()+interval '1 hour')")
+        self.db.execute("insert into public_supplements values ('9',now()-interval '2 hours')")
+        self.db.execute("update jobs set run_after=now()+interval '20 minutes'")
+        self.db.execute("update targets set capture_policy=jsonb_build_object('original',false)")
+        self.transport.return_value = {"results": [row("110")], "cursor": {"bottom": "guest-a"}}
+        jobs.process_mirror(self.db, self.take())
+        self.assertEqual(feed(self.db, {})["total"], 0)
+        self.db.execute("update targets set capture_policy='{}'")
+        self.transport.return_value = {"results": [row("111")]}
+        jobs.process_mirror(self.db, self.take())
+        self.assertEqual(self.transport.call_args.args[1]["cursor"], "guest-a")
+        self.assertEqual(feed(self.db, {})["total"], 1)
+
     def test_mirror_failure_retries_same_guest_cursor_not_head_and_never_charges_primary(self):
         self.stalled()
         self.cool_primary()
@@ -309,7 +324,7 @@ class MirrorTests(TestCase):
         job = self.take()
         self.transport.return_value = {"user": {"id": "9", "screen_name": "folio"}}
         jobs.process_mirror(self.db, job)
-        self.transport.assert_called_once_with(MIRROR + "/2/profile/folio", {}, {})
+        self.transport.assert_called_once_with(MIRROR + "/2/profile/folio", {"about_account": "1"}, {})
         self.assertEqual(self.db.execute("select user_id from targets").fetchone()["user_id"], "9")
         self.assertIsNone(jobs.claim(self.db, lane="mirror"))
         task = jobs.claim(self.db, lane="source")

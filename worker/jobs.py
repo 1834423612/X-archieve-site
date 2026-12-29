@@ -15,6 +15,7 @@ from psycopg import OperationalError, Pipeline, sql
 from psycopg.types.json import Jsonb
 
 from . import (
+    capture_plan,
     edge_media,
     handoff,
     media,
@@ -373,6 +374,8 @@ def schedule(db):
             "userId": target["user_id"],
         }
         if target["source"] == "fxembed" and target["user_id"]:
+            if target["last_success"] and target["state"] == "waiting":
+                p["refreshProfile"] = True
             previous = db.execute(
                 """SELECT payload->>'headRoute' AS route, (
                      SELECT state FROM source_progress
@@ -749,14 +752,17 @@ def collect_page(db, j, *, early_profile=False):
     )
     anchor_items = []
     route = None
+    policy = p.get("capturePolicy", {})
     if mode == "timeline":
         tracked = db.execute(
-            """SELECT t.user_id, r.user_id AS prior_uid FROM targets t
+            """SELECT t.user_id,t.capture_policy, r.user_id AS prior_uid FROM targets t
                LEFT JOIN remote_accounts r ON r.handle=t.handle
                  AND r.reason='suspended' AND r.resolved_at IS NULL
                WHERE t.handle=%s""",
             (target,),
         ).fetchone()
+        if tracked:
+            policy = tracked["capture_policy"]
         if anchored:
             if not tracked:
                 raise SourceError("Missing tracked account")
@@ -783,7 +789,7 @@ def collect_page(db, j, *, early_profile=False):
                         raise SourceError("Account identity changed", "profile_mismatch")
                     ingest_page(
                         db,
-                        {"posts": anchor_items},
+                        {"posts": capture_plan.selected(anchor_items, policy)},
                         "fxembed",
                         endpoint="fxembed-profile-anchor",
                         profile_ids={uid},
@@ -847,6 +853,35 @@ def collect_page(db, j, *, early_profile=False):
                 # Keep any cursor on the exact route that issued it.
                 verify_owner = True
                 p["byHandle"] = True
+        if (
+            p.pop("refreshProfile", False) and uid and uid == p.get("userId")
+            and p["source"] == "fxembed" and not progress.get("pages") and not progress.get("cursor")
+            and not p.get("backlog") and not p.get("recoveryRoute") and not j.get("_poolLease")
+            and db.execute(
+                """SELECT 1 FROM targets t LEFT JOIN users u ON u.user_id=t.user_id
+                   WHERE t.handle=%s AND t.user_id=%s AND t.source='fxembed' AND t.state='syncing'
+                     AND (u.fx_profile_checked_at IS NULL OR u.fx_profile_checked_at < now()-interval '1 day')
+                     AND NOT EXISTS (SELECT FROM protected_authors a WHERE a.user_id=t.user_id OR a.handle=t.handle)
+                     AND NOT EXISTS (SELECT FROM remote_accounts a WHERE a.resolved_at IS NULL
+                                     AND (a.user_id=t.user_id OR a.handle=t.handle))""",
+                (target, uid),
+            ).fetchone()
+        ):
+            # One bounded refresh per ordinary scheduled head. A transient
+            # miss should not discard the timeline or overwrite good metadata.
+            try:
+                profile = sources.refresh_profile(target, uid)
+            except (UpstreamError, SourceError, OSError, urllib3.exceptions.HTTPError) as exc:
+                if not can_try_alternative(exc) or getattr(exc, "pool_blocked", False):
+                    raise
+            guard(db)
+            fence(db, j)
+            if profile:
+                save_public_profile(db, target, profile)
+            else:
+                db.execute("UPDATE users SET fx_profile_checked_at=now() WHERE user_id=%s", (uid,))
+            if early_profile:
+                checkpoint_identity(db, j, p)
         if uid:
             target = "id:" + uid
     conversation = (
@@ -859,7 +894,7 @@ def collect_page(db, j, *, early_profile=False):
             prefer_mirror=bool((j.get("lease_owner") or "").startswith("mirror-") and not progress.get("cursor")),
             single_source=bool(source_review.current(j)),
         )
-        if mode == "status" and p["source"] == "fxembed"
+        if mode == "status" and p["source"] == "fxembed" and policy.get("comments", True)
         else None
     )
     if conversation and conversation.mirror and p.get("mirrorIssuer") != digest(
@@ -868,7 +903,9 @@ def collect_page(db, j, *, early_profile=False):
         raise SourceError("Conversation origin changed", "profile_origin_invalid")
     failed = []
     try:
-        if anchored or verify_owner:
+        if mode == "status" and p["source"] == "fxembed" and not policy.get("comments", True):
+            items, cursor = sources.single_public_status(target), None
+        elif anchored or verify_owner:
             items, cursor, route = anchored_page(
                 uid,
                 progress.get("cursor"),
@@ -911,6 +948,12 @@ def collect_page(db, j, *, early_profile=False):
         release(db, j, "succeeded")
         return
     if mode == "timeline":
+        # An operator may have changed the strategy while this page was in flight.
+        current_policy = db.execute(
+            "SELECT capture_policy FROM targets WHERE handle=%s", (p["handle"],)
+        ).fetchone()
+        if current_policy:
+            policy = current_policy["capture_policy"]
         # Old checkpoint jobs can use a numeric ID without an anchor. Apply
         # the same identity check before both normal and partial-page writes.
         if not uid:
@@ -1000,7 +1043,7 @@ def collect_page(db, j, *, early_profile=False):
                     incomplete=True,
                 )
             else:
-                ingest_page(db, {"posts": items}, p["source"], profile_ids=profile_ids)
+                ingest_page(db, {"posts": capture_plan.selected(items, policy)}, p["source"], profile_ids=profile_ids)
             release(db, j, "paused", error="unparsed_records")
             return
     if anchored:
@@ -1020,7 +1063,7 @@ def collect_page(db, j, *, early_profile=False):
             # The seed is archived even when the media listing contains no text posts.
             ingest_page(
                 db,
-                {"posts": anchor_items},
+                {"posts": capture_plan.selected(anchor_items, policy)},
                 "fxembed",
                 endpoint="fxembed-profile-anchor",
                 profile_ids=profile_ids,
@@ -1069,7 +1112,7 @@ def collect_page(db, j, *, early_profile=False):
             db.execute("UPDATE jobs SET payload=%s WHERE job_id=%s", (Jsonb(p), j["job_id"]))
     elif anchored:
         endpoint = "fxembed-v2-profile-" + route
-        ingest_page(db, {"posts": items}, "fxembed", endpoint=endpoint, profile_ids=profile_ids)
+        ingest_page(db, {"posts": capture_plan.selected(items, policy)}, "fxembed", endpoint=endpoint, profile_ids=profile_ids)
         # Empty tail cursors and rotating cursors that replay the same events
         # must not hold up the other public feeds. Allow one gap with a new cursor.
         p["emptyPages"] = 0 if events else p.get("emptyPages", 0) + 1
@@ -1090,11 +1133,11 @@ def collect_page(db, j, *, early_profile=False):
             supplement = True
             p.update(profileRoute="media", emptyPages=0, pageHistory=[])
     else:
-        ingest_page(db, {"posts": items}, p["source"], profile_ids=profile_ids)
+        ingest_page(db, {"posts": capture_plan.selected(items, policy)}, p["source"], profile_ids=profile_ids)
     if mode in ("timeline", "status"):
         record_success(db, {**j, "payload": p}, items, profile)
-    if mode == "timeline":
-        reply_queue.observe(db, j, uid, items)
+    if mode == "timeline" and policy.get("comments", True):
+        reply_queue.observe(db, j, uid, capture_plan.selected(items, policy))
     seen = [] if supplement else list(progress.get("seen", []))
     pages = progress.get("pages", 0) + 1
     cycle = bool(cursor and (cursor in seen or cursor == progress.get("cursor")))
@@ -1280,7 +1323,7 @@ def process_mirror(db, j, *, pool=False):
     if checkpoint_stopped(db, j):
         return
     current = db.execute(
-        """SELECT user_id,state FROM targets t WHERE handle=%s AND source='fxembed'
+        """SELECT user_id,state,capture_policy FROM targets t WHERE handle=%s AND source='fxembed'
            AND NOT EXISTS(SELECT FROM protected_authors a WHERE a.user_id=t.user_id OR a.handle=t.handle)
            FOR UPDATE""", (name,)
     ).fetchone()
@@ -1295,26 +1338,28 @@ def process_mirror(db, j, *, pool=False):
         elif uid:
             new_count = duplicates = excluded = 0
             if items:
+                # Advance on the entire source page, even if all of it is filtered.
+                eligible = capture_plan.selected(items, current["capture_policy"])
                 # Don't overwrite a better snapshot or revive an exclusion.
                 known, removed = set(), set()
                 for row in db.execute(
                     """SELECT post_id,false AS removed FROM posts WHERE post_id=ANY(%s) AND NOT is_stub
                        UNION ALL SELECT post_id,true FROM exclusions WHERE post_id=ANY(%s)""",
-                    ([i["id"] for i in items],) * 2,
+                    ([i["id"] for i in eligible],) * 2,
                 ):
                     known.add(row["post_id"])
                     if row["removed"]:
                         removed.add(row["post_id"])
                 # Classify unique list entries before saving context. A quote can
                 # appear earlier on this very page than its standalone post.
-                listed = {item["id"] for item in items if not item.get("_context")}
+                listed = {item["id"] for item in eligible if not item.get("_context")}
                 new_count = len(listed - known)
                 excluded = len(listed & removed)
                 duplicates = len(listed) - new_count - excluded
                 added += new_count
                 fresh = []
                 include = False
-                for item in items:
+                for item in eligible:
                     if not item.get("_context"):
                         include = item["id"] not in known
                     if include and item["id"] not in known:
@@ -1328,7 +1373,8 @@ def process_mirror(db, j, *, pool=False):
                         endpoint="fxembed-v2-profile-" + variant,
                         profile_ids={uid},
                     )
-                    reply_queue.observe(db, j, uid, fresh)
+                    if current["capture_policy"].get("comments", True):
+                        reply_queue.observe(db, j, uid, fresh)
             if items is not None:
                 state = "supplement"
                 queue_metrics.saved_listing(new_count, duplicates=duplicates, excluded=excluded)

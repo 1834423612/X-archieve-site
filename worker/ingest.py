@@ -10,6 +10,7 @@ from psycopg import Pipeline
 from psycopg.types.json import Jsonb
 
 from .evidence import EVIDENCE_SOURCES, is_recommendation
+from .fx_profile import projection, snapshot_profile
 
 LOCK = 735399401
 
@@ -148,7 +149,8 @@ def save_public_profile(db, name, profile):
     ).fetchone():
         raise ValueError("Tracked account unavailable or identity changed")
     rid = observation(db, "fxembed", "fxembed-v2-profile", "profile")
-    upsert_author(db, author, rid, promote=True)
+    upsert_author(db, author, rid, promote=True, raw_profile=snapshot_profile(profile, author["id"]))
+    db.execute("UPDATE users SET fx_profile_checked_at=now() WHERE user_id=%s", (author["id"],))
     if profile.get("protected") is False:
         # A verified current profile can resolve a stale denial even if the
         # following timeline is cooling down. Keep the original observation.
@@ -160,18 +162,47 @@ def save_public_profile(db, name, profile):
         )
 
 
-def upsert_author(db, a, rid, *, promote=False):
+def upsert_author(db, a, rid, *, promote=False, raw_profile=None, private=False):
     uid = a["id"]
+    raw = raw_profile or {}
+    fields = projection(raw)
+    # The public projection and the session-enriched one are both sparse.
+    # A later timeline without about_account must retain the last observation.
+    public = Jsonb(fields) if fields and not private else None
+    session = Jsonb(fields) if fields and private else None
     db.execute(
-        "INSERT INTO users(user_id) VALUES (%s) ON CONFLICT(user_id) DO UPDATE SET last_observed_at=now()",
-        (uid,),
+        """INSERT INTO users(user_id,source_created_at,fx_profile,fx_session_profile)
+           VALUES (%s,%s,%s,%s) ON CONFLICT(user_id) DO UPDATE SET
+           last_observed_at=now(),
+           source_created_at=coalesce(users.source_created_at,excluded.source_created_at),
+           fx_profile=CASE WHEN excluded.fx_profile IS NULL THEN users.fx_profile
+               ELSE coalesce(users.fx_profile,'{}') || excluded.fx_profile END,
+           fx_session_profile=CASE
+               WHEN excluded.fx_session_profile IS NOT NULL THEN
+                   coalesce(users.fx_session_profile,users.fx_profile,'{}') || excluded.fx_session_profile
+               WHEN excluded.fx_profile IS NOT NULL THEN users.fx_session_profile || excluded.fx_profile
+               ELSE users.fx_session_profile END""",
+        (uid, fields.get("joined"), public, session),
     )
     db.execute(
-        """INSERT INTO user_snapshots(user_id,response_id,observed_at,handle,display_name,biography,raw_profile)
-                  VALUES (%s,%s,now(),%s,%s,%s,'{}') ON CONFLICT(user_id,response_id) DO UPDATE SET
-                  handle=coalesce(excluded.handle,user_snapshots.handle),display_name=coalesce(excluded.display_name,user_snapshots.display_name),
-                  biography=coalesce(excluded.biography,user_snapshots.biography)""",
-        (uid, rid, a["handle"], a["name"], a["bio"]),
+        """INSERT INTO user_snapshots(user_id,response_id,observed_at,handle,display_name,biography,
+                  location_text,external_url,followers_count,following_count,source_post_count,raw_profile,private_profile)
+           VALUES (%s,%s,now(),%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+           ON CONFLICT(user_id,response_id) DO UPDATE SET
+               handle=coalesce(excluded.handle,user_snapshots.handle),
+               display_name=coalesce(excluded.display_name,user_snapshots.display_name),
+               biography=coalesce(excluded.biography,user_snapshots.biography),
+               location_text=coalesce(excluded.location_text,user_snapshots.location_text),
+               external_url=CASE WHEN excluded.raw_profile ? 'website' THEN excluded.external_url
+                                 ELSE user_snapshots.external_url END,
+               followers_count=coalesce(excluded.followers_count,user_snapshots.followers_count),
+               following_count=coalesce(excluded.following_count,user_snapshots.following_count),
+               source_post_count=coalesce(excluded.source_post_count,user_snapshots.source_post_count),
+               raw_profile=user_snapshots.raw_profile || excluded.raw_profile,
+               private_profile=user_snapshots.private_profile OR excluded.private_profile""",
+        (uid, rid, a["handle"], a["name"], a["bio"], raw.get("location"),
+         (raw.get("website") or {}).get("url"), raw.get("followers"), raw.get("following"),
+         raw.get("statuses"), Jsonb(raw), private),
     )
     for role in ("avatar", "banner"):
         url = a.get(role)
@@ -238,7 +269,10 @@ def observe_author(db, author, rid, authors, profile_ids):
     # Only consecutive identical observations for this user are redundant.
     # A -> B -> A must still produce three entries in handle history.
     if author and authors.get(author["id"]) != author:
-        upsert_author(db, author, rid, promote=profile_ids is not None and author["id"] in profile_ids)
+        upsert_author(
+            db, author, rid, promote=profile_ids is not None and author["id"] in profile_ids,
+            raw_profile=author.get("_profile"), private=author.get("_private", False),
+        )
         authors[author["id"]] = author
 
 
@@ -521,11 +555,22 @@ def ingest_page(
                 # their authors' profile images. Existing snapshots remain untouched.
                 for role in ("author", "owner"):
                     author = p.get(role)
-                    if author and (
-                        item.get("_context")
-                        or (profile_ids is not None and author["id"] not in profile_ids)
-                    ):
+                    if not author:
+                        continue
+                    attribution = item.get("_context") or (
+                        profile_ids is not None and author["id"] not in profile_ids
+                    )
+                    if attribution:
                         author.update(bio=None, avatar=None, banner=None)
+                    if source in ("fxembed", "muse-xkit-fxembed") and not preserve_snapshots:
+                        evidence = item.get("_evidence")
+                        if isinstance(evidence, dict):
+                            raw = (evidence.get("author") if role == "author"
+                                   else item.get("_ownerProfile") or evidence.get("reposted_by"))
+                            profile = snapshot_profile(raw, author["id"], attribution_only=attribution)
+                            if profile:
+                                author["_profile"] = profile
+                                author["_private"] = endpoint == "fxembed-session" or raw.get("protected") is True
                 if item.get("_context"):
                     p["_context"] = True
                 # A repost is evidence of the event, not a second observation
@@ -554,6 +599,10 @@ def ingest_page(
                     save_post(db, p, rid, authors, selected, profile_ids)
                     if p["author"]:
                         by_author.setdefault(pid, p["author"]["id"])
+                # Save the profile once per user/response, not on every captured post.
+                for role in ("author", "owner"):
+                    if p.get(role) and "_profile" in p[role]:
+                        p[role] = {k: v for k, v in p[role].items() if not k.startswith("_")}
                 db.execute(
                     "INSERT INTO captured_items VALUES (%s,%s,%s,%s)",
                     (rid, ordinal, pid, Jsonb(p)),

@@ -6,7 +6,7 @@ from . import crawl, reader
 from .ingest import guard, identifier
 
 
-def submit(db, user, items, *, approved=False):
+def submit(db, user, items, *, approved=False, policies=None):
     """Resolve aliases, enqueue new work and publish links under the same writer lock."""
     admin = user["role"] == "admin"
     if not (approved or admin):
@@ -56,7 +56,7 @@ def submit(db, user, items, *, approved=False):
         available = known if kind == "handle" else saved
         if target not in available:
             pending.append((kind, target))
-    counts = crawl.enqueue(db, pending) if pending else {"added": 0, "queued": 0}
+    counts = crawl.enqueue(db, pending, policies=policies) if pending else {"added": 0, "queued": 0}
     if links:
         with db.cursor() as cur:
             cur.executemany(
@@ -105,6 +105,26 @@ def mine(db, user):
            ORDER BY l.created_at DESC,l.kind,l.target""",
         (user["id"],),
     ).fetchall()
+    # Resolve each visible author once for the entire list. Reuse the same
+    # restricted profile and avatar views as the reader, even for status links.
+    uids = {row["uid"] for row in rows if row["uid"] and row["state"] == "linked"}
+    if uids:
+        scope(db, user)
+        authors = {
+            author["id"]: author
+            for author in db.execute(
+                """SELECT a.id,a.handle,a.name,profile_media(a.id,'avatar') avatar,
+                          a.profile->'verification' AS verification,
+                          EXISTS (SELECT FROM protected_authors WHERE user_id=a.id) AS protected
+                   FROM current_authors a WHERE a.id=ANY(%s)""",
+                (list(uids),),
+            )
+        }
+        for author in authors.values():
+            author["profile"] = {"verification": author.pop("verification")}
+        for row in rows:
+            if row["state"] == "linked" and row["uid"] in authors:
+                row["author"] = authors[row["uid"]]
     return {"items": rows}
 
 
@@ -206,6 +226,7 @@ def check_access(user):
         "my_archive",
         "bindings",
         "crawl_batch",
+        "crawl_preview",
         "target",
         "capture",
     }:
@@ -232,7 +253,7 @@ def bindings(db, user, payload):
                 (user["id"], name),
             ).fetchone()
             if previous and previous["state"] == "approved":
-                message = "这个账号已绑定。"
+                message = "这个账号已保存，资料可用后可在“同步的 X 账号”中选用。"
             else:
                 if (
                     not allowed
@@ -254,9 +275,9 @@ def bindings(db, user, payload):
                 if allowed:
                     summary = submit(db, user, [(kind, name)])
                     message = (
-                        "数据关联中，已复用原归档。"
+                        "已保存账号，正在关联已有归档。"
                         if summary["linked"]
-                        else "账号已绑定，抓取已排队。"
+                        else "账号已保存，抓取已排队。"
                     )
                 else:
                     message = "申请已提交，等待管理员批准。"

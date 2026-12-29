@@ -95,6 +95,105 @@ class SiteProfile(TestCase):
     def save(self, **payload):
         return self.client.patch(PROFILE, headers=self.headers, json=payload)
 
+    def test_unlink_keeps_archives_and_saved_profiles_until_explicit_selection(self):
+        self.bind()
+        self.verify_avatar()
+        self.imported(self.client, "356", "My export")
+        self.assertEqual(self.save(selectedUid="121").status_code, 200)
+        result = self.save(unlink=True)
+        self.assertEqual(result.status_code, 200)
+        self.assertIsNone(result.json["xProfile"])
+        self.assertIsNone(result.json["selectedUid"])
+        self.assertCountEqual(
+            [p["uid"] for p in result.json["profiles"]], ["121", "356"]
+        )
+        self.assertIsNone(self.profile())
+        with self.db.transaction(force_rollback=True):
+            self.assertEqual(
+                self.client.head(f"/api/media/{self.vid}").status_code, 200
+            )
+        saved = self.client.get("/api/personal/bindings").json["items"]
+        self.assertEqual((saved[0]["state"], saved[0]["uid"]), ("approved", "121"))
+        self.imported(self.client, "999", "Later import")
+        self.assertIsNone(self.profile())
+        self.assertIsNone(self.save(showAvatar=False).json["xProfile"])
+        self.assertEqual(self.save(selectedUid="356").json["xProfile"]["uid"], "356")
+        self.assertEqual(self.save(selectedUid="121").json["xProfile"]["uid"], "121")
+        self.assertIsNone(self.profile()["avatar"])
+        self.assertEqual(self.save(unlink=True).status_code, 200)
+        self.assertEqual(self.save(selectedUid=None).json["xProfile"]["uid"], "999")
+
+    def test_admin_identity_uses_only_active_visible_archive_profiles(self):
+        self.bind()
+        self.verify_avatar()
+        self.db.execute("UPDATE site_users SET role='admin' WHERE id=%s", (self.b,))
+        directory = AUTH + "users"
+        detail = directory + "/" + str(self.a)
+
+        def check(expected):
+            users = self.other.get(directory).json["users"]
+            member = next(user for user in users if user["id"] == self.a)
+            self.assertEqual(member.get("xProfile"), expected)
+            self.assertEqual(
+                self.other.get(detail).json["user"].get("xProfile"), expected
+            )
+
+        self.assertEqual(self.client.get(directory).status_code, 403)
+        check(self.profile())
+        self.save(showAvatar=False)
+        check({**self.profile(), "avatar": None})
+        self.imported(self.client, "624", "Only for Alice")
+        check(None)
+        self.save(selectedUid="121")
+        check(self.profile())
+        self.db.execute(
+            "INSERT INTO protected_authors(user_id,handle) VALUES ('121','author')"
+        )
+        check(None)
+        self.db.execute(
+            "UPDATE site_users SET can_view_protected=true WHERE id=%s", (self.a,)
+        )
+        check(self.profile())
+        self.assertEqual(self.save(unlink=True).status_code, 200)
+        check(None)
+
+    def test_switch_between_approved_accounts_without_reapproval_or_fallback(self):
+        self.bind()
+        author = {"id": "541", "handle": "other", "name": "Other writer"}
+        ingest_page(
+            self.db, {"posts": [{"id": "542", "author": author, "text": "other"}]}
+        )
+        self.db.execute(
+            "INSERT INTO targets(handle,source,user_id) VALUES ('other','fxembed','541')"
+        )
+        bindings = "/api/personal/bindings"
+        self.assertEqual(
+            self.client.post(bindings, json={"handle": "other"}).status_code, 200
+        )
+        self.db.execute(
+            "UPDATE site_users SET can_capture_account=false WHERE id=%s", (self.a,)
+        )
+        self.assertEqual(
+            self.save(selectedUid="541").json["xProfile"]["name"], "Other writer"
+        )
+        self.assertEqual(
+            self.save(selectedUid="121").json["xProfile"]["name"], "Archived writer"
+        )
+        self.db.execute(
+            "INSERT INTO protected_authors(user_id,handle) VALUES ('121','author')"
+        )
+        self.assertIsNone(self.profile())
+        self.assertIsNone(self.client.get(PROFILE).json["xProfile"])
+        self.assertEqual(self.save(selectedUid="121").status_code, 400)
+        self.assertEqual(self.save(selectedUid="541").json["xProfile"]["uid"], "541")
+        self.save(unlink=True)
+        duplicate = self.client.post(bindings, json={"handle": "other"}).json
+        self.assertIn("已保存", duplicate["message"])
+        self.assertEqual(
+            [i["state"] for i in duplicate["items"]], ["approved", "approved"]
+        )
+        self.assertIsNone(self.profile())
+
     def test_only_approved_visible_bindings_show_a_verified_archive_avatar(self):
         self.assertIsNone(self.profile())
         self.assertEqual(
@@ -219,6 +318,10 @@ class SiteProfile(TestCase):
             {"showAvatar": 1},
             {"selectedUid": 123},
             {"selectedUid": "999"},
+            {"unlink": False},
+            {"unlink": 1},
+            {"unlink": True, "selectedUid": "121"},
+            {"unlink": True, "ownerId": self.b},
             {"avatar": "https://example.org/u"},
             {"ownerId": self.b},
         ):

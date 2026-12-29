@@ -11,11 +11,23 @@ from urllib.parse import urlsplit
 from flask import Flask, Response, abort, g, jsonify, request
 from psycopg import DataError, IntegrityError, OperationalError
 from psycopg.pq import TransactionStatus
+from psycopg.types.json import Jsonb
 from waitress import serve
 from werkzeug.exceptions import HTTPException
 from werkzeug.http import parse_range_header
 
-from . import bulk_retry, crawl, force_run, membership, private_fx, private_runs, reader, site_auth
+from . import (
+    bulk_retry,
+    capture_plan,
+    crawl,
+    force_run,
+    membership,
+    private_fx,
+    private_runs,
+    reader,
+    scoped_reads,
+    site_auth,
+)
 from .backup import recover_exclusions
 from .database import ROOT, connect, migrate
 from .deletions import remove_posts
@@ -154,6 +166,8 @@ def reader_connection():
             db = stack.enter_context(connect())
         if g.member:
             membership.scope(db, g.member)
+            if request.endpoint in {"feed", "account", "all_accounts", "detail"}:
+                db = scoped_reads.Reader(db)
         yield db
 
 
@@ -310,17 +324,20 @@ def target():
     data = body()
     name = handle(str(data.get("handle", "")).strip().removeprefix("@")).lower()
     with connect() as db:
-        result = submit(db, [("handle", name)])
+        items = [("handle", name)]
+        result = submit(db, items, capture_plan.policies(items, data.get("strategies")))
         return {"handle": name, "duplicate": bool(result["duplicates"]), **result}, 201
 
 
 @app.post("/api/capture")
 def capture():
-    kind, pid = crawl.parse_item(body().get("url"))
+    data = body()
+    kind, pid = crawl.parse_item(data.get("url"))
     if kind != "status":
         raise ValueError("请提供 X 帖子链接。")
     with connect() as db:
-        result = submit(db, [(kind, pid)])
+        items = [(kind, pid)]
+        result = submit(db, items, capture_plan.policies(items, data.get("strategies")))
         if result["excluded"]:
             abort(409)
         return {
@@ -345,18 +362,29 @@ def crawl_status():
         }
 
 
-def submit(db, items):
+@app.post("/api/crawl/preview")
+def crawl_preview():
+    kind, target = crawl.parse_item(body().get("text"))
+    if g.member and not g.member["canCaptureAccount" if kind == "handle" else "canCapturePost"]:
+        abort(403)
+    with reader_connection() as db:
+        author = capture_plan.existing(db, kind, target)
+    return {"author": author or capture_plan.preview(kind, target)}
+
+
+def submit(db, items, policies=None):
     if g.site_user:
-        return membership.submit(db, g.site_user, items)
-    return crawl.enqueue(db, items)
+        return membership.submit(db, g.site_user, items, policies=policies)
+    return crawl.enqueue(db, items, policies=policies)
 
 
 @app.post("/api/crawl")
 def crawl_batch():
     data = body()
     items = crawl.parse_batch(data.get("text"))
+    policies = capture_plan.policies(items, data.get("strategies"))
     with connect() as db:
-        if g.member and set(data) != {"text"}:
+        if g.member and set(data) - {"text", "strategies"}:
             abort(403)
         if "anchorPostId" in data:
             if "refresh" in data:
@@ -364,13 +392,28 @@ def crawl_batch():
             return crawl.enqueue_anchor(db, items, data["anchorPostId"]), 202
         if "refresh" in data:
             return crawl.enqueue(db, items, refresh=data["refresh"]), 202
-        return submit(db, items), 202
+        return submit(db, items, policies), 202
 
 
 @app.post("/api/targets/<name>/<action>")
 def target_control(name, action):
     name = handle(name).lower()
     with connect() as db:
+        if action == "policy":
+            data = body()
+            if set(data) != {"strategy"} or not isinstance(data["strategy"], dict):
+                raise ValueError("请提交抓取选项。")
+            item = ("handle", name)
+            policy = capture_plan.policies([item], [data["strategy"]])[item]
+            guard(db)
+            result = db.execute(
+                """UPDATE targets SET capture_policy=%s WHERE handle=%s
+                   AND capture_policy IS DISTINCT FROM %s RETURNING handle""",
+                (Jsonb(policy), name, Jsonb(policy)),
+            ).fetchone()
+            if not result and not db.execute("SELECT 1 FROM targets WHERE handle=%s", (name,)).fetchone():
+                abort(404)
+            return {"handle": name, "capturePolicy": policy}
         if not crawl.control_target(db, name, action):
             return jsonify(error="账号状态已变化，请刷新后再操作。"), 409
         return {"handle": name}
@@ -464,10 +507,19 @@ def status():
         totals = db.execute(reader.ARCHIVE_SUBJECTS + """
             SELECT (SELECT count(*) FROM posts WHERE NOT is_stub) posts,(SELECT count(*) FROM subjects) accounts,
             count(*) AS "discoveredMedia",count(*) FILTER(WHERE is_complete) AS "verifiedMedia" FROM media_slot_completion""").fetchone()
+        targets = crawl.targets(db)
+        if request.args.get("summary") == "1":
+            # The sidebar only needs a pending count and per-target controls.
+            # Do not send the job history, error details or coverage windows.
+            return {
+                **totals, "targets": targets,
+                "pending": db.execute(
+                    "SELECT count(*) AS n FROM jobs WHERE state IN ('ready','leased')"
+                ).fetchone()["n"],
+            }
         jobs = db.execute(
             """SELECT job_id::text id,job_type type,state,last_error_code error FROM jobs ORDER BY updated_at DESC,job_id DESC LIMIT 100"""
         ).fetchall()
-        targets = crawl.targets(db)
         windows = db.execute("""
             WITH history AS (SELECT coalesce(p.scope,t.scope) scope, coalesce(p.provider,t.provider) provider,
                 coalesce(p.target,t.target) target, coalesce(p.mode,t.mode) mode, t.job_id::text AS "jobId",
@@ -631,5 +683,6 @@ if __name__ == "__main__":
         app,
         host="127.0.0.1",
         port=int(os.getenv("ARCHIVE_API_PORT", "8810")),
+        threads=8, connection_limit=512, asyncore_use_poll=True,
         clear_untrusted_proxy_headers=False,
     )

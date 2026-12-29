@@ -217,6 +217,12 @@ class Membership(TestCase):
     def submit(self, text):
         return self.client.post("/api/crawl", json={"text": text})
 
+    def test_member_preview_and_shared_strategy_permissions(self):
+        self.assertEqual(self.client.post("/api/crawl/preview", json={"text": "@alpha"}).status_code, 403)
+        self.members["alice"]["canCaptureAccount"] = True
+        self.use("alice")
+        self.assertEqual(self.client.post("/api/targets/alpha/policy", json={"strategy": {}}).status_code, 403)
+
     def test_default_deny_and_capture_permissions(self):
         self.use(None)
         self.assertEqual(self.client.get("/api/feed").status_code, 401)
@@ -242,6 +248,8 @@ class Membership(TestCase):
         self.use("alice", canCapturePost=True)
         link = self.submit("https://x.com/alpha/status/7081")
         self.assertEqual((link.json["linked"], link.json["queued"]), (1, 0))
+        item = self.client.get("/api/mine").json["items"][0]
+        self.assertEqual(item["author"]["id"], "88")
         self.assertEqual(self.client.get("/api/feed").json["total"], 1)
         self.assertEqual(self.client.get("/api/feed?q=secret").json["total"], 0)
         self.assertEqual(

@@ -55,7 +55,7 @@ class TimelineArchiveTest(unittest.TestCase):
         self.assertEqual(self.target()["user_id"], "87")
         self.assertEqual(
             self.http.call_args_list[1].args,
-            ("https://fx.example.org/2/profile/folio", {}, {}),
+            ("https://fx.example.org/2/profile/folio", {"about_account": "1"}, {}),
         )
         self.assertEqual(
             self.http.call_args.args[0],

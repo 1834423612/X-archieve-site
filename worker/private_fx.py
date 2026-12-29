@@ -16,9 +16,10 @@ from datetime import datetime, timedelta
 from flask import Blueprint, jsonify, request
 from psycopg.errors import DeadlockDetected, LockNotAvailable, SerializationFailure
 
-from . import private_reposts, remote_state, site_auth, supervisor
+from . import capture_plan, private_reposts, remote_state, site_auth, supervisor
 from .database import ROOT, connect
 from .evidence import is_recommendation
+from .fx_profile import snapshot_profile
 from .ingest import (
     clean_author,
     guard,
@@ -335,7 +336,7 @@ def _archive(db, target, snap, payload, data):
             }
         )
         rid = observation(db, "fxembed", "fxembed-session-profile", "profile")
-        upsert_author(db, author, rid, promote=True)
+        upsert_author(db, author, rid, promote=True, raw_profile=snapshot_profile(user, uid), private=True)
         protected = user.get("protected") is True
     else:
         items = _matched_posts(target, snap, data, db=db)
@@ -357,6 +358,13 @@ def _archive(db, target, snap, payload, data):
         protected = any(item["_evidence"]["author"].get("protected") is True for item in items)
         if timeline:
             _advance(snap, data, payload)
+            # The session grant remains mandatory. A per-target selection may
+            # only narrow it, never grant permission to read private reposts.
+            selected = db.execute(
+                "SELECT capture_policy FROM targets WHERE handle=lower(%s)", (name,)
+            ).fetchone()
+            if selected:
+                items = capture_plan.selected(items, selected["capture_policy"])
         if items:
             # Validate and bind the outer identity above. Only now select the
             # independently verified original as the body of each repost.
@@ -557,7 +565,7 @@ def dashboard(db):
             a["id"]: a
             for a in db.execute(
                 """
-            SELECT a.id,a.handle,coalesce(a.name,a.handle,a.id) AS name,
+            SELECT a.id,a.handle,coalesce(a.name,a.handle,a.id) AS name,a.profile,
                    profile_media(a.id,'avatar') AS avatar,
                    EXISTS(SELECT FROM protected_authors p WHERE p.user_id=a.id) AS protected
               FROM current_authors a WHERE a.id=ANY(%s)""",

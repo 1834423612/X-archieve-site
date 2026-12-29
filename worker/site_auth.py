@@ -518,13 +518,9 @@ def users(user_id=None):
         return {"error": "仅管理员可管理站点用户。"}, 403
     with connect() as db:
         if user_id is None:
+            rows = db.execute(f"SELECT {_PROFILE} FROM site_users ORDER BY id")
             return {
-                "users": [
-                    _user(row)
-                    for row in db.execute(
-                        f"SELECT {_PROFILE} FROM site_users ORDER BY id"
-                    )
-                ],
+                "users": site_profile.directory(db, [_user(row) for row in rows]),
                 "pendingCounts": {
                     str(row["owner_id"]): row["total"]
                     for row in db.execute(
@@ -551,7 +547,7 @@ def users(user_id=None):
                 (user_id,),
             ).fetchall()
             return {
-                "user": _user(row),
+                "user": site_profile.directory(db, [_user(row)])[0],
                 "createdAt": row["created_at"],
                 "bindings": bindings,
             }
@@ -577,4 +573,4 @@ def users(user_id=None):
             ).fetchone():
                 return {"error": "不能修改管理员权限。"}, 403
             return {"error": "没有找到这个用户。"}, 404
-        return {"user": _user(row)}
+        return {"user": site_profile.directory(db, [_user(row)])[0]}

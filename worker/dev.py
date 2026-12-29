@@ -104,6 +104,7 @@ def serve(path, shutdown, *, root=ROOT, parent=None):
 
         server = create_server(
             application, sockets=[sock], map=channels, clear_untrusted_proxy_headers=False,
+            threads=8, connection_limit=512, asyncore_use_poll=True,
             url_scheme="https" if production else "http",
         )
         try:

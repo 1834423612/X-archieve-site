@@ -81,9 +81,9 @@ POST_FIELDS = (
   (SELECT reason FROM displayed_post_issues rp WHERE rp.post_id=p.post_id) AS "remoteState",
   (SELECT observed_at FROM displayed_post_issues rp WHERE rp.post_id=p.post_id) AS "remoteObservedAt",
   jsonb_build_object('id',a.id,'handle',a.handle,'name',coalesce(a.name,a.handle,a.id,'作者未知'),'bio',a.bio,'avatar',profile_media(a.id,'avatar'),
-    'protected',EXISTS(SELECT FROM protected_authors pa WHERE pa.user_id=a.id)) author,
+    'profile',a.profile,'protected',EXISTS(SELECT FROM protected_authors pa WHERE pa.user_id=a.id)) author,
   jsonb_build_object('id',o.id,'handle',o.handle,'name',coalesce(o.name,o.handle,o.id),
-    'protected',EXISTS(SELECT FROM protected_authors pa WHERE pa.user_id=o.id)) owner,
+    'profile',o.profile,'protected',EXISTS(SELECT FROM protected_authors pa WHERE pa.user_id=o.id)) owner,
   e.first_observed_at AS "archivedAt",e.event_kind kind,e.event_at AS "eventAt",e.event_id::text AS "eventId",
   (SELECT jsonb_build_object(
       'views',sr.body->'views','likes',sr.body->'likes',
@@ -184,7 +184,7 @@ def _attach_context(db, rows):
             """SELECT p.post_id id,p.source_created_at AS "createdAt",
                 left(v.full_text,2048) AS text,left(v.rich_text->>'article',2048) AS article,
                 jsonb_build_object('id',a.id,'handle',a.handle,'name',coalesce(a.name,a.handle,a.id,'作者未知'),
-                                   'avatar',profile_media(a.id,'avatar'),
+                                   'avatar',profile_media(a.id,'avatar'),'profile',a.profile,
                                    'protected',EXISTS(SELECT FROM protected_authors pa WHERE pa.user_id=a.id)) author,"""
             + _wrapper_column()
             + LOCAL_ATTACHMENTS
@@ -280,6 +280,16 @@ def feed(db, args):
     if sort == "archived":
         order = " ORDER BY e.first_observed_at DESC,e.event_id DESC"
     cursor = args.get("cursor")
+    if not cursor and "checkHead" in args and args.get("countOnly") != "1":
+        # Reapply the same visibility, filters and pin before comparing. Never
+        # count or hydrate a timeline simply to check for new events.
+        head_order = (" ORDER BY (p.post_id=%s) DESC," + order.removeprefix(" ORDER BY ")) if pin else order
+        head = db.execute(
+            "SELECT e.event_id " + selection + " WHERE " + " AND ".join(clauses)
+            + head_order + " LIMIT 40", [*params, pin] if pin else params,
+        ).fetchall()
+        if args["checkHead"] == ",".join(str(row["event_id"]) for row in head):
+            return {"unchanged": True}
     total = None
     if not cursor or args.get("includeTotal") != "0":
         total = db.execute(
@@ -505,7 +515,7 @@ WITH requested AS (
 )
 """
 
-ACCOUNT_SELECT = """SELECT a.id,a.handle,coalesce(a.name,a.handle,a.id) name,a.bio,profile_media(a.id,'avatar') avatar,profile_media(a.id,'banner') banner,
+ACCOUNT_SELECT = """SELECT a.id,a.handle,coalesce(a.name,a.handle,a.id) name,a.bio,a.profile,profile_media(a.id,'avatar') avatar,profile_media(a.id,'banner') banner,
     EXISTS (SELECT FROM protected_authors pa WHERE pa.user_id=a.id) AS protected,
     (SELECT reason FROM remote_accounts ra WHERE ra.user_id=a.id AND ra.resolved_at IS NULL ORDER BY observed_at DESC LIMIT 1) AS "remoteState",
     (SELECT count(*)::int FROM displayed_post_issues rp JOIN timeline_events te ON te.displayed_post_id=rp.post_id
@@ -518,7 +528,7 @@ def accounts(db, uid=None, *, limit=None):
         query = ARCHIVE_SUBJECTS + """
             SELECT a.id,coalesce(a.handle,s.handle) AS handle,
                    coalesce(a.name,a.handle,'@'||s.handle,a.id) AS name,
-                   a.bio,profile_media(a.id,'avatar') AS avatar,profile_media(a.id,'banner') AS banner,
+                   a.bio,a.profile,profile_media(a.id,'avatar') AS avatar,profile_media(a.id,'banner') AS banner,
                    (EXISTS (SELECT FROM protected_authors pa WHERE pa.user_id=s.user_id)
                     OR (s.user_id IS NULL AND EXISTS (SELECT FROM remote_accounts ra
                       WHERE ra.handle=lower(s.handle) AND ra.reason='protected' AND ra.resolved_at IS NULL))) AS protected,

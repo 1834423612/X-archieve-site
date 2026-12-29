@@ -25,7 +25,9 @@ _PUBLIC_POST = sql.SQL("""
         WHERE root.post_id=j.payload->>'id' AND NOT root.is_stub
           AND root.selected_version_id IS NOT NULL
           AND (NOT j.payload ? 'checkpointOwner' OR root.author_user_id=j.payload->>'checkpointOwner')
-          AND NOT EXISTS (SELECT FROM targets WHERE user_id=root.author_user_id AND state='disabled')
+          AND NOT EXISTS (SELECT FROM targets WHERE user_id=root.author_user_id AND
+              (state='disabled' OR (capture_policy->>'comments'='false'
+               AND j.payload ?| ARRAY['replyRechecks','replyQueue','checkpointOwner'])))
           AND NOT EXISTS (SELECT FROM exclusions WHERE post_id=root.post_id)
           AND NOT public_post_locked(root.post_id,root.author_user_id)
           AND NOT EXISTS (SELECT FROM remote_posts WHERE post_id=root.post_id AND resolved_at IS NULL)

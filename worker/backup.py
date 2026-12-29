@@ -13,7 +13,9 @@ from pathlib import Path
 
 from psycopg.types.json import Jsonb
 
+from .capture_plan import policies
 from .evidence import EVIDENCE_SOURCES
+from .fx_profile import snapshot_profile
 from .ingest import (
     clean_author,
     guard,
@@ -133,6 +135,7 @@ def export_bundle(db, path, database_dump=False):
                 archive,
                 "authors.jsonl",
                 db.execute("""SELECT u.user_id id,u.handle,u.display_name name,u.biography bio,
+                u.raw_profile,u.private_profile,
                 (SELECT source_url FROM profile_assets a JOIN media_slots s USING(slot_id) WHERE s.user_snapshot_id=u.snapshot_id AND a.role='avatar' LIMIT 1) avatar,
                 (SELECT source_url FROM profile_assets a JOIN media_slots s USING(slot_id) WHERE s.user_snapshot_id=u.snapshot_id AND a.role='banner' LIMIT 1) banner
                 FROM user_snapshots u ORDER BY u.snapshot_id"""),
@@ -141,7 +144,7 @@ def export_bundle(db, path, database_dump=False):
                 archive,
                 "targets.jsonl",
                 db.execute(
-                    "SELECT handle,source,state,next_sync,last_success,user_id,head_ids FROM targets ORDER BY handle"
+                    "SELECT handle,source,state,next_sync,last_success,user_id,head_ids,capture_policy FROM targets ORDER BY handle"
                 ),
             )
             lines(archive, "progress.jsonl", db.execute("SELECT * FROM source_progress ORDER BY scope"))
@@ -364,7 +367,11 @@ def restore_bundle(db, path, latest_journal):
                        VALUES (%s,'profile','normalized-record-v1',true,'parsed',now()) RETURNING response_id""",
                 (run,),
             ).fetchone()["response_id"]
-            upsert_author(db, clean_author(profile), rid)
+            upsert_author(
+                db, clean_author(profile), rid,
+                raw_profile=snapshot_profile(profile.get("raw_profile"), profile["id"]),
+                private=profile.get("private_profile") is True,
+            )
         for row in records("relations"):
             source, target = identifier(row["source_post_id"]), identifier(row["target_post_id"])
             if db.execute("SELECT 1 FROM exclusions WHERE post_id=%s", (source,)).fetchone():
@@ -434,8 +441,10 @@ def restore_bundle(db, path, latest_journal):
                     (v["variant_id"],),
                 )
         for r in records("targets"):
+            item = ("handle", r["handle"])
+            policy = policies([item], [r.get("capture_policy", {})])[item]
             db.execute(
-                """INSERT INTO targets(handle,source,state,next_sync,last_success,user_id,head_ids) VALUES (%s,%s,%s,%s,%s,%s,%s)
+                """INSERT INTO targets(handle,source,state,next_sync,last_success,user_id,head_ids,capture_policy) VALUES (%s,%s,%s,%s,%s,%s,%s,%s)
                         ON CONFLICT(handle) DO NOTHING""",
                 tuple(
                     r[k]
@@ -448,7 +457,7 @@ def restore_bundle(db, path, latest_journal):
                         "user_id",
                         "head_ids",
                     )
-                ),
+                ) + (Jsonb(policy),),
             )
         for r in records("remoteAccounts"):
             db.execute(

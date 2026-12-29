@@ -17,7 +17,7 @@ ARCHIVED_FROM = """
     FROM posts p JOIN post_versions v ON v.version_id=p.selected_version_id
     LEFT JOIN current_authors a ON a.id=p.author_user_id
     LEFT JOIN marks m ON m.post_id=p.post_id
-    CROSS JOIN LATERAL (SELECT a.id,a.name,a.handle) o
+    CROSS JOIN LATERAL (SELECT a.id,a.name,a.handle,a.profile) o
     CROSS JOIN LATERAL (
         SELECT p.post_id AS event_id,p.first_observed_at,p.source_created_at AS event_at,
             CASE WHEN v.raw_post->>'kind'='reply' OR EXISTS (
