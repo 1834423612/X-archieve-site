@@ -770,61 +770,57 @@ function PostCard({
       {detail && avatar}
       <div
         className={
-          "flex min-w-0 flex-1 gap-x-1 text-[15px] leading-5 " +
-          (detail
-            ? "flex-col items-start [&>span]:max-w-full [&>button]:max-w-full"
-            : "items-baseline max-[359px]:flex-wrap max-[359px]:[&>button]:max-w-[calc(100%-4.25rem)] min-[360px]:[&>button]:max-w-[55%]")
+          "flex min-w-0 flex-1 gap-x-1 text-[15px] leading-5 [&>*]:max-w-full " +
+          (detail ? "flex-col items-start" : "flex-wrap items-baseline")
         }
       >
         {author.id ? (
           <AuthorLink
             author={author}
-            className="min-w-0 max-w-[55%] truncate font-bold hover:underline"
+            className="min-w-0 truncate font-bold hover:underline"
           >
             <AuthorName author={author} />
           </AuthorLink>
         ) : (
           <AuthorCard author={author} />
         )}
-        {author.handle &&
-          (author.id ? (
-            <AuthorLink
-              author={author}
-              className={
-                "min-w-0 truncate text-secondary " +
-                (!detail
-                  ? "max-[359px]:order-last max-[359px]:w-full max-[420px]:text-[13px]"
-                  : "")
-              }
-            >
-              @{author.handle}
-            </AuthorLink>
-          ) : (
-            <span className="truncate text-secondary">@{author.handle}</span>
-          ))}
-        {!detail && (!post.repostAuthor || createdAt) && (
-          <>
-            <span className="text-secondary">·</span>
-            <Link
-              className="shrink-0 text-secondary hover:underline"
-              href={href}
-              title={dateLabel(createdAt, true)}
-            >
-              <time dateTime={createdAt || undefined}>
-                {shortDate(createdAt)}
-              </time>
-            </Link>
-            {metrics.views > 0 && (
-              <span
-                title="抓取时的浏览量"
-                className="inline-flex shrink-0 items-center text-secondary max-[420px]:hidden"
+        {/* Wrap metadata together when the name needs the whole line. */}
+        <div className="flex min-w-0 items-baseline gap-1 text-secondary empty:hidden">
+          {author.handle &&
+            (author.id ? (
+              <AuthorLink
+                author={author}
+                className={"min-w-0 truncate " + (detail ? "" : "max-[420px]:text-[13px]")}
               >
-                <Icon icon="lucide:chart-no-axes-column" size={15} />
-                <SnapshotCount value={metrics.views} label="浏览" />
-              </span>
-            )}
-          </>
-        )}
+                @{author.handle}
+              </AuthorLink>
+            ) : (
+              <span className="truncate">@{author.handle}</span>
+            ))}
+          {!detail && (!post.repostAuthor || createdAt) && (
+            <>
+              {author.handle && <span>·</span>}
+              <Link
+                className="shrink-0 hover:underline"
+                href={href}
+                title={dateLabel(createdAt, true)}
+              >
+                <time dateTime={createdAt || undefined}>
+                  {shortDate(createdAt)}
+                </time>
+              </Link>
+              {metrics.views > 0 && (
+                <span
+                  title="抓取时的浏览量"
+                  className="inline-flex shrink-0 items-center max-[420px]:hidden"
+                >
+                  <Icon icon="lucide:chart-no-axes-column" size={15} />
+                  <SnapshotCount value={metrics.views} label="浏览" />
+                </span>
+              )}
+            </>
+          )}
+        </div>
       </div>
       <PostCleanupButton post={post} />
       <PostMenu post={post} detail={detail} />
