@@ -6,9 +6,9 @@ from contextlib import contextmanager
 from . import (
     ingest,
     jobs,
-    mirror_progress,
     pool_client,
     provider_limit,
+    public_sources,
     route_health,
     sources,
 )
@@ -165,31 +165,38 @@ def execute(handle, section, *, expected_uid=None, authorize=None):
     if expected_uid is not None:
         ingest.identifier(expected_uid)
     route = "statuses" if section == "reposts" else section
-    with _slot(name), provider_limit.monitor(), route_health.monitor(), sources.pool_already_tried():
+    with _slot(name), provider_limit.monitor(), route_health.monitor():
         with connect() as db:
             tracked, uid = _subject(db, name, expected_uid, authorize)
+            readers = public_sources.available(db, "profile" if not uid else route)
         profile, items, cursor = None, [], None
-        try:
-            if section == "profile" or not uid:
-                profile = (sources.check_bound_profile(name, uid)
-                           if uid and section == "profile" else sources.refresh_profile(name, uid))
-                resolved = profile["id"]
-                if (uid and resolved != uid) or (expected_uid and resolved != expected_uid):
-                    raise SourceError("Unexpected profile owner", "profile_mismatch")
-                if not uid and section != "profile":
-                    # Recheck newly discovered UID restrictions before the list call.
-                    with connect() as db:
-                        _subject(db, name, resolved, authorize)
-                uid = resolved
-            if section != "profile":
-                items, cursor = sources.fetch_page("fxembed", "timeline", "id:" + uid, None, profile=route)
-        except (sources.UpstreamError, SourceError) as exc:
-            if getattr(exc, "limit_recorded", False):
+        if section == "profile" or not uid:
+            def read_profile(provider):
+                if provider == provider_limit.OFFICIAL:
+                    if uid and section == "profile":
+                        return sources.check_bound_profile(name, uid)
+                    return sources.refresh_profile(name, uid)
+                return sources.public_profile(name, secondary_only=provider == provider_limit.MIRROR, prior_uid=uid)
+
+            profile = public_sources.read_head(readers, read_profile, subject={"handle": name, "userId": uid})
+            resolved = profile["id"]
+            if (uid and resolved != uid) or (expected_uid and resolved != expected_uid):
+                raise SourceError("Unexpected profile owner", "profile_mismatch")
+            if not uid and section != "profile":
+                # Recheck newly discovered UID restrictions before the list call.
                 with connect() as db:
-                    mirror_progress.hold(
-                        db, {"handle": name, "userId": uid, "source": "fxembed"}, provider_limit.OFFICIAL
-                    )
-            raise
+                    _subject(db, name, resolved, authorize)
+                    readers = public_sources.available(db, route)
+            uid = resolved
+        if section != "profile":
+            items, cursor = public_sources.read_head(
+                readers,
+                lambda provider: sources.fetch_page(
+                    "fxembed", "timeline", "id:" + uid, None, profile=route,
+                    secondary=provider != provider_limit.OFFICIAL,
+                ),
+                subject={"handle": name, "userId": uid},
+            )
         posts = _selected(items, section, name, uid)
         with connect() as db:
             # Match the private grant and role-change lock order.

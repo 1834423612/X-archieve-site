@@ -78,6 +78,17 @@ class ForceRunTests(TestCase):
         self.assertEqual(jobs.claim(self.db, lane="source")["payload"]["id"], "12")
         self.assertIsNone(jobs.claim(self.db, lane="source"))
 
+    @patch("worker.pool_client.enabled", return_value=True)
+    def test_only_explicit_wait_counts_when_alternate_can_take_the_retry(self, _):
+        self.seed("11", error="http_429")
+        self.seed("12", error="http_500")
+        self.db.execute("INSERT INTO provider_cooldowns VALUES ('fxembed',now()+interval '3 hours')")
+        self.assertEqual(self.request("retry"), {"queued": 2, "waiting": 1, "skipped": 0})
+        self.assertEqual(jobs.claim(self.db, lane="pool")["payload"]["id"], "12")
+        self.assertIsNone(jobs.claim(self.db, lane="pool"))
+        self.db.execute("UPDATE jobs SET run_after=now() WHERE payload->>'id'='11'")
+        self.assertEqual(jobs.claim(self.db, lane="pool")["payload"]["id"], "11")
+
     def test_partial_starts_best_route_once_and_preserves_completed_snapshot(self):
         old = self.seed(
             "old",

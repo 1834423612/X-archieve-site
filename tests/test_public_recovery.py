@@ -103,6 +103,18 @@ class PublicRecovery(TestCase):
         self.http.return_value = data
         jobs.process(self.db, task)
 
+    @patch("worker.pool_client.enabled", return_value=True)
+    def test_due_public_sweep_resumes_in_pool_when_official_is_cooling(self, _):
+        self.sweep()
+        self.db.execute("UPDATE jobs SET updated_at=now()-interval '2 hours'")
+        self.db.execute("INSERT INTO provider_cooldowns VALUES ('fxembed', now()+interval '1 hour')")
+        jobs.schedule(self.db)
+        self.assertIsNone(jobs.claim(self.db, lane="source"))
+        task = jobs.claim(self.db, lane="pool")
+        self.assertIsNotNone(task)
+        self.assertEqual(task["payload"]["profileRoute"], "media")
+        self.assertEqual(self.db.execute("SELECT cursor FROM source_progress").fetchone()["cursor"], "after")
+
     def test_existing_budget_pauses_resume_at_same_cursor_only_for_active_public_targets(
         self,
     ):

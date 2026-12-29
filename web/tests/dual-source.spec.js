@@ -317,3 +317,42 @@ test("单源批量提交也立即排队，保留分页上限和同步频率", as
   await expect(main).not.toContainText(/错开|共享公开任务|旧版号池/);
   await expect(main).not.toContainText("双源");
 });
+
+test("只为可接手的任务显示共享来源，单源冷却保留账号同步入口", async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 760 });
+  const first = "2099-01-01T00:00:00Z";
+  const settings = {
+    poolEnabled: true,
+    providerCoolingUntil: first,
+    runningSources: { official: 0, mirror: 0, pool: 0 },
+    activity: { running: 0, queued: 2, retrying: 0 },
+    targets: [{ handle: "fresh", source: "fxembed", state: "waiting" }],
+    jobs: [
+      {
+        id: "10", mode: "timeline", target: "fresh", provider: "fxembed",
+        state: "ready", queueStage: "new", requestSource: "pool", readySources: ["pool"],
+      },
+      {
+        id: "11", mode: "status", target: "101", provider: "fxembed",
+        state: "ready", queueStage: "cooling", requestSource: "official",
+        targetLimited: true, readySources: [], runAfter: first,
+      },
+    ],
+  };
+  const main = await openCrawl(page, false, [], settings);
+  const fresh = main.locator('[data-job-id="10"]');
+  await expect(fresh).toContainText("排队中");
+  await expect(fresh).toContainText("小号池可接手");
+  await expect(fresh).not.toContainText(/抓取中|限流/);
+  const held = main.locator('[data-job-id="11"]');
+  await expect(held).toContainText("恢复后自动继续");
+  await expect(held).not.toContainText("可接手");
+  await main.getByRole("button", { name: "账号", exact: true }).click();
+  const target = main.locator('[data-reading-item="crawl-account-fresh"]');
+  await expect(target).not.toContainText("限流");
+  await expect(target.getByRole("button", { name: "立即同步" })).toBeEnabled();
+  settings.poolCoolingUntil = "2099-01-01T02:00:00Z";
+  await main.getByRole("button", { name: "刷新抓取状态" }).click();
+  await expect(target).toContainText("全局限流");
+  await expect(target.locator("time:visible")).toHaveAttribute("datetime", first);
+});

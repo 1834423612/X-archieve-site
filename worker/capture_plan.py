@@ -5,7 +5,7 @@ from threading import BoundedSemaphore
 
 import urllib3
 
-from . import fx_profile, ingest, provider_limit, sources
+from . import fx_profile, ingest, provider_limit, public_sources, sources
 
 KINDS = ("original", "reply", "repost")
 SECTIONS = ("profile", "statuses", "replies", "articles", "media", "reposts")
@@ -65,18 +65,48 @@ def existing(db, kind, target):
     ).fetchone()
 
 
-def preview(kind, target):
+def preview_readers(db, kind, target):
+    # Unresolved or private subjects must not reach the public reader pool.
+    if not db.execute(
+        """SELECT 1 AS allowed FROM (SELECT %s::text AS handle,%s::text AS id) subject
+           WHERE public_hold_until(jsonb_build_object('source','fxembed','handle',handle,'id',id)) IS NULL
+             AND (handle IS NULL OR (
+                 NOT EXISTS (SELECT FROM protected_authors WHERE handle=subject.handle)
+                 AND NOT EXISTS (SELECT FROM remote_accounts WHERE handle=subject.handle AND resolved_at IS NULL)
+                 AND NOT EXISTS (SELECT FROM private_fx_runs r WHERE r.subject=subject.handle AND r.kind='timeline')))
+             AND (id IS NULL OR (NOT public_post_locked(id,(SELECT author_user_id FROM posts WHERE post_id=id))
+                 AND NOT EXISTS (SELECT FROM exclusions WHERE post_id=id)
+                 AND NOT EXISTS (SELECT FROM remote_posts WHERE post_id=id AND resolved_at IS NULL)))""",
+        (target if kind == "handle" else None, None if kind == "handle" else target),
+    ).fetchone():
+        return ()
+    try:
+        return public_sources.available(db, "profile" if kind == "handle" else "status")
+    except provider_limit.Waiting:
+        return ()
+
+
+def preview(kind, target, readers):
     # Do not hold a reader connection or allow unbounded upstream fan-out.
-    if not _preview_slots.acquire(blocking=False):
+    if not readers or not _preview_slots.acquire(blocking=False):
         return None
     try:
-        with provider_limit.monitor():
-            if kind == "handle":
+        def read(provider):
+            if kind != "handle":
+                return sources.single_public_status(target, secondary=provider == provider_limit.MIRROR)[0]["author"]
+            if provider == provider_limit.OFFICIAL:
                 profile = sources.public_profile(target, official_only=True)
-                author = ingest.profile_author(target, profile)
-                author["profile"] = fx_profile.reader_profile(profile)
             else:
-                author = sources.single_public_status(target)[0]["author"]
+                profile = sources.public_profile(target, secondary_only=provider == provider_limit.MIRROR)
+            author = ingest.profile_author(target, profile)
+            author["profile"] = fx_profile.reader_profile(profile)
+            return author
+
+        with provider_limit.monitor():
+            subject = {"handle": target} if kind == "handle" else {"id": target}
+            author = public_sources.read_head(readers, read, subject=subject)
+        if not author:
+            return None
         avatar = author.pop("avatar", None)
         if isinstance(avatar, str) and re.fullmatch(
             r"https://pbs\.twimg\.com/profile_images/[0-9]+/[\w.-]+", avatar

@@ -117,15 +117,17 @@ def conversation_checkpoint(previous, post, ranking, ticket, traversed, added):
 def interrupted(saved, stage, transient, limited):
     state = dict(saved)
     state.pop("holdUntil", None)
+    # A provider or target deadline is enforced by the shared claim. No
+    # page was read, so retain the exact ticket or an unattempted first page.
+    if limited:
+        return state
     if stage in ("listing", "status"):
         state["paged"] = True
-    if state.get("next") and (transient or limited):
-        # The pool can retry only its own page, independently of the original
-        # deadline. Cooldowns from the server remain a separate mandatory gate.
+    if state.get("next") and transient:
         n = state.get("failures", 0)
-        if limited or n < 3:
-            state["failures"] = n + int(not limited)
-            state["retryAt"] = int(time()) + (1 if limited else (30, 120, 600)[n])
+        if n < 3:
+            state["failures"] = n + 1
+            state["retryAt"] = int(time()) + (30, 120, 600)[n]
             return state
     for key in ("next", "retryAt", "seen", "empty", "traversed"):
         state.pop(key, None)

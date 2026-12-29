@@ -5,6 +5,7 @@ import re
 import time
 from contextlib import contextmanager
 from contextvars import ContextVar
+from datetime import UTC, datetime, timedelta
 from email.utils import parsedate_to_datetime
 
 from . import official_gate
@@ -24,12 +25,13 @@ _WINDOWS = ("x-rate-limit-", "x-ratelimit-", "ratelimit-", "rate-limit-")
 
 
 class Waiting(Exception):
-    """No HTTP attempt was made. Never trigger a fallback or consume a retry."""
+    """Admission is deferred. A shared provider wait does not consume a job retry."""
 
-    def __init__(self, until, provider=OFFICIAL):
+    def __init__(self, until, provider=OFFICIAL, *, shared=False):
         super().__init__("Public provider cooling down")
         self.provider = provider
         self.until = until
+        self.shared = shared
         self.previous = _previous_error.get()
 
 
@@ -56,7 +58,7 @@ def _reserve(provider):
         if not row:
             return None
         if row["blocked"]:
-            raise Waiting(row["retry_at"], provider)
+            raise Waiting(row["retry_at"], provider, shared=True)
         return db.execute(
             """UPDATE provider_cooldowns SET retry_at=clock_timestamp()+interval '90 seconds'
                WHERE provider=%s RETURNING retry_at""",
@@ -109,6 +111,15 @@ def _pause(delay, probe, provider):
             (delay, provider),
         ).fetchone()["retry_at"]
         return until, delay
+
+
+def pacing_wait(delay, provider):
+    """A long gap before dispatch belongs to the issuer, not the leased target."""
+    if _monitored.get():
+        until, _ = _pause(math.ceil(delay), None, provider)
+    else:
+        until = datetime.now(UTC) + timedelta(seconds=delay)
+    return Waiting(until, provider, shared=_monitored.get())
 
 
 def retry_after(value):
@@ -223,6 +234,25 @@ def limited_body(body):
     return False
 
 
+def _quota_only(data):
+    """Only unambiguous budget envelopes may release the target to other readers."""
+    for key, value in data.items():
+        if key in ("code", "status", "statusCode", "upstream_status") and str(value) in ("429", "88"):
+            continue
+        if key in ("message", "error", "title", "reason") and isinstance(value, str) and re.fullmatch(
+            r"(?:too many requests|rate[ _-]?limit(?:[ _-]exceeded|ed)?)[ .!]*", value.strip(), re.IGNORECASE
+        ):
+            continue
+        if key == "error" and isinstance(value, dict) and _quota_only(value):
+            continue
+        if key == "errors" and isinstance(value, list) and all(isinstance(v, dict) and _quota_only(v) for v in value):
+            continue
+        if key in ("results", "replies") and value == []:
+            continue
+        return False
+    return True
+
+
 class Request:
     """Admit one HTTP request after pacing, then report only its delay."""
 
@@ -232,9 +262,10 @@ class Request:
         self.durable = _monitored.get()
         self.probe = self.status = None
         self.delay = 0
+        self.until = None
         self.exhausted = False
         self.reset_hint = 0
-        self.pool_blocked = False
+        self.pool_blocked = self.retry_header = False
 
     def __enter__(self):
         if self.durable:
@@ -246,7 +277,7 @@ class Request:
             if delay > 0:
                 if self.durable:
                     until, _ = _pause(delay, self.probe, self.provider)
-                    raise Waiting(until, self.provider)
+                    raise Waiting(until, self.provider, shared=True)
                 error = UpstreamError(429, delay)
                 error.provider = self.provider
                 raise error
@@ -260,7 +291,7 @@ class Request:
                             (self.provider, self.probe),
                         ).fetchone()
                     if row:
-                        raise Waiting(row["retry_at"], self.provider)
+                        raise Waiting(row["retry_at"], self.provider, shared=True)
                 except Exception:
                     official_gate.finish(-1)
                     raise
@@ -270,10 +301,11 @@ class Request:
         if not self.delay or hint > self.delay:
             self.delay = hint or DELAYS[0]
             if self.durable:
-                _, self.delay = _pause(hint, self.probe, self.provider)
+                self.until, self.delay = _pause(hint, self.probe, self.provider)
 
     def headers(self, status, headers):
         self.status = status
+        self.pool_blocked = self.retry_header = any(k.lower() == "retry-after" for k in headers)
         # The JSON payload may itself be the only place a 429 is identified.
         wait, self.reset_hint = _header_limits(status, headers)
         self.exhausted = wait is not None
@@ -281,6 +313,11 @@ class Request:
             self.pause(wait)
         elif self.exhausted and self.durable and not self.probe:
             self.probe = _hold_for_payload(self.provider)
+
+    def quota_error(self, delay):
+        error = UpstreamError(429, delay)
+        error.provider_only = not self.retry_header
+        return error
 
     def body(self, data):
         self.status = self.status or 200
@@ -292,6 +329,8 @@ class Request:
             self.status = int(code)
         delay = _body_delay(data, limited or self.status >= 400)
         if limited:
+            if not delay and self.status in (200, 429) and _quota_only(data):
+                raise self.quota_error(self.reset_hint)
             raise UpstreamError(429, max(delay, self.reset_hint))
         if self.status >= 400 and (delay or self.exhausted):
             raise UpstreamError(self.status, delay)
@@ -313,6 +352,8 @@ class Request:
                 if self.delay:
                     error.retry_after = self.delay
                     error.limit_recorded = self.durable
+                    if self.until and getattr(error, "provider_only", False):
+                        error.provider_until = self.until
             if self.durable and (self.provider != POOL or (not error and self.status == 200)):
                 # A successful profile lookup does not spend the budget for a blocked
                 # first page. A failed request before a blocked fallback does count.

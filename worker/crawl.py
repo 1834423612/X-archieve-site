@@ -14,12 +14,13 @@ from . import (
     pending,
     pool_client,
     private_targets,
+    public_sources,
     queue_metrics,
     retry_scope,
     source_diagnostics,
+    sources,
 )
 from .ingest import FIRST_CAPTURE, guard, handle, queue
-from .sources import public_interval, secondary_origin
 
 HOSTS = {"x.com", "www.x.com", "mobile.x.com", "twitter.com", "www.twitter.com", "mobile.twitter.com"}
 RESERVED = {
@@ -475,9 +476,13 @@ def _watch_ids(args):
 
 
 def _describe_job(job):
+    names = {"fxembed": "official", "fxembed_mirror": "mirror", "fxembed_pool": "pool"}
+    ready = job.pop("ready_sources", None) or []
+    job["readySources"] = [names[key] for key in ready]
+    if ready:
+        job["requestSource"] = names[ready[0]] if len(ready) == 1 else None
     denied = job.pop("review_denied", None)
     if denied and job.get("error") in ("source_check", "source_unconfirmed", "sources_forbidden", "issuer_retry"):
-        names = {"fxembed": "official", "fxembed_mirror": "mirror", "fxembed_pool": "pool"}
         job["reviewSources"] = [names[key] for key in names if key in denied]
     more = job.pop("pool_more")
     preferred = job.pop("preferred")
@@ -524,6 +529,11 @@ def dashboard(db, args, *, private=None):
                  AND retry_at>now()"""
         )
     }
+    route_cooldowns = db.execute(
+        """SELECT source,route,pagination,retry_at AS "until",level,
+                  last_error_code AS "lastError",probing FROM timeline_health
+           WHERE retry_at>now() ORDER BY retry_at,source,route,pagination"""
+    ).fetchall()
     selected = args.get("filter", "all")
     watch = _watch_ids(args)
     if selected not in ("all", "retry", "running", "queued") and selected not in STATES:
@@ -535,7 +545,7 @@ def dashboard(db, args, *, private=None):
     running_sources = {"official": 0, "mirror": 0, "pool": 0}
     activity = {"running": 0, "queued": 0, "retrying": 0, "nextRetryAt": None, "nextQueuedAt": None}
     pool_enabled = pool_client.enabled()
-    mirror_enabled = bool(secondary_origin())
+    mirror_enabled = bool(sources.secondary_origin())
     breakdown = {
         "fresh": 0, "continuing": 0, "queuedCooling": 0, "retryCooling": 0, "retryScheduled": 0,
         "retryDue": 0, "queuedDue": 0, "history": 0, "replies": 0, "accounts": 0, "timelines": 0,
@@ -597,8 +607,23 @@ def dashboard(db, args, *, private=None):
           AND h.route=j.payload->>'profileRoute' AND h.pagination=(p.cursor IS NOT NULL)
           AND r.active_provider='fxembed' AND r.mode='timeline' AND r.job_state='ready'"""
     hidden = (mirror_enabled, pool_enabled, *hidden)
-    waits = "greatest(c.retry_at,h.retry_at,public_hold_until(j.payload))"
-    run_after = f"greatest(CASE WHEN r.preferred THEN now() ELSE j.run_after END,{waits})"
+    # Only consult the claim predicates during an official cooldown. Share
+    # the result across totals and rows, counting each eligible job just once.
+    choices = "NULL::text[]"
+    official_limited = "fxembed" in limits or any(row["source"] == "official" for row in route_cooldowns)
+    if official_limited and (
+        (pool_enabled and "fxembed_pool" not in limits) or (mirror_enabled and "fxembed_mirror" not in limits)
+    ):
+        visible += """, alternates AS MATERIALIZED (
+            SELECT job_id,array_agg(DISTINCT provider ORDER BY provider) AS choices
+            FROM (""" + public_sources.ready_alternatives().as_string() + """) eligible GROUP BY job_id)"""
+        cooldowns += """
+          LEFT JOIN alternates alt ON alt.job_id=r.job_id AND r.job_state='ready'
+              AND r.active_provider='fxembed' AND (c.retry_at>now() OR h.retry_at>now())
+              AND public_hold_until(j.payload) IS NULL"""
+        choices = "alt.choices"
+    waits = f"greatest(CASE WHEN {choices} IS NULL THEN greatest(c.retry_at,h.retry_at) END,public_hold_until(j.payload))"
+    run_after = f"greatest(CASE WHEN r.preferred OR {choices} IS NOT NULL THEN now() ELSE j.run_after END,{waits})"
     # Both totals and page selection consume one classification. Clamp the
     # offset in SQL so a shrinking queue never needs a second page request.
     jobs = db.execute(
@@ -669,7 +694,8 @@ def dashboard(db, args, *, private=None):
              j.payload->>'coverageCheck' AS "coverageCheck",
              NULL::timestamptz AS "recheckAfter",
              j.payload ? 'replyQueue' AS "replyQueue", j.payload->'replyExpected' AS "replyExpected",
-             h.retry_at AS "routeCoolingUntil",
+             {choices} AS ready_sources,
+             CASE WHEN {choices} IS NULL THEN h.retry_at END AS "routeCoolingUntil",
              r.updated_at AS "updatedAt",{run_after} AS "runAfter",j.attempts,j.max_attempts AS "maxAttempts",
              task.requested_from AS "requestedFrom",task.requested_until AS "requestedUntil",
              p.state AS progress,coalesce(p.pages,0) pages,p.observed_from AS "observedFrom",p.observed_until AS "observedUntil",
@@ -782,11 +808,11 @@ def dashboard(db, args, *, private=None):
         "pages": pages,
         "interval": interval(),
         "timelineRequests": source_diagnostics.recent()[:16],
-        "officialInterval": public_interval(True),
+        "officialInterval": sources.public_interval(True),
         "sourceWorkers": media_queue.source_workers(),
         "poolWorkers": media_queue.pool_workers() if pool_enabled else 0,
         "poolRpm": pool_client.request_rpm() if pool_enabled else 0,
-        "mirrorInterval": public_interval(False) if mirror_enabled else None,
+        "mirrorInterval": sources.public_interval(False) if mirror_enabled else None,
         "dualSource": mirror_enabled,
         "poolEnabled": pool_enabled,
         "poolArticles": pool_enabled and pool_client.articles_enabled(),
@@ -794,11 +820,7 @@ def dashboard(db, args, *, private=None):
         "providerCoolingUntil": limits.get("fxembed"),
         "mirrorCoolingUntil": limits.get("fxembed_mirror") if mirror_enabled else None,
         "poolCoolingUntil": limits.get("fxembed_pool"),
-        "routeCooldowns": timestamps(db.execute(
-            """SELECT source,route,pagination,retry_at AS "until",level,
-                      last_error_code AS "lastError",probing FROM timeline_health
-               WHERE retry_at>now() ORDER BY retry_at,source,route,pagination"""
-        ).fetchall()),
+        "routeCooldowns": timestamps(route_cooldowns),
         "syncSeconds": max(60, int(os.getenv("ARCHIVE_SYNC_SECONDS", "3600"))),
         "pageBudget": max(1, int(os.getenv("ARCHIVE_PAGES_PER_RUN", "25"))),
         "paidFallback": bool(

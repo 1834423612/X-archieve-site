@@ -36,6 +36,7 @@ CANDIDATES = sql.SQL("""jobs.job_type IN ('timeline','status') AND jobs.payload-
          OR (jobs.job_type='timeline' AND jobs.payload->>'profileRoute'='articles'
              AND coalesce(jobs.payload->>'recoveryRoute','articles')='articles'))
     AND (jobs.last_error_code IS NULL OR jobs.last_error_code ~ '^http_5[0-9]{2}$'
+        OR (jobs.last_error_code='http_429' AND jobs.attempts>0 AND jobs.run_after<=now())
         OR (jobs.job_type='status' AND jobs.last_error_code='issuer_retry'
             AND jobs.payload->'publicReview'->>'job'=jobs.job_id::text
             AND jobs.payload->'publicReview'->'denied' ? 'fxembed'
@@ -55,7 +56,10 @@ JOINS = sql.SQL(""" LEFT JOIN targets pt ON jobs.job_type='timeline' AND pt.hand
         -- The official reader can finish a tab while the pool is cold.
         -- Admit only a forward transition for the verified same owner.
         CASE WHEN jobs.job_type='timeline' AND jobs.payload->'pool'->'uid'=to_jsonb(pt.user_id)
-             AND jobs.payload->'pool'->'paged'='true'::jsonb AND jobs.payload->'pool' ? 'pages'
+             -- Earlier workers also saved a route-scoped listing flag without a page count.
+             AND ((jobs.payload->'pool'->'paged'='true'::jsonb AND jobs.payload->'pool' ? 'pages')
+                  OR (jobs.payload->'pool'->'listing'='true'::jsonb
+                      AND NOT jobs.payload->'pool' ?| ARRAY['paged','next','pages']))
              AND ((jobs.payload->'pool'->>'route'='replies' AND jobs.payload->>'profileRoute'='statuses')
                   OR (jobs.payload->'pool'->>'route' IN ('replies','statuses') AND jobs.payload->>'profileRoute'='media'))
              THEN NULL ELSE jobs.payload->'pool' END AS saved,
@@ -140,7 +144,7 @@ ELIGIBLE = sql.SQL(""" AND (jobs.state='ready' OR jobs.lease_until<now())
                 AND (EXISTS (SELECT FROM provider_cooldowns
                              WHERE provider='fxembed' AND retry_at>now())
                      OR jobs.last_error_code ~ '^http_5[0-9]{2}$'
-                     OR jobs.last_error_code IN ('http_408','ReadTimeoutError','TimeoutError','ConnectTimeoutError',
+                     OR jobs.last_error_code IN ('http_408','http_429','ReadTimeoutError','TimeoutError','ConnectTimeoutError',
                          'ConnectionResetError','ConnectionError','NewConnectionError','NameResolutionError',
                          'ProtocolError','URLError')
                      OR (jobs.state='leased' AND jobs.lease_until<now())))
@@ -193,7 +197,9 @@ def eligible():
     # CANDIDATES already limits error codes to recoverable failures and budgets.
     return ELIGIBLE + sql.SQL(""" AND (subject.route<>'articles' OR
         (subject.stage='listing' AND pt.capture_policy->'original' IS DISTINCT FROM 'false'::jsonb
-         AND (subject.saved ? 'next' OR jobs.last_error_code<>'page_budget' OR NOT EXISTS (
+         AND (subject.saved ? 'next' OR jobs.last_error_code<>'page_budget'
+              OR EXISTS (SELECT FROM provider_cooldowns WHERE provider='fxembed' AND retry_at>now())
+              OR NOT EXISTS (
              SELECT FROM source_progress ap
              WHERE ap.scope=coalesce(jobs.payload->>'scope',jobs.job_id::text)||':fxembed'
                AND (ap.pages>0 OR ap.cursor IS NOT NULL)))))""")

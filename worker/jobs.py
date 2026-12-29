@@ -26,13 +26,14 @@ from . import (
     media_fallback,
     mirror_progress,
     pending,
-    polls,
     personal_imports,
+    polls,
     pool_client,
     pool_progress,
     pool_transfer,
     provider_limit,
     public_recovery,
+    public_sources,
     queue_metrics,
     queue_wakeup,
     reply_queue,
@@ -42,8 +43,21 @@ from . import (
     supervisor,
 )
 from .database import ROOT, connect, migrate
-from .export_jobs import build_export, reap_export_objects, reap_exports, wait_for_export
-from .ingest import FIRST_CAPTURE, LOCK, digest, guard, ingest_page, queue, save_public_profile
+from .export_jobs import (
+    build_export,
+    reap_export_objects,
+    reap_exports,
+    wait_for_export,
+)
+from .ingest import (
+    FIRST_CAPTURE,
+    LOCK,
+    digest,
+    guard,
+    ingest_page,
+    queue,
+    save_public_profile,
+)
 from .media import (
     UpstreamError,
     collect_replica,
@@ -155,27 +169,14 @@ def claim(db, *, lane="all", allow_recovery=True, shared_claim=False, prefer_art
     health_join = health_rank = sql.SQL("")
     provider = sql.SQL("jobs.payload->>'source'")
     due = sql.SQL("((jobs.state='ready' AND run_after<=now()) OR (jobs.state='leased' AND lease_until<now()))")
-    if lane in ("pool", "mirror", "source", "archive", "all"):
-        jobs += mirror_progress.AVAILABLE
     if lane in ("pool", "mirror"):
-        jobs += sql.SQL(""" AND NOT jobs.payload ?| ARRAY['reviewParked','replyCheck']
-            AND coalesce(jobs.last_error_code,'') NOT IN ('profile_suspected','profile_suspended')""")
-    if lane in ("mirror", "source", "archive", "all") and pool_client.enabled():
-        jobs += pool_transfer.available()
-    if lane == "pool":
-        active += pool_progress.RECENT
-        health_join, health_rank = pool_progress.JOINS, pool_progress.RANK
-        due = sql.SQL("TRUE") + pool_progress.eligible()
-        provider = sql.SQL("'fxembed_pool'")
-    elif lane == "mirror":
-        health_join, health_rank = mirror_progress.JOINS, mirror_progress.RANK
-        due = sql.SQL("TRUE") + mirror_progress.ELIGIBLE
-        if queue_metrics.defer_mirror_first_read():
-            # Allow pinned pages, explicit reviews and outage handoffs.
-            due += sql.SQL(""" AND (jobs.job_type<>'status' OR cp.cursor IS NOT NULL
-                OR avail.blocked OR jobs.last_error_code='source_check')""")
-        provider = sql.SQL("'fxembed_mirror'")
+        history, health_join, health_rank, due, provider, extra = public_sources.alternate(lane)
+        active += history
+        jobs += extra
     elif lane in ("source", "archive", "all"):
+        jobs += mirror_progress.AVAILABLE
+        if pool_client.enabled():
+            jobs += pool_transfer.available()
         if secondary_origin():
             provider = sql.SQL("CASE WHEN {} THEN 'fxembed_mirror' ELSE jobs.payload->>'source' END").format(
                 mirror_progress.PINNED
@@ -200,12 +201,10 @@ def claim(db, *, lane="all", allow_recovery=True, shared_claim=False, prefer_art
                      'id:'||coalesce(jobs.payload->>'anchorUserId',jobs.payload->>'userId')]
                      THEN 1 ELSE 0 END
             END,""")
-    due = handoff.eligible(lane, due)
+    due = public_sources.eligible(lane, due, provider)
     if lane in ("download", "all", "archive") and edge_media.configured():
         jobs += sql.SQL(""" AND (jobs.job_type<>'download' OR NOT EXISTS (
             SELECT FROM provider_cooldowns WHERE provider='cf_ingest' AND retry_at>now()))""")
-    if lane in ("source", "archive", "all", "mirror", "pool"):
-        jobs += source_review.eligible(provider)
     # The download predicate and sort key match jobs_download_claim_idx.
     # Source-only conditions involving now() would force a full backlog sort.
     group_rank = reply_rank = article_rank = sql.SQL("")
@@ -230,9 +229,9 @@ def claim(db, *, lane="all", allow_recovery=True, shared_claim=False, prefer_art
         reply_rank += sql.SQL("""
             WHEN jobs.job_type='status' AND jobs.payload->'pool' ? 'next'
             AND jobs.run_after<=now()-interval '30 seconds' THEN least(priority,99)""")
-    eligible = sql.SQL("""FROM jobs {} WHERE {} AND attempts<max_attempts AND {}
-          AND NOT EXISTS (SELECT FROM provider_cooldowns WHERE provider={}
-                          AND retry_at>now())""").format(health_join, jobs, due, provider)
+    eligible = sql.SQL("FROM jobs {} WHERE {} AND attempts<max_attempts AND {}").format(
+        health_join, jobs, due
+    )
     order = sql.SQL("""{}
           CASE
             WHEN jobs.payload->>'forceNext'='single' THEN least(priority,70)
@@ -309,14 +308,15 @@ def release(db, j, state, delay=0, error=None, reset=False, *, partial=False, up
     if "publicReview" in j["payload"] and (not error or error == "page_budget"):
         db.execute("UPDATE jobs SET payload=payload-'publicReview' WHERE job_id=%s", (j["job_id"],))
         j["payload"].pop("publicReview", None)
-    # Spend the submission boost at the first page boundary. Later pages
-    # yield to new heads but still precede routine conversation rechecks.
+    # A failed read is not a saved page. Keep the boost for a compatible
+    # reader taking over the first capture, even after an explicit wait.
+    saved_page = not error or error == "page_budget"
     db.execute(
         """UPDATE jobs SET state=%s,lease_owner=NULL,lease_until=NULL,run_after=now()+make_interval(secs=>%s),
-                  priority=CASE WHEN priority=%s AND job_type IN ('status','timeline') THEN 100 ELSE priority END,
+                  priority=CASE WHEN priority=%s AND %s AND job_type IN ('status','timeline') THEN 100 ELSE priority END,
                   attempts=CASE WHEN %s THEN 0 ELSE attempts END,last_error_code=%s,updated_at=now()
                   WHERE job_id=%s""",
-        (state, delay, FIRST_CAPTURE, reset, error, j["job_id"]),
+        (state, delay, FIRST_CAPTURE, saved_page, reset, error, j["job_id"]),
     )
     if check_reply:
         public_recovery.finish_unavailable_replies(db, j["job_id"])
@@ -1407,7 +1407,17 @@ def collect_page(db, j, *, early_profile=False):
 
 def _first_pool_listing(db, job, payload, uid, route, items, token, saved, previous, verified):
     """Let a verified first walk finish on the pool. Never close another walk."""
-    if (not verified or route not in ("replies", "media") or job["last_error_code"]
+    # A failed head without an official checkpoint may finish on a verified
+    # pool walk. Admission still owns the target hold and the retry deadline.
+    error = job["last_error_code"]
+    permit = payload.get("publicHandoff") or {}
+    if error and not (
+        (permit.get("job") == job["job_id"] and permit.get("error") == error
+         and permit.get("failed") == provider_limit.OFFICIAL)
+        or (error == "http_429" and job["attempts"] > 0)
+    ):
+        return False
+    if (not verified or route not in ("replies", "media")
             or payload.get("recent") or payload.get("backlog") or payload.get("recoveryRoute")
             or payload.get("publicReview") or payload.get("anchorPostId")
             or (job["priority"] != FIRST_CAPTURE and not previous.get("primary"))):
@@ -1508,7 +1518,8 @@ def process_mirror(db, j, *, pool=False):
             )
             items = owned_timeline(rows, uid, with_replies=variant == "replies")
     except UpstreamError as exc:
-        if pool or source_review.current(j) or getattr(exc, "generic_forbidden", False):
+        if (pool or source_review.current(j) or getattr(exc, "generic_forbidden", False)
+                or getattr(exc, "provider_only", False)):
             raise
         if exc.status in (401, 402, 403):
             exc.provider = "fxembed_mirror"
@@ -1841,15 +1852,18 @@ def return_pool_lease(db, j, exc):
         release(db, j, "paused", delay=delay or 60, error=f"http_{status}" if status else "pool_restricted")
         return
     if isinstance(exc, provider_limit.Waiting):
-        saved = p.setdefault("pool", {})
-        saved.pop("holdUntil", None)
-        saved["retryAt"] = exc.until.timestamp()
+        # A shared probe can succeed before its lease expires. Only a local
+        # busy signal (no shared gate) needs a deadline on the pool ticket.
+        if saved := p.get("pool"):
+            saved.pop("holdUntil", None)
+        if not exc.shared:
+            p.setdefault("pool", {})["retryAt"] = exc.until.timestamp()
     else:
         transient = status == 408 or (status is not None and status >= 500) or isinstance(
             exc, (OSError, urllib3.exceptions.HTTPError)
         )
         p["pool"] = pool_transfer.interrupted(
-            p.get("pool", {}), phase, transient, status == 429 or delay > 0,
+            p.get("pool", {}), phase, transient, status == 429 or (status != 401 and delay > 0),
         )
         if (phase == "status" and p.get("replyQueue") and status == 404 and not delay
                 and not getattr(exc, "pool_blocked", False)):
@@ -1882,6 +1896,14 @@ def handle_failure(db, j, exc):
             (exc.retry_after, j["job_id"]),
         )
         return
+    # A provider-wide quota is already gated durably. Return the lease
+    # exactly as for a request blocked at admission. Preserve explicit waits,
+    # refusals and any source's own cursor rather than conflating them.
+    if (
+        j["job_type"] in ("timeline", "status") and j["payload"].get("source") == "fxembed"
+        and getattr(exc, "provider_until", None) and getattr(exc, "limit_recorded", False)
+    ):
+        exc = provider_limit.Waiting(exc.provider_until, exc.provider, shared=True)
     if j.get("_poolTried"):
         j["payload"].setdefault("pool", {})[j["_poolTried"]] = True
         persist_pool_attempt(db, j)
@@ -1931,7 +1953,7 @@ def handle_failure(db, j, exc):
         if handoff.carry_unused(j, exc):
             db.execute("UPDATE jobs SET payload=payload||%s WHERE job_id=%s",
                        (Jsonb({"publicHandoff": j["payload"]["publicHandoff"]}), j["job_id"]))
-        until = None if j.get("_mirrorLease") or exc.provider == "fxembed_mirror" else exc.until
+        until = None if exc.shared or j.get("_mirrorLease") or exc.provider == "fxembed_mirror" else exc.until
         if (
             until and j["payload"].get("source") == "fxembed"
             and (secondary_origin() or pool_client.enabled())

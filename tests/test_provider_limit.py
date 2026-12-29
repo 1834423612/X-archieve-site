@@ -7,7 +7,7 @@ from unittest.mock import call, patch
 
 from worker import jobs, provider_limit, sources
 from worker.database import connect
-from worker.ingest import queue
+from worker.ingest import FIRST_CAPTURE, queue
 from worker.media import UpstreamError
 
 
@@ -103,6 +103,133 @@ class ProviderLimit(TestCase):
 
     def expire(self):
         self.db.execute("UPDATE provider_cooldowns SET retry_at=now()-interval '1 second'")
+
+    def first(self, lane="source"):
+        queue(self.db, "status", "first", {"id": "11", "source": "fxembed"}, priority=FIRST_CAPTURE)
+        job = jobs.claim(self.db, lane=lane)
+        self.assertIsNotNone(job)
+        job["_poolLease"] = lane == "pool"
+        return job
+
+    @patch("worker.pool_client.enabled", return_value=True)
+    def test_external_quota_hands_off_without_spending_first_capture(self, _):
+        for status, headers, body in (
+            (429, {}, {"code": 429}),
+            (429, {}, ""),
+            (429, {}, "Too Many Requests"),
+            (200, {}, {"errors": [{"code": 88, "message": "Rate limit exceeded"}]}),
+            (429, {"RateLimit-Remaining": "0", "RateLimit-Reset": "120"}, {}),
+            (503, {}, "Error code: 1027"),
+        ):
+            with self.subTest(status=status, body=body), self.db.transaction(force_rollback=True):
+                initial = self.first()
+                self.respond(status, headers, body)
+                if isinstance(body, str):
+                    self.response.read.return_value = body.encode()
+                with self.assertRaises(UpstreamError) as caught:
+                    jobs.process(self.db, initial)
+                jobs.handle_failure(self.db, initial, caught.exception)
+                self.assertGreater(self.remaining(), 0)
+                self.assertIsNone(jobs.claim(self.db, lane="source"))
+                moved = jobs.claim(self.db, lane="pool")
+                self.assertIsNotNone(moved)
+                self.assertEqual((moved["job_id"], moved["priority"], moved["attempts"]),
+                                 (initial["job_id"], FIRST_CAPTURE, 1))
+                self.assertIsNone(self.db.execute("SELECT 1 FROM public_target_holds").fetchone())
+
+    @patch("worker.pool_client.enabled", return_value=True)
+    def test_explicit_wait_and_private_response_are_not_budget_handoffs(self, _):
+        for headers, body in (
+            ({"Retry-After": "80"}, {"code": 429}),
+            ({}, {"code": 429, "retryAfter": 66}),
+            ({}, {"code": 429, "errors": [{"code": 88, "retry_after": 65}]}),
+            ({}, {"code": 429, "reason": "protected"}),
+            ({}, {"code": 429, "message": "Login required"}),
+            ({}, {"code": 429, "profile": {"protected": True}}),
+        ):
+            with self.subTest(body=body), self.db.transaction(force_rollback=True):
+                initial = self.first()
+                self.respond(429, headers, body)
+                with self.assertRaises(UpstreamError) as caught:
+                    jobs.process(self.db, initial)
+                jobs.handle_failure(self.db, initial, caught.exception)
+                self.assertIsNotNone(self.db.execute("SELECT 1 FROM public_target_holds").fetchone())
+                self.assertIsNone(jobs.claim(self.db, lane="pool"))
+
+    @patch("worker.pool_client.enabled", return_value=True)
+    def test_cooling_pool_yields_head_and_can_reclaim_after_budget_reset(self, _):
+        initial = self.first("pool")
+        self.respond(429, body={"code": 429})
+        with self.assertRaises(UpstreamError) as caught:
+            self.send(sources.pool_client.ORIGIN)
+        jobs.handle_failure(self.db, initial, caught.exception)
+        self.assertIsNone(jobs.claim(self.db, lane="pool"))
+        official = jobs.claim(self.db, lane="source")
+        self.assertIsNotNone(official)
+        self.assertEqual(official["priority"], FIRST_CAPTURE)
+        self.expire()
+        jobs.handle_failure(self.db, official, UpstreamError(503))
+        moved = jobs.claim(self.db, lane="pool")
+        self.assertIsNotNone(moved)
+        self.assertEqual((moved["job_id"], moved["priority"]), (initial["job_id"], FIRST_CAPTURE))
+
+    @patch("worker.pool_client.enabled", return_value=True)
+    def test_pool_retry_after_does_not_mark_the_initial_page_finished(self, _):
+        initial = self.first("pool")
+        self.respond(429, headers={"Retry-After": "55"}, body={"code": 429})
+        with self.assertRaises(UpstreamError) as caught:
+            self.send(sources.pool_client.ORIGIN)
+        jobs.handle_failure(self.db, initial, caught.exception)
+        self.assertIsNone(jobs.claim(self.db, lane="source"))
+        self.assertIsNone(jobs.claim(self.db, lane="pool"))
+        self.db.execute("UPDATE public_target_holds SET retry_at=now()-interval '1 second'")
+        self.expire()
+        next_page = jobs.claim(self.db, lane="pool")
+        self.assertIsNotNone(next_page)
+        self.assertEqual((next_page["job_id"], next_page["priority"]), (initial["job_id"], FIRST_CAPTURE))
+
+    @patch("worker.pool_client.enabled", return_value=True)
+    def test_shared_wait_preserves_both_issuers_positions(self, _):
+        ticket = "p1." + "a" * 66
+        queue(self.db, "status", "two", {
+            "id": "81", "scope": "two", "source": "fxembed",
+            "pool": {"post": "81", "ranking": "likes", "pages": 2, "next": ticket, "paged": True,
+                     "holdUntil": 4_000_000_000},
+        })
+        self.db.execute("""INSERT INTO source_progress(scope,state,cursor,pages,endpoint)
+                           VALUES ('two:fxembed','in_progress','anon-position',3,'fxembed-v2-conversation')""")
+        pool = jobs.claim(self.db, lane="pool")
+        pool["_poolLease"] = True
+        jobs.handle_failure(self.db, pool, provider_limit.pacing_wait(100, provider_limit.POOL))
+        ordinary = jobs.claim(self.db, lane="source")
+        self.assertEqual(ordinary["payload"]["pool"]["next"], ticket)
+        self.assertNotIn("holdUntil", ordinary["payload"]["pool"])
+        self.expire()
+        self.respond(429, body={"code": 429})
+        with self.assertRaises(UpstreamError) as caught:
+            self.send()
+        jobs.handle_failure(self.db, ordinary, caught.exception)
+        reclaimed = jobs.claim(self.db, lane="pool")
+        self.assertEqual(reclaimed["payload"]["pool"]["next"], ticket)
+        saved = self.db.execute("SELECT cursor,pages FROM source_progress WHERE scope='two:fxembed'").fetchone()
+        self.assertEqual(saved, {"cursor":"anon-position", "pages":3})
+
+    @patch("worker.pool_client.enabled", return_value=True)
+    def test_local_pacing_is_not_a_target_wait(self, _):
+        initial = self.first()
+        wait = provider_limit.pacing_wait(45, provider_limit.OFFICIAL)
+        jobs.handle_failure(self.db, initial, wait)
+        self.assertIsNone(jobs.claim(self.db, lane="source"))
+        moved = jobs.claim(self.db, lane="pool")
+        self.assertIsNotNone(moved)
+        self.assertEqual((moved["job_id"], moved["attempts"]), (initial["job_id"], 1))
+        self.http.assert_not_called()
+
+    @patch("worker.pool_client.enabled", return_value=True)
+    def test_failed_initial_page_keeps_boost_until_saved(self, _):
+        initial = self.first()
+        jobs.handle_failure(self.db, initial, UpstreamError(500))
+        self.assertEqual(jobs.claim(self.db, lane="pool")["priority"], FIRST_CAPTURE)
 
     def test_429_without_hint_stops_all_lanes_and_backs_off_only_once_per_probe(self):
         self.respond(429)

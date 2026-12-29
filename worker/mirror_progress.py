@@ -10,8 +10,9 @@ from .sources import secondary_origin
 # A timeline supplement is not an attempt on the official checkpoint. An exact
 # public post, on the other hand, is a complete request with its normal budget.
 CANDIDATES = sql.SQL("""jobs.job_type IN ('timeline','status') AND payload->>'source'='fxembed'
-    AND jobs.state='ready' AND NOT payload ?| ARRAY['anchorPostId','privateUid','mark']
+    AND jobs.state='ready' AND NOT payload ?| ARRAY['anchorPostId','privateUid','mark','loginRequired','requiresLogin']
     AND (jobs.last_error_code IS NULL OR jobs.last_error_code ~ '^http_5[0-9]{2}$'
+        OR (jobs.last_error_code='http_429' AND jobs.attempts>0 AND jobs.run_after<=now())
         OR jobs.last_error_code IN ('route_cooling','http_408','page_budget','invalid_response','source_check',
            'ReadTimeoutError','TimeoutError','ConnectTimeoutError','ConnectionResetError',
            'ConnectionError','NewConnectionError','NameResolutionError','ProtocolError','URLError'))""")

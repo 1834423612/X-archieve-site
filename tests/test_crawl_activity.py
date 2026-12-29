@@ -58,6 +58,50 @@ class CrawlActivityTests(TestCase):
             self.assertEqual(self.client.get("/api/crawl", query_string={"watch": bad}).status_code, 400)
 
     @patch("worker.crawl.pool_client.enabled", return_value=True)
+    def test_ready_sources_during_official_cooldown_match_claim_without_stealing_a_job(self, enabled):
+        self.db.execute("INSERT INTO targets(handle,source,state) VALUES ('fresh','fxembed','syncing')")
+        queue(self.db, "timeline", "fresh", {"source": "fxembed", "handle": "fresh"})
+        for key in ("20", "21", "22", "23"):
+            self.status(key)
+        self.db.execute("UPDATE jobs SET run_after=now()+interval '3 minutes' WHERE dedupe_key='22'")
+        self.db.execute("""UPDATE jobs SET payload=payload||'{"pool":{"status":true,"paged":true}}'::jsonb
+                           WHERE dedupe_key='23'""")
+        self.db.execute("INSERT INTO provider_cooldowns VALUES ('fxembed',now()+interval '10 minutes')")
+        self.db.execute("INSERT INTO public_target_holds VALUES ('fxembed','post:21',now()+interval '15 minutes')")
+        data = self.dashboard()
+        rows = {job["target"]: job for job in data["jobs"]}
+        self.assertEqual((data["breakdown"]["queuedDue"], data["breakdown"]["queuedCooling"]), (2, 3))
+        self.assertEqual(data["activity"]["nextQueuedAt"], self.now.isoformat())
+        self.assertEqual(data["runningSources"]["pool"], 0)
+        for name in ("fresh", "20"):
+            self.assertEqual(rows[name]["readySources"], ["pool"])
+            self.assertEqual(rows[name]["queueStage"], "new")
+            self.assertEqual(rows[name]["runAfter"], self.now.isoformat())
+        for name in ("21", "22", "23"):
+            self.assertFalse(rows[name]["readySources"])
+            self.assertEqual(rows[name]["queueStage"], "cooling")
+        self.assertTrue(rows["21"]["targetLimited"])
+        self.assertEqual(rows["21"]["runAfter"], (self.now+timedelta(minutes=15)).isoformat())
+        self.db.execute("INSERT INTO provider_cooldowns VALUES ('fxembed_pool',now()+interval '1 minute')")
+        self.assertEqual(self.dashboard()["breakdown"]["queuedCooling"], 5)
+        self.db.execute("DELETE FROM provider_cooldowns WHERE provider='fxembed_pool'")
+        taken = claim(self.db, lane="pool", pool_slots=6)
+        self.assertEqual({j["dedupe_key"] for j in taken}, {"20", "fresh"})
+
+    @patch("worker.crawl.pool_client.enabled", return_value=True)
+    def test_alternate_on_route_cooling_is_counted_once_and_not_reported_as_running(self, enabled):
+        self.db.execute("INSERT INTO targets(handle,user_id,source,state) VALUES ('folio','9','fxembed','syncing')")
+        queue(self.db, "timeline", "folio", {"source": "fxembed", "handle": "folio", "profileRoute": "statuses"})
+        self.db.execute("""INSERT INTO timeline_health(source,route,pagination,retry_at)
+                           VALUES ('official','statuses',false,now()+interval '10 minutes')""")
+        data = self.dashboard(filter="queued")
+        self.assertEqual(data["breakdown"]["queuedDue"], 1)
+        self.assertEqual(data["breakdown"]["queuedCooling"], 0)
+        self.assertIsNone(data["jobs"][0]["routeCoolingUntil"])
+        self.assertEqual(data["jobs"][0]["readySources"], ["pool"])
+        self.assertEqual(data["currentWork"], {})
+
+    @patch("worker.crawl.pool_client.enabled", return_value=True)
     def test_pool_continuation_beats_stale_error_and_official_cooldown(self, enabled):
         queue(self.db, "timeline", "old", {"source": "fxembed", "handle": "folio", "profileRoute": "statuses",
               "scope": "old", "anchorUserId": "9", "pool": {"uid":"9","route":"statuses",

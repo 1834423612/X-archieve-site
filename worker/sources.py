@@ -220,9 +220,7 @@ def pace(endpoint):
                     provider = (
                         provider_limit.OFFICIAL if endpoint.startswith(OFFICIAL + "/") else provider_limit.MIRROR
                     )
-                raise provider_limit.Waiting(
-                    datetime.now(UTC) + timedelta(seconds=delay), provider
-                )
+                raise provider_limit.pacing_wait(delay, provider)
             if delay > 0:
                 time.sleep(delay)
             with _pace_lock:
@@ -494,7 +492,6 @@ def _request_json(endpoint, params, headers, attempt=None):
         ) as response:
             if attempt:
                 attempt.headers(response.status, response.headers)
-                attempt.pool_blocked = any(k.lower() == "retry-after" for k in response.headers)
                 if (
                     attempt.provider == provider_limit.POOL and response.status == 503
                     and not (attempt.delay or attempt.exhausted or attempt.pool_blocked)
@@ -514,8 +511,12 @@ def _request_json(endpoint, params, headers, attempt=None):
                 if attempt:
                     try:
                         raw_error = response.read(16384)
+                        if response.status == 429 and raw_error.strip().lower() in (
+                            b"", b"too many requests", b"rate limit exceeded"
+                        ):
+                            raise attempt.quota_error(attempt.reset_hint)
                         if wait := daily_wait(response.status, raw_error):
-                            raise UpstreamError(429, wait)
+                            raise attempt.quota_error(wait)
                         reason = json.loads(raw_error)
                     except (TypeError, ValueError, RecursionError):
                         reason = None
@@ -1040,10 +1041,14 @@ def resolve_account(source, name):
     return identifier(profile.get("id"))
 
 
-def single_public_status(target):
+def single_public_status(target, *, secondary=False):
     """Read only the requested post and its quote, without conversation pagination."""
     identifier(target)
     origin = pool_client.ORIGIN if _pool_mode.get() == "primary" else OFFICIAL
+    if secondary:
+        origin = secondary_origin()
+        if not origin:
+            raise SourceError("Secondary disabled", "profile_origin_invalid")
     with _public_origin(origin):
         path = "2/status/"
         if origin == pool_client.ORIGIN:

@@ -510,9 +510,7 @@ function JobNotice({ job, status, earliest, canRetry }) {
             ? sourceName(job.requestSource)
             : "当前来源"}
           {status === "cooling" ? "接口冷却" : "限流"}
-          {job.targetLimited || (job.mode === "status" && job.pages > 0)
-            ? "，恢复后自动继续"
-            : "，可由其他来源接手。原断点恢复后自动继续"}
+          ，恢复后自动继续
         </span>
         {earliest && (
           <span className="text-secondary">
@@ -882,6 +880,11 @@ export function JobRow({
         {job.state === "succeeded" &&
           !job.replyState &&
           states[job.progress] && <p>{states[job.progress]}</p>}
+        {job.state === "ready" && !!job.readySources?.length && (
+          <p className="mt-1 text-secondary">
+            共享队列 · {job.readySources.map(sourceName).join("、")}可接手
+          </p>
+        )}
         <JobNotice job={job} status={status} earliest={earliest} canRetry={canRetry} />
         {canVerifyAuthor(job) && (
           <VerifyAuthor handle={job.target} busy={busy} act={act} />
@@ -948,7 +951,6 @@ export function JobRow({
 
 export function TargetRow({
   onPolicyChange,
-  dualSource,
   target,
   busy,
   act,
@@ -981,7 +983,6 @@ export function TargetRow({
         trailing={
           <State
             value={suspended ? "suspended" : limited ? "limited" : target.state}
-            source={dualSource && "官方"}
           />
         }
       >

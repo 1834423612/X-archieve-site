@@ -1,7 +1,7 @@
 """Read budget and page consistency under a changing collection queue."""
 
 from unittest import TestCase
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from worker import crawl
 from worker.database import connect
@@ -31,6 +31,32 @@ class DashboardReadTests(TestCase):
             # A per-job lookup in the full progress table used to run even
             # for every completed conversation not shown on the current page.
             self.assertNotIn("LEFT JOIN source_progress sp ON sp.scope=t.scope", query)
+
+    def test_alternate_sources_share_one_read_without_double_counting(self):
+        db = connect()
+        self.addCleanup(db.close)
+        self.addCleanup(db.rollback)
+        self.enterContext(patch("worker.pool_client.enabled", return_value=True))
+        self.enterContext(patch("worker.sources.secondary_origin", return_value="https://example.invalid"))
+        for key in range(1, crawl.PAGE_SIZE + 3):
+            queue(db, "status", str(key), {"source": "fxembed", "id": str(key)})
+        observed = Mock(wraps=db)
+        with patch("worker.public_sources.ready_alternatives") as eligibility:
+            crawl.dashboard(observed, {}, private=[])
+            eligibility.assert_not_called()
+        reads = observed.execute.call_count
+        observed.reset_mock()
+        db.execute("INSERT INTO provider_cooldowns VALUES ('fxembed',now()+interval '10 minutes')")
+        result = crawl.dashboard(observed, {}, private=[])
+        self.assertEqual(observed.execute.call_count, reads)
+        self.assertEqual(result["breakdown"]["queuedDue"], crawl.PAGE_SIZE + 2)
+        self.assertEqual(result["breakdown"]["queuedCooling"], 0)
+        self.assertEqual(len(result["jobs"]), crawl.PAGE_SIZE)
+        for row in result["jobs"]:
+            self.assertEqual(row["readySources"], ["mirror", "pool"])
+            self.assertIsNone(row["requestSource"])
+        for call in observed.execute.call_args_list:
+            self.assertNotRegex(str(call.args[0]).upper(), r"FOR (?:NO KEY )?UPDATE|PG_ADVISORY")
 
     def test_partial_lookup_agrees_with_per_job_policy(self):
         from worker import pending

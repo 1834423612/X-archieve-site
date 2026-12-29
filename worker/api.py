@@ -423,7 +423,10 @@ def crawl_preview():
         abort(403)
     with reader_connection() as db:
         author = capture_plan.existing(db, kind, target)
-    return {"author": author or capture_plan.preview(kind, target)}
+        if author:
+            return {"author": author}
+        readers = capture_plan.preview_readers(db, kind, target)
+    return {"author": capture_plan.preview(kind, target, readers)}
 
 
 def _notify_capture(summary):

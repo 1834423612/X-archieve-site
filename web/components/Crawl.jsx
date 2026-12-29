@@ -491,10 +491,14 @@ export function Crawl({ onChange }) {
     Date.parse(dashboard.poolCoolingUntil) > Date.now()
       ? dashboard.poolCoolingUntil
       : null;
-  const allWaiting =
-    providerUntil &&
-    (!dashboard.dualSource || mirrorUntil) &&
-    (!dashboard.poolEnabled || poolUntil);
+  const publicCooldowns = [
+    providerUntil,
+    ...(dashboard?.dualSource ? [mirrorUntil] : []),
+    ...(dashboard?.poolEnabled ? [poolUntil] : []),
+  ];
+  const allWaiting = publicCooldowns.every(Boolean)
+    ? publicCooldowns.reduce((a, b) => Date.parse(a) < Date.parse(b) ? a : b)
+    : null;
   function paginate(next) {
     setView({ ...view, page: next });
     toolbar.current?.scrollIntoView({ block: "start" });
@@ -739,8 +743,7 @@ export function Crawl({ onChange }) {
                     onPolicyChange={() => refresh()}
                     key={target.handle}
                     target={target}
-                    providerUntil={providerUntil}
-                    dualSource={data.dualSource}
+                    providerUntil={allWaiting}
                     openPrivate={openPrivate(target)}
                     busy={busy}
                     act={act}
@@ -758,11 +761,13 @@ export function Crawl({ onChange }) {
                     busy={busy}
                     act={act}
                     providerUntil={
-                      job.requestSource === "pool"
-                        ? poolUntil
-                        : job.requestSource === "mirror"
-                          ? mirrorUntil
-                          : providerUntil
+                      job.readySources?.length
+                        ? null
+                        : job.requestSource === "pool"
+                          ? poolUntil
+                          : job.requestSource === "mirror"
+                            ? mirrorUntil
+                            : providerUntil
                     }
                   />
                 ))}

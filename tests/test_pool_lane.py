@@ -55,6 +55,12 @@ class PoolLane(TestCase):
             VALUES ('articles:fxembed','in_progress','official-only',2)""")
         self.db.execute("UPDATE jobs SET last_error_code='http_500' WHERE dedupe_key='articles'")
 
+    def test_articles_can_move_to_pool_during_official_cooldown(self):
+        self.article_sweep()
+        self.db.execute("UPDATE jobs SET last_error_code='page_budget' WHERE dedupe_key='articles'")
+        self.db.execute("INSERT INTO provider_cooldowns VALUES ('fxembed',now()+interval '1 hour')")
+        self.assertEqual(self.take()["dedupe_key"], "articles")
+
     def test_pool_does_not_restart_a_progressing_official_article_scan(self):
         self.article_sweep()
         for reason in (None, "page_budget"):
@@ -163,6 +169,25 @@ class PoolLane(TestCase):
         self.assertEqual((next_job["job_id"], next_job["attempts"]), (first["job_id"], 1))
         self.assertEqual(next_job["payload"]["pool"]["added"], 1)
 
+    def test_legacy_unpaged_reply_marker_does_not_block_a_different_public_tab(self):
+        self.db.execute("INSERT INTO targets(handle,user_id,source,state) VALUES ('folio','9','fxembed','syncing')")
+        queue(self.db, "timeline", "history", {
+            "source": "fxembed", "handle": "folio", "userId": "9", "profileRoute": "statuses",
+            "scope": "history", "pool": {"uid": "9", "route": "replies", "listing": True},
+        })
+        self.db.execute("""INSERT INTO source_progress(scope,cursor,pages,state)
+            VALUES ('history:fxembed','preserved',6,'in_progress')""")
+        self.db.execute("""INSERT INTO timeline_health(source,route,pagination,retry_at)
+            VALUES ('official','statuses',true,now()+interval '1 hour')""")
+        self.assertIsNone(jobs.claim(self.db, lane="source"))
+        self.transport.return_value = {"results": [POST]}
+        self.run_lease(self.take())
+        self.assertNotIn("pool_page", self.transport.call_args.args[1])
+        self.assertNotIn("with_replies", self.transport.call_args.args[1])
+        self.assertEqual(self.transport.call_args.args[0], pool_client.ORIGIN + "/2/profile/id:9/statuses")
+        self.assertEqual(self.db.execute("SELECT cursor FROM source_progress").fetchone()["cursor"], "preserved")
+        self.assertIsNone(jobs.claim(self.db, lane="pool"))
+
     def test_old_listing_cannot_block_another_tab_or_supply_its_ticket(self):
         self.db.execute("INSERT INTO targets(handle,user_id,source,state) VALUES ('folio','9','fxembed','syncing')")
         queue(self.db, "timeline", "history", {
@@ -218,6 +243,42 @@ class PoolLane(TestCase):
         self.assertEqual(self.db.execute("SELECT pages,cursor FROM source_progress").fetchone(),
                          {"pages":3, "cursor":None})
         self.assertEqual(self.transport.call_count, 4)
+
+    def test_pool_finishes_first_account_after_official_head_failure(self):
+        for failure in (UpstreamError(503), TimeoutError()):
+            with self.subTest(failure=failure), self.db.transaction(force_rollback=True):
+                enqueue(self.db, [("handle", "folio")])
+                old = jobs.claim(self.db, lane="source")
+                jobs.handle_failure(self.db, old, failure)
+                self.db.execute("INSERT INTO provider_cooldowns VALUES ('fxembed',now()+interval '5 minutes')")
+                self.transport.side_effect = [
+                    {"user": {**AUTHOR, "statuses": 2}},
+                    {"results": [POST], "poolPage": "p1." + "q" * 65},
+                    {"results": [{**POST, "id": "9"}]},
+                    {"results": []},
+                ]
+                for _ in range(3):
+                    self.run_lease(self.take())
+                media = self.take()
+                self.assertEqual((media["job_id"], media["payload"]["profileRoute"]), (old["job_id"], "media"))
+                self.run_lease(media)
+                self.assertEqual(self.db.execute("SELECT state FROM jobs WHERE job_id=%s",
+                                                 (old["job_id"],)).fetchone()["state"], "succeeded")
+                self.assertEqual(self.db.execute("SELECT pages,cursor FROM source_progress").fetchone(),
+                                 {"pages": 3, "cursor": None})
+
+    def test_pool_head_after_transport_failure_never_closes_an_official_checkpoint(self):
+        enqueue(self.db, [("handle", "folio")])
+        old = jobs.claim(self.db, lane="source")
+        jobs.handle_failure(self.db, old, UpstreamError(503))
+        self.db.execute("""INSERT INTO source_progress(scope,state,cursor,pages)
+                           VALUES (%s,'in_progress','official',2)""", (old["payload"]["scope"] + ":fxembed",))
+        self.transport.side_effect = [{"user": AUTHOR}, {"results": [POST]}]
+        self.run_lease(self.take())
+        self.run_lease(self.take())
+        self.assertIsNone(jobs.claim(self.db, lane="pool"))
+        self.assertEqual(self.db.execute("SELECT state,pages,cursor FROM source_progress").fetchone(),
+                         {"state": "in_progress", "pages": 2, "cursor": "official"})
 
     def test_unreliable_empty_pool_list_does_not_claim_full_coverage(self):
         enqueue(self.db, [("handle", "folio")])

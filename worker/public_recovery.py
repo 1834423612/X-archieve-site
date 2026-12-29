@@ -2,18 +2,14 @@
 
 from psycopg import sql
 
-from . import pool_client
+from . import pool_client, public_sources
 from .ingest import guard
 from .sources import secondary_origin
 
 
 def conversation_wait():
     """Earliest available source for a new public conversation without a cursor."""
-    sources = ["fxembed"]
-    if secondary_origin():
-        sources.append("fxembed_mirror")
-    if pool_client.enabled():
-        sources.append("fxembed_pool")
+    sources = public_sources.providers("conversation")
     return sql.SQL("""(SELECT min(retry_at) FROM provider_cooldowns
         WHERE provider = ANY({}::text[]) AND retry_at>now() HAVING count(*)={})""").format(
         sql.Literal(sources), sql.Literal(len(sources))
@@ -161,9 +157,17 @@ def resume_checkpoints(db):
                    (j.last_error_code IN ('repeated_page','repeated_cursor','invalid_cursor')
                     AND NOT j.payload ? 'cursorProbe'))
               AND public_hold_until(j.payload) IS NULL
-              AND NOT EXISTS (SELECT FROM provider_cooldowns WHERE retry_at>now()
+              AND (NOT EXISTS (SELECT FROM provider_cooldowns WHERE retry_at>now()
                   AND provider=CASE WHEN {mirror_enabled} AND j.job_type='status' AND j.payload->>'mirrorCursor'='true'
                       AND p.cursor IS NOT NULL THEN 'fxembed_mirror' ELSE 'fxembed' END)
+                  OR (j.last_error_code='page_budget'
+                      AND NOT j.payload ?| ARRAY['anchorPostId','loginRequired','requiresLogin','reviewParked','replyCheck']
+                      AND ((j.job_type='timeline' AND j.payload->>'profileRoute' IN ('replies','statuses','media')
+                            AND {all_wait} IS NULL)
+                        OR ({pool_enabled} AND (j.job_type='status' AND p.endpoint='fxembed-v2-conversation'
+                               OR ({pool_articles} AND j.job_type='timeline' AND j.payload->>'profileRoute'='articles'))
+                            AND NOT EXISTS (SELECT FROM provider_cooldowns
+                                WHERE provider='fxembed_pool' AND retry_at>now())))))
               AND ((j.job_type='timeline' AND j.payload->>'backlog'='true' AND p.cursor IS NOT NULL
                     AND {}
                     AND NOT EXISTS (
@@ -187,7 +191,11 @@ def resume_checkpoints(db):
                 THEN interval '1 minute' ELSE interval '30 minutes' END),
             updated_at=clock_timestamp()
         FROM due WHERE j.job_id=due.job_id
-        """).format(_PUBLIC_TIMELINE, _PUBLIC_POST, mirror_enabled=sql.Literal(bool(secondary_origin())))
+        """).format(
+            _PUBLIC_TIMELINE, _PUBLIC_POST, mirror_enabled=sql.Literal(bool(secondary_origin())),
+            all_wait=conversation_wait(), pool_enabled=sql.Literal(pool_client.enabled()),
+            pool_articles=sql.Literal(pool_client.listing_allowed("articles")),
+        )
     )
 
 

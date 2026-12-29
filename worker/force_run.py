@@ -4,7 +4,15 @@ import re
 
 from psycopg import sql
 
-from . import bulk_retry, handoff, pending, pool_client, private_targets, retry_scope
+from . import (
+    bulk_retry,
+    handoff,
+    pending,
+    pool_client,
+    private_targets,
+    public_sources,
+    retry_scope,
+)
 from .ingest import guard
 from .sources import secondary_origin
 
@@ -138,8 +146,8 @@ _PROMOTE = sql.SQL("""
               SELECT payload->>'handle' FROM resumed WHERE job_type='timeline'
                AND payload->>'backlog' IS DISTINCT FROM 'true')
     )
-    SELECT d.job_id,d.waiting FROM due d JOIN resumed r USING(job_id)
-    UNION ALL SELECT d.job_id,d.waiting FROM chosen c JOIN due d USING(job_id) JOIN scans s ON s.payload->>'handle'=c.handle
+    SELECT d.job_id,r.job_id AS actual_id,d.waiting FROM due d JOIN resumed r USING(job_id)
+    UNION ALL SELECT d.job_id,s.job_id,d.waiting FROM chosen c JOIN due d USING(job_id) JOIN scans s ON s.payload->>'handle'=c.handle
 """)
 
 
@@ -222,9 +230,20 @@ def force_run(db, data):
             "http_410": "来源已移除此内容，本站保留原有快照。",
         }.get(matched[0]["last_error_code"])
         return {"error": reason or "目标或权限已变化，或已有相同任务排队。请刷新后核对。"}
+    # Recheck only promoted candidates which appeared blocked. The promotion
+    # can reset their retry state or create a fresh job with a different ID.
+    waiting = {row["actual_id"] for row in promoted if row["waiting"]}
+    if waiting and (pool_client.enabled() or secondary_origin()):
+        readers = db.execute(
+            sql.SQL("SELECT job_id FROM ({}) available WHERE job_id=ANY(%s::bigint[])").format(
+                public_sources.ready_alternatives()
+            ),
+            (list(waiting),),
+        )
+        waiting.difference_update(row["job_id"] for row in readers)
     result = {
         "queued": len(promoted),
-        "waiting": sum(r["waiting"] for r in promoted),
+        "waiting": len(waiting),
         "skipped": len(matched) - len(promoted),
     }
     if category == "paused" and result["skipped"]:

@@ -5,7 +5,7 @@ from time import time
 from psycopg import sql
 from psycopg.types.json import Jsonb
 
-from . import handoff, pool_client, provider_limit, sources
+from . import handoff, provider_limit, public_sources
 from .media import UpstreamError
 
 # No new leases here. The normal claim still checks source health, owner,
@@ -75,11 +75,7 @@ def review_failure(db, job, exc, release):
     if not subject:
         return False
     issuer = _provider(job, exc)
-    providers = {provider_limit.OFFICIAL}
-    if sources.secondary_origin():
-        providers.add(provider_limit.MIRROR)
-    if pool_client.enabled() and pool_client.listing_allowed(p.get("profileRoute", "replies")):
-        providers.add(provider_limit.POOL)
+    providers = set(public_sources.providers(p.get("profileRoute", "replies")))
     if issuer not in providers:
         return False
 
