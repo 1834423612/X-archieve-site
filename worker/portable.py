@@ -110,6 +110,11 @@ def export_reader(db, path, account=None, *, record_member=None):
                 for post in cursor:
                     reader.iso(post)
                     post["author"]["avatar"] = media.local_path(post["author"]["avatar"])
+                    for choice in (post.get("poll") or {}).get("choices", []):
+                        if choice.pop("imageMedia", None):
+                            choice["image"] = media.local_path(choice.get("image"))
+                            if not choice["image"]:
+                                missing += 1
                     for attachment in post["media"]:
                         attachment["url"] = media.local_path(attachment["url"])
                         if not attachment["url"]:

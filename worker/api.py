@@ -169,7 +169,7 @@ def private():
             abort(403)
         if request.endpoint in {
             "feed", "all_accounts", "account", "author_alias", "author_history",
-            "detail", "marks", "status", "media_status", "media",
+            "detail", "marks", "status", "polls", "media_status", "media",
         }:
             request.environ["xarchive.reader_stack"] = contextlib.ExitStack()
         if mismatch := site_auth.check_viewer():
@@ -731,6 +731,16 @@ def retry(jid):
         if not crawl.retry_job(db, jid):
             return jsonify(error="无法重试，请检查任务状态和排除记录。"), 409
         return {"queued": str(jid)}
+
+
+@app.get("/api/polls")
+def polls():
+    values = request.args.getlist("ids")
+    if len(values) != 1 or not re.fullmatch(r"[1-9][0-9]{0,31}(?:,[1-9][0-9]{0,31}){0,31}", values[0]):
+        raise ValueError("请提供 1 至 32 个有效的帖子编号。")
+    ids = sorted(set(values[0].split(",")))
+    with reader_connection() as db:
+        return {"polls": reader.polls(db, ids)}
 
 
 @app.get("/api/media-status")

@@ -25,6 +25,7 @@ from . import (
     media_fallback,
     mirror_progress,
     pending,
+    polls,
     personal_imports,
     pool_client,
     pool_progress,
@@ -131,7 +132,7 @@ def claim(db, *, lane="all", allow_recovery=True, promote_replies=False, prefer_
         active = sql.SQL("""active AS MATERIALIZED (
             SELECT job_id,payload,public_job_owner(payload) AS uid FROM jobs
             WHERE state='leased' AND lease_until>clock_timestamp()
-              AND job_type IN ('status','timeline','window')), """)
+              AND job_type IN ('status','timeline','window','poll_refresh')), """)
         jobs += sql.SQL(""" AND NOT EXISTS (
             SELECT FROM active busy WHERE busy.job_id<>jobs.job_id AND (
                 coalesce(busy.payload->>'handle',busy.payload->>'replyHandle')=
@@ -1657,6 +1658,9 @@ def process(db, j, *, early_profile=False):
     if j["state"] != "leased":
         raise LostLease()
     kind = j["job_type"]
+    if kind == "poll_refresh":
+        polls.refresh(db, j)
+        return
     if kind in ("timeline", "status", "window"):
         collect_page(db, j, early_profile=early_profile)
         return
@@ -1737,6 +1741,9 @@ def return_pool_lease(db, j, exc):
 def handle_failure(db, j, exc):
     guard(db)
     fence(db, j)
+    if j["job_type"] == "poll_refresh" and not isinstance(exc, provider_limit.Waiting):
+        polls.failed(db, j, exc)
+        return
     if j["job_type"] == "download" and isinstance(exc, edge_media.EdgeError) and exc.code == "edge_daily_limit":
         # Share the reset across all processes without losing any retry budget.
         db.execute(

@@ -17,6 +17,7 @@ import urllib3
 
 from . import (
     media_queue,
+    polls,
     pool_client,
     provider_limit,
     queue_metrics,
@@ -804,6 +805,8 @@ def convert(row, paid, depth=0, *, include_context=True):
             )
         elif isinstance(content, str):
             item["article"] = content
+    if poll := polls.normalize(row.get("poll"), row.get("card")):
+        item["poll"] = poll
     item["_evidence"] = sanitize(row)
     if (
         not paid
@@ -1077,7 +1080,7 @@ def _parse_status(data, origin, path, key, target, params):
     if not items:
         raise SourceError("Requested post unavailable", "status_unavailable", retryable=True)
     root = items[0]
-    if not ((root.get("text") or "").strip() or root.get("media") or root.get("article")):
+    if not ((root.get("text") or "").strip() or root.get("media") or root.get("article") or root.get("poll")):
         if not root.get("createdAt"):
             raise SourceError("Empty provider record", "status_unavailable", retryable=True)
         root["complete"] = False

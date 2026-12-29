@@ -241,7 +241,7 @@ def _matched_posts(target, snap, data, *, db=None, article_listing=False):
             continue
         item = converted[0]
         if not (
-            item.get("text") or item["media"] or item.get("article")
+            item.get("text") or item["media"] or item.get("article") or item.get("poll")
             or (article_listing and isinstance(row.get("article"), dict))
         ):
             continue

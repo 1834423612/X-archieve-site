@@ -149,7 +149,7 @@ def import_gallery(db, directory):
                 continue
             vid = db.execute(
                 """SELECT variant_id FROM posts p JOIN media_slots s ON s.post_version_id=p.selected_version_id
-                           JOIN media_variants USING(slot_id) WHERE p.post_id=%s AND s.slot_index=%s""",
+                           JOIN media_variants USING(slot_id) WHERE p.post_id=%s AND s.slot_index=%s AND s.role='attachment'""",
                 (pid, i),
             ).fetchone()
             if vid:

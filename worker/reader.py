@@ -37,7 +37,8 @@ MEDIA_STATUS = """jsonb_build_object('id',mv.variant_id::text,
         END)
     END"""
 
-LOCAL_ATTACHMENTS = f"""  coalesce((SELECT jsonb_agg({MEDIA_STATUS} ||
+LOCAL_ATTACHMENTS = f""" v.rich_text->'poll' AS poll, coalesce((SELECT jsonb_agg({MEDIA_STATUS} ||
+    CASE WHEN s.role='card_image' THEN jsonb_build_object('pollIndex',s.slot_index) ELSE '{{}}'::jsonb END ||
     jsonb_build_object('kind',CASE WHEN s.media_kind='animated_gif' THEN 'video' ELSE s.media_kind END,
     'alt',s.alt_text) ORDER BY s.slot_index) FROM media_slots s JOIN media_variants mv USING(slot_id)
     WHERE s.post_version_id=v.version_id AND mv.state<>'not_selected'),'[]') media
@@ -123,6 +124,19 @@ RELATED_POSTS = (
 )
 
 
+def polls(db, ids):
+    # Project only the current version. Reuse the detail serializer so each
+    # choice gets only the local media visible to this viewer.
+    rows = db.execute(
+        f"""SELECT p.post_id id, {LOCAL_ATTACHMENTS}
+            FROM posts p {VERSION_JOIN}
+            WHERE p.post_id=ANY(%s) AND jsonb_typeof(v.rich_text->'poll'->'choices')='array'
+            AND {VISIBLE_LINK}""",
+        (ids,),
+    )
+    return {row["id"]: iso(row)["poll"] for row in rows}
+
+
 def media_status(db, ids):
     # A reader may be viewing a previous version. Apply the same visibility
     # rules as linked previews and never expose profile assets or source URLs.
@@ -141,6 +155,23 @@ def media_status(db, ids):
 
 
 def iso(row):
+    poll = row.get("poll")
+    if poll:
+        # The raw CDN URLs are archival inputs. Only return local, verified
+        # links (or a pending slot ID for the normal media status endpoint).
+        choices = poll["choices"]
+        for choice in choices:
+            choice.pop("imageUrl", None)
+        attachments = []
+        for item in row["media"]:
+            index = item.pop("pollIndex", None)
+            if index is None:
+                attachments.append(item)
+            elif 0 <= index < len(choices):
+                choices[index].update(image=item["url"], imageMedia=item)
+        row["media"] = attachments
+    elif "poll" in row:
+        row.pop("poll")
     if row.pop("_legacyRepost", False):
         match = _ATTRIBUTION.match(row.get("text") or "")
         if match:
@@ -257,7 +288,7 @@ def feed(db, args, *, viewer=None):
         clause("e.event_kind=%s", kind)
     elif kind == "media":
         clause(
-            "EXISTS(SELECT 1 FROM media_slots s JOIN media_variants mv USING(slot_id) WHERE post_version_id=p.selected_version_id AND mv.state<>'not_selected')"
+            "EXISTS(SELECT 1 FROM media_slots s JOIN media_variants mv USING(slot_id) WHERE post_version_id=p.selected_version_id AND s.role<>'card_image' AND mv.state<>'not_selected')"
         )
     elif kind == "article":
         if not query:

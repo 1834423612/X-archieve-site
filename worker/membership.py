@@ -224,6 +224,7 @@ def check_access(user):
         "detail",
         "marks",
         "status",
+        "polls",
         "media_status",
         "media",
         "my_archive",

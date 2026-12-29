@@ -122,7 +122,7 @@ def export_bundle(db, path, database_dump=False):
             lines(
                 archive, "rules.jsonl", db.execute("SELECT * FROM media_rules ORDER BY user_id,sha256")
             )
-            records = db.execute("""SELECT pv.post_id,pv.content_sha256,s.slot_index,v.object_sha256 sha FROM post_versions pv
+            records = db.execute("""SELECT pv.post_id,pv.content_sha256,s.role,s.slot_index,v.object_sha256 sha FROM post_versions pv
              JOIN media_slots s ON s.post_version_id=pv.version_id JOIN media_variants v USING(slot_id)
              WHERE v.state='verified' ORDER BY pv.post_id,pv.version_id,s.slot_index""")
             lines(archive, "media.jsonl", records)
@@ -450,8 +450,8 @@ def restore_bundle(db, path, latest_journal):
                 else:
                     v = db.execute(
                         """SELECT variant_id FROM post_versions JOIN media_slots ON post_version_id=version_id JOIN media_variants USING(slot_id)
-                    WHERE post_id=%s AND content_sha256=%s AND slot_index=%s""",
-                        (row["post_id"], row["content_sha256"], row["slot_index"]),
+                    WHERE post_id=%s AND content_sha256=%s AND slot_index=%s AND role=%s""",
+                        (row["post_id"], row["content_sha256"], row["slot_index"], row.get("role", "attachment")),
                     ).fetchone()
                 if not v:
                     raise ValueError("Unable to match restored media slot")

@@ -9,6 +9,7 @@ from datetime import datetime
 from psycopg import Pipeline
 from psycopg.types.json import Jsonb
 
+from . import polls
 from .evidence import EVIDENCE_SOURCES, is_recommendation
 from .fx_profile import biography, projection, snapshot_profile
 
@@ -93,6 +94,8 @@ def normalize(item):
             if type(item[key]) is not bool:
                 raise ValueError("Invalid collection flag")
             p[key] = item[key]
+    if poll := polls.normalize(item.get("poll")):
+        p["poll"] = poll
     media = item.get("media", [])
     if not isinstance(media, list) or len(media) > 100:
         raise ValueError("Invalid attachment list")
@@ -339,8 +342,10 @@ def save_post(db, p, rid, authors, selected, profile_ids):
         bool(m.get("url")) for m in current.get("media", [])
     )
     select = not current or not current["complete"] or (p["complete"] and not fewer_media)
+    content_hash = digest(content)
+    poll = polls.merge((current or {}).get("poll"), p.get("poll"))
     if select:
-        selected[pid] = content
+        selected[pid] = dict(content, poll=poll)
     # Feed generated IDs directly into dependent writes without a network
     # round trip per version, slot and variant. Only new variants need jobs.
     db.execute(
@@ -372,7 +377,7 @@ def save_post(db, p, rid, authors, selected, profile_ids):
         (
             pid,
             rid,
-            digest(content),
+            content_hash,
             content["text"],
             p["complete"],
             Jsonb({"article": content["article"]}),
@@ -382,6 +387,8 @@ def save_post(db, p, rid, authors, selected, profile_ids):
             Jsonb({"post": pid}),
         ),
     )
+    if poll:
+        polls.save(db, pid, rid, poll, content_hash=content_hash)
     for key, relation in [("replyTo", "reply_to"), ("quoteId", "quote_of")]:
         if p.get(key) and p[key] != pid:
             db.execute(
@@ -560,12 +567,12 @@ def ingest_page(
     for start in range(0, len(ids), batch_size):
         batch = ids[start : start + batch_size]
         current = db.execute(
-            """SELECT p.post_id,p.author_user_id,v.raw_post FROM posts p
+            """SELECT p.post_id,p.author_user_id,v.raw_post,v.rich_text->'poll' AS poll FROM posts p
                    JOIN post_versions v ON v.version_id=p.selected_version_id
                    WHERE p.post_id=ANY(%s)""",
             (batch,),
         ).fetchall()
-        selected = {row["post_id"]: row["raw_post"] for row in current}
+        selected = {row["post_id"]: dict(row["raw_post"], poll=row["poll"]) for row in current}
         by_author = {row["post_id"]: row["author_user_id"] for row in current}
         existing = {
             by_author[pid] for index, pid in enumerate(batch, start)
@@ -586,6 +593,14 @@ def ingest_page(
                     continue
                 item = items[ordinal]
                 p = normalize(item)
+                if preserve_snapshots and "poll" not in p:
+                    # Earlier bundles kept the provider poll only in their evidence.
+                    evidence = item.get("_evidence")
+                    if (isinstance(evidence, dict) and evidence.get("id") == pid and p["author"]
+                            and isinstance(evidence.get("author"), dict)
+                            and evidence["author"].get("id") == p["author"]["id"]):
+                        if poll := polls.normalize(evidence.get("poll"), evidence.get("card")):
+                            p["poll"] = poll
                 # Keep attribution for replies, quotes and reposts without scheduling
                 # their authors' profile images. Existing snapshots remain untouched.
                 for role in ("author", "owner"):
@@ -621,12 +636,24 @@ def ingest_page(
                     and p["author"] is not None
                     and p["author"]["id"] == by_author.get(pid)
                 )
-                if reference:
+                if preserve_snapshots and item.get("_pollUpdate"):
+                    if not (pid in selected and p.get("poll") and p["author"]
+                            and p["author"]["id"] == by_author.get(pid)):
+                        raise ValueError("Missing original poll post")
+                    poll = polls.merge(selected[pid].get("poll"), p["poll"])
+                    polls.save(db, pid, rid, poll)
+                    selected[pid]["poll"] = poll
+                    p["_pollUpdate"] = True
+                elif reference:
                     _fill_reference(db, p, rid, authors, profile_ids, profiles)
                     save_event(db, p, rid, authors, profile_ids)
+                    if p.get("poll"):
+                        poll = polls.merge(selected[pid].get("poll"), p["poll"])
+                        polls.save(db, pid, rid, poll)
+                        selected[pid]["poll"] = poll
                     p = {
                         key: p[key]
-                        for key in ("id", "kind", "owner", "eventId", "eventAt")
+                        for key in ("id", "kind", "owner", "eventId", "eventAt", "poll")
                         if key in p
                     }
                     p.update(author={"id": by_author[pid]}, complete=False)
@@ -652,6 +679,8 @@ def ingest_page(
                         "INSERT INTO source_records VALUES (%s,%s,%s,%s,%s,%s)",
                         (rid, ordinal, pid, source, Jsonb(raw), digest(raw)),
                     )
+                if p.get("poll") and source == "fxembed" and endpoint != "fxembed-session":
+                    polls.schedule(db, pid)
                 saved += 1
     if markers:
         _save_unavailable_replies(db, markers, rid, len(ids))
@@ -681,6 +710,7 @@ def exclude_many(db, ids):
         (ids, ids, ids),
     )
     db.execute("DELETE FROM parse_failures WHERE post_id=ANY(%s)", (ids,))
+    db.execute("DELETE FROM jobs WHERE job_type='poll_refresh' AND dedupe_key=ANY(%s)", (ids,))
     db.execute("DELETE FROM private_fx_items WHERE post_id=ANY(%s)", (ids,))
     db.execute("DELETE FROM captured_items WHERE post_id=ANY(%s)", (ids,))
     db.execute("DELETE FROM marks WHERE post_id=ANY(%s)", (ids,))

@@ -112,12 +112,13 @@ def _preview(row):
                 if type(created) is int and 0 < created < 253402300800
                 else None,
                 "media": original.get("media"),
+                "poll": original.get("poll"),
             },
             False,
             include_context=False,
         )[0]
         media = item["media"]
-        if pid == row["id"] or len(media) > 4 or not (text or media):
+        if pid == row["id"] or len(media) > 4 or not (text or media or item.get("poll")):
             return None
         for attachment in media:
             if attachment["url"]:
