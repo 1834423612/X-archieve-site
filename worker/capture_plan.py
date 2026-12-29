@@ -69,12 +69,13 @@ def preview(kind, target):
     if not _preview_slots.acquire(blocking=False):
         return None
     try:
-        if kind == "handle":
-            profile = sources.public_profile(target, official_only=True)
-            author = ingest.profile_author(target, profile)
-            author["profile"] = fx_profile.reader_profile(profile)
-        else:
-            author = sources.single_public_status(target)[0]["author"]
+        with provider_limit.monitor():
+            if kind == "handle":
+                profile = sources.public_profile(target, official_only=True)
+                author = ingest.profile_author(target, profile)
+                author["profile"] = fx_profile.reader_profile(profile)
+            else:
+                author = sources.single_public_status(target)[0]["author"]
         avatar = author.pop("avatar", None)
         if isinstance(avatar, str) and re.fullmatch(
             r"https://pbs\.twimg\.com/profile_images/[0-9]+/[\w.-]+", avatar

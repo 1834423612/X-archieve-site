@@ -1,11 +1,12 @@
 """The pool lane shares public leases, never another provider's conversation cursor."""
 
+from datetime import UTC, datetime, timedelta
 from unittest import TestCase
 from unittest.mock import patch
 
 from psycopg.types.json import Jsonb
 
-from worker import jobs
+from worker import jobs, provider_limit
 from worker.database import connect
 from worker.ingest import ingest_page, queue
 
@@ -35,6 +36,16 @@ class PoolClaimTests(TestCase):
                     self.assertIn("recent AS MATERIALIZED", text)
                 return self.db.execute(stmt, args)
         self.assertIsNone(jobs.claim(Trace(), lane="pool"))
+
+    def test_short_worker_wait_does_not_burn_a_retry_or_block_another_source(self):
+        self.status()
+        job = self.take()
+        wait = provider_limit.Waiting(datetime.now(UTC) + timedelta(seconds=3), provider_limit.POOL)
+        jobs.return_pool_lease(self.db, job, wait)
+        self.assertIsNone(self.take())
+        claimed = jobs.claim(self.db, lane="source")
+        self.assertEqual(claimed["job_id"], job["job_id"])
+        self.assertEqual(claimed["attempts"], 1)
 
     def timeline(self, handle="reader", uid="9", **payload):
         self.db.execute(

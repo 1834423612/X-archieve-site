@@ -61,6 +61,8 @@ RECENT = sql.SQL("""recent AS MATERIALIZED (
 # Uncorrelated membership checks let PostgreSQL hash the denied IDs and
 # handles once. A first lookup can have only a handle, or just a post ID.
 ELIGIBLE = sql.SQL(""" AND (jobs.state='ready' OR jobs.lease_until<now())
+    AND CASE WHEN subject.saved->>'retryAt' ~ '^[0-9]{1,12}([.][0-9]{1,9})?$'
+             THEN (subject.saved->>'retryAt')::numeric<=extract(epoch FROM now()) ELSE true END
     AND NOT coalesce(
         jobs.payload->'publicHandoff'->>'job'=jobs.job_id::text
         AND jobs.payload->'publicHandoff'->>'lease'=jobs.lease_token::text
@@ -75,8 +77,6 @@ ELIGIBLE = sql.SQL(""" AND (jobs.state='ready' OR jobs.lease_until<now())
             AND subject.saved->>'route'=subject.route AND subject.saved->'uid'=to_jsonb(pt.user_id)
             AND jsonb_typeof(subject.saved->'next')='string'
             AND length(subject.saved->>'next') BETWEEN 51 AND 6003
-            AND CASE WHEN subject.saved->>'retryAt' ~ '^[0-9]{1,12}([.][0-9]{1,9})?$'
-                     THEN (subject.saved->>'retryAt')::numeric<=extract(epoch FROM now()) ELSE true END
             AND subject.saved->>'next' ~ '^p1[.][A-Za-z0-9_-]+$'
         WHEN subject.stage='listing' AND subject.saved ? 'listing' THEN
             -- One transition probe for a recent successful pool head on a stalled anonymous job.

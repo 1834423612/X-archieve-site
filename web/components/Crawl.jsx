@@ -42,6 +42,31 @@ const empty = {
   targets: "还没有同步账号",
 };
 
+function SourceLimits({ data }) {
+  const { sourceWorkers, poolEnabled, poolWorkers, poolRpm, officialInterval } = data;
+  const limits = [
+    sourceWorkers > 0 && `官方并发上限 ${sourceWorkers} 路`,
+    poolEnabled && poolWorkers > 0 && `小号池并发上限 ${poolWorkers} 路`,
+    poolEnabled && poolRpm > 0 && `全池每分钟最多 ${poolRpm} 次请求`,
+  ].filter(Boolean);
+  const intervals = [
+    Number.isFinite(officialInterval) && officialInterval > 0 &&
+      `官方最短间隔 ${Number(officialInterval.toFixed(3))} 秒`,
+    data.dualSource && data.mirrorInterval > 0 &&
+      `自建最短间隔 ${data.mirrorInterval} 秒`,
+  ].filter(Boolean);
+  return (
+    <>
+      {limits.length > 0 && <p>{limits.join("，")}。</p>}
+      {intervals.length > 0 ? (
+        <p>FxEmbed {intervals.join("，")}。剩余额度偏低时自动放慢。</p>
+      ) : data.dualSource && data.interval > 0 ? (
+        <p>FxEmbed 官方与自建来源各自间隔 {data.interval} 秒。</p>
+      ) : null}
+    </>
+  );
+}
+
 function Intake({ data, busy, submit }) {
   const [text, setText] = useState("");
   const [plan, setPlan] = useState(null);
@@ -174,15 +199,7 @@ function Intake({ data, busy, submit }) {
           {data?.paidFallback && (
             <p>公开来源持续出错时，服务器可能改用 TwitterAPI.io，产生费用。</p>
           )}
-          {data?.officialInterval ? (
-            <p>
-              FxEmbed 官方最短间隔 {Number(data.officialInterval.toFixed(3))} 秒
-              {data.dualSource && <>，自建最短间隔 {data.mirrorInterval} 秒</>}
-              。剩余额度偏低时自动放慢。
-            </p>
-          ) : data?.dualSource ? (
-            <p>FxEmbed 官方与自建来源各自间隔 {data.interval} 秒。</p>
-          ) : null}
+          {data && <SourceLimits data={data} />}
           {data?.dualSource && (
             <p>
               官方与自建来源可同时抓取不同账号，分别限流。每个来源沿自己的断点翻页，同一账号按顺序处理。
@@ -190,12 +207,14 @@ function Intake({ data, busy, submit }) {
           )}
           {data?.poolEnabled && (
             <p>
-              小号池会主动分担日常公开查询，最多两路并行。可读取账号资料和单帖，并独立翻页抓取账号的帖子和媒体列表。会话只读取第一页。池内任一账号收到限流提示，整个池暂停。
+              小号池会主动分担日常公开查询。可读取账号资料和单帖，并独立翻页抓取账号的帖子和媒体列表。会话只读取第一页。池内任一账号收到限流提示，整个池暂停。
             </p>
           )}
           {data && (
             <p>
-              {!data.dualSource && <>同批任务错开 {data.interval} 秒，</>}
+              {!data.dualSource && data.interval > 0 && (
+                <>同批任务错开 {data.interval} 秒，</>
+              )}
               每轮最多 {data.pageBudget} 页。账号每{" "}
               {data.syncSeconds % 60 === 0
                 ? data.syncSeconds / 60 + " 分钟"

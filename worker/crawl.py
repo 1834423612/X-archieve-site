@@ -10,6 +10,7 @@ from psycopg import sql
 from psycopg.types.json import Jsonb
 
 from . import (
+    media_queue,
     pool_client,
     private_targets,
     queue_metrics,
@@ -703,6 +704,9 @@ def dashboard(db, args, *, private=None):
         "interval": interval(),
         "timelineRequests": source_diagnostics.recent()[:16],
         "officialInterval": public_interval(True),
+        "sourceWorkers": media_queue.source_workers(),
+        "poolWorkers": media_queue.pool_workers() if pool_enabled else 0,
+        "poolRpm": pool_client.request_rpm() if pool_enabled else 0,
         "mirrorInterval": public_interval(False) if mirror_enabled else None,
         "dualSource": mirror_enabled,
         "poolEnabled": pool_enabled,

@@ -135,8 +135,14 @@ class CrawlActivityTests(TestCase):
         self.db.execute("""INSERT INTO provider_cooldowns(provider,retry_at) VALUES
             ('fxembed_pool',now()+interval '30 minutes')""")
         until = (self.now + timedelta(minutes=30)).isoformat()
-        data = self.dashboard()
+        with patch.dict("os.environ", ARCHIVE_SOURCE_WORKERS="10", ARCHIVE_FXEMBED_RPM="1000",
+                        ARCHIVE_POOL_WORKERS="6", ARCHIVE_POOL_RPM="500"):
+            data = self.dashboard()
         self.assertTrue(data["poolEnabled"])
+        self.assertEqual(data["sourceWorkers"], 10)
+        self.assertEqual(data["officialInterval"], 0.06)
+        self.assertEqual(data["poolWorkers"], 6)
+        self.assertEqual(data["poolRpm"], 500)
         self.assertEqual(data["poolCoolingUntil"], until)
         self.assertIsNone(data["providerCoolingUntil"])
         self.assertIsNone(data["mirrorCoolingUntil"])

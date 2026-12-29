@@ -22,13 +22,20 @@ from .database import ROOT, migrate, service_connections
 
 
 def load_dev_ingest(root):
-    """Reload the mirror switch and transfer pair. Keep shell overrides intact."""
+    """Refresh public limits from the dev file, retaining shell credentials."""
     keys = ("ARCHIVE_MEDIA_WORKER_URL", "ARCHIVE_MEDIA_WORKER_TOKEN")
     if os.getenv("ARCHIVE_PRODUCTION") == "1":
         return
     read_pair = not any(key in os.environ for key in keys)
     with suppress(FileNotFoundError):
         for line in (root / ".env").read_text().splitlines():
+            rate = re.fullmatch(
+                r"\s*(?:export\s+)?(ARCHIVE_(?:FXEMBED_RPM|POOL_RPM|SOURCE_WORKERS|POOL_WORKERS))="
+                r"""(['"]?)([1-9][0-9]{0,5})\2\s*""", line
+            )
+            if rate:
+                os.environ[rate[1]] = rate[3]
+                continue
             match = re.fullmatch(
                 r"\s*(?:export\s+)?(ARCHIVE_MEDIA_WORKER_(?:URL|TOKEN)|FXEMBED_MIRROR_ENABLED)=(.*)", line
             )

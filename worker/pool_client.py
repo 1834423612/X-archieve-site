@@ -14,9 +14,6 @@ from .media import UpstreamError
 from .source_policy import access_refused
 
 ORIGIN = "https://fxtw-pool.kjch.net"
-# Two slots, 100 starts per rolling minute each. The Worker counts actual
-# upstream calls, including multiple lookups needed for a single response.
-REQUEST_INTERVAL = 60 / (2 * 100)
 _PROFILE = r"/2/profile/(?:[A-Za-z0-9_]{1,15}|id:[1-9][0-9]{0,31})"
 _POST = r"/2/(conversation|status)/[1-9][0-9]{0,31}"
 _REFUSED = {
@@ -26,6 +23,12 @@ _REFUSED = {
     "rate_limit",
     "rate_limit_exceeded",
 }
+
+
+def request_rpm():
+    # The Worker additionally charges every internal upstream lookup.
+    rpm = os.getenv("ARCHIVE_POOL_RPM", "200")
+    return min(500, int(rpm)) if re.fullmatch(r"[1-9][0-9]{0,5}", rpm) else 200
 
 
 def valid_ticket(value):

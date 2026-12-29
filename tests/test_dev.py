@@ -24,6 +24,17 @@ class DevTests(unittest.TestCase):
         self.enterContext(patch("worker.dev.migrate"))
         self.enterContext(patch("worker.dev.recover_exclusions"))
 
+    def test_dev_refreshes_public_limits_together_without_touching_production(self):
+        rates = {"ARCHIVE_SOURCE_WORKERS": "10", "ARCHIVE_POOL_WORKERS": "6",
+                 "ARCHIVE_POOL_RPM": "500", "ARCHIVE_FXEMBED_RPM": "1000"}
+        (self.root / ".env").write_text("".join(f"{k}={v}\n" for k, v in rates.items()))
+        with patch.dict(os.environ, {"ARCHIVE_SOURCE_WORKERS": "2"}, clear=True):
+            dev.load_dev_ingest(self.root)
+            self.assertEqual(dict(os.environ), rates)
+        with patch.dict(os.environ, {"ARCHIVE_PRODUCTION": "1"}, clear=True):
+            dev.load_dev_ingest(self.root)
+            self.assertNotIn("ARCHIVE_SOURCE_WORKERS", os.environ)
+
     def test_no_default_tcp_or_relative_path(self):
         for value in ("", "relative.local"):
             with patch.dict(os.environ, {"ARCHIVE_API_SOCKET": value}), self.assertRaises(SystemExit):

@@ -65,6 +65,24 @@ class PoolDispatch(TestCase):
             self.assertIsNone(first["supplement"])
             self.assertEqual(sources._pool_page(error, path, {}), {"code": 200})
 
+    def test_worker_queue_full_is_not_an_upstream_outage(self):
+        with patch("worker.sources.urllib3.PoolManager") as manager:
+            response = manager.return_value.__enter__.return_value.request.return_value.__enter__.return_value
+            response.status = 503
+            response.headers = {"X-Fx-Pool-Wait-Ms": "1600"}
+            with self.assertRaises(provider_limit.Waiting) as caught:
+                send(7)
+            self.assertEqual(caught.exception.provider, provider_limit.POOL)
+            with connect() as db:
+                self.assertFalse(db.execute(
+                    "SELECT 1 FROM provider_cooldowns WHERE provider='fxembed_pool'"
+                ).fetchone())
+            response.headers["Retry-After"] = "120"
+            response.read.return_value = b"{}"
+            with self.assertRaises(UpstreamError) as caught:
+                send(8)
+            self.assertGreaterEqual(caught.exception.retry_after, 119)
+
     def test_primary_and_supplement_share_two_slots_and_one_start_interval(self):
         entered = [Event() for _ in range(3)]
         started = {}

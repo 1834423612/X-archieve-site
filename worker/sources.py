@@ -16,6 +16,7 @@ from urllib.parse import urlencode, urlsplit
 import urllib3
 
 from . import (
+    media_queue,
     pool_client,
     provider_limit,
     queue_metrics,
@@ -86,8 +87,7 @@ _next_request = {}
 _pace_lock = threading.Lock()
 _host_locks = {}
 _dispatch_locks = {}
-_pool_slots = threading.BoundedSemaphore(2)
-_pool_dispatch = threading.local()
+_dispatch_state = threading.local()
 _client = ContextVar("public_api_pool", default=None)
 _pause_until = {}
 _attempt = ContextVar("public_provider_attempt", default=None)
@@ -180,8 +180,8 @@ def public_interval(official):
     rpm = os.getenv("ARCHIVE_FXEMBED_RPM", "")
     if not rpm.isdecimal() or len(rpm) > 6 or not int(rpm):
         return base
-    # FxEmbed v2 publishes 1,000 requests/minute/IP. Allow for timer rounding.
-    return 60 / min(990, int(rpm))
+    # FxEmbed v2 publishes 1,000 requests/minute/IP, shared across all lanes.
+    return 60 / min(1000, int(rpm))
 
 
 @contextmanager
@@ -225,7 +225,7 @@ def pace(endpoint):
                     deadline = _next_request[host]
                     continue
                 interval = (
-                    pool_client.REQUEST_INTERVAL
+                    60 / pool_client.request_rpm()
                     if endpoint.startswith(pool_client.ORIGIN + "/")
                     else public_interval(endpoint.startswith(OFFICIAL + "/"))
                 )
@@ -369,24 +369,32 @@ def _check_conversation_access(endpoint, data):
 
 
 def request_json(endpoint, params, headers):
-    if endpoint.startswith(pool_client.ORIGIN + "/"):
-        # All primary and supplemental reads share the same two service slots.
-        # Never wait for a second slot from a nested fallback on the same lane.
-        if getattr(_pool_dispatch, "active", False):
-            raise SourceError("Nested pool request", "pool_scope")
-        with _pool_slots:
-            _pool_dispatch.active = True
-            try:
-                return _dispatch(endpoint, params, headers)
-            finally:
-                _pool_dispatch.active = False
-    # Reserve through receipt of headers, so a second lane cannot race a
-    # newly reported 429 / exhausted window. Different hosts stay independent.
+    pool = endpoint.startswith(pool_client.ORIGIN + "/")
+    official = endpoint.startswith(OFFICIAL + "/")
     host = urlsplit(endpoint).hostname
+    # Load after dev configuration. Primary, preview and fallback reads all
+    # share one admission limit per origin, including during slow responses.
+    limit = media_queue.pool_workers() if pool else media_queue.source_workers() if official else 0
+    key = (host, limit)
     with _pace_lock:
-        gate = _dispatch_locks.setdefault(host, threading.RLock())
-    with gate:
+        if key not in _dispatch_locks:
+            _dispatch_locks[key] = threading.BoundedSemaphore(limit) if limit else threading.RLock()
+        gate = _dispatch_locks[key]
+    # Synchronous callbacks on the same thread cannot wait on their own
+    # permit. Recheck official cooldowns even when reusing that permit.
+    if pool and getattr(_dispatch_state, "pool", False):
+        raise SourceError("Nested pool request", "pool_scope")
+    if official and getattr(_dispatch_state, "official", False):
         return _dispatch(endpoint, params, headers)
+    with gate:
+        if not (pool or official):
+            return _dispatch(endpoint, params, headers)
+        name = "pool" if pool else "official"
+        setattr(_dispatch_state, name, True)
+        try:
+            return _dispatch(endpoint, params, headers)
+        finally:
+            setattr(_dispatch_state, name, False)
 
 
 def _dispatch(endpoint, params, headers):
@@ -479,6 +487,16 @@ def _request_json(endpoint, params, headers, attempt=None):
             if attempt:
                 attempt.headers(response.status, response.headers)
                 attempt.pool_blocked = any(k.lower() == "retry-after" for k in response.headers)
+                if (
+                    attempt.provider == provider_limit.POOL and response.status == 503
+                    and not (attempt.delay or attempt.exhausted or attempt.pool_blocked)
+                ):
+                    wait = response.headers.get("X-Fx-Pool-Wait-Ms", "")
+                    if re.fullmatch(r"[1-9][0-9]{0,5}", wait):
+                        # A local pool slot is busy. This is not an upstream
+                        # limit and should not consume this page's retries.
+                        until = datetime.now(UTC) + timedelta(milliseconds=min(60000, max(1000, int(wait))))
+                        raise provider_limit.Waiting(until, provider_limit.POOL)
                 if not attempt.delay:
                     _observe_budget(endpoint, response.headers)
             if response.status == 204:

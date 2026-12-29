@@ -1,4 +1,4 @@
-"""Admission control for one archive's independent media lanes."""
+"""Worker counts and admission control for one archive."""
 
 import os
 from contextlib import contextmanager
@@ -9,6 +9,14 @@ from time import monotonic
 # simultaneous claims/publications, even when the Worker window is larger.
 MAX_MEDIA_SESSIONS = 18
 media_sessions = BoundedSemaphore(MAX_MEDIA_SESSIONS)
+
+
+def source_workers():
+    return max(1, min(10, int(os.getenv("ARCHIVE_SOURCE_WORKERS", "1"))))
+
+
+def pool_workers():
+    return max(1, min(6, int(os.getenv("ARCHIVE_POOL_WORKERS", "2"))))
 
 
 def lane_count():

@@ -46,7 +46,7 @@ from .media import (
     reap_uploads,
     variant_info,
 )
-from .media_queue import DownloadWindow, lane_count, media_sessions
+from .media_queue import DownloadWindow, lane_count, media_sessions, pool_workers, source_workers
 from .remote_state import record_failure, record_success
 from .sources import (
     Conversation,
@@ -95,25 +95,24 @@ _LANES = {
 }
 
 
-def source_workers():
-    return max(1, min(2, int(os.getenv("ARCHIVE_SOURCE_WORKERS", "1"))))
-
-
-def claim(db, *, lane="all", allow_recovery=True):
+def claim(db, *, lane="all", allow_recovery=True, promote_replies=False):
     jobs = _LANES[lane]
     active = sql.SQL("")
     if lane == "mirror" and not secondary_origin():
         return None
     if lane == "pool" and not pool_client.enabled():
         return None
-    if lane in ("pool", "mirror", "source", "archive", "all") and (
-        secondary_origin() or source_workers() > 1 or pool_client.enabled()
-    ):
-        if lane in ("pool", "mirror"):
+    # Other processes may already own an author even with one local lane.
+    if lane in ("pool", "mirror", "source", "archive", "all"):
+        if lane in ("pool", "mirror") or promote_replies:
             # Serialize decisions about source owners with each other and
             # exclusive archive writers, without blocking unrelated R2 receipts.
             db.execute("SELECT pg_advisory_xact_lock_shared(%s)", (LOCK,))
             db.execute("SELECT pg_advisory_xact_lock(735399406)")
+            if promote_replies:
+                # Only jobs and reply candidates change here. The second
+                # lock serializes the capacity check with other claimants.
+                reply_queue.dispatch(db)
         else:
             guard(db)
         # Resolve the handful of active leases once, not once per pair of
@@ -848,8 +847,10 @@ def collect_page(db, j, *, early_profile=False):
                     if not progress.get("pages"):
                         anchored = True
                         p["anchorUserId"] = uid
-                        if early_profile and not tracked["user_id"]:
-                            checkpoint_identity(db, j, p)
+                    # Release the profile write lock before the next HTTP
+                    # read even when a legacy job already has a cursor.
+                    if early_profile and not tracked["user_id"]:
+                        checkpoint_identity(db, j, p)
                 else:
                     uid = uid or resolve_account(p["source"], target)
             except (UpstreamError, SourceError) as exc:
@@ -1624,8 +1625,9 @@ def return_pool_lease(db, j, exc):
         release(db, j, "paused", delay=delay or 60, error=f"http_{status}" if status else "pool_restricted")
         return
     if isinstance(exc, provider_limit.Waiting):
-        if "pool" in p:
-            p["pool"].pop("holdUntil", None)
+        saved = p.setdefault("pool", {})
+        saved.pop("holdUntil", None)
+        saved["retryAt"] = exc.until.timestamp()
     else:
         transient = status == 408 or (status is not None and status >= 500) or isinstance(
             exc, (OSError, urllib3.exceptions.HTTPError)
@@ -1898,6 +1900,50 @@ def recover_lease(job, failure):
 
 _maintenance_lock = threading.Lock()
 _next_maintenance = 0.0
+_next_schedule = 0.0
+_pool_idle_until = 0.0
+_pool_claim = threading.Lock()
+_source_claims = threading.BoundedSemaphore(2)
+
+
+@contextmanager
+def _claim_connection(lane, stopped, scan):
+    # Limit the local queue for the cross-process author lock *before*
+    # checking out sessions. Never hold these slots during upstream I/O.
+    background_pool = lane == "pool" and stopped is not None
+    gate = _pool_claim if background_pool else _source_claims if not scan else nullcontext()
+    with gate:
+        if background_pool and monotonic() < _pool_idle_until:
+            yield None
+            return
+        with connect() as db:
+            yield db
+
+
+@contextmanager
+def _schedule_slot(lane, stopped):
+    """Coalesce due scans across background readers until their transaction exits."""
+    global _next_schedule
+    if lane not in ("source", "archive") or stopped is None or source_workers() == 1:
+        yield True
+        return
+    with _maintenance_lock:
+        due = _next_schedule is not None and monotonic() >= _next_schedule
+        if due:
+            _next_schedule = None  # In progress. Do not hold the lock during SQL.
+    if not due:
+        yield False
+        return
+    deadline = 0.0
+    try:
+        yield True
+        # The connection context has committed. A stop may have rolled the
+        # transaction back, so let a replacement reader retry immediately.
+        if not stopped.is_set():
+            deadline = monotonic() + 0.5
+    finally:
+        with _maintenance_lock:
+            _next_schedule = deadline
 
 
 def _maintenance_due():
@@ -1912,22 +1958,33 @@ def _maintenance_due():
 
 
 def tick(*, lane="all", stopped=None, window=None, allow_recovery=True):
+    global _pool_idle_until
     job = failure = variant = None
     edge = lane == "download" and edge_media.configured()
     try:
-        with (media_sessions if edge else nullcontext()), connect() as db:
+        with (
+            media_sessions if edge else nullcontext(),
+            _schedule_slot(lane, stopped) as scan,
+            _claim_connection(lane, stopped, scan) as db,
+        ):
+            if db is None:
+                return False
             # Send adjacent statements without holding the archive writer lock
-            # for a network round trip per statement. Only orphan/expiry scans
-            # share a timer. Scheduling, leases and claims run on every poll.
+            # for a network round trip per statement. Leases and claims still
+            # run on every poll, even while another reader scans due targets.
             with db.pipeline() if Pipeline.is_supported() else nullcontext():
-                if lane in ("all", "archive", "source"):
+                if scan and lane in ("all", "archive", "source"):
                     schedule(db)
                     if lane == "all" or _maintenance_due():
                         reap_uploads(db)
                         reap_exports(db)
                 if stopped is not None and stopped.is_set():
                     return False
-                job = claim(db, lane=lane, allow_recovery=allow_recovery)
+                job = claim(db, lane=lane, allow_recovery=allow_recovery, promote_replies=not scan)
+                if not job and lane == "pool" and stopped is not None:
+                    # One empty scan answers all six workers until the next
+                    # normal poll. An occupied lane never delays other work.
+                    _pool_idle_until = monotonic() + 2.5
                 if edge and job:
                     variant = variant_info(db, job["media_variant_id"])
             if job and lane == "pool":
@@ -1952,6 +2009,8 @@ def tick(*, lane="all", stopped=None, window=None, allow_recovery=True):
                 with (
                     queue_metrics.track(job),
                     connect() as db,
+                    db.pipeline() if job.get("job_type") in ("timeline", "status") and Pipeline.is_supported()
+                    else nullcontext(),
                     route_health.monitor(),
                     provider_limit.monitor(),
                     pool_scope(job, db),
@@ -2094,12 +2153,16 @@ def _run_queue(lane, stopped):
 
 def queue_lanes():
     count = lane_count()
+    sources = ["source"] * source_workers()
+    if not count:
+        # Keep exactly one download-capable lane when media workers are off.
+        sources[0] = "archive"
     return (
-        (["source"] * source_workers() if count else ["archive"])
+        sources
         + ["export"]
         + ["download"] * count
         + (["mirror"] if secondary_origin() else [])
-        + (["pool", "pool"] if pool_client.enabled() else [])
+        + (["pool"] * pool_workers() if pool_client.enabled() else [])
     )
 
 

@@ -6,7 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 from unittest import TestCase
 from unittest.mock import patch
 
-from worker import jobs, sources
+from worker import jobs, pool_client, sources
 
 
 class PublicPacing(TestCase):
@@ -47,7 +47,19 @@ class PublicPacing(TestCase):
             sources.pace(self.primary)
             for _ in range(1000):
                 sources.pace(self.primary)
-            self.assertGreaterEqual(round(self.now - 106, 4), 60)
+            self.assertEqual(round(self.now - 106, 4), 60)
+
+    def test_rate_applies_to_the_whole_pool(self):
+        endpoint = pool_client.ORIGIN + "/2/status/1"
+        with patch.dict(os.environ, ARCHIVE_POOL_RPM="600"):
+            sources.pace(endpoint)
+            for _ in range(500):
+                sources.pace(endpoint)
+            self.assertEqual(round(self.now - 100, 4), 60)
+        with patch.dict(os.environ, ARCHIVE_POOL_RPM="100"):
+            sources.pace(endpoint)
+            sources.pace(endpoint)
+            self.assertAlmostEqual(self.now, 160.72)
 
     def test_low_remaining_budget_slows_the_next_call_without_blocking_the_mirror(self):
         with patch("worker.sources.urllib3.PoolManager") as manager:
@@ -61,7 +73,37 @@ class PublicPacing(TestCase):
             sources.pace(self.primary)
             self.assertEqual(self.now, 103.0)
 
-    def test_same_host_requests_cannot_overlap_before_headers_arrive(self):
+    def test_official_and_pool_have_independent_bounded_overlap(self):
+        with patch.dict(os.environ, ARCHIVE_SOURCE_WORKERS="10", ARCHIVE_POOL_WORKERS="6"):
+            for origin, limit in ((sources.OFFICIAL, 10), (pool_client.ORIGIN, 6)):
+                with self.subTest(origin=origin):
+                    self.check_limit(origin, limit)
+
+    def check_limit(self, origin, limit):
+        entered = [threading.Event() for _ in range(limit + 1)]
+        release = threading.Event()
+
+        def transport(url, *args):
+            entered[int(url.rsplit("/", 1)[1])].set()
+            self.assertTrue(release.wait(5))
+            return {"code": 200}
+
+        with (
+            patch.object(sources, "_request_json", side_effect=transport),
+            ThreadPoolExecutor(limit + 1) as threads,
+        ):
+            try:
+                tasks = [threads.submit(sources.request_json, f"{origin}/2/status/{i}", {}, {})
+                         for i in range(limit)]
+                self.assertTrue(all(event.wait(1) for event in entered[:-1]))
+                extra = threads.submit(sources.request_json, f"{origin}/2/status/{limit}", {}, {})
+                self.assertFalse(entered[-1].wait(0.12))
+            finally:
+                release.set()
+            for future in [*tasks, extra]:
+                self.assertEqual(future.result(2), {"code": 200})
+
+    def test_single_lane_still_serializes_until_response(self):
         entered = threading.Event()
         release = threading.Event()
         overlap = threading.Event()
@@ -75,6 +117,7 @@ class PublicPacing(TestCase):
             return {"code": 200}
 
         with (
+            patch.dict(os.environ, ARCHIVE_SOURCE_WORKERS="1"),
             patch.object(sources, "_request_json", side_effect=transport),
             ThreadPoolExecutor(2) as pool,
         ):
@@ -94,4 +137,4 @@ class PublicPacing(TestCase):
         self.assertEqual(lanes.count("download"), 2)
         self.assertEqual(lanes.count("export"), 1)
         with patch.dict(os.environ, {"ARCHIVE_SOURCE_WORKERS": "999"}):
-            self.assertEqual(jobs.queue_lanes().count("source"), 2)
+            self.assertEqual(jobs.queue_lanes().count("source"), 10)

@@ -1,6 +1,8 @@
 """An isolated PostgreSQL database, no real Worker or R2 requests."""
 
 import os
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from unittest import TestCase
 from unittest.mock import patch
@@ -16,17 +18,146 @@ class ParallelDownloads(TestCase):
         with patch.dict(
             os.environ,
             ARCHIVE_MEDIA_WORKERS="200",
+            ARCHIVE_SOURCE_WORKERS="10",
+            ARCHIVE_POOL_WORKERS="6",
             ARCHIVE_STORAGE="r2",
             ARCHIVE_MEDIA_WORKER_TOKEN="t" * 40,
             ARCHIVE_MEDIA_WORKER_URL="https://example.test",
         ):
-            self.assertEqual(jobs.queue_lanes().count("download"), 40)
+            lanes = jobs.queue_lanes()
+            self.assertEqual(lanes.count("download"), 40)
+            self.assertEqual(lanes.count("source"), 10)
+            self.assertNotIn("archive", lanes)
             with service_connections() as pool:
-                self.assertEqual(pool.max_size, 30)
+                self.assertEqual(pool.max_size, 64)
             os.environ["ARCHIVE_MEDIA_WORKERS"] = "24"
             self.assertEqual(jobs.queue_lanes().count("download"), 24)
             os.environ["ARCHIVE_STORAGE"] = "local"
             self.assertEqual(jobs.queue_lanes().count("download"), 4)
+
+    def test_source_and_pool_workers_have_independent_bounds_and_defaults(self):
+        with (
+            patch.dict(os.environ, ARCHIVE_MEDIA_WORKERS="0"),
+            patch.object(jobs.pool_client, "enabled", return_value=True),
+            patch.object(jobs, "secondary_origin", return_value=None),
+        ):
+            os.environ.pop("ARCHIVE_SOURCE_WORKERS", None)
+            os.environ.pop("ARCHIVE_POOL_WORKERS", None)
+            self.assertEqual(jobs.queue_lanes(), ["archive", "export", "pool", "pool"])
+            os.environ.update(ARCHIVE_SOURCE_WORKERS="-1", ARCHIVE_POOL_WORKERS="0")
+            self.assertEqual(jobs.queue_lanes(), ["archive", "export", "pool"])
+            os.environ.update(ARCHIVE_SOURCE_WORKERS="123", ARCHIVE_POOL_WORKERS="87")
+            self.assertEqual(
+                jobs.queue_lanes(), ["archive"] + ["source"] * 9 + ["export"] + ["pool"] * 6
+            )
+            with connect() as db:
+                ingest.queue(db, "download", "shared-download", {})
+                self.assertIsNone(jobs.claim(db, lane="source"))
+                self.assertIsNone(jobs.claim(db, lane="pool"))
+                self.assertEqual(jobs.claim(db, lane="archive")["dedupe_key"], "shared-download")
+                db.rollback()
+
+    def test_live_author_lease_survives_a_different_process_using_one_source_lane(self):
+        with (
+            patch.dict(os.environ, ARCHIVE_SOURCE_WORKERS="1"),
+            patch.object(jobs.pool_client, "enabled", return_value=False),
+            patch.object(jobs, "secondary_origin", return_value=None),
+            connect() as db,
+        ):
+            for key in ("original", "renamed"):
+                ingest.queue(
+                    db, "timeline", key,
+                    {"source": "fxembed", "handle": key, "userId": "8110", "scope": key},
+                )
+            first = jobs.claim(db, lane="source")
+            self.assertIsNotNone(first)
+            self.assertIsNone(jobs.claim(db, lane="source"))
+            db.execute(
+                "UPDATE jobs SET lease_until=now()-interval '1 minute' WHERE job_id=%s",
+                (first["job_id"],),
+            )
+            resumed = jobs.claim(db, lane="source")
+            self.assertEqual(resumed["job_id"], first["job_id"])
+            self.assertGreater(resumed["lease_token"], first["lease_token"])
+            with self.assertRaises(jobs.LostLease):
+                jobs.fence(db, first)
+            db.rollback()
+
+    def test_busy_readers_leave_shared_media_lock_available(self):
+        with connect() as db, connect() as media:
+            jobs.claim(db, lane="source", promote_replies=True)
+            self.assertTrue(media.execute(
+                "SELECT pg_try_advisory_xact_lock_shared(%s) AS ok", (ingest.LOCK,)
+            ).fetchone()["ok"])
+            self.assertFalse(media.execute(
+                "SELECT pg_try_advisory_xact_lock(735399406) AS ok"
+            ).fetchone()["ok"])
+
+    def test_empty_pool_scans_are_shared_until_the_next_poll(self):
+        stopped = threading.Event()
+        with (
+            patch.object(jobs, "_pool_idle_until", 0, create=True),
+            patch.object(jobs, "monotonic", return_value=100) as clock,
+            patch.object(jobs, "claim", return_value=None) as claim,
+        ):
+            for _ in range(6):
+                self.assertFalse(jobs.tick(lane="pool", stopped=stopped))
+            self.assertEqual(claim.call_count, 1)
+            clock.return_value += 3
+            self.assertFalse(jobs.tick(lane="pool", stopped=stopped))
+            self.assertEqual(claim.call_count, 2)
+            self.assertFalse(jobs.tick(lane="pool"))
+            self.assertEqual(claim.call_count, 3)
+
+    def test_background_lanes_share_due_scans_but_keep_claiming_and_dispatching(self):
+        stopped = threading.Event()
+        with (
+            patch.dict(os.environ, ARCHIVE_SOURCE_WORKERS="10"),
+            patch.object(jobs, "_next_schedule", 0, create=True),
+            patch.object(jobs, "monotonic", return_value=100) as clock,
+            patch.object(jobs, "schedule", wraps=jobs.schedule) as schedule,
+            patch.object(jobs.reply_queue, "dispatch") as replies,
+            patch.object(jobs, "claim", wraps=jobs.claim) as claim,
+            ThreadPoolExecutor(10) as pool,
+        ):
+            work = [pool.submit(jobs.tick, lane="source", stopped=stopped) for _ in range(10)]
+            for task in work:
+                self.assertFalse(task.result(5))
+            self.assertEqual(schedule.call_count, 1)
+            self.assertEqual(claim.call_count, 10)
+            self.assertEqual(replies.call_count, 10)
+            clock.return_value = 100.5
+            jobs.tick(lane="archive", stopped=stopped)
+            jobs.tick(lane="source", stopped=stopped)
+            self.assertEqual(schedule.call_count, 2)
+            jobs.tick(lane="source")
+            jobs.tick(lane="all", stopped=stopped)
+            self.assertEqual(schedule.call_count, 4)
+
+    def test_rolled_back_schedule_can_be_retried_immediately(self):
+        @contextmanager
+        def disconnected():
+            with connect() as db:
+                yield db
+                raise jobs.OperationalError("commit failed")
+
+        stopped = threading.Event()
+        with (
+            patch.dict(os.environ, ARCHIVE_SOURCE_WORKERS="10"),
+            patch.object(jobs, "_next_schedule", 0, create=True),
+            patch.object(jobs, "monotonic", return_value=100),
+            patch.object(jobs, "schedule") as schedule,
+            patch.object(jobs, "claim", return_value=None) as claim,
+        ):
+            with patch.object(jobs, "connect", disconnected), self.assertRaises(jobs.OperationalError):
+                jobs.tick(lane="source", stopped=stopped)
+            claim.side_effect = lambda *args, **kwargs: stopped.set()
+            jobs.tick(lane="source", stopped=stopped)
+            stopped.clear()
+            claim.side_effect = None
+            jobs.tick(lane="source", stopped=stopped)
+            jobs.tick(lane="source", stopped=stopped)
+            self.assertEqual(schedule.call_count, 3)
 
     def test_download_claim_uses_ordered_index_and_skips_blocked_or_cooling_jobs(self):
         with connect() as db:

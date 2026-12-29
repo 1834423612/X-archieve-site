@@ -9,7 +9,7 @@ from psycopg.conninfo import conninfo_to_dict, make_conninfo
 from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
 
-from .media_queue import MAX_MEDIA_SESSIONS, lane_count
+from .media_queue import MAX_MEDIA_SESSIONS, lane_count, pool_workers, source_workers
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -112,9 +112,10 @@ def service_connections():
         url,
         kwargs={**_options, **(tcp or {})},
         min_size=3,
-        # A transfer can own one session across R2 I/O. Preserve the existing
-        # budget for the API, non-media queues and heartbeat renewals.
-        max_size=12 + min(MAX_MEDIA_SESSIONS, lane_count()),
+        # Each read lane (including the optional mirror) may reserve a second
+        # session for quota/lease checks while holding its job connection.
+        # Keep a separate budget for HTTP, exports and maintenance.
+        max_size=12 + min(MAX_MEDIA_SESSIONS, lane_count()) + 2 * (source_workers() + pool_workers() + 1),
         max_idle=_IDLE_LIMIT,
         timeout=12,
         reconnect_timeout=15,

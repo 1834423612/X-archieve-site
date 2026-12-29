@@ -72,10 +72,12 @@ test("双源显示每个来源的间隔与补抓结果，任务进度保持独�
 
 test("单独列出官方和自建节流，提示剩余额度生效", async ({ page }) => {
   const main = await openCrawl(page, true, [null], {
+    sourceWorkers: 4,
     officialInterval: 0.5,
     mirrorInterval: 6,
   });
   await main.locator("summary").filter({ hasText: "双源" }).click();
+  await expect(main.getByText(/官方并发上限 4 路/)).toBeVisible();
   await expect(main.getByText(/官方最短间隔 0.5 秒/)).toBeVisible();
   await expect(main.getByText(/自建最短间隔 6 秒/)).toBeVisible();
   await expect(main.getByText(/剩余额度/)).toBeVisible();
@@ -216,6 +218,10 @@ test("小号池只分担公开查询，独立显示运行、冷却和未启用",
   const pool = "2099-06-12T15:10:00Z";
   const settings = {
     poolEnabled: false,
+    sourceWorkers: 3,
+    officialInterval: 0.375,
+    poolWorkers: 5,
+    poolRpm: 270,
     activity: { running: 0, queued: 1, retrying: 0 },
     runningSources: { official: 0, mirror: 0, pool: 0 },
     jobs: [{
@@ -229,6 +235,7 @@ test("小号池只分担公开查询，独立显示运行、冷却和未启用",
   const activity = main.getByRole("group", { name: "公开抓取进度" });
   const row = main.getByRole("listitem");
   await expect(sources).toContainText("小号池 · 未启用");
+  await expect(main).not.toContainText(/小号池并发上限|全池每分钟/);
   settings.poolEnabled = true;
   await refresh.click();
   await expect(sources).toContainText("小号池 · 就绪");
@@ -236,7 +243,11 @@ test("小号池只分担公开查询，独立显示运行、冷却和未启用",
   const scope = main.getByText(/小号池会主动分担日常公开查询/);
   await expect(scope).toBeVisible();
   await expect(scope).toContainText("独立翻页抓取账号的帖子和媒体列表");
-  await expect(scope).toContainText("最多两路并行");
+  await expect(main.getByText(/官方最短间隔 0.375 秒/)).toBeVisible();
+  await expect(main.getByText(/官方并发上限 3 路/)).toBeVisible();
+  await expect(main.getByText(/小号池并发上限 5 路/)).toBeVisible();
+  await expect(main.getByText(/全池每分钟最多 270 次请求/)).toBeVisible();
+  await expect(main).not.toContainText(/自建最短间隔|最多两路并行/);
   await expect(scope).toContainText("会话只读取第一页");
   await expect(scope).not.toContainText("后续翻页由原来源继续");
   settings.activity = { running: 1, queued: 0, retrying: 0 };
@@ -284,6 +295,9 @@ test("未开启自建来源也能独立使用小号池", async ({ page }) => {
   const sources = main.getByRole("group", { name: "公开来源状态" });
   await expect(sources).toContainText("官方 · 限流");
   await expect(sources).toContainText("小号池 · 就绪");
+  await main.locator("summary").filter({ hasText: "双源" }).click();
+  await expect(main.getByText(/小号池会主动分担/)).toBeVisible();
+  await expect(main).not.toContainText(/最多两路并行|并发上限|全池每分钟|undefined|NaN/);
   await expect(main).not.toContainText(/全局限流|自建/);
 });
 
