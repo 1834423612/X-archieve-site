@@ -304,6 +304,47 @@ class PersonalImportTests(TestCase):
                 self.assertEqual(res.data, data)
             self.assertEqual(len([p for p in self.root.rglob("*") if p.is_file()]), 1)
 
+    def test_visible_checkpoint_after_reload_is_private_and_counts_real_files(self):
+        import zlib
+        status = BASE + "/import/checkpoint"
+        done = BASE + "/import/complete"
+        self.assertEqual(self.client.get(status).json, {"resume": None})
+        data = image_bytes()
+        self.upload([POST])
+        self.assertEqual(self.send_part(data, 0).json, {"complete": True})
+        self.assertEqual(self.send_part(data, 0).json, {"complete": True})
+        media = self.checkpoint().json["media"][0]
+        self.assertEqual(media['size'], len(data))
+        self.assertEqual(media['crc32'], f"{zlib.crc32(data):08x}")
+        self.assertEqual(self.client.post(done, json={"uid":"123"}).status_code, 200)
+        receipt = self.client.get(status).json["resume"]
+        self.assertTrue(receipt["completed"])
+        with patch.object(personal, "MAX_CHUNK", 32):
+            self.send_part(image_bytes(color="pink"), 1)
+        receipt = self.client.get(status).json["resume"]
+        self.assertEqual((receipt["records"], receipt["files"], receipt["bytes"], receipt["partialBytes"]),
+                         (1, 1, len(data), 32))
+        self.assertFalse(receipt["completed"])
+        # A text-only confirmation cannot hide a paused media replacement.
+        self.assertEqual(self.client.post(done, json={"uid": "123"}).status_code, 200)
+        self.assertFalse(self.client.get(status).json["resume"]["completed"])
+        self.user = self.admin
+        self.assertEqual(self.client.get(status).json, {"resume": None})
+        self.assertEqual(self.client.post(done, json={"uid":"123"}).status_code, 404)
+        self.assertEqual(self.client.get(status+"?owner=1").status_code, 400)
+
+    def test_quick_file_invalid_payload_or_quota_keeps_old_version(self):
+        self.upload([POST])
+        data = image_bytes()
+        self.send_part(data, 0)
+        self.assertEqual(self.send_part(data, 0, upload="c"*64).status_code, 400)
+        self.assertEqual(self.send_part(b"not an image", 0).status_code, 400)
+        with patch.object(personal, "MAX_USER_BYTES", len(data)):
+            self.assertEqual(self.send_part(image_bytes("JPEG"), 0).status_code, 413)
+        with self.client.get(MEDIA+"0") as res:
+            self.assertEqual(res.data, data)
+        self.assertEqual(len([p for p in self.root.rglob("*") if p.is_file()]), 1)
+
     def test_resume_rejects_wrong_hash_and_preserves_old_object(self):
         self.upload([POST])
         data = image_bytes()

@@ -5,7 +5,8 @@ import Link from "next/link";
 import { api, mutate, dateLabel, queryPath, useResource, viewerUrl } from "./client";
 import { useSession } from "./SessionGate";
 import { ProfilePreferences } from "./AccountIdentity";
-import { inspectArchive, sendArchive } from "./x-export.mjs";
+import { useArchiveTransfer, useImportedLibrary } from "./ArchiveTransferProvider";
+import { formatBytes } from "./StorageUsage";
 import Icon from "./Icon";
 import { button, field, muted, panel, primary, smallHeading } from "./styles";
 
@@ -182,16 +183,77 @@ const categories = [
   ["bookmark", "书签"],
 ];
 
-function Uploader({ onImported }) {
+function RecentImport({ saved, choose }) {
+  return (
+    <section
+      aria-label="最近导入"
+      className="space-y-2 rounded-2xl border border-line p-4"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h3 className="flex items-center gap-2 font-bold">
+          <Icon
+            icon={saved.completed ? "lucide:circle-check" : "lucide:history"}
+            size={18}
+          />
+          {saved.completed ? "上次已导入" : "已保存导入进度"}
+        </h3>
+        <span className="text-xs text-secondary">
+          {dateLabel(saved.updatedAt, true)}
+        </span>
+      </div>
+      <p className="wrap-anywhere text-sm">
+        <strong>@{saved.handle}</strong> 累计已保存 {saved.records} 条记录、
+        {saved.files} 个媒体（{formatBytes(saved.bytes)}）
+      </p>
+      {saved.partialBytes > 0 && (
+        <p className="text-sm text-link">
+          另有 {formatBytes(saved.partialBytes)} 的分片已上传
+        </p>
+      )}
+      {!saved.completed && (
+        <>
+          <p className={muted}>
+            重新选择原 ZIP 并确认。浏览器会核对内容，只上传缺少的记录和分片。
+          </p>
+          <button className={primary} onClick={choose}>
+            <Icon icon="lucide:play" size={16} />
+            继续上次导入
+          </button>
+        </>
+      )}
+    </section>
+  );
+}
+
+function Uploader() {
   const fileInput = useRef(null);
-  const request = useRef(null);
-  const reader = useRef(null);
-  const [preview, setPreview] = useState(null);
-  const [includeMedia, setIncludeMedia] = useState(true);
-  const [phase, setPhase] = useState("idle");
-  const [progress, setProgress] = useState(null);
-  const [notice, setNotice] = useState("");
-  const [error, setError] = useState("");
+  const {
+    preview,
+    includeMedia,
+    setIncludeMedia,
+    phase,
+    progress,
+    notice,
+    error,
+    inspect,
+    upload,
+    cancel,
+    pause,
+  } = useArchiveTransfer();
+  const library = useImportedLibrary();
+  const { data, error: checkpointError } = useResource(
+    ["idle", "reading", "ready"].includes(phase)
+      ? "/personal/import/checkpoint"
+      : null,
+    library.revision,
+    true,
+  );
+  const saved = data?.resume;
+  const matching =
+    preview && saved && String(saved.uid) === preview.account.uid;
+  const resuming = matching && !saved.completed;
+  const counts = progress?.counts;
+  const choose = () => fileInput.current.click();
   const transferring = phase === "uploading" || phase === "pausing";
   const summary = useMemo(() => {
     if (!preview) return null;
@@ -200,131 +262,6 @@ function Uploader({ onImported }) {
     const size = preview.media.reduce((bytes, item) => bytes + item.size, 0);
     return { counts, mib: Math.ceil(size / 1048576) };
   }, [preview]);
-
-  // The ZIP reader outlives individual uploads, including paused attempts.
-  function release() {
-    request.current?.abort();
-    request.current = null;
-    reader.current?.close();
-    reader.current = null;
-  }
-  useEffect(() => release, []);
-
-  function cancel() {
-    release();
-    setPhase("idle");
-    setProgress(null);
-    setError("");
-    setNotice(
-      preview && progress
-        ? "已取消导入。已保存的内容会保留，重新选择同一份导出包即可继续。"
-        : "",
-    );
-    if (preview && progress) onImported(preview.account.uid);
-    setPreview(null);
-  }
-
-  function pause() {
-    if (phase !== "uploading" || !request.current) return;
-    setPhase("pausing");
-    request.current.abort();
-  }
-
-  async function inspect(files) {
-    if (!files.length || request.current || preview) return;
-    const controller = new AbortController();
-    request.current = controller;
-    setPhase("reading");
-    setProgress(null);
-    setNotice("");
-    setError("");
-    setIncludeMedia(true);
-    try {
-      const result = await inspectArchive(files, controller.signal);
-      if (controller.signal.aborted) return result.close();
-      reader.current = result;
-      setPreview(result);
-      setPhase("ready");
-    } catch (err) {
-      if (!controller.signal.aborted) {
-        setPhase("idle");
-        setError(err.message);
-      }
-    } finally {
-      if (request.current === controller) request.current = null;
-    }
-  }
-
-  async function upload() {
-    if (request.current || !preview) return;
-    const controller = new AbortController();
-    request.current = controller;
-    const signal = controller.signal;
-    const prior = phase === "paused" ? progress.percent : 0;
-    setPhase("uploading");
-    setProgress({ text: "正在核对已导入的内容…", percent: prior });
-    setError("");
-    try {
-      const result = await sendArchive(
-        preview,
-        api,
-        (text, percent) => {
-          if (!signal.aborted) {
-            const value = Math.max(prior, Math.min(99, Math.round(percent)));
-            setProgress((old) =>
-              old?.text === text && old.percent === value
-                ? old
-                : { text, percent: value },
-            );
-          }
-        },
-        signal,
-        includeMedia,
-      );
-      if (signal.aborted) return;
-      if (result.failed) {
-        setPhase("failed");
-        setError(
-          result.failed +
-            " 个媒体未保存。请检查格式和可用额度后重试，已保存的内容会保留。",
-        );
-        return;
-      }
-      setPhase("done");
-      setProgress({ text: "导入完成", percent: 100 });
-      setNotice(
-        "已导入 @" +
-          preview.account.handle +
-          "。新增 " +
-          result.added +
-          " 条，更新 " +
-          result.updated +
-          " 条，保存媒体 " +
-          result.files +
-          " 个。" +
-          (result.skippedBatches
-            ? "跳过已保存的 " + result.skippedBatches + " 批记录。"
-            : "") +
-          (result.resumedParts
-            ? "复用 " + result.resumedParts + " 个已上传的分片。"
-            : ""),
-      );
-      reader.current.close();
-      reader.current = null;
-      setPreview(null);
-    } catch (err) {
-      if (!signal.aborted) {
-        setPhase("failed");
-        setError(err.message + " 已保存的记录会保留，可以重试。");
-      }
-    } finally {
-      if (request.current === controller) {
-        request.current = null;
-        if (signal.aborted) setPhase("paused");
-        else onImported(preview.account.uid);
-      }
-    }
-  }
 
   return (
     <section className={panel + " space-y-3 p-4"}>
@@ -357,6 +294,14 @@ function Uploader({ onImported }) {
           inspect(files);
         }}
       />
+      {phase === "idle" && saved && (
+        <RecentImport saved={saved} choose={choose} />
+      )}
+      {phase === "idle" && checkpointError && (
+        <p className={muted}>
+          暂时无法查看上次进度。你仍可选择原 ZIP，确认时会再核对已保存的内容。
+        </p>
+      )}
       {preview && (
         <div className="space-y-2 rounded-2xl border border-line p-4">
           <p className="wrap-anywhere font-bold">
@@ -365,6 +310,17 @@ function Uploader({ onImported }) {
               @{preview.account.handle}
             </span>
           </p>
+          {matching && phase === "ready" && (
+            <p className="text-sm text-link">
+              已识别此账号。确认后会逐项核对，跳过已保存的记录和分片。
+            </p>
+          )}
+          {saved && !saved.completed && !matching && phase === "ready" && (
+            <p className={muted}>
+              上次的导入进度属于 @{saved.handle}
+              。当前选择的另一个账号将单独导入。
+            </p>
+          )}
           <div className="flex flex-wrap gap-x-4 gap-y-1 text-sm">
             {categories.map(([kind, label]) => (
               <span key={kind}>
@@ -421,12 +377,19 @@ function Uploader({ onImported }) {
               style={{ width: progress.percent + "%" }}
             />
           </div>
+          {counts && (
+            <p className="text-sm tabular-nums text-secondary">
+              已跳过 {counts.skippedEntries} 条记录、{counts.skippedFiles}{" "}
+              个完整媒体
+              {phase !== "done" && <> · 复用 {counts.resumedParts} 个分片</>}
+            </p>
+          )}
         </div>
       )}
       {phase !== "done" && (
         <p className={muted}>
-          导入时可以随时暂停。刷新页面后，重新选择同一个 ZIP
-          并确认即可从上次保存的位置继续。
+          切换站内页面时会继续导入。刷新或关闭网页后，重新选择同一个 ZIP
+          并确认即可续传。
         </p>
       )}
       <div className="flex flex-wrap items-center gap-2">
@@ -449,10 +412,12 @@ function Uploader({ onImported }) {
               ? "继续导入"
               : phase === "failed"
                 ? "重试导入"
-                : "确认导入"}
+                : resuming
+                  ? "确认续传"
+                  : "确认导入"}
           </button>
         ) : (
-          <button className={button} onClick={() => fileInput.current.click()}>
+          <button className={button} onClick={choose}>
             <Icon icon="lucide:file-up" size={18} />
             选择 X 导出包
           </button>
@@ -674,17 +639,11 @@ function Library({ initialUid }) {
 }
 
 export default function AccountImport({ user, onChange }) {
-  const { refreshSession } = useSession();
-  const [library, setLibrary] = useState({ uid: "", revision: 0 });
+  const library = useImportedLibrary();
   return (
     <>
       <Bindings user={user} onChange={onChange} imports={library.revision} />
-      <Uploader
-        onImported={(uid) => {
-          setLibrary((previous) => ({ uid, revision: previous.revision + 1 }));
-          refreshSession();
-        }}
-      />
+      <Uploader />
       <Library key={library.revision} initialUid={library.uid} />
     </>
   );

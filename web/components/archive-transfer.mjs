@@ -3,7 +3,8 @@
 const CHUNK = 4 * 1024 * 1024;
 const WORKERS = 4;
 const CHECK = 200;
-const ROWS = 100;
+const ROWS = 200;
+const OLD_ROWS = 100;
 const encoder = new TextEncoder();
 // Only remember digests for an inspected, immutable File/Blob. Both the
 // entry and its reader must match, and server receipts are always rechecked.
@@ -36,9 +37,11 @@ async function digest(value, signal) {
     await import("next/dist/compiled/hash.js/sha256/256.js");
   const hash = sha256();
   let start = performance.now();
-  for (let i = 0; i < bytes.length; i += 32768) {
+  // hash.js converts typed arrays to JS arrays on every update. Keep these
+  // temporary allocations small, especially for multi-megabyte video slices.
+  for (let i = 0; i < bytes.length; i += 4096) {
     signal.throwIfAborted();
-    hash.update(bytes.subarray(i, i + 32768));
+    hash.update(bytes.subarray(i, i + 4096));
     if (performance.now() - start > 12) {
       await new Promise((resolve) => setTimeout(resolve, 0));
       start = performance.now();
@@ -153,11 +156,31 @@ async function visitParts(asset, signal, visit) {
   if (used) await visit(offset, buffer.subarray(0, used));
 }
 
+function readerFor(asset) {
+  return asset.extract && asset.size > 4 * CHUNK ? asset.extract : asset.read;
+}
+
+function alreadyUploaded(asset, prior) {
+  // This is only a local fast skip of an already committed ZIP member.
+  // A partial resume or any write always requires the full SHA-256 manifest.
+  const cached = fingerprints.get(asset)?.get(readerFor(asset));
+  return (
+    prior?.complete === true &&
+    asset.extract &&
+    asset.immutable &&
+    asset.size === prior.size &&
+    /^[a-f0-9]{8}$/.test(asset.zipCrc32) &&
+    asset.zipCrc32 === prior.crc32 &&
+    /^[a-f0-9]{64}$/.test(prior.upload) &&
+    (!cached || cached.upload === prior.upload)
+  );
+}
+
 async function transfer(asset, prior, state) {
   const { controller, send, account, report, totals } = state;
   const { signal } = controller;
-  const stream = asset.extract && asset.size > 4 * CHUNK;
-  const reader = stream ? asset.extract : asset.read;
+  const reader = readerFor(asset);
+  const stream = reader === asset.extract;
   const cached = fingerprints.get(asset)?.get(reader);
   const blob =
     stream || (cached && prior?.complete && prior.upload === cached.upload)
@@ -193,7 +216,10 @@ async function transfer(asset, prior, state) {
       report("续传媒体", Math.min(CHUNK, size - index * CHUNK) * 0.8);
     } else missing.add(index);
   }
-  if (saved?.complete) return true;
+  if (saved?.complete) {
+    totals.skippedFiles++;
+    return true;
+  }
   let complete = false,
     invalid = false;
   const path =
@@ -242,6 +268,51 @@ async function transfer(asset, prior, state) {
   return complete && !invalid;
 }
 
+// Retain just ranges and checksums between the progress lookup and the
+// write. One lookup checks new batches and both of their legacy halves.
+async function* textWindows(length, body, signal) {
+  let groups = [],
+    hashes = [];
+  let lastYield = performance.now();
+  async function* batches(start, end) {
+    signal.throwIfAborted();
+    const bytes = encoder.encode(body(start, end));
+    const mid = start + Math.min(OLD_ROWS, Math.ceil((end - start) / 2));
+    if (bytes.length > CHUNK && end - start > 1) {
+      yield* batches(start, mid);
+      yield* batches(mid, end);
+      return;
+    }
+    const batch = { start, end, hash: await digest(bytes, signal) };
+    const old = [];
+    if (end - start > OLD_ROWS) {
+      const split = start + OLD_ROWS;
+      old.push(
+        { start, end: split, hash: await digest(body(start, split), signal) },
+        { start: split, end, hash: await digest(body(split, end), signal) },
+      );
+    }
+    yield { batch, old };
+  }
+  for (let first = 0; first < Math.max(length, 1); first += ROWS) {
+    // On HTTP, many short JS digests can otherwise starve pause events.
+    if (!globalThis.crypto?.subtle && performance.now() - lastYield >= 16) {
+      await delay(0, signal);
+      lastYield = performance.now();
+    }
+    for await (const group of batches(first, Math.min(length, first + ROWS))) {
+      if (hashes.length + 1 + group.old.length > CHECK) {
+        yield { groups, hashes };
+        groups = [];
+        hashes = [];
+      }
+      hashes.push(group.batch.hash, ...group.old.map((row) => row.hash));
+      groups.push(group);
+    }
+  }
+  if (groups.length) yield { groups, hashes };
+}
+
 export async function sendArchive(
   bundle,
   api,
@@ -264,9 +335,12 @@ export async function sendArchive(
     failed: 0,
     resumedParts: 0,
     skippedBatches: 0,
+    skippedEntries: 0,
+    skippedFiles: 0,
   };
-  const body = (start) =>
-    JSON.stringify({ ...account, entries: entries.slice(start, start + ROWS) });
+  const emit = (label, percent) => progress(label, percent, { ...totals });
+  const body = (start, end) =>
+    JSON.stringify({ ...account, entries: entries.slice(start, end) });
   const check = (batches, media) =>
     send(
       "/personal/import/progress",
@@ -279,7 +353,7 @@ export async function sendArchive(
     controller.signal.throwIfAborted();
     transferred += delta;
     const count = totals.files + totals.failed;
-    progress(
+    emit(
       stage + " " + count + " / " + media.length,
       Math.min(
         99,
@@ -289,35 +363,49 @@ export async function sendArchive(
   }
 
   try {
-    progress("核对导入记录", 0);
-    const length = Math.max(1, entries.length);
-    // Store only hashes per checkpoint window. Serialize at most 100 rows
-    // at a time and preserve the original write order, including empty imports.
-    for (let first = 0; first < length; first += CHECK * ROWS) {
-      const end = Math.min(length, first + CHECK * ROWS);
-      const hashes = [];
-      for (let i = first; i < end; i += ROWS)
-        hashes.push(await digest(body(i), controller.signal));
+    emit("核对导入记录", 0);
+    let processed = 0;
+    for await (const { groups, hashes } of textWindows(
+      entries.length,
+      body,
+      controller.signal,
+    )) {
       const known = new Set((await check(hashes, [])).batches);
-      for (let i = first; i < end; i += ROWS) {
-        controller.signal.throwIfAborted();
-        if (known.has(hashes[(i - first) / ROWS])) totals.skippedBatches++;
-        else {
-          const result = await send("/personal/import", body(i));
-          totals.added += result.added;
-          totals.updated += result.updated;
+      // latestEntries guarantees distinct (kind,id) keys. Independent writes
+      // start in source order and may finish in any order.
+      await concurrent(controller, async (schedule) => {
+        for (const { batch, old } of groups) {
+          const useOld =
+            !known.has(batch.hash) && old.some((row) => known.has(row.hash));
+          for (const { start, end, hash } of useOld ? old : [batch]) {
+            await schedule(async () => {
+              controller.signal.throwIfAborted();
+              const skip = known.has(hash);
+              if (skip) {
+                totals.skippedBatches++;
+                totals.skippedEntries += end - start;
+              } else {
+                const result = await send("/personal/import", body(start, end));
+                totals.added += result.added;
+                totals.updated += result.updated;
+              }
+              processed += end - start;
+              emit(
+                (skip ? "复用记录 " : "导入记录 ") +
+                  processed +
+                  " / " +
+                  entries.length,
+                Math.min(
+                  99,
+                  Math.floor(
+                    textShare * ((processed || 1) / (entries.length || 1)),
+                  ),
+                ),
+              );
+            });
+          }
         }
-        progress(
-          "导入记录 " +
-            Math.min(i + ROWS, entries.length) +
-            " / " +
-            entries.length,
-          Math.min(
-            99,
-            Math.floor((textShare * Math.min(i + ROWS, length)) / length),
-          ),
-        );
-      }
+      });
     }
 
     const state = { account, controller, send, report, totals };
@@ -342,18 +430,30 @@ export async function sendArchive(
       const slots = new Map(
         (status.media || []).map((item) => [item.post + "/" + item.slot, item]),
       );
+      // Report an entire page of completed slots in one render.
+      let reused = 0;
+      const pending = page.filter((asset) => {
+        if (!alreadyUploaded(asset, slots.get(asset.post + "/" + asset.slot)))
+          return true;
+        totals.files++;
+        totals.skippedFiles++;
+        totals.resumedParts += Math.ceil(asset.size / CHUNK);
+        reused += asset.size;
+        return false;
+      });
+      if (reused) report("复用媒体", reused);
       const run = (asset) =>
         file(asset, slots.get(asset.post + "/" + asset.slot));
       // A video uses all four lanes by itself. Do not inflate four videos
       // at once, even if an archive contains hundreds of large entries.
-      for (const asset of page) if (asset.size > CHUNK) await run(asset);
+      for (const asset of pending) if (asset.size > CHUNK) await run(asset);
       await concurrent(controller, async (schedule) => {
-        for (const asset of page)
+        for (const asset of pending)
           if (!(asset.size > CHUNK)) await schedule(() => run(asset));
       });
     }
     controller.signal.throwIfAborted();
-    progress("导入完成", 100);
+    emit("导入完成", 100);
     return totals;
   } catch (error) {
     if (error.status === 413)

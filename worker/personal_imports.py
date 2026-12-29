@@ -6,6 +6,7 @@ import re
 import secrets
 import stat
 import struct
+import zlib
 from datetime import UTC, datetime
 
 from flask import Blueprint, abort, g, request, send_file
@@ -98,9 +99,8 @@ def import_entries():
         db.execute(
             """INSERT INTO site_import_accounts(owner_id, uid, handle, name)
                VALUES (%s,%s,%s,%s) ON CONFLICT (owner_id, uid) DO UPDATE
-               SET handle=excluded.handle, name=excluded.name
-               WHERE (site_import_accounts.handle,site_import_accounts.name)
-                   IS DISTINCT FROM (excluded.handle,excluded.name)""",
+               SET handle=excluded.handle, name=excluded.name, import_completed=false,
+                   import_updated_at=clock_timestamp()""",
             (owner, uid, handle, name),
         )
         return db.execute(
@@ -163,7 +163,7 @@ def import_progress():
         if not data["media"]:
             return result
         slots = db.execute(
-            """SELECT post_id, m.slot,object_id,size_bytes,upload_hash,pending_hash,pending_total,received
+            """SELECT post_id, m.slot,object_id,size_bytes,upload_hash,pending_hash,pending_total,received,zip_crc32
                FROM jsonb_to_recordset(%s) AS keys(post text,slot smallint)
                JOIN site_import_media m ON (m.owner_id,m.uid,m.post_id,m.slot)=(%s,%s,keys.post,keys.slot)""",
             (Jsonb(data["media"]), owner, uid),
@@ -176,8 +176,46 @@ def import_progress():
             result["media"].append(dict(record, upload=row["pending_hash"], complete=False,
                                         received=sorted(map(int, row["received"]))))
         elif row["upload_hash"] and _present(folder / row["object_id"], row["size_bytes"]):
-            result["media"].append(dict(record, upload=row["upload_hash"], complete=True, received=[]))
+            result["media"].append(dict(record, upload=row["upload_hash"], complete=True,
+                                        size=row["size_bytes"], crc32=row["zip_crc32"], received=[]))
     return result
+
+
+@imports.get("/import/checkpoint")
+def checkpoint():
+    _query(())
+    with connect() as db:
+        row = db.execute(
+            """WITH recent AS (
+                   SELECT owner_id,uid,handle,import_completed,
+                          coalesce(import_updated_at,linked_at) AS stamp
+                   FROM site_import_accounts WHERE owner_id=%s
+                   ORDER BY stamp DESC,uid LIMIT 1
+               )
+               SELECT uid,handle,(import_completed AND stats."partialBytes"=0) AS completed,stamp,
+                      (SELECT count(*) FROM site_import_entries WHERE owner_id=r.owner_id AND uid=r.uid) AS records,
+                      stats.*
+               FROM recent r CROSS JOIN LATERAL (
+                   SELECT count(object_id) AS files,coalesce(sum(size_bytes),0)::bigint AS bytes,
+                          coalesce(sum(pending_size),0)::bigint AS "partialBytes"
+                   FROM site_import_media WHERE owner_id=r.owner_id AND uid=r.uid
+               ) stats""", (g.site_user["id"],),
+        ).fetchone()
+    if row:
+        row["updatedAt"] = row.pop("stamp").isoformat()
+    return {"resume": row}
+
+
+@imports.post("/import/complete")
+def import_complete():
+    data = request.get_json(silent=True)
+    if request.args or not isinstance(data, dict) or set(data) != {"uid"}:
+        abort(400)
+    with connect() as db:
+        if not db.execute("""UPDATE site_import_accounts SET import_completed=true,import_updated_at=clock_timestamp()
+                WHERE owner_id=%s AND uid=%s""", (g.site_user["id"], _identifier(data["uid"]))).rowcount:
+            abort(404)
+    return {"complete": True}
 
 
 @imports.get("/library")
@@ -318,41 +356,27 @@ def _chunk():
 
 
 def _reserve(db, key, offset, total, upload=None):
-    owner, uid, pid, _ = key
-    # Serialize quota reservations and same-slot writes for this member only.
-    db.execute("SELECT id FROM site_users WHERE id=%s FOR NO KEY UPDATE", (owner,))
-    if not db.execute(
-        """SELECT 1 FROM site_import_entries WHERE owner_id=%s AND uid=%s
-           AND kind='post' AND post_id=%s""",
-        (owner, uid, pid),
-    ).fetchone():
-        abort(404)
-    row = db.execute(
-        "SELECT * FROM site_import_media WHERE " + _SLOT + " FOR UPDATE", key
-    ).fetchone()
-    if row and row["object_id"] and not _present(_folder(owner) / row["object_id"], row["size_bytes"]):
-        db.execute("UPDATE site_import_media SET object_id=NULL,upload_hash=NULL,size_bytes=0,mime=NULL WHERE "
-                   + _SLOT, key)
-        row["object_id"] = row["upload_hash"] = None
-    if upload and row and row["upload_hash"] == upload:
-        if row["size_bytes"] != total:
-            abort(409)
-        return row
-    if offset:
+    if offset and not upload:
+        row = db.execute("SELECT * FROM site_import_media WHERE " + _SLOT + " FOR UPDATE", key).fetchone()
         if not row or row["pending_hash"] or row["pending_size"] != offset or row["pending_total"] != total:
             abort(409)
-    else:
-        usage = db.execute(
-            """SELECT coalesce(sum(media_bytes),0) AS used, coalesce(sum(media_slots),0) AS slots
-               FROM site_import_accounts WHERE owner_id=%s""",
-            (owner,),
-        ).fetchone()
-        if usage["used"] - (row["pending_total"] if row else 0) + total > MAX_USER_BYTES:
-            abort(413)
-        if not row and usage["slots"] >= 100_000:
-            abort(413)
-    if not row:
-        db.execute("INSERT INTO site_import_media(owner_id,uid,post_id,slot) VALUES (%s,%s,%s,%s)", key)
+        return row
+    row = db.execute(
+        "SELECT lock_import_slot(%s,%s,%s,%s::smallint,%s,%s,%s) AS receipt", (*key, upload, total, MAX_USER_BYTES)
+    ).fetchone()["receipt"]
+    if "error" in row:
+        abort(row["error"])
+    capacity = row.get("capacity", total)
+    if row["object_id"] and not _present(_folder(key[0]) / row["object_id"], row["size_bytes"]):
+        db.execute("""UPDATE site_import_media SET object_id=NULL,upload_hash=NULL,zip_crc32=NULL,
+                   size_bytes=0,mime=NULL WHERE """ + _SLOT, key)
+        capacity += row["size_bytes"]
+        row["object_id"] = row["upload_hash"] = None
+    if upload and row["upload_hash"] == upload:
+        if row["size_bytes"] != total:
+            abort(409)
+    elif total > capacity:
+        abort(413)
     return row
 
 
@@ -365,29 +389,12 @@ def _clear_pending(db, key, old, part):
         db.execute("DELETE FROM site_import_media WHERE " + _SLOT, key)
 
 
-def _prepare_upload(key, upload, total, part):
-    # The member reservation is released before decoding or writing the media.
-    # Concurrent chunks for an existing upload only contend on their own slot.
-    with connect() as db:
-        row = db.execute("SELECT * FROM site_import_media WHERE " + _SLOT, key).fetchone()
-        if row and row["pending_hash"] == upload and row["pending_total"] == total and _present(part, total):
-            return False
-        if row and row["upload_hash"] == upload and _present(part.parent / row["object_id"], total):
-            return True
-        row = _reserve(db, key, 0, total, upload)
-        if row and row["upload_hash"] == upload:
-            return True
-        if row and row["pending_hash"] == upload and row["pending_total"] == total and _present(part, total):
-            return False
-        if part.is_symlink():
-            abort(409)
-        # An abandoned generation is never spliced into the next one.
-        part.unlink(missing_ok=True)
-        with os.fdopen(os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as file:
-            file.truncate(total)
-        db.execute("""UPDATE site_import_media SET pending_size=0,pending_total=%s,pending_hash=%s,
-                   received='{}',pending_at=now() WHERE """ + _SLOT, (total, upload, *key))
-        return False
+def _zip_crc32(path):
+    checksum = 0
+    with path.open("rb") as stream:
+        while block := stream.read(1024 * 1024):
+            checksum = zlib.crc32(block, checksum)
+    return f"{checksum:08x}"
 
 
 def expire_uploads(db):
@@ -414,16 +421,19 @@ def media(uid, pid, slot):
     offset, total, body, upload, part_hash = _chunk()
     folder = _folder(key[0], create=True)
     part = folder / f"{uid}-{pid}-{slot}.part"
-    if upload and _prepare_upload(key, upload, total, part):
-        return {"complete": True}
     with connect() as db:
         hashes = {}
+        row = _reserve(db, key, offset, total, upload)
         if upload:
-            row = db.execute("SELECT * FROM site_import_media WHERE " + _SLOT + " FOR UPDATE", key).fetchone()
-            if row and row["upload_hash"] == upload:
+            if row["upload_hash"] == upload:
                 return {"complete": True}
-            if not row or row["pending_hash"] != upload or row["pending_total"] != total:
-                abort(409)
+            if row["pending_hash"] != upload or row["pending_total"] != total or not _present(part, total):
+                if part.is_symlink():
+                    abort(409)
+                part.unlink(missing_ok=True)
+                with os.fdopen(os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as file:
+                    file.truncate(total)
+                row.update(received={}, pending_size=0)
             hashes = row["received"]
             index = str(offset // MAX_CHUNK)
             if index in hashes:
@@ -431,9 +441,7 @@ def media(uid, pid, slot):
                     abort(409)
                 return {"complete": False}
             hashes[index] = part_hash
-        else:
-            row = _reserve(db, key, offset, total)
-        old = row and row["object_id"]
+        old = row["object_id"]
         if part.is_symlink() or (offset and not part.is_file()):
             abort(409)
         with os.fdopen(os.open(part, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600), "wb") as file:
@@ -468,10 +476,10 @@ def media(uid, pid, slot):
             return {"error": "文件损坏或媒体格式不受支持。"}, 400
         token = secrets.token_hex(16)
         db.execute(
-            """UPDATE site_import_media SET object_id=%s,mime=%s,size_bytes=%s,upload_hash=%s,
+            """UPDATE site_import_media SET object_id=%s,mime=%s,size_bytes=%s,upload_hash=%s,zip_crc32=%s,
                pending_size=0,pending_total=0,pending_hash=NULL,received='{}',pending_at=NULL WHERE """
             + _SLOT,
-            (token, mime, total, upload, *key),
+            (token, mime, total, upload, _zip_crc32(part) if upload else None, *key),
         )
         part.replace(folder / token)
     if old:

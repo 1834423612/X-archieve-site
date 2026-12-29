@@ -10,6 +10,10 @@ import {
   useState,
 } from "react";
 import { api, mutate, setViewer } from "./client";
+import {
+  ArchiveTransferProvider,
+  endArchiveTransfer,
+} from "./ArchiveTransferProvider";
 import Icon from "./Icon";
 import { clearReadingHistory } from "./reading-position";
 import { button, field, primary } from "./styles";
@@ -22,6 +26,7 @@ const sessionEvent = "archive.session.changed";
 export const useSession = () => useContext(Session);
 
 function clearReaderState() {
+  endArchiveTransfer();
   clearReadingHistory();
   for (const name of ["archive_collection", "archive_timeline_kind"]) {
     document.cookie = name + "=; Path=/; Max-Age=0; SameSite=Strict";
@@ -232,7 +237,9 @@ export default function SessionGate({ children }) {
   }, [session]);
   useEffect(() => {
     let controller;
-    async function check() {
+    let recheck;
+    async function check(retried = false) {
+      clearTimeout(recheck);
       controller?.abort();
       const request = new AbortController();
       controller = request;
@@ -258,14 +265,40 @@ export default function SessionGate({ children }) {
             ? { ...result, authorAliases: current.authorAliases }
             : result,
         );
-      } catch {
-        if (!signal.aborted || signal.reason === "timeout")
+      } catch (error) {
+        if (
+          controller !== request ||
+          (signal.aborted && signal.reason !== "timeout")
+        )
+          return;
+        // Only an already verified, visible session may bridge a transient
+        // network failure. Restored documents must still pass a fresh check.
+        const temporary =
+          signal.reason === "timeout" ||
+          error instanceof TypeError ||
+          [200, 408, 429].includes(error.status) ||
+          error.status >= 500;
+        if (
+          !retried &&
+          scope.current &&
+          !document.documentElement.hidden &&
+          temporary
+        ) {
+          recheck = setTimeout(() => check(true), 600);
+        } else if (scope.current && temporary) {
+          // Hide account content but retain the selected local ZIP. A
+          // different identity still takes the full leaveSession path.
+          setSession((current) => ({ user: current?.user, failed: true }));
+        } else {
+          endArchiveTransfer();
           setSession({ failed: true });
+        }
       } finally {
         clearTimeout(deadline);
       }
     }
     function expired() {
+      clearTimeout(recheck);
       controller?.abort();
       clearReaderState();
       setViewer(null);
@@ -279,6 +312,7 @@ export default function SessionGate({ children }) {
     }
     function hide(event) {
       if (event.persisted) {
+        clearTimeout(recheck);
         controller?.abort();
         document.documentElement.hidden = true;
       }
@@ -292,14 +326,17 @@ export default function SessionGate({ children }) {
     window.addEventListener("storage", changed);
     window.addEventListener("pagehide", hide);
     window.addEventListener("pageshow", restore);
+    window.addEventListener("online", visible);
     document.addEventListener("visibilitychange", visible);
     return () => {
+      clearTimeout(recheck);
       controller?.abort();
       window.removeEventListener("archive-session-expired", expired);
       window.removeEventListener("archive-account-changed", leaveSession);
       window.removeEventListener("storage", changed);
       window.removeEventListener("pagehide", hide);
       window.removeEventListener("pageshow", restore);
+      window.removeEventListener("online", visible);
       document.removeEventListener("visibilitychange", visible);
     };
   }, [attempt]);
@@ -319,6 +356,15 @@ export default function SessionGate({ children }) {
     signedOut();
   }
   const user = session?.user;
+  const gate = (
+    <SessionStatus
+      session={session}
+      retry={() => {
+        setSession(user ? { user, failed: true, checking: true } : null);
+        refreshSession();
+      }}
+    />
+  );
   if (user) {
     const admin = user.role === "admin";
     const capture = admin || user.canCaptureAccount || user.canCapturePost;
@@ -337,18 +383,24 @@ export default function SessionGate({ children }) {
         }}
       >
         <AuthorAliases.Provider value={session.authorAliases}>
-          {children}
+          <ArchiveTransferProvider key={user.id} suspended={session.failed}>
+            {session.failed ? gate : children}
+          </ArchiveTransferProvider>
         </AuthorAliases.Provider>
       </Session.Provider>
     );
   }
+  return gate;
+}
+
+function SessionStatus({ session, retry }) {
   return (
     <main className="mx-auto flex min-h-dvh w-full max-w-[424px] flex-col justify-center px-6 py-10 text-content">
       <div className="flex items-center gap-2 text-xl font-extrabold">
         <Icon icon="archive:box" size={30} />
         备份站
       </div>
-      {!session ? (
+      {!session || session.checking ? (
         <p className="mt-6 text-sm text-secondary" role="status">
           正在确认登录状态…
         </p>
@@ -359,10 +411,7 @@ export default function SessionGate({ children }) {
           </p>
           <button
             className={button + " mt-4"}
-            onClick={() => {
-              setSession(null);
-              retry(attempt + 1);
-            }}
+            onClick={retry}
           >
             重新检查
           </button>

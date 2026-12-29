@@ -76,6 +76,10 @@ async function zipEntries(file, signal) {
       files.push({
         name: entry.filename,
         size: entry.uncompressedSize,
+        zipCrc32:
+          !entry.encrypted && Number.isInteger(entry.signature)
+            ? (entry.signature >>> 0).toString(16).padStart(8, "0")
+            : null,
         immutable: file instanceof Blob,
         extract,
         async read(active = signal) {

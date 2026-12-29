@@ -18,8 +18,12 @@ async function open(page) {
         return ok({ posts: 0, accounts: 0, jobs: [], targets: [] });
       case "/api/accounts":
         return ok({ accounts: [] });
+      case "/api/feed":
+        return ok({ posts: [], total: 0, nextCursor: null });
       case "/api/personal/bindings":
         return ok({ items: [], requests: [] });
+      case "/api/personal/import/checkpoint":
+        return ok({ resume: null });
       case "/api/personal/import/progress":
         return ok({ batches: [], media: [] });
       case "/api/personal/import":
@@ -347,9 +351,33 @@ for (const reload of [false, true]) {
       const file = await mediaArchive();
       const offsets = [];
       let digest, upload;
+      const completions = [];
       await page.route("**/api/personal/**", async (route) => {
         const req = route.request();
         const { pathname, searchParams } = new URL(req.url());
+        if (pathname === "/api/personal/import/checkpoint") {
+          const completed = completions.length > 0;
+          return route.fulfill({
+            json: {
+              resume: upload
+                ? {
+                    uid: "123",
+                    handle: "owner",
+                    records: 15,
+                    files: completed ? 3 : 2,
+                    bytes: 8000000,
+                    partialBytes: completed ? 0 : chunkSize,
+                    updatedAt: "2026-01-01T12:00:00Z",
+                    completed,
+                  }
+                : null,
+            },
+          });
+        }
+        if (pathname === "/api/personal/import/complete") {
+          completions.push(req.postDataJSON());
+          return route.fulfill({ json: { ok: true } });
+        }
         if (pathname === "/api/personal/import/progress") {
           const body = req.postDataJSON();
           return route.fulfill({
@@ -420,18 +448,47 @@ for (const reload of [false, true]) {
       await expect.poll(() => page.evaluate(() => window.heldPart)).toBe(true);
       const bar = page.getByRole("progressbar", { name: "导入进度" });
       await expect(bar).toBeVisible();
+      const leaveGuard = () =>
+        page.evaluate(
+          () =>
+            !window.dispatchEvent(
+              new Event("beforeunload", { cancelable: true }),
+            ),
+        );
+      expect(await leaveGuard()).toBe(true);
+      if (!reload) {
+        const pageErrors = [];
+        page.on("pageerror", (error) => pageErrors.push(error.message));
+        await page
+          .getByRole("navigation", { name: "主导航" })
+          .getByRole("link", { name: "喜欢" })
+          .click();
+        await page.waitForURL("**/likes");
+        await expect(bar).toHaveCount(0);
+        expect(await leaveGuard()).toBe(true);
+        await page.goBack();
+        await expect(bar).toBeVisible();
+        expect(await page.evaluate(() => window.partAborted)).toBeFalsy();
+        expect(pageErrors).toEqual([]);
+      }
       await page.getByRole("button", { name: "暂停", exact: true }).click();
       const resume = page.getByRole("button", { name: "继续导入" });
       await expect(resume).toBeVisible();
       expect(await page.evaluate(() => window.partAborted)).toBe(true);
+      expect(await leaveGuard()).toBe(false);
+      expect(completions).toEqual([]);
       await expect(page.getByText(/小明.*@owner/).first()).toBeVisible();
       if (reload) {
         await page.reload();
-        await expect(
-          page.getByRole("button", { name: "选择 X 导出包" }),
-        ).toBeVisible();
-        await input.setInputFiles(file);
-        await confirm.click();
+        const saved = page.getByRole("region", { name: "最近导入" });
+        await expect(saved).toContainText("@owner");
+        await expect(saved).toContainText("15 条记录");
+        await expect(saved).toContainText("2 个媒体");
+        await expect(saved).toContainText("4 MiB");
+        const chooser = page.waitForEvent("filechooser");
+        await saved.getByRole("button", { name: "继续上次导入" }).click();
+        await (await chooser).setFiles(file);
+        await page.getByRole("button", { name: "确认续传" }).click();
       } else {
         await resume.click();
       }
@@ -439,6 +496,16 @@ for (const reload of [false, true]) {
       await expect(page.getByText(/已导入 @owner.*复用 1 个/)).toBeVisible();
       expect(uploads).toHaveLength(1);
       expect(offsets).toEqual([0, chunkSize]);
+      await expect.poll(() => completions).toEqual([{ uid: "123" }]);
+      if (reload) {
+        await page.reload();
+        const saved = page.getByRole("region", { name: "最近导入" });
+        await expect(saved).toContainText("上次已导入");
+        await expect(saved).toContainText("3 个媒体");
+        await expect(
+          saved.getByRole("button", { name: "继续上次导入" }),
+        ).toHaveCount(0);
+      }
     },
   );
 }
@@ -470,4 +537,98 @@ test("取消预览不上传，进度查询失败后原地重试", async ({ page 
   await page.getByRole("button", { name: "重试导入" }).click();
   await expect(page.getByText(/已导入 @owner/)).toBeVisible();
   expect(uploads).toHaveLength(1);
+});
+
+test("切网后连续复查失败先隐藏资料，原账号恢复后无需重选 ZIP", async ({ page }) => {
+  await open(page);
+  await page.route("**/api/personal/media/**", (route) =>
+    route.fulfill({ json: { complete: true } }),
+  );
+  await page.evaluate(() => {
+    const fetch = window.fetch;
+    window.offlineCheck = true;
+    window.fetch = (input, init) => {
+      if (input === "/api/auth/session" && window.offlineCheck)
+        return Promise.resolve(Response.json({}, { status: 503 }));
+      if (input === "/api/personal/import/progress" && window.offlineCheck) {
+        window.uploadPending = true;
+        return new Promise((_, reject) => {
+          init.signal.addEventListener("abort", () => {
+            window.uploadAborted = true;
+            reject(init.signal.reason);
+          }, { once: true });
+        });
+      }
+      return fetch.call(window, input, init);
+    };
+  });
+  await page.locator('input[type="file"]').first().setInputFiles(await mediaArchive());
+  await page.getByRole("button", { name: "确认导入" }).click();
+  await expect.poll(() => page.evaluate(() => window.uploadPending)).toBe(true);
+  await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+  await expect(page.getByText(/无法确认登录状态/)).toBeVisible();
+  await expect(page.getByRole("progressbar")).toHaveCount(0);
+  await expect.poll(() => page.evaluate(() => window.uploadAborted)).toBe(true);
+  await page.evaluate(() => {
+    window.offlineCheck = false;
+    window.dispatchEvent(new Event("online"));
+  });
+  await expect(page.getByRole("button", { name: "继续导入" })).toBeVisible();
+  await page.getByRole("button", { name: "继续导入" }).click();
+  await expect(page.getByText(/已导入 @owner/)).toBeVisible();
+});
+
+test("上传中登录复查短暂故障不会卸载，明确失效时停止并移除离开提示", async ({
+  page,
+}) => {
+  await open(page);
+  await page.evaluate(() => {
+    const fetch = window.fetch;
+    window.rechecks = 0;
+    window.fetch = (input, init) => {
+      if (input === "/api/auth/session") {
+        if (++window.rechecks === 1)
+          return Promise.resolve(
+            Response.json({ error: "暂时不可用" }, { status: 503 }),
+          );
+      }
+      if (input === "/api/personal/import/progress") {
+        window.pendingImport = true;
+        return new Promise((_, reject) => {
+          init.signal.addEventListener(
+            "abort",
+            () => {
+              window.importStopped = true;
+              reject(init.signal.reason);
+            },
+            { once: true },
+          );
+        });
+      }
+      return fetch.call(window, input, init);
+    };
+  });
+  await page
+    .locator('input[type="file"]')
+    .first()
+    .setInputFiles(await mediaArchive());
+  await page.getByRole("button", { name: "确认导入" }).click();
+  await expect.poll(() => page.evaluate(() => window.pendingImport)).toBe(true);
+  await page.evaluate(() =>
+    document.dispatchEvent(new Event("visibilitychange")),
+  );
+  await expect.poll(() => page.evaluate(() => window.rechecks)).toBe(2);
+  expect(await page.evaluate(() => window.importStopped)).toBeFalsy();
+  const bar = page.getByRole("progressbar", { name: "导入进度" });
+  await expect(bar).toBeVisible();
+  await page.evaluate(() =>
+    window.dispatchEvent(new Event("archive-session-expired")),
+  );
+  await expect(bar).toHaveCount(0);
+  await expect.poll(() => page.evaluate(() => window.importStopped)).toBe(true);
+  expect(
+    await page.evaluate(() =>
+      window.dispatchEvent(new Event("beforeunload", { cancelable: true })),
+    ),
+  ).toBe(true);
 });
