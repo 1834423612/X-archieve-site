@@ -165,7 +165,7 @@ def reject_supplement():
 def saved_listing(added, *, duplicates=0, excluded=0):
     """Mark just this list's committed delta. Never sum the cumulative pool cursor."""
     last = _last_pool_response()
-    if last and last["route"] in ("statuses", "replies", "media"):
+    if last and last["route"] in ("statuses", "replies", "media", "articles"):
         last.update(
             saved_pages=1,
             added=added,

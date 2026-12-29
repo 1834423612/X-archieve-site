@@ -18,7 +18,7 @@ class ParallelDownloads(TestCase):
         with patch.dict(
             os.environ,
             ARCHIVE_MEDIA_WORKERS="200",
-            ARCHIVE_SOURCE_WORKERS="10",
+            ARCHIVE_SOURCE_WORKERS="24",
             ARCHIVE_POOL_WORKERS="6",
             ARCHIVE_STORAGE="r2",
             ARCHIVE_MEDIA_WORKER_TOKEN="t" * 40,
@@ -26,10 +26,10 @@ class ParallelDownloads(TestCase):
         ):
             lanes = jobs.queue_lanes()
             self.assertEqual(lanes.count("download"), 40)
-            self.assertEqual(lanes.count("source"), 10)
+            self.assertEqual(lanes.count("source"), 24)
             self.assertNotIn("archive", lanes)
             with service_connections() as pool:
-                self.assertEqual(pool.max_size, 64)
+                self.assertEqual(pool.max_size, 78)
             os.environ["ARCHIVE_MEDIA_WORKERS"] = "24"
             self.assertEqual(jobs.queue_lanes().count("download"), 24)
             os.environ["ARCHIVE_STORAGE"] = "local"
@@ -48,7 +48,7 @@ class ParallelDownloads(TestCase):
             self.assertEqual(jobs.queue_lanes(), ["archive", "export", "pool"])
             os.environ.update(ARCHIVE_SOURCE_WORKERS="123", ARCHIVE_POOL_WORKERS="87")
             self.assertEqual(
-                jobs.queue_lanes(), ["archive"] + ["source"] * 9 + ["export"] + ["pool"] * 6
+                jobs.queue_lanes(), ["archive"] + ["source"] * 23 + ["export"] + ["pool"] * 6
             )
             with connect() as db:
                 ingest.queue(db, "download", "shared-download", {})
@@ -81,6 +81,26 @@ class ParallelDownloads(TestCase):
             self.assertGreater(resumed["lease_token"], first["lease_token"])
             with self.assertRaises(jobs.LostLease):
                 jobs.fence(db, first)
+            db.rollback()
+
+    def test_article_turns_do_not_starve_posts_or_jump_manual_tasks(self):
+        with connect() as db:
+            for key, route, priority, extra in (
+                ("normal", "statuses", 100, {}), ("longform", "articles", 140, {}),
+                ("manual", "media", 120, {"forceNext": "single"}),
+                ("another", "articles", 140, {}),
+            ):
+                ingest.queue(db, "timeline", key,
+                             {"source": "fxembed", "handle": key, "scope": key,
+                              "profileRoute": route, **extra}, priority=priority)
+            first = jobs.claim(db, lane="source", prefer_articles=True)
+            self.assertEqual(first["dedupe_key"], "manual")
+            article = jobs.claim(db, lane="source", prefer_articles=True)
+            self.assertEqual(article["payload"]["profileRoute"], "articles")
+            regular = jobs.claim(db, lane="source", prefer_articles=False)
+            self.assertEqual(regular["dedupe_key"], "normal")
+            # When only articles remain regular workers take them too.
+            self.assertEqual(jobs.claim(db, lane="source")["payload"]["profileRoute"], "articles")
             db.rollback()
 
     def test_busy_readers_leave_shared_media_lock_available(self):

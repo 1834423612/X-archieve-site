@@ -111,6 +111,7 @@ class PoolClaimTests(TestCase):
         self.assertIsNotNone(jobs.claim(self.db, lane="source"))
         self.assertIsNotNone(jobs.claim(self.db, lane="mirror"))
 
+    @patch.dict("os.environ", ARCHIVE_POOL_ARTICLES="0")
     def test_unavailable_holds_and_unsafe_scopes_never_claim(self):
         self.timeline("locked", "8")
         self.timeline("unknown", None)

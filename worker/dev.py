@@ -30,8 +30,8 @@ def load_dev_ingest(root):
     with suppress(FileNotFoundError):
         for line in (root / ".env").read_text().splitlines():
             rate = re.fullmatch(
-                r"\s*(?:export\s+)?(ARCHIVE_(?:FXEMBED_RPM|POOL_RPM|SOURCE_WORKERS|POOL_WORKERS))="
-                r"""(['"]?)([1-9][0-9]{0,5})\2\s*""", line
+                r"\s*(?:export\s+)?(ARCHIVE_(?:FXEMBED_RPM|POOL_RPM|SOURCE_WORKERS|POOL_WORKERS|POOL_ARTICLES))="
+                r"""(['"]?)(0|[1-9][0-9]{0,5})\2\s*""", line
             )
             if rate:
                 os.environ[rate[1]] = rate[3]

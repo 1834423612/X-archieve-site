@@ -591,7 +591,7 @@ def _read_pool(path, params, *, page=None):
         # list entry does not establish the visibility of the focal subject.
         code = "pool_restricted" if pool_client.focal_refusal(data) else "pool_mixed"
         raise SourceError("Nonpublic pool response", code)
-    if _pool_mode.get() != "primary" or not path.endswith(("/statuses", "/media")):
+    if _pool_mode.get() != "primary" or not path.endswith(("/statuses", "/media", "/articles")):
         data = {k: v for k, v in data.items() if k != "poolPage"}
     return data
 
@@ -1357,6 +1357,7 @@ def fetch_page(
         handle(target)
     items = []
     primary_pool = _pool_mode.get() == "primary"
+    pool_listing = primary_pool and mode == "timeline"
     if not primary_pool and (
         isinstance(cursor, pool_client.PoolPage) or pool_client.valid_ticket(cursor)
     ):
@@ -1393,7 +1394,7 @@ def fetch_page(
                 raise SourceError("Missing replies on continuation", "missing_replies", retryable=True)
             return items, None
     elif primary_pool:
-        if not secondary or not target.startswith("id:") or profile not in ("replies", "statuses", "media"):
+        if not secondary or not target.startswith("id:") or not pool_client.listing_allowed(profile):
             raise SourceError("Unsupported pool listing", "pool_scope")
         route = "statuses" if profile == "replies" else profile
         params = {"with_replies": "true"} if profile == "replies" else {}
@@ -1446,6 +1447,7 @@ def fetch_page(
                 raise
             try:
                 rows = _pool_rows(data, target)
+                pool_listing = True
             except SourceError:
                 queue_metrics.reject_supplement()
                 raise exc from None
@@ -1547,7 +1549,19 @@ def fetch_page(
                 owner = row.get("reposted_by") or row.get("author") or {}
                 if (owner.get("userName") or owner.get("screen_name") or "").lower() != target.lower():
                     continue
-            parsed = convert(row, source == "twitterapi")
+            if pool_listing and profile == "articles":
+                # A promoted post, repost or a headline without body is not
+                # evidence of an article authored by this user. Do not ingest
+                # quoted authors as standalone results on this route.
+                if not isinstance(row.get("article"), dict) or any(
+                    row.get(key) for key in ("reposted_by", "retweeted_tweet", "reposted_status")
+                ):
+                    continue
+                parsed = convert(row, False, include_context=False)
+                if not parsed or parsed[0]["kind"] != "original" or not (parsed[0].get("article") or "").strip():
+                    continue
+            else:
+                parsed = convert(row, source == "twitterapi")
             for post in parsed:
                 normalize(post)
             if conversation and parsed:

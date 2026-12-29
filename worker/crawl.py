@@ -710,6 +710,7 @@ def dashboard(db, args, *, private=None):
         "mirrorInterval": public_interval(False) if mirror_enabled else None,
         "dualSource": mirror_enabled,
         "poolEnabled": pool_enabled,
+        "poolArticles": pool_enabled and pool_client.articles_enabled(),
         "runningSources": running_sources,
         "providerCoolingUntil": limits.get("fxembed"),
         "mirrorCoolingUntil": limits.get("fxembed_mirror") if mirror_enabled else None,

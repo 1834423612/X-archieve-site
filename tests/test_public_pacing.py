@@ -74,8 +74,8 @@ class PublicPacing(TestCase):
             self.assertEqual(self.now, 103.0)
 
     def test_official_and_pool_have_independent_bounded_overlap(self):
-        with patch.dict(os.environ, ARCHIVE_SOURCE_WORKERS="10", ARCHIVE_POOL_WORKERS="6"):
-            for origin, limit in ((sources.OFFICIAL, 10), (pool_client.ORIGIN, 6)):
+        with patch.dict(os.environ, ARCHIVE_SOURCE_WORKERS="24", ARCHIVE_POOL_WORKERS="6"):
+            for origin, limit in ((sources.OFFICIAL, 24), (pool_client.ORIGIN, 6)):
                 with self.subTest(origin=origin):
                     self.check_limit(origin, limit)
 
@@ -137,4 +137,4 @@ class PublicPacing(TestCase):
         self.assertEqual(lanes.count("download"), 2)
         self.assertEqual(lanes.count("export"), 1)
         with patch.dict(os.environ, {"ARCHIVE_SOURCE_WORKERS": "999"}):
-            self.assertEqual(jobs.queue_lanes().count("source"), 10)
+            self.assertEqual(jobs.queue_lanes().count("source"), 24)

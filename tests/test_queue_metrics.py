@@ -68,6 +68,20 @@ class QueueMetrics(TestCase):
         queue_metrics.flush(force=True)
         return queue_metrics.dashboard(self.db, self.rows)
 
+    def test_pool_article_pages_count_empty_and_new_separately(self):
+        with queue_metrics.track(self.job):
+            for added in (0, 2):
+                attempt = Mock(provider="fxembed_pool", status=200)
+                queue_metrics.dispatched(attempt, "https://example.org/2/profile/id:9/articles", {})
+                queue_metrics.finished(attempt, True)
+                queue_metrics.saved_listing(added)
+        pool = self.read()["sources"]["pool"]
+        self.assertEqual(
+            (pool["requests"], pool["savedPages"], pool["measuredPages"],
+             pool["emptyPages"], pool["added"]),
+            (2, 2, 2, 1, 2),
+        )
+
     def test_new_public_jobs_are_attributed_once_even_after_a_retry_or_detach(self):
         self.db.execute(
             "UPDATE jobs SET created_at=now()-interval '1 day',attempts=3,updated_at=now()"

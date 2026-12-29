@@ -2,13 +2,17 @@
 
 from psycopg import sql
 
+from .pool_client import articles_enabled
+
 # Also used by expired lease cleanup, where only jobs is in scope.
 CANDIDATES = sql.SQL("""jobs.job_type IN ('timeline','status') AND jobs.payload->>'source'='fxembed'
     AND (jobs.state='ready' OR (jobs.state='leased' AND starts_with(jobs.lease_owner,'pool-')))
     AND NOT starts_with(jobs.dedupe_key,'enrich:')
     AND NOT jobs.payload ?| ARRAY['anchorPostId','privateUid','mark','loginRequired','requiresLogin']
-    AND coalesce(jobs.payload->>'profileRoute','replies') IN ('replies','statuses','media')
-    AND coalesce(jobs.payload->>'recoveryRoute','replies') IN ('replies','statuses','media')
+    AND ((coalesce(jobs.payload->>'profileRoute','replies') IN ('replies','statuses','media')
+          AND coalesce(jobs.payload->>'recoveryRoute','replies') IN ('replies','statuses','media'))
+         OR (jobs.job_type='timeline' AND jobs.payload->>'profileRoute'='articles'
+             AND coalesce(jobs.payload->>'recoveryRoute','articles')='articles'))
     AND (jobs.last_error_code IS NULL OR jobs.last_error_code ~ '^http_5[0-9]{2}$'
         OR jobs.last_error_code IN ('route_cooling','page_budget','invalid_response','http_408','source_check',
            'ReadTimeoutError','TimeoutError','ConnectTimeoutError','ConnectionResetError',
@@ -116,6 +120,19 @@ ELIGIBLE = sql.SQL(""" AND (jobs.state='ready' OR jobs.lease_until<now())
          AND (NOT jobs.payload ? 'replyRechecks' OR (pp.selected_version_id IS NOT NULL
              AND NOT pp.is_stub AND pp.author_user_id=jobs.payload->>'replyOwnerId')))
     )""")
+
+def eligible():
+    if not articles_enabled():
+        return ELIGIBLE + sql.SQL(" AND subject.route<>'articles'")
+    # Never restart a healthy official traversal from the pool's first page.
+    # CANDIDATES already limits error codes to recoverable failures and budgets.
+    return ELIGIBLE + sql.SQL(""" AND (subject.route<>'articles' OR
+        (subject.stage='listing' AND pt.capture_policy->'original' IS DISTINCT FROM 'false'::jsonb
+         AND (subject.saved ? 'next' OR jobs.last_error_code<>'page_budget' OR NOT EXISTS (
+             SELECT FROM source_progress ap
+             WHERE ap.scope=coalesce(jobs.payload->>'scope',jobs.job_id::text)||':fxembed'
+               AND (ap.pages>0 OR ap.cursor IS NOT NULL)))))""")
+
 
 # Continue an active pool lease first, rotating among leases by the last update.
 # Without a lease, due heads have a short lead over pages and future local retries.

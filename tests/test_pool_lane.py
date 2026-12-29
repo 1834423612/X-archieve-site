@@ -6,12 +6,15 @@ from unittest.mock import patch
 from worker import jobs, pool_client, sources
 from worker.crawl import enqueue
 from worker.database import connect
-from worker.ingest import queue
+from worker.ingest import ingest_page, queue
 from worker.media import UpstreamError
 
 AUTHOR = {"id": "9", "screen_name": "folio"}
 POST = {"id": "10", "text": "public", "author": AUTHOR}
 REPLY = {**POST, "id": "11", "replying_to": {"status": "10"}}
+ARTICLE = {**POST, "article": {"id": "810", "title": "Test", "content": {"blocks": [
+    {"text": "first"}, {"text": "second"}
+]}}}
 
 
 class PoolLane(TestCase):
@@ -39,6 +42,101 @@ class PoolLane(TestCase):
                 jobs.process_mirror(self.db, task, pool=True)
             else:
                 jobs.process(self.db, task)
+
+    def article_sweep(self):
+        self.enterContext(patch.dict("os.environ", ARCHIVE_POOL_ARTICLES="1"))
+        self.db.execute("INSERT INTO targets(handle,user_id,source,state) VALUES ('folio','9','fxembed','syncing')")
+        queue(self.db, "timeline", "articles", {
+            "source": "fxembed", "handle": "folio", "anchorUserId": "9",
+            "profileRoute": "articles", "recoveryRoute": "articles", "scope": "articles",
+            "backlog": True,
+        })
+        self.db.execute("""INSERT INTO source_progress(scope,state,cursor,pages)
+            VALUES ('articles:fxembed','in_progress','official-only',2)""")
+        self.db.execute("UPDATE jobs SET last_error_code='http_500' WHERE dedupe_key='articles'")
+
+    def test_pool_does_not_restart_a_progressing_official_article_scan(self):
+        self.article_sweep()
+        for reason in (None, "page_budget"):
+            self.db.execute("UPDATE jobs SET last_error_code=%s WHERE dedupe_key='articles'", (reason,))
+            self.assertIsNone(jobs.claim(self.db, lane="pool"))
+        self.db.execute("UPDATE source_progress SET pages=0,cursor=NULL")
+        self.db.execute("UPDATE jobs SET last_error_code=NULL WHERE dedupe_key='articles'")
+        task = self.take()
+        self.transport.return_value = {"results": [ARTICLE], "poolPage": "p1." + "b" * 50}
+        self.run_lease(task)
+        self.db.execute("UPDATE source_progress SET pages=1,cursor='independent'")
+        self.assertEqual(self.take()["job_id"], task["job_id"])
+
+    def test_articles_have_independent_tickets_and_repair_only_missing_bodies(self):
+        self.article_sweep()
+        ingest_page(self.db, {"posts": [
+            {"id": "10", "author": {"id": "9"}, "text": "saved caption"},
+            {"id": "11", "author": {"id": "9"}, "article": "saved body"},
+            {"id": "15", "author": {"id": "7"}, "text": "other owner"},
+        ]})
+        self.db.execute("INSERT INTO exclusions(post_id) VALUES ('14')")
+        ticket = "p1." + "a" * 54
+        self.transport.return_value = {"results": [
+            ARTICLE, ARTICLE, {**ARTICLE, "id": "11"}, {**ARTICLE, "id": "12"},
+            {**ARTICLE, "id": "13", "author": {"id": "8"}}, {**ARTICLE, "id": "14"},
+            {**ARTICLE, "id": "15"}, {**ARTICLE, "id": "16", "reposted_by": AUTHOR},
+            {**POST, "id": "17"}, {**POST, "id": "18", "article": {"preview_text": "draft"}},
+        ], "poolPage": ticket, "cursor": {"bottom": "forbidden"}}
+        self.run_lease(self.take())
+        self.assertEqual(self.transport.call_args.args[:2], (
+            pool_client.ORIGIN + "/2/profile/id:9/articles", {"count": 20}
+        ))
+        saved = self.db.execute("""SELECT p.post_id, v.full_text, v.rich_text->>'article' body
+            FROM posts p JOIN post_versions v ON p.selected_version_id=v.version_id ORDER BY p.post_id""").fetchall()
+        self.assertEqual([(r["post_id"], r["body"]) for r in saved], [
+            ("10", "first\nsecond"), ("11", "saved body"), ("12", "first\nsecond"), ("15", None)
+        ])
+        self.assertEqual(saved[0]["full_text"], "saved caption")
+        self.assertIsNone(jobs.claim(self.db, lane="source"))
+        self.transport.return_value = {"results": [ARTICLE], "poolPage": "p1." + "z" * 54}
+        self.run_lease(self.take())
+        self.assertEqual(self.transport.call_args.args[1], {"count": 20, "pool_page": ticket})
+        self.assertIsNone(jobs.claim(self.db, lane="pool"))
+        self.assertIsNotNone(jobs.claim(self.db, lane="source"))
+        self.assertEqual(self.db.execute("SELECT count(*) n FROM captured_items").fetchone()["n"], 5)
+        self.assertEqual(self.db.execute("SELECT cursor FROM source_progress").fetchone()["cursor"], "official-only")
+
+    def test_article_pool_empty_page_hands_back_without_retry(self):
+        self.article_sweep()
+        self.transport.return_value = {"results": [], "poolPage": "p1." + "a" * 54}
+        self.run_lease(self.take())
+        self.assertIsNone(jobs.claim(self.db, lane="pool"))
+        self.assertIsNotNone(jobs.claim(self.db, lane="source"))
+        self.assertIsNone(self.db.execute("SELECT 1 FROM posts").fetchone())
+
+    def test_article_pool_respects_feature_switch_policy_and_protection(self):
+        self.article_sweep()
+        with patch.dict("os.environ", ARCHIVE_POOL_ARTICLES="0"):
+            self.assertIsNone(jobs.claim(self.db, lane="pool"))
+        self.db.execute("""UPDATE targets SET capture_policy='{"original":false}'""")
+        self.assertIsNone(jobs.claim(self.db, lane="pool"))
+        self.db.execute("UPDATE targets SET capture_policy='{}'")
+        self.db.execute("INSERT INTO protected_authors(user_id,handle) VALUES ('9','folio')")
+        self.assertIsNone(jobs.claim(self.db, lane="pool"))
+        self.db.execute("DELETE FROM protected_authors WHERE user_id='9'")
+        self.transport.return_value = {"results": [ARTICLE], "poolPage": "p1." + "a" * 54}
+        self.run_lease(self.take())
+        with patch.dict("os.environ", ARCHIVE_POOL_ARTICLES="0"):
+            self.assertIsNone(jobs.claim(self.db, lane="pool"))
+            self.assertIsNotNone(jobs.claim(self.db, lane="source"))
+
+    def test_article_pool_failure_spends_no_official_attempt_or_cursor(self):
+        self.article_sweep()
+        self.transport.side_effect = UpstreamError(502)
+        task = self.take()
+        with self.assertRaises(UpstreamError) as exc:
+            self.run_lease(task)
+        jobs.handle_failure(self.db, task, exc.exception)
+        self.assertIsNone(jobs.claim(self.db, lane="pool"))
+        self.assertEqual(jobs.claim(self.db, lane="source")["attempts"], 1)
+        self.assertEqual(self.db.execute("SELECT cursor FROM source_progress").fetchone()["cursor"], "official-only")
+        self.transport.assert_called_once()
 
     def test_healthy_pool_processes_public_profile_and_owned_head_once(self):
         enqueue(self.db, [("handle", "folio")])

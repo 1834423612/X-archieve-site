@@ -5,11 +5,11 @@ from time import time
 from psycopg import sql
 
 from .ingest import digest
-from .pool_client import PoolPage, valid_ticket
+from .pool_client import PoolPage, articles_enabled, valid_ticket
 
 # The row lease fences writers during I/O. Between pages give the new owner
 # priority only while it can actually work, even if the previous host recovers.
-AVAILABLE = sql.SQL(""" AND NOT (
+_HELD = sql.SQL("""(
     jobs.job_type='timeline' AND jobs.payload->'pool' ? 'next'
     AND coalesce(jobs.payload->>'profileRoute','replies')=jobs.payload->'pool'->>'route'
     AND CASE WHEN jobs.payload->'pool'->>'holdUntil' ~ '^[0-9]{1,12}$'
@@ -17,6 +17,47 @@ AVAILABLE = sql.SQL(""" AND NOT (
              ELSE false END
     AND NOT EXISTS (SELECT FROM provider_cooldowns
                      WHERE provider='fxembed_pool' AND retry_at>clock_timestamp()))""")
+
+
+def available():
+    # Disabling the rollout must immediately release outstanding article holds.
+    held = _HELD
+    if not articles_enabled():
+        held = sql.SQL("({} AND jobs.payload->>'profileRoute' IS DISTINCT FROM 'articles')").format(held)
+    return sql.SQL(" AND NOT {}").format(held)
+
+
+def filter_articles(db, uid, items):
+    """Fill a missing body once, without replacing existing captions or media."""
+    by_id = {item["id"]: item for item in items if not item.get("_context")}
+    known, removed = set(), set()
+    for row in db.execute(
+        """SELECT ids.id, p.author_user_id, p.is_stub, v.raw_post,
+                  (e.post_id IS NOT NULL OR public_post_locked(ids.id,%s)
+                   OR EXISTS (SELECT FROM remote_posts r WHERE r.post_id=ids.id AND r.resolved_at IS NULL)
+                   OR EXISTS (SELECT FROM remote_accounts a WHERE a.user_id=%s AND a.resolved_at IS NULL)
+                  ) AS denied
+           FROM unnest(%s::text[]) ids(id)
+           LEFT JOIN exclusions e ON e.post_id=ids.id
+           LEFT JOIN posts p ON p.post_id=ids.id
+           LEFT JOIN post_versions v ON v.version_id=p.selected_version_id""",
+        (uid, uid, list(by_id)),
+    ):
+        pid = row["id"]
+        if row["denied"] or row["author_user_id"] not in (None, uid):
+            removed.add(pid)
+            known.add(pid)
+            continue
+        if row["is_stub"] is not False:
+            continue
+        prior = row["raw_post"] or {}
+        if row["author_user_id"] != uid or (prior.get("article") or "").strip():
+            known.add(pid)
+            continue
+        for key in ("text", "media"):
+            if prior.get(key):
+                by_id[pid][key] = prior[key]
+    return list(by_id.values()), known, removed
 
 
 def page(saved):
@@ -35,9 +76,12 @@ def advance(saved, uid, route, items, token, added, budget, *, known_page=False)
     signature = digest(events)
     prior = saved.get("seen", [])
     repeated = signature in prior if events else saved.get("empty")
-    # A pinned item or one empty/filtered page is not a stopping signal.
-    # Only an incremental supplement may end on consecutive known pages.
-    if not valid_ticket(token) or repeated or token == saved.get("next") or (known_page and saved.get("knownPage")):
+    # An empty or fully archived article page belongs back on the official
+    # route. Other lists may include a pinned item or a filtered first page.
+    if (
+        not valid_ticket(token) or repeated or token == saved.get("next")
+        or (known_page and saved.get("knownPage")) or (route == "articles" and (not events or known_page))
+    ):
         return {**state, "listing": True}
     if known_page:
         state["knownPage"] = True

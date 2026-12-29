@@ -205,6 +205,27 @@ class PoolClient(TestCase):
                     if extra.get("replies"):
                         self.assertEqual([r["id"] for r in c.unavailable], ["11"])
 
+    @patch.dict(os.environ, ARCHIVE_POOL_ARTICLES="1")
+    def test_primary_article_tickets_are_not_shared_with_other_listings(self):
+        self.enabled.touch()
+        token = "p1." + "z" * 48
+        page = pool_client.PoolPage("9", "articles", token)
+        for route, uid, cursor in (
+            ("media", "9", page), ("statuses", "9", page), ("articles", "99", page),
+            ("articles", "9", pool_client.PoolPage("9", "statuses", token)),
+            ("articles", "9", "official-cursor"),
+        ):
+            with self.assertRaises(sources.SourceError), sources.pool_primary():
+                sources.fetch_page("fxembed", "timeline", "id:" + uid, cursor, profile=route, secondary=True)
+        self.assertIsNone(pool_client.prepare("/2/profile/folio/articles", {}))
+        self.assertIsNone(pool_client.prepare("/2/profile/id:9/articles", {"with_replies": "true"}))
+        self.http.assert_not_called()
+        self.http.side_effect = [response(data={"results": [
+            {**POST, "author": {**PROFILE, "protected": True}, "article": {"content": "private"}}
+        ]})]
+        with self.assertRaises(sources.SourceError), sources.pool_primary():
+            sources.fetch_page("fxembed", "timeline", "id:9", None, profile="articles", secondary=True)
+
     def test_primary_listing_only_returns_and_resumes_its_own_ticket(self):
         self.enabled.touch()
         for route, suffix in (
@@ -302,6 +323,7 @@ class PoolClient(TestCase):
                 sources.fetch_page("fxembed", "timeline", "id:9", None, secondary=True)
             self.assertEqual(exc.exception.code, "invalid_cursor")
 
+    @patch.dict(os.environ, ARCHIVE_POOL_ARTICLES="0")
     def test_primary_rejects_disabled_scope_and_foreign_cursors_before_dispatch(self):
         with self.assertRaises(sources.SourceError) as exc, sources.pool_primary():
             self.profile()

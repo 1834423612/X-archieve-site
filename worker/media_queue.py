@@ -12,7 +12,7 @@ media_sessions = BoundedSemaphore(MAX_MEDIA_SESSIONS)
 
 
 def source_workers():
-    return max(1, min(10, int(os.getenv("ARCHIVE_SOURCE_WORKERS", "1"))))
+    return max(1, min(24, int(os.getenv("ARCHIVE_SOURCE_WORKERS", "1"))))
 
 
 def pool_workers():

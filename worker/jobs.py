@@ -7,6 +7,7 @@ import uuid
 from contextlib import contextmanager, nullcontext
 from datetime import datetime
 from functools import lru_cache
+from itertools import cycle
 from pathlib import Path
 from time import monotonic
 
@@ -95,7 +96,7 @@ _LANES = {
 }
 
 
-def claim(db, *, lane="all", allow_recovery=True, promote_replies=False):
+def claim(db, *, lane="all", allow_recovery=True, promote_replies=False, prefer_articles=False):
     jobs = _LANES[lane]
     active = sql.SQL("")
     if lane == "mirror" and not secondary_origin():
@@ -143,11 +144,11 @@ def claim(db, *, lane="all", allow_recovery=True, promote_replies=False):
     if lane in ("pool", "mirror", "source", "archive", "all"):
         jobs += mirror_progress.AVAILABLE
     if lane in ("mirror", "source", "archive", "all") and pool_client.enabled():
-        jobs += pool_transfer.AVAILABLE
+        jobs += pool_transfer.available()
     if lane == "pool":
         active += pool_progress.RECENT
         health_join, health_rank = pool_progress.JOINS, pool_progress.RANK
-        due = sql.SQL("TRUE") + pool_progress.ELIGIBLE
+        due = sql.SQL("TRUE") + pool_progress.eligible()
         provider = sql.SQL("'fxembed_pool'")
     elif lane == "mirror":
         health_join, health_rank = mirror_progress.JOINS, mirror_progress.RANK
@@ -190,7 +191,13 @@ def claim(db, *, lane="all", allow_recovery=True, promote_replies=False):
         jobs += source_review.eligible(provider)
     # The download predicate and sort key match jobs_download_claim_idx.
     # Source-only conditions involving now() would force a full backlog sort.
-    group_rank = reply_rank = sql.SQL("")
+    group_rank = reply_rank = article_rank = sql.SQL("")
+    if prefer_articles and lane in ("source", "archive", "pool"):
+        # Apply only after all eligibility and ownership checks. Keep manual
+        # work and interrupted leases ahead of background article sweeps.
+        article_rank = sql.SQL("""WHEN jobs.job_type='timeline'
+              AND jobs.payload->>'source'='fxembed' AND jobs.payload->>'profileRoute'='articles'
+              THEN least(priority,98)""")
     if lane == "download":
         jobs += sql.SQL(" AND jobs.state IN ('ready','leased')")
         if not allow_recovery:
@@ -212,6 +219,7 @@ def claim(db, *, lane="all", allow_recovery=True, promote_replies=False):
             -- source. Resume interrupted work ahead of ordinary sync traffic.
             WHEN jobs.state='leased' THEN least(priority,85)
             WHEN jobs.last_error_code='source_check' THEN least(priority,90)
+            {}
             -- A steady stream of account syncs must not starve the bounded
             -- comment queue. Only age due work, never relax admission gates.
             {}
@@ -221,7 +229,7 @@ def claim(db, *, lane="all", allow_recovery=True, promote_replies=False):
           payload=CASE WHEN j.payload ? 'forceNext' THEN j.payload-'forceNext' ELSE j.payload END,
           lease_owner=%s,attempts=attempts+CASE WHEN %s AND j.job_type='timeline' THEN 0 ELSE 1 END,updated_at=now()
         FROM candidate c WHERE j.job_id=c.job_id RETURNING j.*""").format(
-            active, health_join, jobs, due, provider, group_rank, reply_rank, health_rank
+            active, health_join, jobs, due, provider, group_rank, article_rank, reply_rank, health_rank
         ),
         ((lane + "-" if lane in ("mirror", "pool") else "") + uuid.uuid4().hex, lane in ("mirror", "pool")),
     ).fetchone()
@@ -1278,7 +1286,11 @@ def process_mirror(db, j, *, pool=False):
     if pool:
         j["_poolStage"] = "listing" if uid else "profile"
         previous = p.get("pool", {})
-        if variant == "articles" or previous.get("listing") and previous.get("paged"):
+        if variant == "articles" and (
+            not uid or not pool_client.articles_enabled() or p.get("recoveryRoute", "articles") != "articles"
+        ):
+            raise SourceError("Ineligible article scope", "pool_unavailable")
+        if previous.get("listing") and previous.get("paged"):
             raise SourceError("Ineligible pool stage", "pool_unavailable")
         if not route or route == "replies":
             variant = "replies"
@@ -1361,15 +1373,18 @@ def process_mirror(db, j, *, pool=False):
                 # Advance on the entire source page, even if all of it is filtered.
                 eligible = capture_plan.selected(items, current["capture_policy"])
                 # Don't overwrite a better snapshot or revive an exclusion.
-                known, removed = set(), set()
-                for row in db.execute(
-                    """SELECT post_id,false AS removed FROM posts WHERE post_id=ANY(%s) AND NOT is_stub
-                       UNION ALL SELECT post_id,true FROM exclusions WHERE post_id=ANY(%s)""",
-                    ([i["id"] for i in eligible],) * 2,
-                ):
-                    known.add(row["post_id"])
-                    if row["removed"]:
-                        removed.add(row["post_id"])
+                if variant == "articles" and (pool or j.get("_poolTried") == "listing"):
+                    eligible, known, removed = pool_transfer.filter_articles(db, uid, eligible)
+                else:
+                    known, removed = set(), set()
+                    for row in db.execute(
+                        """SELECT post_id,false AS removed FROM posts WHERE post_id=ANY(%s) AND NOT is_stub
+                           UNION ALL SELECT post_id,true FROM exclusions WHERE post_id=ANY(%s)""",
+                        ([i["id"] for i in eligible],) * 2,
+                    ):
+                        known.add(row["post_id"])
+                        if row["removed"]:
+                            removed.add(row["post_id"])
                 # Classify unique list entries before saving context. A quote can
                 # appear earlier on this very page than its standalone post.
                 listed = {item["id"] for item in eligible if not item.get("_context")}
@@ -1417,7 +1432,7 @@ def process_mirror(db, j, *, pool=False):
         if uid and state == "supplement":
             p["pool"] = pool_transfer.advance(
                 previous, uid, variant, items, next_token, added, max(1, int(os.getenv("ARCHIVE_PAGES_PER_RUN", "25"))),
-                known_page=bool(
+                known_page=not new_count if variant == "articles" else bool(
                     p.get("recent") and not p.get("backlog") and not p.get("recoveryRoute")
                     and not p.get("publicReview")
                     and not j["last_error_code"] and duplicates and not new_count
@@ -1904,6 +1919,10 @@ _next_schedule = 0.0
 _pool_idle_until = 0.0
 _pool_claim = threading.Lock()
 _source_claims = threading.BoundedSemaphore(2)
+# Count turns independently for each provider. A preferred turn still
+# picks ordinary work when no article list is currently readable.
+_official_turns = cycle((True, False, False))
+_pool_turns = cycle((True, False, False))
 
 
 @contextmanager
@@ -1980,7 +1999,11 @@ def tick(*, lane="all", stopped=None, window=None, allow_recovery=True):
                         reap_exports(db)
                 if stopped is not None and stopped.is_set():
                     return False
-                job = claim(db, lane=lane, allow_recovery=allow_recovery, promote_replies=not scan)
+                prefer_articles = False
+                if stopped is not None and lane in ("source", "archive", "pool"):
+                    prefer_articles = next(_pool_turns if lane == "pool" else _official_turns)
+                job = claim(db, lane=lane, allow_recovery=allow_recovery,
+                            promote_replies=not scan, prefer_articles=prefer_articles)
                 if not job and lane == "pool" and stopped is not None:
                     # One empty scan answers all six workers until the next
                     # normal poll. An occupied lane never delays other work.
@@ -2067,7 +2090,7 @@ def pool_scope(job, db=None):
     def attempted(path):
         job["_poolTried"] = (
             "status" if job["job_type"] == "status" else
-            "listing" if path.endswith(("/media", "/statuses")) else "profile"
+            "listing" if path.endswith(("/media", "/statuses", "/articles")) else "profile"
         )
 
     if job.get("_poolLease"):

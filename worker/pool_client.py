@@ -25,6 +25,14 @@ _REFUSED = {
 }
 
 
+def articles_enabled():
+    return os.getenv("ARCHIVE_POOL_ARTICLES") == "1"
+
+
+def listing_allowed(route):
+    return route in ("replies", "statuses", "media") or (route == "articles" and articles_enabled())
+
+
 def request_rpm():
     # The Worker additionally charges every internal upstream lookup.
     rpm = os.getenv("ARCHIVE_POOL_RPM", "200")
@@ -46,9 +54,7 @@ class PoolPage:
 
     def matches(self, path, params):
         # Replies and originals share a path, but have distinct continuations.
-        if self.route not in ("replies", "statuses", "media") or not isinstance(
-            self.uid, str
-        ):
+        if not listing_allowed(self.route) or not isinstance(self.uid, str):
             return False
         listing = "statuses" if self.route == "replies" else self.route
         return (
@@ -192,7 +198,11 @@ def prepare(path, params):
     ):
         return None
     query = {}
-    if re.fullmatch(_PROFILE + r"/(statuses|media)", path):
+    if re.fullmatch(r"/2/profile/id:[1-9][0-9]{0,25}/articles", path):
+        if not articles_enabled() or "with_replies" in params:
+            return None
+        query["count"] = 20
+    elif re.fullmatch(_PROFILE + r"/(statuses|media)", path):
         query["count"] = 20
         if path.endswith("/statuses") and params.get("with_replies") == "true":
             query["with_replies"] = "true"

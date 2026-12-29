@@ -108,14 +108,14 @@ def service_connections():
         raise RuntimeError("The archive connection pool is already running")
     url = dsn()
     tcp = _tcp_options(url)
+    readers = source_workers() + pool_workers() + 1
     with ConnectionPool(
         url,
         kwargs={**_options, **(tcp or {})},
         min_size=3,
-        # Each read lane (including the optional mirror) may reserve a second
-        # session for quota/lease checks while holding its job connection.
-        # Keep a separate budget for HTTP, exports and maintenance.
-        max_size=12 + min(MAX_MEDIA_SESSIONS, lane_count()) + 2 * (source_workers() + pool_workers() + 1),
+        # Reserve one per lane plus shared headroom for short quota checks.
+        # Keep 12 more for HTTP, exports, heartbeats and maintenance.
+        max_size=12 + min(MAX_MEDIA_SESSIONS, lane_count()) + readers + min(17, readers),
         max_idle=_IDLE_LIMIT,
         timeout=12,
         reconnect_timeout=15,

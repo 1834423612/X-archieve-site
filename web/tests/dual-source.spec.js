@@ -218,6 +218,7 @@ test("小号池只分担公开查询，独立显示运行、冷却和未启用",
   const pool = "2099-06-12T15:10:00Z";
   const settings = {
     poolEnabled: false,
+    poolArticles: true,
     sourceWorkers: 3,
     officialInterval: 0.375,
     poolWorkers: 5,
@@ -235,7 +236,7 @@ test("小号池只分担公开查询，独立显示运行、冷却和未启用",
   const activity = main.getByRole("group", { name: "公开抓取进度" });
   const row = main.getByRole("listitem");
   await expect(sources).toContainText("小号池 · 未启用");
-  await expect(main).not.toContainText(/小号池并发上限|全池每分钟/);
+  await expect(main).not.toContainText(/小号池并发上限|全池每分钟|补抓公开文章/);
   settings.poolEnabled = true;
   await refresh.click();
   await expect(sources).toContainText("小号池 · 就绪");
@@ -243,6 +244,7 @@ test("小号池只分担公开查询，独立显示运行、冷却和未启用",
   const scope = main.getByText(/小号池会主动分担日常公开查询/);
   await expect(scope).toBeVisible();
   await expect(scope).toContainText("独立翻页抓取账号的帖子和媒体列表");
+  await expect(scope).toContainText("也可补抓公开文章");
   await expect(main.getByText(/官方最短间隔 0.375 秒/)).toBeVisible();
   await expect(main.getByText(/官方并发上限 3 路/)).toBeVisible();
   await expect(main.getByText(/小号池并发上限 5 路/)).toBeVisible();
@@ -250,6 +252,7 @@ test("小号池只分担公开查询，独立显示运行、冷却和未启用",
   await expect(main).not.toContainText(/自建最短间隔|最多两路并行/);
   await expect(scope).toContainText("会话只读取第一页");
   await expect(scope).not.toContainText("后续翻页由原来源继续");
+  settings.poolArticles = false;
   settings.activity = { running: 1, queued: 0, retrying: 0 };
   settings.runningSources.pool = 1;
   Object.assign(settings.jobs[0], { state: "leased", requestSource: "pool" });
@@ -257,6 +260,7 @@ test("小号池只分担公开查询，独立显示运行、冷却和未启用",
   await expect(sources).toContainText("官方 · 待命");
   await expect(sources).toContainText("自建 · 待命");
   await expect(sources).toContainText("小号池 · 抓取中 1");
+  await expect(scope).not.toContainText("补抓公开文章");
   await expect(row).toContainText("小号池抓取中");
   settings.providerCoolingUntil = "2099-06-12T15:12:00Z";
   settings.mirrorCoolingUntil = "2099-06-12T15:14:00Z";
@@ -297,7 +301,7 @@ test("未开启自建来源也能独立使用小号池", async ({ page }) => {
   await expect(sources).toContainText("小号池 · 就绪");
   await main.locator("summary").filter({ hasText: "双源" }).click();
   await expect(main.getByText(/小号池会主动分担/)).toBeVisible();
-  await expect(main).not.toContainText(/最多两路并行|并发上限|全池每分钟|undefined|NaN/);
+  await expect(main).not.toContainText(/最多两路并行|并发上限|全池每分钟|补抓公开文章|undefined|NaN/);
   await expect(main).not.toContainText(/全局限流|自建/);
 });
 
