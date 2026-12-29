@@ -198,6 +198,31 @@ def still_public(db, job_id, *, timeline=False):
     )
 
 
+def resume_missing_reply(db):
+    """One bounded root check for a pre-upgrade failure after a saved page."""
+    db.execute(
+        sql.SQL("""WITH due AS (
+            SELECT j.job_id FROM jobs j
+            JOIN source_progress p ON p.scope=coalesce(j.payload->>'scope',j.job_id::text)||':fxembed'
+            WHERE j.job_type IN ('timeline','status') AND j.job_type='status'
+              AND j.payload->>'source'='fxembed' AND j.state IN ('paused','dead_letter')
+              AND j.attempts>0 AND j.run_after<=now()
+              AND j.last_error_code IN ('http_404','http_410','missing_replies','status_unavailable')
+              AND j.payload ?| ARRAY['replyQueue','replyRechecks']
+              AND NOT j.payload ?| ARRAY['replyCheck','sourceRefused','loginRequired','requiresLogin']
+              AND p.mode='status' AND p.provider='fxembed' AND p.target=j.payload->>'id'
+              AND p.reply_state IN ('partial','unavailable')
+              AND public_hold_until(j.payload) IS NULL AND {}
+            ORDER BY j.job_id LIMIT 1 FOR UPDATE OF j SKIP LOCKED
+        )
+        UPDATE jobs j SET state='ready',last_error_code='reply_check',
+            attempts=least(attempts,max_attempts-1),updated_at=clock_timestamp(),
+            payload=j.payload||jsonb_build_object('replyCheck',
+                CASE WHEN last_error_code='missing_replies' THEN 'page' ELSE 'root' END)
+        FROM due WHERE j.job_id=due.job_id""").format(_PUBLIC_POST)
+    )
+
+
 
 
 def finish_unavailable_replies(db, job_id=None):

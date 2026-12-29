@@ -10,6 +10,7 @@ from psycopg import sql
 
 from . import public_recovery
 from .evidence import is_recommendation
+from .remote_state import _note_post
 
 
 def limit():
@@ -135,3 +136,69 @@ def allowed(db, payload, job_id):
             (payload.get("id"), payload.get("userId"), payload.get("replyHandle")),
         ).fetchone()
     )
+
+
+def automatic(payload):
+    return bool(
+        payload.get("source") == "fxembed" and (payload.get("replyQueue") or payload.get("replyRechecks"))
+        and not any(k in payload for k in ("mark", "privateUid", "requiresLogin", "loginRequired", "sourceRefused"))
+    )
+
+
+def close(db, job, release, *, reason, remote=None):
+    """Finish an unreadable thread in place, preserving IDs, pages and provenance."""
+    p = job["payload"]
+    scope = p.get("scope", str(job["job_id"])) + ":fxembed"
+    if remote:
+        _note_post(db, p["id"], remote)
+    db.execute(
+        """INSERT INTO source_progress(scope,provider,mode,target,state,reply_state,reported_replies)
+           VALUES (%s,'fxembed','status',%s,'endpoint_exhausted','visible_only',%s)
+           ON CONFLICT(scope) DO UPDATE SET state='endpoint_exhausted',reply_state='visible_only',
+              reported_replies=coalesce(source_progress.reported_replies,excluded.reported_replies),
+              updated_at=clock_timestamp()""", (scope, p["id"], p.get("replyExpected"))
+    )
+    db.execute(
+        """UPDATE jobs SET payload=(payload-'replyCheck') ||
+             jsonb_build_object('replyClosedReason',%s::text)
+             || CASE WHEN %s THEN jsonb_build_object('retiredReason','remote_post') ELSE '{}'::jsonb END
+           WHERE job_id=%s""", (reason, bool(remote), job["job_id"])
+    )
+    release(db, job, "succeeded")
+
+
+def missing(db, job, exc, release):
+    """Called under the lease fence. Only count actual public content misses."""
+    p = job["payload"]
+    if (not automatic(p) or job.get("_poolLease") or getattr(exc, "retry_after", 0)
+            or getattr(exc, "limit_recorded", False) or getattr(exc, "pool_blocked", False)):
+        return False
+    code = getattr(exc, "code", None)
+    missing_post = getattr(exc, "status", None) in (404, 410)
+    explicit = code in ("post_deleted", "post_unavailable")
+    if not missing_post and not explicit and code not in ("missing_replies", "status_unavailable"):
+        return False
+    if not public_recovery.still_public(db, job["job_id"]):
+        release(db, job, "paused", error="reply_scope_changed")
+        return True
+    checked = p.get("replyCheck")
+    if (explicit or checked or getattr(exc, "reply_checked", False)
+            or (missing_post and p.get("pool", {}).get("missing"))):
+        # A missing replies array or an empty provider object says nothing
+        # about the existence of the root. Never label it deleted in that case.
+        remote = None
+        if explicit:
+            remote = code.removeprefix("post_")
+        elif missing_post and (
+            checked == "root" or getattr(exc, "confirmed_missing", False) or p.get("pool", {}).get("missing")
+        ):
+            remote = "unavailable"
+        close(db, job, release, reason="remote_unavailable" if remote else "replies_unavailable", remote=remote)
+        return True
+    # Retry a malformed continuation on its issuer. For a missing URL check
+    # the public root separately, never transferring its cursor to another API.
+    check = "page" if code == "missing_replies" else "root"
+    db.execute("""UPDATE jobs SET payload=payload||jsonb_build_object('replyCheck',%s::text),
+                     attempts=least(attempts,max_attempts-1) WHERE job_id=%s""", (check, job["job_id"]))
+    release(db, job, "ready", delay=30, error="reply_check")
+    return True

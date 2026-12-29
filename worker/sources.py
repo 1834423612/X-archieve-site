@@ -83,6 +83,8 @@ class Conversation:
     pool_supplement: bool = False
     verify_missing: bool = False
     pool_missing: bool = False
+    automatic: bool = False
+    positive_count: bool = False
 
 
 PARSE_ERRORS = (ValueError, TypeError, KeyError, AttributeError, OverflowError, OSError)
@@ -1104,6 +1106,7 @@ def _pool_status_page(data, items, conversation, endpoint):
     count = status.get("replies")
     if type(count) is int and 0 <= count < 2**63:
         conversation.reported = count
+        conversation.positive_count = count > 0
     tokens = data.get("cursor")
     bottom = tokens.get("bottom") if isinstance(tokens, dict) else tokens
     more = data.get("has_next_page") is True or any(
@@ -1171,6 +1174,9 @@ def public_status(target, cursor, conversation):
     verify_missing = conversation.verify_missing and cursor is None and not conversation.single_source
     pool_missing = conversation.pool_missing and cursor is None and not conversation.single_source
     remaining = 6  # Preserve the former three endpoint / two host ceiling.
+    # Two missing results are enough for automatic reply repair. A failed
+    # cursor, timeout or refusal is not a second observation of the post.
+    missed = {}
     for index, (name, path, key) in enumerate(routes):
         origins = (OFFICIAL, mirror) if mirror else (OFFICIAL,)
         if cursor:
@@ -1208,6 +1214,16 @@ def public_status(target, cursor, conversation):
                     pool_candidate = None
                     remaining += 1
                     continue
+                if (conversation.automatic and not cursor and not transient
+                        and not getattr(exc, "pool_blocked", False)
+                        and not getattr(exc, "retry_after", 0)
+                        and (getattr(exc, "status", None) in (404, 410)
+                             or getattr(exc, "code", None) == "status_unavailable")):
+                    missed[origin, path] = getattr(exc, "status", None) in (404, 410)
+                    if len(missed) >= 2 or pool_missing:
+                        exc.reply_checked = True
+                        exc.confirmed_missing = all(missed.values())
+                        raise
                 if cursor or not can_try_alternative(exc):
                     # Do not let an anonymous mirror permanently mark a post
                     # deleted when the official service is down.
@@ -1258,6 +1274,7 @@ def public_status(target, cursor, conversation):
                 count = data[key].get("replies")
                 if type(count) is int and 0 <= count < 2**63:
                     conversation.reported = count
+                    conversation.positive_count = count > 0
             conversation.endpoint = name
             conversation.mirror = origin == mirror
             conversation.pool_supplement = False
@@ -1277,6 +1294,8 @@ def public_status(target, cursor, conversation):
                 if getattr(exc, "retry_after", 0) or getattr(exc, "pool_blocked", False):
                     raise
                 if exc.status == 404:
+                    if not transient and getattr(first, "status", None) == 404:
+                        first.reply_checked = first.confirmed_missing = True
                     raise transient or first from exc
                 raise
     if pool_candidate:

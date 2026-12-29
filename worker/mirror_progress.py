@@ -17,6 +17,7 @@ CANDIDATES = sql.SQL("""jobs.job_type IN ('timeline','status') AND payload->>'so
            'ConnectionError','NewConnectionError','NameResolutionError','ProtocolError','URLError'))""")
 
 PINNED = sql.SQL("""(jobs.job_type='status' AND jobs.payload->>'source'='fxembed'
+    AND jobs.payload->>'replyCheck' IS DISTINCT FROM 'root'
     AND jobs.payload->>'mirrorCursor'='true' AND EXISTS (SELECT FROM source_progress sp
         WHERE sp.scope=coalesce(jobs.payload->>'scope',jobs.job_id::text)||':fxembed'
         AND sp.cursor IS NOT NULL))""")

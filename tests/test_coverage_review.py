@@ -312,6 +312,42 @@ class CoverageReview(TestCase):
             ],
         )
 
+    def test_official_then_pool_404_settle_same_job_in_two_requests(self):
+        from worker import reply_queue
+
+        self.transport.return_value = {"results": [post("10", replies=3)]}
+        self.process(self.timeline(recent=True))
+        reply_queue.dispatch(self.db)
+        self.transport.reset_mock()
+        self.transport.side_effect = UpstreamError(404)
+        job = jobs.claim(self.db, lane="source")
+        with self.assertRaises(UpstreamError) as error, jobs.pool_scope(job, self.db):
+            jobs.process(self.db, job)
+        jobs.handle_failure(self.db, job, error.exception)
+        self.assertEqual(self.transport.call_count, 2)
+        self.assertEqual(self.db.execute("SELECT state FROM jobs WHERE job_type='status'").fetchone()["state"], "succeeded")
+
+    def test_positive_count_empty_pool_head_gets_one_public_retry(self):
+        from worker import reply_queue
+
+        self.transport.return_value = {"results": [post("10", replies=3)]}
+        self.process(self.timeline(recent=True))
+        reply_queue.dispatch(self.db)
+        self.transport.reset_mock()
+        self.transport.return_value = {"status": post("10", replies=3), "replies": []}
+        first = jobs.claim(self.db, lane="pool")
+        first["_poolLease"] = True
+        with jobs.pool_scope(first, self.db):
+            jobs.process(self.db, first)
+        self.db.execute("UPDATE jobs SET run_after=now() WHERE job_type='status'")
+        self.assertIsNone(jobs.claim(self.db, lane="pool"))
+        second = jobs.claim(self.db, lane="source")
+        self.assertIsNotNone(second)
+        with jobs.pool_scope(second, self.db):
+            jobs.process(self.db, second)
+        self.assertEqual(self.transport.call_count, 2)
+        self.assertEqual(self.db.execute("SELECT state FROM jobs WHERE job_type='status'").fetchone()["state"], "succeeded")
+
     def test_protected_target_cannot_be_reviewed(self):
         job = self.timeline()
         self.db.execute(

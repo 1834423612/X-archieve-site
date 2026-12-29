@@ -412,6 +412,101 @@ class ReplyQueueTest(TestCase):
             "SELECT reply_state FROM source_progress WHERE mode='status'"
         ).fetchone()["reply_state"], "visible_only")
 
+    def _next_page(self):
+        self.db.execute("UPDATE jobs SET run_after=now() WHERE job_type='status'")
+        return self.lease()
+
+    def _tail(self):
+        self.publish(row(count=3))
+        self.http.return_value = {
+            "status": row(count=3), "cursor": {"bottom": "tail"},
+            "replies": [row("12", author="8", replying_to={"status": "10"})],
+        }
+        jobs.process(self.db, self.lease())
+        self.http.reset_mock()
+
+    def _miss(self, exc):
+        job = self._next_page()
+        self.http.side_effect = exc
+        with self.assertRaises(type(exc)) as err:
+            jobs.process(self.db, job)
+        jobs.handle_failure(self.db, job, err.exception)
+        self.http.side_effect = None
+
+    def test_missing_replies_stop_at_second_failure_preserving_history(self):
+        self._tail()
+        for state in ("ready", "succeeded"):
+            self._miss(SourceError("missing", "missing_replies", retryable=True))
+            self.assertEqual(self.children()[0]["state"], state)
+        self.assertEqual(self.http.call_count, 2)
+        progress = self.db.execute("SELECT * FROM source_progress WHERE mode='status'").fetchone()
+        self.assertEqual(progress["reply_state"], "visible_only")
+        self.assertEqual(progress["reply_ids"], ["12"])
+        self.assertFalse(self.db.execute("SELECT FROM remote_posts").fetchone())
+        self.assertFalse(crawl.dashboard(self.db, {"filter": "partial"})["jobs"])
+        for _ in range(3):
+            jobs.schedule(self.db)
+        self.assertIsNone(jobs.claim(self.db, lane="source"))
+
+    def test_cursor_miss_checks_focal_post_without_transfer_and_can_close(self):
+        self._tail()
+        self._miss(UpstreamError(404))
+        self.assertFalse(self.db.execute("SELECT FROM remote_posts").fetchone())
+        self.assertEqual(self.children()[0]["state"], "ready")
+        self._miss(UpstreamError(404))
+        self.assertEqual(len(self.http.call_args_list), 2)
+        self.assertTrue(self.http.call_args.args[0].endswith("/2/status/10"))
+        self.assertFalse(self.http.call_args.args[1].get("cursor"))
+        self.assertEqual(self.children()[0]["state"], "succeeded")
+        self.assertEqual(self.db.execute("SELECT reason FROM remote_posts").fetchone()["reason"], "unavailable")
+        self.assertEqual(self.db.execute("SELECT count(*) AS n FROM posts WHERE NOT is_stub").fetchone()["n"], 2)
+
+    def test_legacy_paused_404_with_pool_page_checks_once_without_restarting(self):
+        self._tail()
+        self.db.execute("""UPDATE jobs SET state='paused',last_error_code='http_404',attempts=1,
+                         payload=payload||'{"pool":{"status":true}}',run_after=now()
+                         WHERE job_type='status'""")
+        self.db.execute("UPDATE source_progress SET state='http_404',cursor=NULL WHERE mode='status'")
+        jobs.schedule(self.db)
+        self.http.return_value = {"status": row(count=3)}
+        jobs.process(self.db, self._next_page())
+        self.assertTrue(self.http.call_args.args[0].endswith("/2/status/10"))
+        self.assertEqual(self.http.call_count, 1)
+        self.assertEqual(self.children()[0]["state"], "succeeded")
+        self.assertFalse(self.db.execute("SELECT FROM remote_posts").fetchone())
+        self.assertEqual(self.db.execute("SELECT reply_state FROM source_progress WHERE mode='status'").fetchone()["reply_state"], "visible_only")
+
+    def test_transient_failure_during_verification_never_proves_disappearance(self):
+        self._tail()
+        self._miss(UpstreamError(404))
+        self._miss(UpstreamError(503, 30))
+        self.assertEqual(self.children()[0]["state"], "ready")
+        self.assertFalse(self.db.execute("SELECT FROM remote_posts").fetchone())
+        self.assertEqual(self.db.execute("SELECT cursor FROM source_progress WHERE mode='status'").fetchone()["cursor"], "tail")
+
+    def test_empty_conversation_with_positive_count_has_one_bounded_recheck(self):
+        self.publish(row(count=3))
+        self.http.return_value = {"status": row(count=3), "replies": []}
+        jobs.process(self.db, self.lease())
+        self.assertEqual(self.children()[0]["state"], "ready")
+        jobs.process(self.db, self._next_page())
+        for _ in range(3):
+            jobs.schedule(self.db)
+        self.assertEqual(self.http.call_count, 2)
+        self.assertEqual(self.children()[0]["state"], "succeeded")
+        self.assertFalse(self.db.execute("SELECT FROM remote_posts").fetchone())
+
+    def test_unusable_first_response_then_missing_does_not_label_the_root(self):
+        self.publish(row())
+        job = self.lease()
+        self.http.side_effect = [{"code": 204}, UpstreamError(404)]
+        with self.assertRaises(UpstreamError) as err:
+            jobs.process(self.db, job)
+        jobs.handle_failure(self.db, job, err.exception)
+        self.assertEqual(self.http.call_count, 2)
+        self.assertEqual(self.children()[0]["state"], "succeeded")
+        self.assertFalse(self.db.execute("SELECT FROM remote_posts").fetchone())
+
     def test_closed_gap_blocks_later_automatic_hints_but_not_new_posts(self):
         self.publish(row(count=2))
         self.http.return_value = {"status": row(count=None), "replies": []}
