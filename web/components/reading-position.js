@@ -105,6 +105,37 @@ export function hasPreviousView() {
   );
 }
 
+// A card has already been authorized and rendered in this reader session.
+// Only an opaque entry key goes into history. The thread is fetched lazily
+// and the event-specific snapshot expires with this bounded view cache.
+export const threadFreshMs = 10000;
+
+export function openPost(path, post, quote, hash = "") {
+  const href = path + hash;
+  if (!/^\/posts\/[1-9]\d{0,31}(?:\?eventId=[1-9]\d{0,18})?$/.test(path) ||
+      location.pathname + location.search === path) return false;
+  const prior = [...views.values()].reverse().find((view) => view.resources.has(path));
+  const previous = prior?.resources.get(path);
+  const usable = previous?.data?.post?.id === post.id && !previous.notice &&
+    !previous.error && Date.now() - previous.checked < threadFreshMs;
+  history.pushState({ archivePost: true }, "", href);
+  const view = enterView();
+  view.resources.set(path, usable
+    ? { ...previous, opened: true }
+    : { generation: 0, preview: { post, quote } });
+  return true;
+}
+
+// Revoke every cached copy, including a repost URL for the same original.
+export function forgetThread(path) {
+  const post = path.split("?")[0];
+  for (const view of new Set([...views.values(), ...sections.values()])) {
+    for (const key of view.resources.keys()) {
+      if (key.split("?")[0] === post) view.resources.delete(key);
+    }
+  }
+}
+
 // The sticky bar's bounding rect stops moving once the header has collapsed.
 // Its preceding profile region still gives the real start of the tab strip.
 export function profileStart() {
@@ -269,7 +300,7 @@ export function forgetPosts(ids) {
         if (page?.posts) resource[key] = prunePages(page, deleted);
         // Detail payloads also contain ancestors, quoted posts and versions.
         // Discard the whole object so no deleted text can resurface on back.
-        if (page?.post) view.resources.delete(path);
+        if (page?.post || resource.preview) view.resources.delete(path);
       }
     }
   }

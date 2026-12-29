@@ -67,6 +67,116 @@ test("卡片中心展开，返回第一帧在同一个左侧位置可再次打�
   await expect(page).toHaveURL(/posts\/108$/);
 });
 
+test("点开已见帖子即刻显示正文，只为回复占位，短时间重开复用详情", async ({ page }) => {
+  const row = page.locator('article[data-post-id="108"]');
+  const detail = page.locator("#focused-post");
+  const box = await row.boundingBox();
+  let requests = 0;
+  const navigations = [];
+  page.on("request", (request) => {
+    if (new URL(request.url()).pathname === "/posts/108" &&
+        (request.isNavigationRequest() || request.headers().rsc))
+      navigations.push(request.url());
+  });
+  let release;
+  const wait = new Promise((resolve) => { release = resolve; });
+  await page.route("**/api/posts/108", async (route) => {
+    requests++;
+    await wait;
+    await route.fulfill({ json: {
+      post: posts[8], versions: [],
+      replies: [{ ...posts[3], replyTo: "108", text: "第一条归档回复" }],
+    } });
+  });
+  try {
+    await page.touchscreen.tap(8, box.y + 71);
+    await expect(detail).toContainText(posts[8].text, { timeout: 1800 });
+    await expect(page.locator('#replies[aria-busy="true"]')).toBeVisible();
+    await expect(page.getByText("尚未归档回复。")).toHaveCount(0);
+    await expect(page.locator("#versions")).toHaveCount(0);
+    await expect.poll(() => requests).toBe(1);
+    await detail.evaluate((el) => { window.originalPostNode = el; });
+  } finally {
+    release();
+  }
+  await expect(page.getByText("第一条归档回复")).toBeVisible();
+  expect(await detail.evaluate((el) => window.originalPostNode === el)).toBe(true);
+  await page.goBack();
+  await expect(row).toBeInViewport();
+  await row.locator("header time").click();
+  await expect(page.getByText("第一条归档回复")).toBeVisible();
+  expect(navigations).toEqual([]);
+  expect(requests).toBe(1);
+  expect(await page.evaluate(() => JSON.stringify(history.state))).not.toContain("夏日记录");
+});
+
+test("进入嵌套回复再逐级返回，拒绝访问后清除此前的详情副本", async ({ page }) => {
+  let allowed = true;
+  const post = page.locator("#focused-post");
+  const open = () => page.locator('[data-post-id="108"] [data-post-body] p').first().click();
+  await page.route("**/api/posts/108", (route) =>
+    allowed
+      ? route.fulfill({ json: {
+          post: posts[8], replies: [{ ...posts[9], replyTo: "108", text: "一条回复" }], versions: [],
+        } })
+      : route.fulfill({ status: 403, json: { detail: "授权已取消" } }),
+  );
+  await page.route("**/api/posts/109", (route) =>
+    route.fulfill({ json: { post: posts[9], replies: [], versions: [] } }),
+  );
+  await open();
+  await expect(page.getByText("一条回复")).toBeVisible();
+  await page.goBack();
+  await open();
+  await page.getByText("一条回复").click();
+  await expect(post).toHaveAttribute("data-post-id", "109");
+  allowed = false;
+  await page.goBack();
+  await expect(page.getByText("授权已取消")).toBeVisible();
+  await expect(post).toHaveCount(0);
+  await page.goBack();
+  await expect(page).toHaveURL(/authors\/7$/);
+  await open();
+  await expect(page.getByText("授权已取消")).toBeVisible();
+  await expect(page.getByText("一条回复")).toHaveCount(0);
+});
+
+test("等待回复时可先打开历史，离开作者页后只更新已改动的详情", async ({ page }) => {
+  const exceptions = [];
+  page.on("pageerror", (error) => exceptions.push(error.message));
+  let release;
+  const wait = new Promise((resolve) => { release = resolve; });
+  let text = "原始内容";
+  let reads = 0;
+  await page.route("**/api/posts/108", async (route) => {
+    reads++;
+    await wait;
+    await route.fulfill({ json: {
+      post: { ...posts[8], text, metrics: {} }, replies: [], versions: [],
+    } });
+  });
+  await page.route("**/api/feed**", (route) =>
+    route.fulfill({ json: { posts: [{ ...posts[8], metrics: {} }] } }));
+  await page.goto("/");
+  await page.locator('[data-post-id="108"] [data-post-body] p').first().click();
+  const detail = page.locator("#focused-post");
+  try {
+    await detail.getByRole("link", { name: "查看帖子历史" }).click();
+    await expect(page).toHaveURL(/posts\/108#versions$/);
+  } finally {
+    release();
+  }
+  await expect(page.locator("#versions[open]")).toBeVisible();
+  await expect(detail).toContainText(text);
+  await detail.getByRole("link", { name: "查看作者主页" }).click();
+  await expect(page).toHaveURL(/authors\/7$/);
+  text = "正文已修订";
+  await page.goBack();
+  await expect(detail).toContainText(text);
+  expect(reads).toBe(2);
+  expect(exceptions).toEqual([]);
+});
+
 test("帖子五个操作图标等距，计数不会移动图标", async ({ page }) => {
   const footer = page.locator('article[data-post-id="108"] footer');
   for (const width of [320, 390, 1280]) {

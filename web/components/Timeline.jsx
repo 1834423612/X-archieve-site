@@ -21,6 +21,7 @@ import {
   readFeed,
   saveFeed,
   forgetPosts,
+  openPost,
   prunePages,
   switchTab,
 } from "./reading-position";
@@ -650,6 +651,19 @@ function usePostActions({ post, detail, replyCount }) {
     const stage = mode === "stage";
     const panel = mode === "panel";
     const size = panel || detail ? 22.5 : 18.75;
+    function jump(event) {
+      if (!detail || mode !== "feed" || event.metaKey || event.ctrlKey ||
+          event.shiftKey || event.altKey) return;
+      event.preventDefault();
+      const hash = event.currentTarget.hash;
+      // Keep this activity's history key. If the panel is still in flight,
+      // PostDetail will honor the requested anchor as soon as it arrives.
+      history.replaceState(history.state, "", hash);
+      const target = document.getElementById(hash.slice(1));
+      if (!target) return;
+      if (hash === "#versions") target.open = true;
+      target.scrollIntoView();
+    }
     return (
       <>
         <Link
@@ -657,6 +671,8 @@ function usePostActions({ post, detail, replyCount }) {
           aria-label="查看已归档回复"
           title="查看已归档回复"
           href={href + "#replies"}
+          prefetch={false}
+          onClick={jump}
         >
           <Icon icon="lucide:message-circle" size={size} />
           <SnapshotCount value={metrics.replies ?? replyCount} label="回复" />
@@ -673,9 +689,8 @@ function usePostActions({ post, detail, replyCount }) {
             title="查看历史版本"
             aria-label="查看帖子历史"
             href={href + "#versions"}
-            onClick={() => {
-              if (detail) document.getElementById("versions").open = true;
-            }}
+            prefetch={false}
+            onClick={jump}
           >
             <Icon icon="lucide:history" size={size} />
           </Link>
@@ -752,6 +767,10 @@ function PostCard({
   if (cleanup?.isRemoved(post.replyTo)) parent = null;
   const href = postEventUrl(post);
   const metrics = post.metrics || {};
+  function openDetail(card, hash = "") {
+    rememberPostOrigin(card, href);
+    return openPost(href, post, quote, hash);
+  }
   const { renderActions, error, bookmark, share } = usePostActions({
     post,
     detail,
@@ -766,7 +785,7 @@ function PostCard({
   const avatar = author.id ? (
     <AuthorLink
       author={author}
-      className="shrink-0 rounded-full transition-[filter] duration-200 hover:brightness-90"
+      className="relative shrink-0 rounded-full transition-[filter] duration-200 hover:brightness-90"
       aria-label="查看作者主页"
     >
       <Avatar author={author} />
@@ -814,6 +833,7 @@ function PostCard({
               <Link
                 className="shrink-0 hover:underline"
                 href={href}
+                prefetch={false}
                 title={dateLabel(createdAt, true)}
               >
                 <time dateTime={createdAt || undefined}>
@@ -856,6 +876,7 @@ function PostCard({
               : "mb-1")
           }
           href={postUrl(post.replyTo)}
+          prefetch={false}
         >
           {parent?.handle ? (
             <>
@@ -889,7 +910,7 @@ function PostCard({
             </p>
           </section>
         ) : (
-          <Link className={related + " font-bold"} href={href}>
+          <Link className={related + " font-bold"} href={href} prefetch={false}>
             阅读文章
             <Icon icon="lucide:arrow-up-right" size={15} />
           </Link>
@@ -913,6 +934,7 @@ function PostCard({
         <Link
           className="mt-4 block w-fit text-[15px] leading-5 text-secondary hover:underline"
           href={href}
+          prefetch={false}
         >
           <time dateTime={createdAt || undefined}>
             {dateLabel(createdAt, true)}
@@ -952,9 +974,14 @@ function PostCard({
               : "cursor-pointer pb-3 transition-colors duration-200 hover:bg-hover")
       }
       onClickCapture={(e) => {
-        if (e.target.closest("a")?.getAttribute("href") === href && !detail &&
-          !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey)
-          rememberPostOrigin(e.currentTarget, href);
+        if (detail || cleanup?.active || e.defaultPrevented || e.button !== 0 ||
+            e.metaKey || e.ctrlKey || e.shiftKey || e.altKey ||
+            !e.currentTarget.contains(e.target) || e.target.closest("dialog")) return;
+        const link = e.target.closest("a");
+        const url = link?.getAttribute("href");
+        if ((url === href || url === href + "#replies" || url === href + "#versions") &&
+            !link.target && openDetail(e.currentTarget, link.hash))
+          e.preventDefault();
       }}
       onClick={(e) => {
         const selection = window.getSelection();
@@ -970,15 +997,13 @@ function PostCard({
         )
           return;
         if (cleanup?.active) cleanup.toggle(post);
-        else if (!detail) {
-          rememberPostOrigin(e.currentTarget, href);
-          router.push(href);
-        }
+        else if (!detail && !openDetail(e.currentTarget)) router.push(href);
       }}
     >
       {linkedAbove && parent && (
         <Link
           href={postUrl(post.replyTo)}
+          prefetch={false}
           tabIndex={-1}
           aria-hidden="true"
           className="absolute top-0 left-[35px] h-2 w-0.5 bg-outline before:absolute before:-inset-x-3 before:inset-y-0 hover:bg-secondary"
@@ -1003,6 +1028,7 @@ function PostCard({
                 aria-label="打开帖子"
                 title={post.text}
                 href={href}
+                prefetch={false}
               >
                 <Icon icon="lucide:arrow-up-right" size={18} />
               </Link>
@@ -1028,7 +1054,18 @@ function PostCard({
             body
           ) : (
             <div className="grid grid-cols-[40px_minmax(0,1fr)] gap-2">
-              <div className="flex flex-col items-center">
+              <div className="relative flex flex-col items-center">
+                {/* Put the gutter's hit target behind the avatar. Touch
+                    browsers otherwise snap nearby taps to the author link. */}
+                {!cleanup?.active && (
+                  <Link
+                    href={href}
+                    prefetch={false}
+                    tabIndex={-1}
+                    aria-label="查看帖子详情"
+                    className="absolute -top-1 -bottom-3 -left-4 w-16"
+                  />
+                )}
                 {avatar}
                 {connected && (
                   <div className="mt-1 -mb-3 w-0.5 grow bg-outline" />
@@ -1331,12 +1368,13 @@ export function PostDetail({ id, eventId, revision, retry }) {
   const { admin } = useSession();
   const cleanup = useInlineCleanup();
   const resource = useReadingResource(postUrl(id, eventId), revision);
-  const { data: original, error, restored } = resource;
+  const { data: original, preview: card, error, restored } = resource;
+  const snapshot = original ?? card;
   const data =
-    original && !cleanup?.isRemoved(id)
+    snapshot && !cleanup?.isRemoved(id)
       ? {
-          ...original,
-          replies: original.replies.filter((p) => !cleanup?.isRemoved(p.id)),
+          ...snapshot,
+          replies: original?.replies.filter((p) => !cleanup?.isRemoved(p.id)) ?? [],
         }
       : null;
   useEffect(() => {
@@ -1351,7 +1389,7 @@ export function PostDetail({ id, eventId, revision, retry }) {
   const marks = useConfirmedMarks();
   const parentId = data?.post.replyTo;
   const fallback = useReadingResource(
-    parentId && data.parent === undefined ? postUrl(parentId) : null,
+    original && parentId && data.parent === undefined ? postUrl(parentId) : null,
     revision,
   );
   const parent = cleanup?.isRemoved(parentId)
@@ -1359,8 +1397,8 @@ export function PostDetail({ id, eventId, revision, retry }) {
     : (data?.parent ?? fallback.data?.post);
   const positioned = useRef(false);
   useLayoutEffect(() => {
-    if (original && !restored) return revealPost(!!parentId);
-  }, [original, restored, parentId]);
+    if (snapshot && !restored) return revealPost(!!parentId);
+  }, [!!snapshot, restored, parentId]);
   useLayoutEffect(() => {
     if (!parent || restored || positioned.current || window.location.hash) return;
     positioned.current = true;
@@ -1394,7 +1432,7 @@ export function PostDetail({ id, eventId, revision, retry }) {
   }
   return (
     <>
-      {error ? (
+      {error && !data ? (
         <ErrorBox text={error} retry={retry} />
       ) : !data ? (
         <Loading />
@@ -1417,11 +1455,21 @@ export function PostDetail({ id, eventId, revision, retry }) {
                 (data.parent === null || fallback.error ? null : undefined)
               }
               quote={data.quote}
-              replyCount={data.replies.length}
+              replyCount={original && data.replies.length}
             />
-            <section id="replies" className="scroll-mt-16 border-b border-line">
+            <section id="replies" aria-busy={!original && !error} className="scroll-mt-16 border-b border-line">
               <h2 className="sr-only">已归档的回复</h2>
-              {data.replies.length ? (
+              {error ? (
+                <ErrorBox text={error} retry={retry} />
+              ) : !original ? (
+                <div role="status" aria-label="正在加载回复" className="flex gap-3 p-4 motion-safe:animate-pulse">
+                  <div className="size-10 rounded-full bg-surface" />
+                  <div className="flex-1 space-y-2 pt-1">
+                    <div className="h-3 w-1/3 rounded-full bg-surface" />
+                    <div className="h-3 w-4/5 rounded-full bg-surface" />
+                  </div>
+                </div>
+              ) : data.replies.length ? (
                 data.replies.map((p, index) => {
                   if (p.unavailable)
                     return (
@@ -1471,7 +1519,7 @@ export function PostDetail({ id, eventId, revision, retry }) {
                 </p>
               )}
             </section>
-            <details
+            {original && <details
               id="versions"
               open={historyOpen}
               onToggle={(event) => setHistoryOpen(event.currentTarget.open)}
@@ -1527,8 +1575,8 @@ export function PostDetail({ id, eventId, revision, retry }) {
               ) : (
                 <p className={muted + " px-4 pb-4"}>尚无历史版本。</p>
               )}
-            </details>
-            {admin && <div className="mx-4 my-6">
+            </details>}
+            {original && admin && <div className="mx-4 my-6">
               {confirm ? (
                 <div className="rounded-lg border border-danger/35 bg-canvas p-3.5 [&>p]:mb-2 [&>button+button]:ml-2">
                   <p>确定从本地归档删除这条帖子？</p>

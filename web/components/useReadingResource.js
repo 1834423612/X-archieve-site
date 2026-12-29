@@ -2,7 +2,7 @@
 
 import { useLayoutEffect, useRef, useState } from "react";
 import { api } from "./client";
-import { enterView } from "./reading-position";
+import { enterView, forgetThread, threadFreshMs } from "./reading-position";
 
 // The archive sorts events, so a repost and its original are distinct rows.
 function rows(data) {
@@ -60,6 +60,8 @@ export function useReadingResource(path, revision, watch = false) {
     const record = view.resources.get(path) ?? { generation: 0 };
     view.resources.set(path, record);
     const restored = Boolean(record.data) && !manual;
+    const opened = record.opened;
+    delete record.opened;
     const controller = new AbortController();
     const { signal } = controller;
     let busy = false;
@@ -71,7 +73,7 @@ export function useReadingResource(path, revision, watch = false) {
         ...record,
         path,
         view,
-        restored,
+        restored: restored && !opened,
         accept(top = 0) {
           if (!record.pending || signal.aborted) return;
           record.data = record.pending;
@@ -86,7 +88,7 @@ export function useReadingResource(path, revision, watch = false) {
       });
     };
     binding.current = { view, path, revision };
-    if (record.data) publish();
+    if (record.data || record.preview) publish();
 
     async function refresh() {
       if (signal.aborted || busy) return;
@@ -104,6 +106,7 @@ export function useReadingResource(path, revision, watch = false) {
         const data = await api(url, { signal });
         if (signal.aborted) return;
         record.checked = Date.now();
+        delete record.preview;
         if (check && data.unchanged) return;
         if (path === "/accounts" && record.data && !force) {
           // Update known identities and drop removed grants immediately.
@@ -133,11 +136,20 @@ export function useReadingResource(path, revision, watch = false) {
           record.pending = record.notice = null;
           // Keep the rendered cards (and the cursor used for subsequent pages)
           // stable on revalidation, even if counters or media states changed.
-          if (!record.data || force || !rows(data)) record.data = data;
+          // Unchanged reply IDs say nothing about edits to the root post,
+          // its poll or version history. Keep those in sync on revalidation.
+          if (!record.data || force || !rows(data) || path.startsWith("/posts/"))
+            record.data = data;
         }
         publish();
       } catch (error) {
-        if (!signal.aborted && !record.data) {
+        const revoked = path.startsWith("/posts/") && [401, 403, 404, 410].includes(error.status);
+        if (!signal.aborted && (!record.data || revoked)) {
+          if (revoked) {
+            forgetThread(path);
+            delete record.preview;
+            record.data = record.pending = record.notice = null;
+          }
           record.error = error.message;
           record.errorStatus = error.status;
           publish();
@@ -169,8 +181,8 @@ export function useReadingResource(path, revision, watch = false) {
     let force = manual;
     if (
       restored &&
-      path.startsWith("/accounts") &&
-      Date.now() - record.checked < 20000
+      ((path.startsWith("/accounts") && Date.now() - record.checked < 20000) ||
+        (opened && path.startsWith("/posts/") && Date.now() - record.checked < threadFreshMs))
     ) {
       if (watch) timer = setTimeout(refresh, 45000);
     } else refresh();

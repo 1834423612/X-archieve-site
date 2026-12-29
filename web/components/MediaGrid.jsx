@@ -429,9 +429,14 @@ export default function MediaGrid({
     <div
       ref={videoFeed && managed ? resume : undefined}
       data-media-post={videoFeed && managed ? clipKey(post) : undefined}
-      className={tile ? "relative size-full" : "mt-3 min-w-0 cursor-default"}
+      className={tile
+        ? "relative size-full"
+        : inset === "feed" ? "mt-3 min-w-0" : "mt-3 min-w-0 cursor-default"}
       data-count={items.length}
-      onClick={(e) => e.stopPropagation()}
+      // The feed rail extends 64px under the avatar column. Let its blank
+      // padding reach PostCard, which already excludes buttons and dialogs.
+      // A quote or tile belongs to a different navigation target.
+      onClick={inset === "feed" ? undefined : (e) => e.stopPropagation()}
     >
       {tile ? (
         <Thumbnail
