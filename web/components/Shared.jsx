@@ -70,7 +70,7 @@ export function AuthorName({ author, children, wrap = false }) {
   const note = author?.id && aliases[author.id];
   const original = children ?? author?.name;
   const name = note && original && !Array.isArray(original)
-    ? <>[<bdi>{note}</bdi>]（{original}）</>
+    ? <><bdi>{note}</bdi>（{original}）</>
     : original;
   const locked = author?.accountStatus
     ? author.accountStatus === "protected"

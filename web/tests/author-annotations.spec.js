@@ -78,13 +78,13 @@ test("作者备注跟随登录账号，在资料、帖子与搜索里生效且�
   await editor.getByLabel("备注昵称").fill("  小海  ");
   await editor.getByRole("button", { name: "保存" }).click();
   await expect(editor).toHaveCount(0);
-  await expect(title).toHaveText("[小海]（海风）");
-  await expect(page.locator("article").first()).toContainText("[小海]（海风）");
+  await expect(title).toHaveText("小海（海风）");
+  await expect(page.locator("article").first()).toContainText("小海（海风）");
   await page.goto("/authors");
   const search = page.getByLabel("查找作者");
   await search.fill("小海");
   const row = page.getByRole("main").getByRole("listitem");
-  await expect(row).toContainText("[小海]（海风）");
+  await expect(row).toContainText("小海（海风）");
   await search.fill("@小海");
   await expect(row).toHaveCount(0);
   await search.fill("海风");
@@ -96,6 +96,27 @@ test("作者备注跟随登录账号，在资料、帖子与搜索里生效且�
   await expect(title).toHaveText("海风");
   expect(writes).toEqual([{ alias: "小海" }, { alias: "" }]);
   expect(reads).toEqual([]);
+});
+
+test("同一浏览器中作者备注只跟随当前账号，保留手动输入的括号", async ({ page }) => {
+  const { profile, choose } = await fixture(page);
+  const title = profile.locator("h1");
+  await choose("设置备注");
+  const editor = page.getByRole("dialog", { name: "作者备注" });
+  await editor.getByLabel("备注昵称").fill("[旧友]小海");
+  await editor.getByRole("button", { name: "保存" }).click();
+  await expect(title).toHaveText("[旧友]小海（海风）");
+
+  const other = (route) => route.fulfill({
+    json: { user: { id: 8, username: "reader2", role: "user" } },
+  });
+  await page.route("**/api/auth/session", other);
+  await page.reload();
+  await expect(title).toHaveText("海风");
+  await expect(page.locator("article").first()).not.toContainText("小海");
+  await page.unroute("**/api/auth/session", other);
+  await page.reload();
+  await expect(title).toHaveText("[旧友]小海（海风）");
 });
 
 test("资料历史按需加载，旧简介按纯文本显示，返回后仍在作者页", async ({ page }) => {
