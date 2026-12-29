@@ -244,6 +244,25 @@ class Membership(TestCase):
         )
         self.assertEqual(self.client.get("/api/status").json["posts"], 0)
 
+    def test_signed_r2_preview_checks_scope_even_when_the_link_is_cached(self):
+        from worker import media
+
+        with patch.dict(os.environ, ARCHIVE_STORAGE="r2", R2_BUCKET="private", R2_ACCOUNT_ID="a"*32,
+                        R2_ACCESS_KEY_ID="b"*32, R2_SECRET_ACCESS_KEY="c"*64):
+            replica, _ = media.plan_upload(self.db, self.vid, "a"*64, 43, "image/png")
+            media.finish_upload(self.db, self.vid, replica)
+            path = f"/api/media/{self.vid}?signed=1"
+            self.use("alice", canCapturePost=True, canDeleteMedia=True)
+            self.submit("https://x.com/alpha/status/7081")
+            result = self.client.get(path)
+            self.assertEqual(result.status_code, 307)
+            self.assertIn("r2.cloudflarestorage.com", result.location)
+            self.use("bob")
+            self.assertEqual(self.client.get(path).status_code, 404)
+            self.use("alice", canDeleteMedia=True)
+            self.assertEqual(self.client.delete(f"/api/media/{self.vid}").status_code, 200)
+            self.assertEqual(self.client.get(path).status_code, 404)
+
     def test_reuse_acl_search_marks_and_media(self):
         self.use("alice", canCapturePost=True)
         link = self.submit("https://x.com/alpha/status/7081")

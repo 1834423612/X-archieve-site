@@ -16,7 +16,7 @@ ARCHIVE_PUBLIC_ORIGIN=https://archive.example.org
 ARCHIVE_STORAGE=local
 ```
 
-使用小写 HTTPS 域名，不带尾斜杠、路径或端口。生产模式自动启用站内登录，无需 `ARCHIVE_PASSWORD`、额外的 Nginx 密码或 Tailscale 配置。数据库账号需要能创建 `xarchive`、`site_reader` 两个 schema 和 `public.xarchive_migrations` 表。已有 R2 媒体时，务必改为 `ARCHIVE_STORAGE=r2` 并迁入原桶配置和签名设置，详见[私有媒体域名](../README.md#私有媒体域名)。
+使用小写 HTTPS 域名，不带尾斜杠、路径或端口。生产模式自动启用站内登录，无需 `ARCHIVE_PASSWORD`、额外的 Nginx 密码或 Tailscale 配置。数据库账号需要能创建 `xarchive`、`site_reader` 两个 schema 和 `public.xarchive_migrations` 表。已有 R2 媒体时，将 `ARCHIVE_STORAGE` 改为 `r2`，从原配置复制 `R2_ACCOUNT_ID`、`R2_BUCKET`、`R2_ACCESS_KEY_ID`、`R2_SECRET_ACCESS_KEY`。保持桶为私有。默认 `R2_READ_MODE=direct`，登录授权后浏览器直读 R2，无需部署预览 Worker。需要自定义域名或每次读取重新鉴权时，见[私有媒体域名](../README.md#私有媒体域名)。
 
 ## 2. 一次性安装和构建
 
@@ -38,6 +38,8 @@ SETUP
 ```
 
 确认显示 `v24.x` 并且构建成功。若提示找不到 Node，在宝塔终端用 `command -v node` 找到安装位置，把包含 `node` 的目录加入两个项目的 PATH，后台生成离线包也会用它。
+
+**从旧版升级**　在下面的更新流程中，先用项目虚拟环境执行 `.venv/bin/python -m pip install -r requirements.txt`，再执行 `./scripts/run --build` 并重启 Python 和 Node 项目。切换读取方式后，已打开的网页请刷新一次，以载入新的媒体域名策略。
 
 **媒体下载方式**　希望节省服务器流量时，在「文件」编辑 `.env`，按[采集 Worker 指南](../cloudflare/ingest/README.md)填好 R2、Worker 地址和令牌。`ARCHIVE_MEDIA_WORKERS` 建议先填 `4`，有余量再调高，最高 `40`。修改后重启 Python 项目。地址和令牌都留空会让服务器直接下载所有媒体。
 

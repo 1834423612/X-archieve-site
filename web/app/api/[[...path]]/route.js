@@ -7,7 +7,7 @@ function proxy(request) {
   return forward(
     request,
     process.env.ARCHIVE_API_SOCKET,
-    Boolean(process.env.R2_SIGNED_ORIGIN),
+    Boolean(process.env.R2_DIRECT_ORIGIN || process.env.R2_SIGNED_ORIGIN),
   );
 }
 

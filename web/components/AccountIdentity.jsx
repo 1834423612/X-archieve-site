@@ -25,6 +25,8 @@ export function AccountAvatar({ account, small, linked, onNavigate }) {
         <img
           key={src}
           src={src}
+          loading="lazy"
+          decoding="async"
           alt=""
           className="size-full object-cover"
           onError={() => setBroken(src)}

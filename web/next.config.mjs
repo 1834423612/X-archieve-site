@@ -20,7 +20,11 @@ if (
   throw new Error("ARCHIVE_API_ORIGIN must be an HTTP(S) origin");
 }
 
-const mediaOrigin = (process.env.R2_SIGNED_ORIGIN || "").replace(/\/+$/, "");
+const r2Origin = process.env.R2_DIRECT_ORIGIN;
+if (r2Origin && !/^https:\/\/[0-9a-f]{32}\.r2\.cloudflarestorage\.com$/.test(r2Origin)) {
+  throw new Error("Invalid R2_DIRECT_ORIGIN");
+}
+const mediaOrigin = (r2Origin || process.env.R2_SIGNED_ORIGIN || "").replace(/\/+$/, "");
 if (mediaOrigin && !/^https:\/\/[a-z0-9-]+(?:\.[a-z0-9-]+)+$/.test(mediaOrigin)) {
   throw new Error("R2_SIGNED_ORIGIN must be a lowercase HTTPS origin");
 }

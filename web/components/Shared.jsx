@@ -116,6 +116,8 @@ export function Avatar({ author, small = false, large = false }) {
           alt=""
           referrerPolicy="no-referrer"
           src={url}
+          loading="lazy"
+          decoding="async"
           onError={() => setFailed(url)}
         />
       ) : (

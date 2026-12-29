@@ -213,11 +213,13 @@ set -a; source .env; set +a
 
 ### 私有媒体域名
 
-使用自定义域名时，将 [媒体 Worker](cloudflare/media.mjs) 的 `ARCHIVE` 绑定到私有 R2 桶，`ORIGIN` 配置为 HTTPS 域名，`SIGNING_SECRET` 作为 Worker 密钥保存。将相同的域名和密钥分别写入后端环境的 `R2_SIGNED_ORIGIN` 和 `R2_SIGNING_SECRET`。使用独立的高强度随机密钥，不要复用 R2 写入凭据。仅给 Worker 绑定域名，不公开桶或 r2.dev 端点。原生 S3 预签名链接仅适用于 [R2 S3 API 域名](https://developers.cloudflare.com/r2/api/s3/presigned-urls/)。
+**默认使用私有 R2 直读**　设置 `ARCHIVE_STORAGE=r2` 并填写原桶的四项配置后，`R2_READ_MODE=direct` 自动生效。保持桶和 `r2.dev` 关闭公开访问。数据库只保存对象键。用户打开站内媒体地址时，后端核对登录状态、访问权限和副本状态，在本地生成单个文件的 [R2 预签名 GET 链接](https://developers.cloudflare.com/r2/api/s3/presigned-urls/)。浏览器随后直接读图片或视频分段，预览不调用读取 Worker。下载按钮仍通过站内代理。
 
-通过 `./scripts/run` 启动可同时载入服务端配置。按宝塔指南部署时，使用 `./scripts/run --build` 将前端配置为通过私有套接字访问 API。仅在使用独立的 HTTP 后端时才需要手动指定 `ARCHIVE_API_ORIGIN`。读取已验证的附件时，站内接口会签发 15 分钟有效的链接，持有链接的人可在有效期内读取单个文件。域名支持 GET、HEAD 和单区间 Range，不支持上传和列目录。下载按钮通过站内代理提供文件。调整 `R2_SIGNED_ORIGIN` 后重新构建并重启生产服务。
+同一后端进程按 5 分钟窗口复用签名。浏览器可私有缓存至该窗口结束后 5 分钟，站内授权跳转禁止缓存。命中浏览器缓存可省去 R2 读取，新分段和不同设备的读取仍可能产生 [B 类操作](https://developers.cloudflare.com/r2/pricing/)。不要分享或记录带查询串的链接。持有者在签发后 15 分钟内仍可能读到文件，包括原用户退出或被撤权后。需要每次网络读取都重新鉴权时，改用 `R2_READ_MODE=proxy`，媒体流量将经过服务器。
 
-媒体 Worker 每次先验证签名，再通过 [Workers Cache API](https://developers.cloudflare.com/workers/runtime-apis/cache/) 复用同一上传对象的完整内容、元数据或分段。边缘缓存有效期设为 30 天，节点可能提前驱逐内容。响应头 `X-Archive-Cache` 显示本次读取是否命中。浏览器仍收到 `private, no-store`。本站删除后不再签发新链接，旧链接在签名到期前仍可能命中缓存。缓存键含本次上传的唯一标识，重新上传的副本使用新路径。
+**部署**　`./scripts/run` 会给前端传入准确的 R2 域名。生产环境更换账户或读取方式后，执行 `./scripts/run --build` 并重启后端和网页。独立构建 Next.js 时，直读模式需要在构建和运行环境都设置 `R2_DIRECT_ORIGIN=https://<账户 ID>.r2.cloudflarestorage.com`，仅传域名，禁止向前端提供密钥。使用独立 HTTP 后端时另设 `ARCHIVE_API_ORIGIN`。
+
+**可选的自定义域名**　设为 `R2_READ_MODE=worker` 时，管理员预览使用[媒体 Worker](cloudflare/media.mjs)，普通用户仍通过站内代理。将 `ARCHIVE` 绑定到同一私有桶，`ORIGIN` 设置为 HTTPS 域名，`SIGNING_SECRET` 作为 Worker 密钥保存。将相同的域名和密钥写入后端的 `R2_SIGNED_ORIGIN` 和 `R2_SIGNING_SECRET`。使用独立随机密钥，不要复用 R2 写入凭据。Worker 每次校验签名，再通过 [Workers Cache API](https://developers.cloudflare.com/workers/runtime-apis/cache/) 复用同一对象的内容、元数据或分段。边缘缓存最长 30 天，节点可能提前驱逐内容。`X-Archive-Cache` 显示命中状态。命中边缘缓存仍会调用 Worker，浏览器收到 `private, no-store`。
 
 ### 写入与校验
 

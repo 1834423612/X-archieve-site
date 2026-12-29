@@ -163,13 +163,17 @@ fi
 start_web() {
   cd web
   local args=("$web_mode")
+  local r2_origin=""
+  if [[ ${ARCHIVE_STORAGE:-} == r2 && ${R2_READ_MODE:-direct} == direct && ${R2_ACCOUNT_ID:-} =~ ^[a-fA-F0-9]{32}$ ]]; then
+    r2_origin="https://${R2_ACCOUNT_ID,,}.r2.cloudflarestorage.com"
+  fi
   if [[ $web_mode != build ]]; then args+=(--hostname 127.0.0.1 --port "$ARCHIVE_WEB_PORT"); fi
   exec env -i HOME="$HOME" PATH="$PATH" LANG="${LANG:-C.UTF-8}" \
     NEXT_TELEMETRY_DISABLED=1 ARCHIVE_REQUIRE_LOGIN=1 ARCHIVE_PRODUCTION="$production" \
     ARCHIVE_API_SOCKET="$ARCHIVE_API_SOCKET" \
     ARCHIVE_WEB_PORT="${ARCHIVE_WEB_PORT:-}" \
     ARCHIVE_TAILSCALE_HOSTS="${ARCHIVE_TAILSCALE_HOSTS:-}" \
-    ARCHIVE_PUBLIC_ORIGIN="${ARCHIVE_PUBLIC_ORIGIN:-}" R2_SIGNED_ORIGIN="${R2_SIGNED_ORIGIN:-}" \
+    ARCHIVE_PUBLIC_ORIGIN="${ARCHIVE_PUBLIC_ORIGIN:-}" R2_SIGNED_ORIGIN="${R2_SIGNED_ORIGIN:-}" R2_DIRECT_ORIGIN="$r2_origin" \
     node node_modules/next/dist/bin/next "${args[@]}"
 }
 

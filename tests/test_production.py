@@ -86,6 +86,15 @@ class ProductionLauncherTests(unittest.TestCase):
                 self.assertNotIn("ARCHIVE_PASSWORD", env)
                 self.assertNotIn("DATABASE_URL", env)
 
+    def test_frontend_only_receives_public_r2_host_for_csp(self):
+        for mode, expected in (("direct", "https://"+"a"*32+".r2.cloudflarestorage.com"), ("worker", "")):
+            result = self.launch("--build", ARCHIVE_STORAGE="r2", R2_ACCOUNT_ID="a"*32, R2_BUCKET="example",
+                                 R2_READ_MODE=mode, R2_ACCESS_KEY_ID="private-key")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            _, env = json.loads(result.stdout)
+            self.assertEqual(env.get("R2_DIRECT_ORIGIN"), expected)
+            self.assertFalse(set(env).intersection({"R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "R2_ACCOUNT_ID"}))
+
     def test_build_and_backend_use_same_socket_and_keep_secrets_out_of_node(self):
         result = self.launch("--production-backend")
         self.assertEqual(result.returncode, 0, result.stderr)

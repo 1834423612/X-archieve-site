@@ -58,6 +58,7 @@ class SignedMediaTest(unittest.TestCase):
         ):
             with patch.dict("os.environ", {"R2_SIGNED_ORIGIN": origin}):
                 self.assertEqual(self.client.head("/api/media/12?signed=1").status_code, 200)
+
         for change in (
             {"storage_name": "another"},
             {"backend": "local"},
@@ -65,3 +66,35 @@ class SignedMediaTest(unittest.TestCase):
         ):
             self.read.return_value = {**self.replica, **change}
             self.assertEqual(self.client.head("/api/media/12?signed=1").status_code, 200)
+
+    def test_direct_r2_read_reuses_one_link_but_rechecks_access_and_signs_only_get(self):
+        from urllib.parse import parse_qs, urlsplit
+        config = {"R2_ACCOUNT_ID": "a"*32, "R2_ACCESS_KEY_ID": "b"*32, "R2_SECRET_ACCESS_KEY": "c"*64,
+                  "ARCHIVE_STORAGE": "r2"}
+        with patch.dict("os.environ", config), patch("worker.signed_media.time.time", return_value=1800000000) as now:
+            path = "/api/media/12?signed=1"
+            first = self.client.get(path)
+            self.assertEqual(first.status_code, 307)
+            self.assertIn("no-store", first.headers["Cache-Control"])
+            url = urlsplit(first.location)
+            self.assertEqual(url.hostname, "a"*32 + ".r2.cloudflarestorage.com")
+            self.assertEqual(url.path, "/private/" + self.key)
+            query = parse_qs(url.query)
+            self.assertEqual(query["X-Amz-Expires"], ["900"])
+            self.assertEqual(query["X-Amz-SignedHeaders"], ["host"])
+            self.assertEqual(query["response-cache-control"], ["private, must-revalidate"])
+            self.assertIn("response-expires", query)
+            now.return_value += 179
+            second = self.client.get(path, headers={"Range": "bytes=10-"})
+            self.assertEqual(first.location, second.location)
+            self.assertEqual(self.read.call_count, 2)
+            now.return_value += 122
+            self.assertNotEqual(first.location, self.client.get(path).location)
+            self.assertEqual(self.client.head(path).status_code, 200)
+            with patch.dict("os.environ", R2_READ_MODE="worker"):
+                self.assertTrue(self.client.get(path).location.startswith(self.url + "/"))
+            with patch.dict("os.environ", R2_READ_MODE="proxy"), patch("worker.api.open_object") as opened:
+                opened.return_value.read.return_value = b""
+                self.assertIsNone(self.client.get(path).location)
+            self.read.return_value = None
+            self.assertEqual(self.client.get(path).status_code, 404)

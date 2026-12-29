@@ -635,9 +635,9 @@ def media(vid):
     if not r:
         abort(404)
     if (
-        not g.member and request.args.get("signed") == "1"
+        request.args.get("signed") == "1"
         and request.args.get("proxy") != "1"
-        and (url := signed_url(r))
+        and (url := signed_url(r, member=bool(g.member), method=request.method))
     ):
         return Response(status=307, headers={"Location": url})
     size = r["size_bytes"]
