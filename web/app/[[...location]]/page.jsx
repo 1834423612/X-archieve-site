@@ -69,8 +69,9 @@ export default async function Page({ params, searchParams }) {
       ? remembered
       : "original";
   }
-  if (section === "authors" && raw.remote === "unavailable")
-    filters.remote = "unavailable";
+  if (section === "authors" && (raw.remote === "unavailable" ||
+      (!id && ["protected", "suspected", "public", "unknown"].includes(raw.remote))))
+    filters.remote = raw.remote;
   if (section === "posts" && raw.eventId !== undefined) {
     if (typeof raw.eventId !== "string" || !/^[1-9]\d{0,18}$/.test(raw.eventId))
       notFound();

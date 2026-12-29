@@ -158,6 +158,7 @@ test("个人页来源分区能排序、清除并返回，已删除和读取受�
   await page.goto("/authors/1001");
   const profile = page.getByRole("region", { name: "作者资料" });
   await expect(profile.getByText("来源报告账号已停用")).toBeVisible();
+  await expect(profile.getByRole("button", { name: /恢复同步|加入同步|抓取设置/ })).toHaveCount(0);
   await expect(profile).not.toContainText("本站未独立核实");
   await profile
     .getByRole("link", { name: /3 条帖子在 X 不可见/ })

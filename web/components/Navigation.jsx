@@ -340,7 +340,7 @@ function Links({ section, open, close, drawer = false, bottom = false }) {
   );
 }
 
-export function Navigation({ section, open }) {
+export function Navigation({ section, id, open }) {
   const { capture } = useSession();
   const selecting = useInlineCleanup()?.active;
   return (
@@ -388,7 +388,10 @@ export function Navigation({ section, open }) {
           ].includes(section) && (
             <button
               aria-label="备份帖子"
-              className="absolute right-4 bottom-[calc(100%+12px)] grid size-14 place-items-center rounded-full bg-accent text-white shadow-[0_5px_15px_#0003] motion-safe:transition-transform motion-safe:duration-150 motion-safe:active:scale-95"
+              className={
+                "absolute bottom-[calc(100%+12px)] grid size-14 place-items-center rounded-full bg-accent text-white shadow-[0_5px_15px_#0003] motion-safe:transition-transform motion-safe:duration-150 motion-safe:active:scale-95 " +
+                (section === "authors" && !id ? "right-10" : "right-4")
+              }
               onClick={() => open("capture")}
             >
               <Icon icon="lucide:plus" size={29} />

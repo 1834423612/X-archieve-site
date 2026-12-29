@@ -143,7 +143,7 @@ def scope(db, user):
 
 
 def accounts(db, limit):
-    return db.execute(
+    rows = db.execute(
         reader.ACCOUNT_SELECT
         + """
         WHERE a.id IN (SELECT uid FROM subjects)
@@ -151,7 +151,8 @@ def accounts(db, limit):
              WHERE l.owner_id=site_reader.viewer() AND l.kind='status' AND p.author_user_id=a.id)
         ORDER BY count DESC,a.id LIMIT %s""",
         (limit,),
-    ).fetchall()
+    )
+    return [reader.account_status(row) for row in rows]
 
 
 def status(db):

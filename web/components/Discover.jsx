@@ -7,7 +7,7 @@ import { CaptureSettings } from "./CapturePlan";
 
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useRef, useState } from "react";
+import { memo, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useProfileDock } from "./MobileProfileBar";
 import {
@@ -23,6 +23,7 @@ import { queryPath, mutate, localMedia, dateLabel } from "./client";
 import Icon from "./Icon";
 import { primary, button, iconButton } from "./styles";
 import AuthorExport from "./AuthorExport";
+import AuthorIndex from "./AuthorIndex";
 import { useSession } from "./SessionGate";
 import AuthorCleanupButton from "./AuthorCleanupButton";
 import { Feed } from "./Timeline";
@@ -227,18 +228,20 @@ export function Tabs({ label, tabs, active, profile = false }) {
 }
 
 function matchesAuthor(a, q) {
+  const query = q.trim().normalize("NFKC").toLowerCase();
+  if (!query) return true;
+  const handle = (a.handle || "").replace(/^@/, "").toLowerCase();
+  if (query.startsWith("@")) return !!handle && handle.includes(query.slice(1));
   return (
-    !q ||
-    [a.name, a.handle, a.bio].some((x) =>
-      x?.toLowerCase().includes(q.trim().replace(/^@/, "").toLowerCase()),
-    )
+    handle.includes(query) ||
+    (a.name || "").normalize("NFKC").toLowerCase().includes(query)
   );
 }
 
 function SyncControl({ author: a, status, refresh, notify, dock }) {
   const [pending, setPending] = useState(false);
   const targets = status.data?.targets;
-  if (!a.handle || !Array.isArray(targets)) return null;
+  if (!a.handle || !Array.isArray(targets) || hasSourceIssue(a)) return null;
   const target = targets.find((t) =>
     t.author?.id && a.id
       ? t.author.id === a.id
@@ -307,21 +310,65 @@ function SyncControl({ author: a, status, refresh, notify, dock }) {
   return dock ? createPortal(control, dock) : control;
 }
 
-function hasSourceIssue(a) {
-  return a.remoteState === "suspended" && !!a.id;
+const statuses = {
+  all: "全部作者",
+  protected: "私密账号",
+  suspended: "原站已停用",
+  suspected: "疑似停用",
+  public: "公开账号",
+  unknown: "暂无资料",
+};
+const orders = { az: "用户名 A–Z", za: "用户名 Z–A", posts: "帖子最多" };
+const isOrder = (value) => Object.hasOwn(orders, value);
+const byHandle = new Intl.Collator("en", {
+  sensitivity: "base",
+  numeric: true,
+});
+
+function accountStatus(a) {
+  if (a.accountStatus !== "all" && Object.hasOwn(statuses, a.accountStatus))
+    return a.accountStatus;
+  if (a.remoteState === "suspended" && a.id) return "suspended";
+  if (a.protected || a.remoteState === "protected") return "protected";
+  return "unknown";
 }
 
-function AuthorSource({ a, viewing = false }) {
-  if (!viewing && !hasSourceIssue(a) && !a.unavailablePosts) return null;
+function hasSourceIssue(a) {
+  return accountStatus(a) === "suspended";
+}
+
+function AuthorSource({ a, viewing = false, directory = false }) {
+  const status = accountStatus(a);
+  if (
+    !directory &&
+    !viewing &&
+    !hasSourceIssue(a) &&
+    !a.unavailablePosts &&
+    status !== "suspected"
+  )
+    return null;
   const path = authorPath(a);
   return (
     <div className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1 text-[13px] leading-5">
-      {hasSourceIssue(a) && (
+      {hasSourceIssue(a) ? (
         <span
           title="本站已保留现有归档。"
           className="inline-flex items-center gap-1 rounded-full bg-surface px-2.5 py-1 text-secondary"
         >
-          <Icon icon="lucide:user-round-minus" size={14} />来源报告账号已停用
+          <Icon icon="lucide:user-round-minus" size={14} />
+          来源报告账号已停用
+        </span>
+      ) : directory || status === "suspected" ? (
+        <span className="inline-flex items-center gap-1 text-secondary">
+          {status === "suspected" && (
+            <Icon icon="lucide:circle-help" size={14} />
+          )}
+          {statuses[status]}
+        </span>
+      ) : null}
+      {directory && typeof a.count === "number" && (
+        <span className="text-secondary tabular-nums">
+          · {a.count.toLocaleString("zh-CN")} 帖子
         </span>
       )}
       {a.id && (viewing || a.unavailablePosts > 0) && (
@@ -344,7 +391,7 @@ function AuthorSource({ a, viewing = false }) {
   );
 }
 
-function AuthorRow({ a }) {
+const AuthorRow = memo(function AuthorRow({ a }) {
   return (
     <li
       data-reading-item={"author-" + (a.id || a.handle)}
@@ -357,7 +404,7 @@ function AuthorRow({ a }) {
         trailing={<AuthorCleanupButton author={a} />}
         stacked
       >
-        <AuthorSource a={a} />
+        <AuthorSource a={a} directory />
         {a.bio && (
           <p dir="auto" className="mt-1 whitespace-pre-wrap wrap-anywhere">
             <ProfileBio author={a} />
@@ -366,10 +413,202 @@ function AuthorRow({ a }) {
       </AuthorIdentity>
     </li>
   );
+});
+
+function directoryGroups(accounts, value, status, order) {
+  const counts = { all: accounts.length };
+  const groups = new Map();
+  for (const author of accounts) {
+    const state = accountStatus(author);
+    counts[state] = (counts[state] || 0) + 1;
+    if ((status !== "all" && state !== status) || !matchesAuthor(author, value))
+      continue;
+    const initial = (author.handle || author.name || "")
+      .replace(/^@/, "")[0]
+      ?.toUpperCase();
+    const letter =
+      order === "posts" ? "" : /^[A-Z]$/.test(initial) ? initial : "#";
+    if (!groups.has(letter)) groups.set(letter, []);
+    groups.get(letter).push(author);
+  }
+  const direction = order === "za" ? -1 : 1;
+  const letters = [...groups.keys()].sort((a, b) =>
+    a === "#" ? 1 : b === "#" ? -1 : direction * byHandle.compare(a, b),
+  );
+  for (const authors of groups.values())
+    authors.sort(
+      (a, b) =>
+        (order === "posts" && (b.count || 0) - (a.count || 0)) ||
+        direction * byHandle.compare(a.handle || a.name, b.handle || b.name),
+    );
+  return { counts, letters, groups };
+}
+
+function Directory({ all, remote }) {
+  const [value, setValue] = useViewState("author-query", "");
+  const [order, changeOrder] = useViewState("author-order", "az", isOrder);
+  const status = remote === "unavailable" ? "suspended" : remote || "all";
+  const search = useRef(null);
+  const headings = useRef([]);
+  const tabs = useRef(null);
+  const { counts, letters, groups } = useMemo(
+    () => directoryGroups(all, value, status, order),
+    [all, value, status, order],
+  );
+  useLayoutEffect(() => {
+    revealTab(tabs.current.querySelector("a[aria-current]"));
+  }, [status, all]);
+  function revealTab(link) {
+    if (!link) return;
+    const strip = link.parentElement;
+    const { left, right } = link.getBoundingClientRect();
+    const bounds = strip.getBoundingClientRect();
+    if (left < bounds.left || right > bounds.right)
+      strip.scrollLeft += (left + right - bounds.left - bounds.right) / 2;
+  }
+  function update(set, next) {
+    set(next);
+    window.scrollTo({ top: 0, behavior: "instant" });
+  }
+  return (
+    <>
+      <div className="sticky top-[53px] z-20 border-b border-line bg-canvas/95 backdrop-blur-md">
+        <div className="flex h-16 items-center gap-2 pr-2 pl-4">
+          <div className="flex h-11 min-w-0 flex-1 items-center gap-2 rounded-full border border-transparent bg-surface pr-1 pl-4 text-secondary focus-within:border-accent focus-within:bg-canvas">
+            <Icon icon="lucide:search" size={17} />
+            <input
+              ref={search}
+              type="search"
+              className="h-full min-w-0 flex-1 bg-transparent text-base text-content outline-none placeholder:text-secondary sm:text-[15px] [&::-webkit-search-cancel-button]:hidden"
+              placeholder="搜索用户名或昵称"
+              aria-label="查找作者"
+              autoComplete="off"
+              value={value}
+              onChange={(event) => update(setValue, event.target.value)}
+            />
+            {value && (
+              <button
+                type="button"
+                aria-label="清空作者搜索"
+                className={iconButton}
+                onClick={() => {
+                  update(setValue, "");
+                  search.current.focus();
+                }}
+              >
+                <Icon icon="lucide:circle-x" size={18} />
+              </button>
+            )}
+          </div>
+          <PostPopover
+            name="作者排序"
+            label={"作者排序，当前" + orders[order]}
+            triggerClass="inline-flex h-11 shrink-0 items-center gap-1.5 rounded-full px-2 text-sm font-bold hover:bg-hover"
+            trigger={
+              <>
+                <Icon icon="lucide:arrow-up-down" size={17} />
+                {order === "posts" ? "帖数" : order === "az" ? "A–Z" : "Z–A"}
+              </>
+            }
+          >
+            {(close) =>
+              Object.entries(orders).map(([id, label]) => (
+                <button
+                  key={id}
+                  type="button"
+                  className={menuItem + " justify-between"}
+                  aria-pressed={order === id}
+                  onClick={() => {
+                    close();
+                    if (order !== id) update(changeOrder, id);
+                  }}
+                >
+                  {label}
+                  {order === id && <Icon icon="lucide:check" size={18} />}
+                </button>
+              ))
+            }
+          </PostPopover>
+        </div>
+        <div
+          ref={tabs}
+          onFocus={(event) => revealTab(event.target)}
+          className="text-sm [&_a]:min-w-max [&_a]:px-3 [&_nav]:overflow-x-auto [&_nav]:[scrollbar-width:none]"
+        >
+          <Tabs
+            label="作者来源状态"
+            active={status}
+            tabs={Object.entries(statuses)
+              .filter(
+                ([id]) =>
+                  counts[id] ||
+                  id === status ||
+                  id === "suspended" ||
+                  id === "protected",
+              )
+              .map(([id, label]) => [
+                id,
+                label + "（" + (counts[id] || 0) + "）",
+                queryPath("/authors", {
+                  remote:
+                    id === "suspended"
+                      ? "unavailable"
+                      : id === "all"
+                        ? null
+                        : id,
+                }),
+              ])}
+          />
+        </div>
+      </div>
+      {letters.length ? (
+        <div className="flex">
+          <div className="min-w-0 flex-1">
+            {letters.map((letter, i) => (
+              <section key={letter}>
+                {letter && (
+                  <h2
+                    ref={(element) => {
+                      headings.current[i] = element;
+                    }}
+                    className="scroll-mt-[171px] px-4 pt-3 pb-1 text-[17px] font-extrabold"
+                  >
+                    {letter}
+                  </h2>
+                )}
+                <ul>
+                  {groups.get(letter).map((a) => (
+                    <AuthorRow key={a.id || a.handle} a={a} />
+                  ))}
+                </ul>
+              </section>
+            ))}
+          </div>
+          {letters.length > 1 && (
+            <AuthorIndex letters={letters} headings={headings} />
+          )}
+        </div>
+      ) : (
+        <Empty
+          title={
+            value.trim()
+              ? "没有找到作者"
+              : status === "suspended"
+                ? "暂无已停用账号"
+                : "暂无匹配的作者"
+          }
+          info={
+            value.trim()
+              ? "试试其他昵称或 @用户名。"
+              : "切换到全部作者可查看完整列表。"
+          }
+        />
+      )}
+    </>
+  );
 }
 
 export function Authors({ accounts, actions, filters }) {
-  const [value, setValue] = useViewState("author-query", "");
   if (accounts.error)
     return <ErrorBox text={accounts.error} retry={actions.refresh} />;
   if (!accounts.data) return <Loading />;
@@ -381,66 +620,7 @@ export function Authors({ accounts, actions, filters }) {
         manage
       />
     );
-  const all = accounts.data.accounts;
-  const affected = all.filter(hasSourceIssue);
-  const list = (filters.remote ? affected : all).filter((a) =>
-    matchesAuthor(a, value),
-  );
-  return (
-    <>
-      <div className="px-4 py-3">
-        <input
-          className="h-11 w-full rounded-full bg-surface px-5 placeholder:text-secondary"
-          placeholder="查找作者"
-          aria-label="查找作者"
-          value={value}
-          onChange={(e) => setValue(e.target.value)}
-        />
-        <p className="mt-2 text-sm text-secondary">
-          仅显示你主动归档的账号和单帖作者。评论、引用和转帖中的其他作者不会自动加入。
-        </p>
-      </div>
-      <div className="border-b border-line">
-        <Tabs
-          label="作者来源状态"
-          active={filters.remote || "all"}
-          tabs={[
-            ["all", "全部作者（" + all.length + "）", "/authors"],
-            [
-              "unavailable",
-              "原站已停用（" + affected.length + "）",
-              "/authors?remote=unavailable",
-            ],
-          ]}
-        />
-      </div>
-      {filters.remote && (
-        <p className="border-b border-line px-4 py-3 text-[13px] text-secondary">
-          只列出公开来源两次核实为停用的账号。你仍可阅读已保存的内容。
-        </p>
-      )}
-      {list.length ? (
-        <ul>
-          {list.map((a) => (
-            <AuthorRow key={a.id || a.handle} a={a} />
-          ))}
-        </ul>
-      ) : (
-        <Empty
-          title={
-            filters.remote && !affected.length
-              ? "暂无已停用账号"
-              : "没有找到作者"
-          }
-          info={
-            filters.remote
-              ? "切换到全部作者可查看完整列表。"
-              : "试试其他名称或用户名。"
-          }
-        />
-      )}
-    </>
-  );
+  return <Directory all={accounts.data.accounts} remote={filters.remote} />;
 }
 
 export function Profile({ id, profile, filters, revision, actions }) {
@@ -589,7 +769,7 @@ export function Profile({ id, profile, filters, revision, actions }) {
           )}
           {admin && (
             <AuthorExport key={a.id} accountId={a.id}>
-              {Array.isArray(actions.status.data?.targets) && a.handle && (
+              {Array.isArray(actions.status.data?.targets) && a.handle && !hasSourceIssue(a) && (
                 <CaptureSettings
                   profile
                   author={a}

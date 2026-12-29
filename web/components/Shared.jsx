@@ -67,8 +67,9 @@ function VerifiedBadge({ author }) {
 
 export function AuthorName({ author, children, wrap = false }) {
   const name = children ?? author?.name;
-  const locked =
-    author?.protected === true || author?.remoteState === "protected";
+  const locked = author?.accountStatus
+    ? author.accountStatus === "protected"
+    : author?.protected === true || author?.remoteState === "protected";
   if (!locked && !author?.profile?.verification?.verified) return name;
   const badge = (
     <>

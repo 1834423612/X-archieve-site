@@ -112,7 +112,7 @@ for (const width of [320, 390, 680, 1070, 1440]) {
         await page.goto(path);
         const ready =
           path === "/authors"
-            ? main.getByRole("textbox")
+            ? main.getByRole("searchbox", { name: "查找作者" })
             : path === "/crawl"
               ? main.getByRole("listitem")
               : path === "/exports"

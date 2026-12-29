@@ -6,7 +6,7 @@ import { Avatar } from "./Shared";
 import { profileStart } from "./reading-position";
 
 export default function ReadingUpdates({
-  resource: { notice, accept },
+  resource: { notice, accept, path },
   home,
   profile,
 }) {
@@ -26,9 +26,11 @@ export default function ReadingUpdates({
         "pointer-events-none z-20 flex h-0 justify-center " +
         (home
           ? "sticky top-[119px] min-[680px]:top-[68px]"
-          : profile
-            ? "fixed top-[calc(118px+env(safe-area-inset-top))] w-full max-w-[598px]"
-            : "sticky top-[65px]")
+          : path === "/accounts"
+            ? "sticky top-[182px]"
+            : profile
+              ? "fixed top-[calc(118px+env(safe-area-inset-top))] w-full max-w-[598px]"
+              : "sticky top-[65px]")
       }
       role="status"
     >

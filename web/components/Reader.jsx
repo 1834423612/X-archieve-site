@@ -445,7 +445,7 @@ export default function Reader({ section, id, filters }) {
         >
           跳到正文
         </a>
-        <Navigation section={section} open={open} />
+        <Navigation section={section} id={id} open={open} />
         <BookmarkNotice />
         <div
           ref={layer}

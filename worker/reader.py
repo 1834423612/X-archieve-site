@@ -516,7 +516,41 @@ WITH requested AS (
 )
 """
 
-ACCOUNT_SELECT = """SELECT a.id,a.handle,coalesce(a.name,a.handle,a.id) name,a.bio,a.profile,profile_media(a.id,'avatar') avatar,profile_media(a.id,'banner') banner,
+# Inspect only a paused target's newest foreground head. Never let a historical
+# sweep, a stale owner or a manual pause turn into evidence of suspension.
+_SUSPECTED = """a.id IN (
+    SELECT t.user_id FROM jobs head JOIN targets t ON t.handle=head.payload->>'handle'
+    WHERE t.source='fxembed' AND t.state='paused'
+      AND head.job_type='timeline' AND head.payload->>'source'='fxembed'
+      AND head.payload->>'backlog' IS DISTINCT FROM 'true'
+      AND head.state='paused' AND head.last_error_code='profile_suspected'
+      AND head.payload->>'reviewParked'='true'
+      AND coalesce(head.payload->>'anchorUserId',head.payload->>'userId')=t.user_id
+      AND NOT EXISTS (
+          SELECT FROM jobs n WHERE n.job_type='timeline' AND n.job_id>head.job_id
+            AND n.payload->>'source'='fxembed' AND n.payload->>'handle'=t.handle
+            AND n.payload->>'backlog' IS DISTINCT FROM 'true')
+) AS _suspected"""
+
+
+def account_status(row):
+    """Expose only the status of a visible author. Keep queue metadata internal."""
+    suspected = row.pop("_suspected")
+    if row["remoteState"] == "suspended":
+        status = "suspended"
+    elif row["protected"] or row["remoteState"] == "protected":
+        status = "protected"
+    elif suspected:
+        status = "suspected"
+    elif row["id"] is None:
+        status = "unknown"
+    else:
+        status = "public"
+    row["accountStatus"] = status
+    return row
+
+
+ACCOUNT_SELECT = f"""SELECT {_SUSPECTED},a.id,a.handle,coalesce(a.name,a.handle,a.id) name,a.bio,a.profile,profile_media(a.id,'avatar') avatar,profile_media(a.id,'banner') banner,
     EXISTS (SELECT FROM protected_authors pa WHERE pa.user_id=a.id) AS protected,
     (SELECT reason FROM remote_accounts ra WHERE ra.user_id=a.id AND ra.resolved_at IS NULL ORDER BY observed_at DESC LIMIT 1) AS "remoteState",
     (SELECT count(*)::int FROM displayed_post_issues rp JOIN timeline_events te ON te.displayed_post_id=rp.post_id
@@ -526,15 +560,16 @@ ACCOUNT_SELECT = """SELECT a.id,a.handle,coalesce(a.name,a.handle,a.id) name,a.b
 
 def accounts(db, uid=None, *, limit=None):
     if uid is None:
-        query = ARCHIVE_SUBJECTS + """
-            SELECT a.id,coalesce(a.handle,s.handle) AS handle,
+        query = ARCHIVE_SUBJECTS + f"""
+            SELECT {_SUSPECTED},a.id,coalesce(a.handle,s.handle) AS handle,
                    coalesce(a.name,a.handle,'@'||s.handle,a.id) AS name,
                    a.bio,a.profile,profile_media(a.id,'avatar') AS avatar,profile_media(a.id,'banner') AS banner,
                    (EXISTS (SELECT FROM protected_authors pa WHERE pa.user_id=s.user_id)
                     OR (s.user_id IS NULL AND EXISTS (SELECT FROM remote_accounts ra
                       WHERE ra.handle=lower(s.handle) AND ra.reason='protected' AND ra.resolved_at IS NULL))) AS protected,
                    (SELECT reason FROM remote_accounts ra WHERE ra.resolved_at IS NULL AND
-                     (ra.user_id=a.id OR (ra.user_id IS NULL AND a.id IS NULL AND ra.handle=lower(s.handle)))
+                     (ra.user_id=s.user_id OR (s.user_id IS NULL AND ra.handle=lower(s.handle)
+                      AND (ra.user_id IS NULL OR s.state='disabled')))
                      ORDER BY observed_at DESC LIMIT 1) AS "remoteState",
                    (SELECT count(*)::int FROM displayed_post_issues rp JOIN timeline_events te ON te.displayed_post_id=rp.post_id
                       WHERE te.owner_user_id=a.id) AS "unavailablePosts",
@@ -544,12 +579,10 @@ def accounts(db, uid=None, *, limit=None):
             FROM subjects s LEFT JOIN current_authors a ON a.id=s.user_id
         """
         if limit is not None:
-            return db.execute(
-                query + " ORDER BY count DESC,a.id,lower(s.handle) LIMIT %s", (limit,)
-            ).fetchall()
-        return db.execute(
-            query + " ORDER BY lower(coalesce(a.handle,s.handle)) NULLS LAST,a.id"
-        ).fetchall()
+            rows = db.execute(query + " ORDER BY count DESC,a.id,lower(s.handle) LIMIT %s", (limit,))
+        else:
+            rows = db.execute(query + " ORDER BY lower(coalesce(a.handle,s.handle)) NULLS LAST,a.id")
+        return [account_status(row) for row in rows]
     # Resolve one authorized account first. Pull rich text only for that
     # account, not for every post in the feed. Pre-079 captures kept the
     # profile inside their source record. Accept only the same visible post
@@ -570,4 +603,4 @@ def accounts(db, uid=None, *, limit=None):
         FROM matched_author a LEFT JOIN LATERAL (""" + VISIBLE_BIO + ") b ON true",
         (uid, uid, uid, uid, uid),
     ).fetchone()
-    return enrich_account(row) if row else None
+    return enrich_account(account_status(row)) if row else None

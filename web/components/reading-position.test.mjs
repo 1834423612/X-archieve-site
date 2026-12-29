@@ -46,10 +46,18 @@ test("手动刷新只使对应资料过期，返回时保留滚动与原始资�
   const data = { account: { id: "41" } };
   profile.resources.set("/accounts/41", { checked: 1000, data });
   profile.resources.set("/accounts/42", { checked: 1000 });
+  profile.resources.set("/accounts", {
+    checked: 1000,
+    data: { accounts: [data.account] },
+  });
   history.state = {};
   enterView();
   invalidateProfile("41");
   assert.deepEqual(profile.resources.get("/accounts/41"), { checked: 0, data });
+  assert.deepEqual(profile.resources.get("/accounts"), {
+    checked: 0,
+    data: { accounts: [data.account] },
+  });
   assert.equal(profile.resources.get("/accounts/42").checked, 1000);
   assert.equal(profile.y, 580);
 });

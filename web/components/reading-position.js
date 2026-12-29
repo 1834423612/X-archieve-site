@@ -21,6 +21,8 @@ export function invalidateProfile(uid) {
   for (const view of new Set([...views.values(), ...sections.values()])) {
     const record = view.resources.get("/accounts/" + uid);
     if (record) record.checked = 0;
+    const directory = view.resources.get("/accounts");
+    if (directory) directory.checked = 0;
   }
 }
 

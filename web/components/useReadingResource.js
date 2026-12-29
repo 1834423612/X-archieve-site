@@ -105,6 +105,24 @@ export function useReadingResource(path, revision, watch = false) {
         if (signal.aborted) return;
         record.checked = Date.now();
         if (check && data.unchanged) return;
+        if (path === "/accounts" && record.data && !force) {
+          // Update known identities and drop removed grants immediately.
+          // Only newly visible authors wait for the reader to accept them.
+          const visible = new Set();
+          const unresolved = new Set();
+          for (const author of record.data.accounts) {
+            if (author.id) visible.add(author.id);
+            else if (author.handle) unresolved.add(author.handle.toLowerCase());
+          }
+          record.data = {
+            ...data,
+            accounts: data.accounts.filter(
+              (author) =>
+                visible.has(author.id) ||
+                unresolved.has(author.handle?.toLowerCase()),
+            ),
+          };
+        }
         const notice = !force && changes(record.data, data);
         record.error = null;
         record.errorStatus = null;
@@ -142,7 +160,7 @@ export function useReadingResource(path, revision, watch = false) {
       // and shows the usual new-content notice instead of jumping to the top.
       const matches =
         detail?.section === "profile"
-          ? path === "/accounts/" + detail.authorId
+          ? path === "/accounts" || path === "/accounts/" + detail.authorId
           : path.startsWith("/feed");
       if (!matches) return;
       if (busy) recheck = true;
