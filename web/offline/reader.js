@@ -33,6 +33,66 @@
     }
     return name;
   }
+  function showChoices(photos, index) {
+    const dialog = element("dialog", null, "fixed inset-0 m-0 h-dvh max-h-dvh w-full max-w-full overflow-hidden overscroll-none border-0 bg-black p-0 text-white open:flex open:flex-col");
+    dialog.setAttribute("aria-label", "媒体查看器");
+    const bar = element("div", null, "flex items-center gap-3 p-3 text-sm");
+    const position = element("span");
+    const photo = element("img", null, "min-h-0 w-full flex-1 touch-pinch-zoom object-contain");
+    const caption = element("p", null, "max-h-24 overflow-auto p-3 text-center wrap-anywhere");
+    caption.setAttribute("aria-live", "polite");
+    function button(label, icon, action) {
+      const control = element("button", icon, "size-11 rounded-full bg-white/15 text-xl disabled:opacity-40");
+      control.setAttribute("aria-label", label);
+      control.onclick = action;
+      return control;
+    }
+    const prev = button("上一张配图", "↑", () => step(-1));
+    const next = button("下一张配图", "↓", () => step(1));
+    bar.append(button("关闭媒体", "×", () => dialog.close()), position,
+      element("div", null, "flex-1"), prev, next);
+    dialog.append(bar, photo, caption);
+    function step(delta) {
+      if (!photos[index + delta]) return;
+      index += delta;
+      const { image, label } = photos[index];
+      photo.src = image;
+      photo.alt = label + "配图";
+      position.textContent = (index + 1) + " / " + photos.length;
+      caption.textContent = label;
+      prev.disabled = !index;
+      next.disabled = index === photos.length - 1;
+    }
+    dialog.onkeydown = (e) => {
+      if (!["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(e.key)) return;
+      e.preventDefault();
+      step(e.key === "ArrowUp" || e.key === "ArrowLeft" ? -1 : 1);
+    };
+    let start, lastWheel = -Infinity;
+    photo.onwheel = (e) => {
+      if (e.ctrlKey || e.metaKey || !e.deltaY) return;
+      const first = e.timeStamp - lastWheel > 200;
+      lastWheel = e.timeStamp;
+      if (first) step(Math.sign(e.deltaY));
+    };
+    photo.ontouchstart = (e) => {
+      start = e.touches.length === 1 && !(window.visualViewport?.scale > 1.01) ? e.touches[0] : null;
+    };
+    photo.ontouchcancel = () => { start = null; };
+    photo.ontouchend = (e) => {
+      if (!start || e.touches.length || !e.changedTouches.length) return;
+      const dy = e.changedTouches[0].clientY - start.clientY;
+      const dx = e.changedTouches[0].clientX - start.clientX;
+      start = null;
+      if (Math.abs(dy) < Math.max(50, Math.abs(dx) * 1.25)) return;
+      if (dy > 0 && !index) dialog.close();
+      else step(dy > 0 ? -1 : 1);
+    };
+    dialog.onclose = () => dialog.remove();
+    step(0);
+    document.body.append(dialog);
+    dialog.showModal();
+  }
   function addPoll(parent, poll) {
     if (poll?.incomplete) {
       parent.append(element("div", "投票 · 选项记录不完整", "pt-2 text-sm text-secondary"));
@@ -50,19 +110,25 @@
       return Number.isFinite(percentage) && percentage >= 0 && percentage <= 100 ? percentage : null;
     });
     const highest = shares.every(Number.isFinite) ? Math.max(...shares) : 0;
-    const illustrated = choices.some((c) => objectPath(c.image));
+    const photos = choices.filter((c) => objectPath(c.image));
     const group = element("div", null, "space-y-1 pt-2");
     group.setAttribute("role", "group");
     group.setAttribute("aria-label", "投票");
-    choices.forEach(({ label, image, votes }, i) => {
+    choices.forEach((choice, i) => {
+      const { label, image, votes } = choice;
       const row = element("div", null, "flex items-center gap-1");
       if (objectPath(image)) {
         const photo = element("img", null, "size-10 shrink-0 rounded object-cover");
         photo.alt = label + "配图";
         photo.loading = "lazy";
         photo.src = image;
-        row.append(photo);
-      } else if (illustrated) {
+        const preview = element("button", null, "size-10 shrink-0 cursor-zoom-in rounded");
+        preview.setAttribute("aria-label", "查看投票配图，" + label);
+        preview.setAttribute("aria-haspopup", "dialog");
+        preview.onclick = () => showChoices(photos, photos.indexOf(choice));
+        preview.append(photo);
+        row.append(preview);
+      } else if (photos.length) {
         row.append(element("span", null, "size-10 shrink-0"));
       }
       const share = shares[i];

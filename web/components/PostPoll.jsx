@@ -1,14 +1,18 @@
 "use client";
 
-import { useRef, useState } from "react";
+import { lazy, Suspense, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { dateLabel, localMedia } from "./client";
 import Icon from "./Icon";
 import useMediaAvailability, { mediaStatusLabel } from "./useMediaAvailability";
 import usePollResult from "./usePollResult";
 
-function ChoiceImage({ item, image, label }) {
+// The viewer's desktop side panel can itself display polls. A poll gallery
+// intentionally has no post panel or post actions.
+const MediaViewer = lazy(() => import("./MediaViewer"));
+
+function ChoiceImage({ item, src, label, open }) {
   const [broken, setBroken] = useState(null);
-  const src = localMedia(item?.url) || localMedia(image);
   if (!item && !src) return <span className="size-10 shrink-0" />;
   if (!src || src === broken) {
     const waiting = ["queued", "retrying", "downloading"].includes(item?.status);
@@ -25,23 +29,45 @@ function ChoiceImage({ item, image, label }) {
     );
   }
   return (
-    <img
-      alt={item?.alt || label + "配图"}
-      src={src}
-      draggable={false}
-      loading="lazy"
-      decoding="async"
-      onError={() => setBroken(src)}
-      className="size-10 shrink-0 rounded object-cover"
-    />
+    <button
+      type="button"
+      aria-label={"查看投票配图，" + label}
+      aria-haspopup="dialog"
+      onClick={(event) => {
+        event.stopPropagation();
+        open();
+      }}
+      className="pointer-events-auto relative z-10 size-10 shrink-0 cursor-zoom-in overflow-hidden rounded hover:brightness-90"
+    >
+      <img
+        alt={item?.alt || label + "配图"}
+        src={src}
+        draggable={false}
+        loading="lazy"
+        decoding="async"
+        onError={() => setBroken(src)}
+        className="size-full object-cover"
+      />
+    </button>
   );
 }
 
 const isCount = (n) => Number.isSafeInteger(n) && n >= 0;
 
-function Results({ choices, totalVotes, endsAt, final }) {
+function Results({ choices, totalVotes, endsAt, final, postId }) {
   const images = useMediaAvailability(choices.map((choice) => choice.imageMedia));
-  const illustrated = choices.some((c) => c.imageMedia || localMedia(c.image));
+  const [gallery, setGallery] = useState(null);
+  const photos = choices.map(({ label, image }, i) => {
+    const item = images[i];
+    const url = localMedia(item?.url) || localMedia(image);
+    return url ? { id: i, kind: "image", url, alt: item?.alt || label + "配图" } : null;
+  });
+  const illustrated = photos.some(Boolean) || images.some(Boolean);
+  function open(i) {
+    // Freeze the visible ordering while other image downloads complete.
+    const items = photos.filter(Boolean);
+    setGallery({ items, initial: items.indexOf(photos[i]) });
+  }
   const total = isCount(totalVotes)
     ? totalVotes
     : choices.every((c) => isCount(c.votes))
@@ -66,12 +92,12 @@ function Results({ choices, totalVotes, endsAt, final }) {
 
   return (
     <div role="group" aria-label="投票" dir="ltr" className="mt-4 space-y-1">
-      {choices.map(({ label, votes, image }, i) => {
+      {choices.map(({ label, votes }, i) => {
         const share = shares[i];
         return (
           <div key={i} className="flex items-center gap-1">
             {illustrated && (
-              <ChoiceImage item={images[i]} image={image} label={label} />
+              <ChoiceImage item={images[i]} src={photos[i]?.url} label={label} open={() => open(i)} />
             )}
             <div
               className="relative isolate flex min-h-9 min-w-0 flex-1 items-center justify-between gap-2 rounded-lg px-3 py-1.5 text-[length:calc(15px+var(--reading-adjust,0px))] leading-5 text-content"
@@ -108,6 +134,16 @@ function Results({ choices, totalVotes, endsAt, final }) {
           <time dateTime={endsAt}> · 截至 {dateLabel(endsAt, true)}</time>
         )}
       </div>
+      {gallery && createPortal(
+        <Suspense fallback={null}>
+          <MediaViewer
+            {...gallery}
+            pollGallery={"poll-" + (postId || "history")}
+            close={() => setGallery(null)}
+          />
+        </Suspense>,
+        document.body,
+      )}
     </div>
   );
 }
@@ -115,15 +151,15 @@ function Results({ choices, totalVotes, endsAt, final }) {
 function LivePoll({ postId, poll }) {
   const ref = useRef(null);
   const current = usePollResult(postId, poll, ref);
-  return <div ref={ref}><Snapshot poll={current} /></div>;
+  return <div ref={ref}><Snapshot poll={current} postId={postId} /></div>;
 }
 
-function Snapshot({ poll }) {
+function Snapshot({ poll, postId }) {
   if (poll?.incomplete)
     return <div className="mt-3 text-[13px] text-secondary">投票 · 选项记录不完整</div>;
   if (!Array.isArray(poll?.choices) || poll.choices.length < 2 ||
       !poll.choices.every((c) => typeof c?.label === "string")) return null;
-  return <Results {...poll} />;
+  return <Results {...poll} postId={postId} />;
 }
 
 export default function PostPoll({ poll, postId }) {
@@ -131,5 +167,5 @@ export default function PostPoll({ poll, postId }) {
   // Historical versions deliberately omit the post ID.
   if (poll.final !== true && /^[1-9]\d{0,31}$/.test(postId))
     return <LivePoll postId={String(postId)} poll={poll} />;
-  return <Snapshot poll={poll} />;
+  return <Snapshot poll={poll} postId={postId} />;
 }

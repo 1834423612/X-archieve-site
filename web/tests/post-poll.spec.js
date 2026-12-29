@@ -68,7 +68,8 @@ test("带图投票保留选项对应顺序，点选项打开详情，历史保�
   const focus = page.locator("#focused-post").getByRole("group", { name: "投票" });
   await expect(focus.getByText("75%")).toBeVisible();
   await expect(focus.getByText("25%")).toBeVisible();
-  await expect(focus.getByRole("button")).toHaveCount(0);
+  await expect(focus.getByRole("button", { name: /查看投票配图/ })).toHaveCount(2);
+  await expect(focus.getByRole("button")).toHaveCount(2);
   await page.locator("#versions summary").click();
   const history = page.locator("#versions").getByRole("group", { name: "投票" });
   await expect(history).toContainText("4 票 · 抓取时进行中");
@@ -96,7 +97,7 @@ test("引用内保留百分比，不请求外链，无票和未知票数不同�
     { ...post, id: "90", poll: { choices: labels, totalVotes: 0, final: true } },
   ]);
   await page.goto("/");
-  const quote = page.getByRole("link", { name: "查看引用的帖子" });
+  const quote = page.getByRole("link", { name: "查看引用的帖子" }).locator("..");
   await expect(quote.getByText("60%")).toBeVisible();
   await expect(quote.getByText("40%")).toBeVisible();
   const unknown = page.locator('[data-post-id="89"]').getByRole("group", { name: "投票" });
@@ -135,6 +136,94 @@ test("图片保存后只更新投票选项，使用站内受保护链接", async
   await expect(poll.locator('img[src="/api/media/981?viewer=1"]')).toHaveCount(1);
   await page.clock.fastForward(60000);
   expect(calls).toEqual(["981"]);
+  await poll.getByRole("button", { name: /查看投票配图/ }).click();
+  await expect(page.getByRole("dialog").getByRole("img")).toHaveAttribute("src", "/api/media/981?viewer=1");
+});
+
+test("引用投票从所点图片开始，过滤外链和空选项，滚轮、方向键和后退互不干扰", async ({ page }) => {
+  const quoted = { ...post, poll: {
+    final: true, choices: [
+      result.choices[0], { label: "夏天" }, result.choices[1],
+      { label: "冬天", image: "https://example.invalid/outside" },
+    ],
+  }};
+  await archive(page, [{ ...post, poll: null, id: "101", quoteId: "88", quote: quoted }]);
+  await page.goto("/");
+  const thumbs = page.getByRole("button", { name: /查看投票配图/ });
+  await expect(thumbs).toHaveCount(2);
+  await thumbs.last().click();
+  const dialog = page.getByRole("dialog", { name: "媒体查看器" });
+  await expect(dialog).toBeVisible();
+  await expect(dialog.getByRole("img")).toHaveAttribute("src", "/api/media/autumn?viewer=1");
+  await expect(dialog).toContainText("2 / 2");
+  await expect(dialog.locator("aside")).toHaveCount(0);
+  await dialog.getByRole("img").hover();
+  await page.mouse.wheel(0, -200);
+  await expect(dialog.getByRole("img")).toHaveAttribute("src", "/api/media/spring?viewer=1");
+  await page.keyboard.press("ArrowDown");
+  await expect(dialog).toContainText("2 / 2");
+  await page.goBack();
+  await expect(dialog).toHaveCount(0);
+  await expect(page).toHaveURL(/\/$/);
+  await page.getByRole("link", { name: "查看引用的投票" }).click();
+  await expect(page).toHaveURL(/\/posts\/88$/);
+});
+
+test.describe("触屏投票配图", () => {
+  test.use({ hasTouch: true, viewport: { width: 390, height: 844 } });
+  test("时间线和详情上下滑动换图，关闭仍在原帖，支持历史快照", async ({ page }) => {
+    await archive(page, [post], [{ ...post, observedAt: post.createdAt }]);
+    const cdp = await page.context().newCDPSession(page);
+    async function swipe(from, to) {
+      for (const [i, y] of [from, (from + to) / 2, to].entries())
+        await cdp.send("Input.dispatchTouchEvent", {
+          type: i ? "touchMove" : "touchStart", touchPoints: [{ x: 190, y }],
+        });
+      await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+    }
+    for (const path of ["/", "/posts/88"]) {
+      await page.goto(path);
+      await page.getByRole("button", { name: /查看投票配图.*秋天/ }).tap();
+      const dialog = page.getByRole("dialog", { name: "媒体查看器" });
+      await expect(dialog).toContainText("2 / 2");
+      await swipe(310, 700);
+      await expect(dialog.getByRole("img")).toHaveAttribute("alt", "春天配图");
+      await swipe(560, 140);
+      await expect(dialog.getByRole("img")).toHaveAttribute("alt", "秋天配图");
+      await dialog.getByRole("button", { name: "关闭媒体" }).tap();
+      await expect(dialog).toHaveCount(0);
+      await expect(page).toHaveURL((url) => url.pathname === path && !url.hash);
+    }
+    await page.locator("#versions summary").tap();
+    await page.locator("#versions").getByRole("button", { name: /查看投票配图.*春天/ }).tap();
+    await expect(page.getByRole("dialog", { name: "媒体查看器" })).toContainText("1 / 2");
+  });
+});
+
+test("在桌面媒体回复区打开投票配图，后退保留父查看器，关闭后回到时间线", async ({ page }) => {
+  const parent = { ...post, poll: null, media: [{ id: "901", kind: "image", url: "/api/media/901" }] };
+  await archive(page, [parent]);
+  await page.route("**/api/posts/88", (route) =>
+    route.fulfill({ json: { post: parent, versions: [], replies: [{ ...post, id: "89" }] } }),
+  );
+  await page.goto("/");
+  await page.getByRole("button", { name: "查看图片 1" }).click();
+  const panel = page.getByRole("complementary", { name: "帖子和回复" });
+  await panel.getByRole("button", { name: /查看投票配图.*春天/ }).click({ timeout: 5000 });
+  await expect(page).toHaveURL(/#media-poll-89-1$/);
+  await expect(page.locator("dialog.archive-viewer[open]")).toHaveCount(2);
+  await expect(page.locator("body > dialog.archive-viewer").getByRole("img", { name: "春天配图" })).toBeVisible();
+  await page.goBack();
+  await expect(panel).toBeVisible();
+  await expect(page).toHaveURL(/#media-88-1$/);
+  await panel.getByRole("button", { name: /查看投票配图.*秋天/ }).click();
+  const preview = page.locator("body > dialog.archive-viewer");
+  await expect(preview).toContainText("2 / 2");
+  await preview.getByRole("button", { name: "关闭媒体" }).click();
+  await expect(page).toHaveURL(/#media-88-1$/);
+  await expect(panel).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(page).toHaveURL(/\/$/);
 });
 
 const openPoll = {

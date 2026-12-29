@@ -264,13 +264,13 @@ function PanelReply({ reply, close }) {
           className="block whitespace-pre-wrap wrap-anywhere after:absolute after:inset-0"
         >
           {reply.text}
-          <PostPoll poll={reply.poll} postId={reply.id} />
           {!!reply.media?.length && (
             <span className="block text-link">
               查看 {reply.media.length} 项媒体
             </span>
           )}
         </Link>
+        <PostPoll poll={reply.poll} postId={reply.id} />
       </div>
     </div>
   );
@@ -631,10 +631,11 @@ function MediaTrack({
       drag.axis = "x";
       drag.width = el.clientWidth;
       // Catch a still-moving slide at its current position without a jump.
-      drag.offset =
-        el.getBoundingClientRect().left -
-        el.parentElement.getBoundingClientRect().left +
-        index * drag.width;
+      drag.offset = vertical?.photos
+        ? 0
+        : el.getBoundingClientRect().left -
+          el.parentElement.getBoundingClientRect().left +
+          index * drag.width;
       el.style.transition = "none";
     }
     const offset = drag.offset + dx;
@@ -669,6 +670,7 @@ function MediaTrack({
         return;
       if (dy > 0 && !vertical.prev) return vertical.dismiss();
       if (
+        !vertical.photos &&
         (dy > 0 || vertical.next) &&
         !matchMedia("(prefers-reduced-motion: reduce)").matches
       ) {
@@ -735,11 +737,13 @@ function MediaTrack({
       <div
         className="relative size-full motion-safe:transition-transform motion-safe:duration-220 motion-safe:ease-[cubic-bezier(.2,.8,.2,1)] motion-reduce:transition-none"
         style={{
-          transform: `translate3d(calc(${-index * 100}% + var(--drag, 0px)),var(--pull, 0px),0)`,
+          transform: vertical?.photos
+            ? `translate3d(var(--drag, 0px),calc(${-index * 100}% + var(--pull, 0px)),0)`
+            : `translate3d(calc(${-index * 100}% + var(--drag, 0px)),var(--pull, 0px),0)`,
         }}
       >
         {children}
-        {vertical &&
+        {vertical && !vertical.photos &&
           [vertical.prev, vertical.next].map(
             (target, i) =>
               target && (
@@ -839,7 +843,8 @@ function PostDock({ post, hidden, onRemoved, children }) {
 export default function MediaViewer(view) {
   const { admin } = useSession();
   const router = useRouter();
-  const { initial, close, post: origin } = view;
+  const { initial, close, post: origin, pollGallery } = view;
+  const originId = pollGallery || origin?.id;
   const cleanup = useInlineCleanup();
   const [controlsHidden, setHidden] = useState(false);
   const [more, setMore] = useState(false);
@@ -852,13 +857,16 @@ export default function MediaViewer(view) {
     canBlock,
     playback,
     step,
-    vertical,
+    vertical: clips,
   } = useClipNavigation(view, () => {
     dialog.current?.focus({ preventScroll: true });
     setZoom(false);
     setHidden(false);
     setMore(false);
   });
+  const vertical = pollGallery && items.length > 1
+    ? { photos: true, prev: items[index - 1], next: items[index + 1], change: step }
+    : clips;
   const [zoom, setZoom] = useState(false);
   const [pinched, setPinched] = useState(false);
   const [desktop, setDesktop] = useState(() => matchMedia(wide).matches);
@@ -903,15 +911,17 @@ export default function MediaViewer(view) {
     media.addEventListener("change", resize);
     startUrl.current = view.returnUrl || location.href;
     const back = () => {
+      // Closing the poll gallery opened from a reply restores this viewer.
+      if (!pollGallery && history.state?.archiveMedia) return;
       el.close();
       startUrl.current = null;
       closeRef.current();
     };
-    if (origin?.id) {
+    if (originId) {
       history[view.returnUrl ? "replaceState" : "pushState"](
         { ...history.state, archiveMedia: true },
         "",
-        "#media-" + encodeURIComponent(origin.id) + "-" + (initial + 1),
+        "#media-" + encodeURIComponent(originId) + "-" + (initial + 1),
       );
       window.addEventListener("popstate", back);
     }
@@ -930,19 +940,20 @@ export default function MediaViewer(view) {
       }
       el.close();
     };
-  }, [origin?.id, initial, view.returnUrl]);
+  }, [originId, pollGallery, initial, view.returnUrl]);
+  const activeId = pollGallery || post?.id;
   useEffect(() => {
-    if (post?.id && startUrl.current)
+    if (activeId && startUrl.current)
       history.replaceState(
         { ...history.state, archiveMedia: true },
         "",
-        "#media-" + encodeURIComponent(post.id) + "-" + (index + 1),
+        "#media-" + encodeURIComponent(activeId) + "-" + (index + 1),
       );
-  }, [post?.id, index]);
+  }, [activeId, index]);
   function dismiss(navigate = false) {
     dialog.current?.close();
     if (
-      post?.id &&
+      activeId &&
       startUrl.current &&
       location.hash.startsWith("#media-") &&
       navigate !== true
@@ -1096,7 +1107,7 @@ export default function MediaViewer(view) {
           {(desktop || !actions) && (
             <MediaPostActions post={post} onRemoved={afterRemoval} />
           )}
-          {!admin && !!url && (desktop || more) && (
+          {!admin && !pollGallery && !!url && (desktop || more) && (
             <PersonalDelete key={item.id} media={item} className={control} />
           )}
           {!!url && (desktop || more || !single || zoom) && (
@@ -1176,7 +1187,9 @@ export default function MediaViewer(view) {
                   inert={!active}
                   aria-hidden={!active}
                   className="absolute top-0 size-full"
-                  style={{ left: i * 100 + "%" }}
+                  style={vertical?.photos
+                    ? { top: i * 100 + "%" }
+                    : { left: i * 100 + "%" }}
                 >
                   {slide.kind !== "video" ? (
                     <Photograph
@@ -1210,7 +1223,7 @@ export default function MediaViewer(view) {
               );
             })}
           </MediaTrack>
-          {vertical && desktop && !controlsHidden && (
+          {vertical && !vertical.photos && desktop && !controlsHidden && (
             <div className="absolute right-3 bottom-24 z-10 flex flex-col gap-3">
               {[-1, 1].map(
                 (d) =>

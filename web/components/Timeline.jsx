@@ -500,7 +500,6 @@ function Quote({ id, known }) {
                   {summary.length < text.length && "…"}
                 </p>
               )}
-              <PostPoll poll={quoted.poll} postId={quoted.id} />
             </>
           ) : (
             <span className="flex items-center gap-2 text-secondary">
@@ -509,6 +508,18 @@ function Quote({ id, known }) {
             </span>
           )}
         </Link>
+      )}
+      {quoted?.poll && (
+        <div className="relative -mt-3 px-3 pb-3 pt-px">
+          <Link
+            href={postUrl(id)}
+            prefetch={false}
+            tabIndex={-1}
+            aria-label="查看引用的投票"
+            className="absolute inset-0 z-[1]"
+          />
+          <PostPoll poll={quoted.poll} postId={quoted.id} />
+        </div>
       )}
       {quoted && <PostCleanupButton post={quoted} quoted />}
       {!!quoted?.media?.length && (
