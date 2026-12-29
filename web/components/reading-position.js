@@ -14,6 +14,16 @@ export function clearReadingHistory() {
   active = nextTab = destination = null;
 }
 
+// A profile may still be warm in the page behind the queue. Drop only its
+// freshness timestamp, retaining the visible data, scroll anchor and pages.
+export function invalidateProfile(uid) {
+  if (!uid) return;
+  for (const view of new Set([...views.values(), ...sections.values()])) {
+    const record = view.resources.get("/accounts/" + uid);
+    if (record) record.checked = 0;
+  }
+}
+
 function rememberSection(href, view) {
   if (!view) return;
   sections.delete(href);

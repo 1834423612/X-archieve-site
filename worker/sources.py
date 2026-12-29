@@ -829,8 +829,8 @@ def _read_profile(origin, name, expected=None):
 
 @_public_origin(OFFICIAL)
 def refresh_profile(name, uid):
-    """One public numeric read only. Keep the target bound to its verified owner."""
-    return _read_profile(OFFICIAL, handle(name), identifier(uid))
+    """One official read. Only an unbound target may start with a handle lookup."""
+    return _read_profile(OFFICIAL, handle(name), identifier(uid) if uid is not None else None)
 
 
 def _parse_profile(body, path, name, expected=None):

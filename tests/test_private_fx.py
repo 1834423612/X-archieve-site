@@ -139,6 +139,222 @@ class PrivateFxTest(TestCase):
             (minutes, minutes, self.jid),
         )
 
+    def manual(self, section, *, confirm=True, **kwargs):
+        from worker import private_manual
+
+        cookie = self.client.get_cookie("xarchive_session").value
+        headers = {
+            **ORIGIN, "X-Archive-User": str(self.admin_id),
+            "Cookie": "xarchive_session=" + cookie,
+        }
+        with app.test_request_context("/api/targets/example/once", method="POST", headers=headers):
+            return private_manual.execute("Example", section, confirm=confirm, **kwargs)
+
+    def test_manual_sections_are_independent_of_checkpoints_and_automatic_choices(self):
+        self.target["capturePolicy"] = {"reply": False, "repost": False}
+        self.launch.return_value = {
+            "code": 200, "results": [post("90")], "cursor": {"bottom": "resume-here"},
+        }
+        self.assertEqual(self.request().status_code, 200)
+        self.target["capturePolicy"] = {"original": False, "repost": False}
+        before = self.db.execute("SELECT * FROM private_fx_progress").fetchone()
+        self.launch.return_value = {
+            "code": 200,
+            "pinned": post("87"),
+            "results": [
+                post("11"), post("11"), post("12", replying_to_status="90"),
+                post("13", article={"content": {"blocks": [{"text": "article body"}]}}),
+                post("14", replying_to_status="90", media={
+                    "all": [{"type": "photo", "url": "https://pbs.twimg.com/media/manual"}],
+                }),
+                post("15", type="repost", original={
+                    "id": "55", "text": "original", "author": {
+                        "id": "56", "screen_name": "public", "protected": False,
+                    },
+                }),
+                post("16", uid="99"), post("17", promoted=True),
+            ],
+            "cursor": {"bottom": "do-not-use"},
+        }
+        expected_ids = {"90"}
+        for section, added in (
+            ("statuses", {"11"}), ("articles", {"13"}), ("reposts", {"55"}),
+            ("media", {"14"}), ("replies", {"12"}), ("reposts", set()), ("statuses", set()),
+        ):
+            with self.subTest(section=section):
+                self.advance()
+                self.launch.reset_mock()
+                result = self.manual(section, expected_uid="42")
+                listing = "statuses" if section == "reposts" else section
+                payload = {"kind": "timeline", "target": "id:42", "listing": listing}
+                if section == "reposts":
+                    payload["includeReposts"] = True
+                self.launch.assert_called_once_with(payload)
+                self.assertEqual(result["section"], section)
+                self.assertFalse(result["more"])
+                self.assertEqual(result["saved"], len(added))
+                expected_ids.update(added)
+                self.assertEqual(
+                    {r["post_id"] for r in self.db.execute("SELECT post_id FROM posts WHERE NOT is_stub")},
+                    expected_ids,
+                )
+                self.assertEqual(before, self.db.execute("SELECT * FROM private_fx_progress").fetchone())
+        self.assertFalse(self.db.execute("SELECT 1 FROM private_fx_runs").fetchone())
+
+    def test_manual_profile_first_binding_refresh_and_mismatch(self):
+        from worker import private_manual
+
+        self.target["uid"] = None
+        user = {
+            "id": "42", "name": "Private", "screen_name": "example", "protected": True,
+            "location": "Earth", "joined": "Thu Jan 15 04:08:20 +0000 2015",
+            "about_account": {"based_in": "Earth", "username_changes": {"count": 4}},
+        }
+        self.launch.return_value = {"code": 200, "user": user}
+        self.assertIsNone(private_manual.subject(self.db, "example")["resolvedUid"])
+        with self.assertRaisesRegex(fx.Refused, "资料"):
+            self.manual("statuses")
+        self.launch.assert_not_called()
+        self.assertEqual(self.manual("profile")["saved"], 1)
+        self.launch.assert_called_once_with({"kind": "profile", "target": "example"})
+        self.assertEqual(private_manual.subject(self.db, "example")["resolvedUid"], "42")
+        self.assertEqual(self.summary()["used"], 0)
+        self.advance()
+        user.update(location="Moon")
+        self.assertEqual(self.manual("profile", expected_uid="42")["authorId"], "42")
+        self.launch.assert_called_with({"kind": "profile", "target": "id:42"})
+        self.assertEqual(self.summary()["used"], 1)
+        author = self.db.execute("SELECT profile FROM current_authors WHERE id='42'").fetchone()
+        self.assertEqual(author["profile"]["location"], "Moon")
+        self.assertTrue(author["profile"]["joined"].startswith("2015-01-15"))
+        self.assertEqual(author["profile"]["about_account"]["username_changes"]["count"], 4)
+        self.advance()
+        user.update(id="43")
+        with self.assertRaises(fx.Refused):
+            self.manual("profile")
+        self.assertFalse(self.db.execute("SELECT 1 FROM users WHERE user_id='43'").fetchone())
+
+    def test_manual_requires_grant_review_and_stable_session_and_respects_pause(self):
+        self.target["reason"] = "sources_forbidden"
+        for kwargs in ({"confirm": 1}, {}, {"reviewed_at": "earlier"},
+                       {"reviewed_at": self.target["observedAt"], "expected_uid": "99"}):
+            with self.assertRaises(fx.Refused):
+                self.manual("statuses", **kwargs)
+        self.launch.assert_not_called()
+        self.tag.side_effect = ["b" * 64, "c" * 64]
+        with self.assertRaisesRegex(fx.Refused, "会话已变化"):
+            self.manual("statuses", reviewed_at=self.target["observedAt"])
+        self.assertFalse(self.db.execute("SELECT 1 FROM posts").fetchone())
+        self.advance()
+        self.tag.side_effect = None
+        self.launch.return_value = {"code": 429, "retryAfter": 600}
+        for _ in range(2):
+            with self.assertRaises(fx.Refused) as failure:
+                self.manual("statuses", reviewed_at=self.target["observedAt"])
+            self.assertEqual(failure.exception.code, 429)
+        self.assertEqual(self.launch.call_count, 2)
+
+    def test_manual_only_for_active_admin_and_private_targets(self):
+        with patch.object(fx, "list_targets", return_value=[]), self.assertRaises(fx.Refused):
+            self.manual("statuses")
+        self.db.execute("UPDATE site_users SET role='user' WHERE id=%s", (self.admin_id,))
+        with self.assertRaises(fx.Refused) as failure:
+            self.manual("profile")
+        self.assertEqual(failure.exception.code, 403)
+        self.launch.assert_not_called()
+
+    def test_manual_real_completed_grant_keeps_its_parked_modes_and_requires_latest_job(self):
+        from worker import private_manual, private_targets
+
+        self.jid = str(self.db.execute(
+            """INSERT INTO jobs(job_type,dedupe_key,payload,state,last_error_code)
+               VALUES('timeline','once:private','{"handle":"example","source":"fxembed"}',
+                      'paused','profile_protected') RETURNING job_id"""
+        ).fetchone()["job_id"])
+        self.lookup.side_effect = private_targets.lookup
+        with patch.object(fx, "list_targets", private_targets.list_targets):
+            self.assertEqual(private_manual.subject(self.db, "EXAMPLE")["id"], self.jid)
+            self.launch.return_value = {
+                "code": 200, "user": {"id": "42", "screen_name": "example", "protected": True},
+            }
+            self.manual("profile")
+            self.advance()
+            self.run_reposts(True)
+            self.launch.reset_mock()
+            with self.assertRaisesRegex(fx.Refused, "已有账号"):
+                self.manual("statuses")
+            self.launch.assert_not_called()
+            self.db.execute("UPDATE private_fx_runs SET state='done',pages=4")
+            self.db.execute(
+                """UPDATE private_fx_progress SET listing='media',cursor='resume',
+                   seen=ARRAY['earlier'],parked='{"statuses":{"cursor":"parked"}}',
+                   other_mode='{"listing":"replies","cursor":"unrelated"}'"""
+            )
+            self.db.execute("""UPDATE targets SET capture_policy='{"original":false}'""")
+
+            def snapshot():
+                return (
+                    self.db.execute("SELECT * FROM private_fx_runs").fetchone(),
+                    self.db.execute("SELECT * FROM private_fx_progress").fetchone(),
+                    self.db.execute("SELECT capture_policy FROM targets").fetchone(),
+                )
+
+            before = snapshot()
+            self.launch.return_value = {"code": 200, "results": [post()], "cursor": {"bottom": "X"}}
+            self.assertEqual(self.manual("statuses", expected_uid="42")["saved"], 1)
+            self.assertEqual(snapshot(), before)
+            self.launch.assert_called_once_with(
+                {"kind": "timeline", "target": "id:42", "listing": "statuses"}
+            )
+            self.advance()
+            self.db.execute(
+                """INSERT INTO jobs(job_type,dedupe_key,payload,state)
+                   VALUES('timeline','once:newer','{"handle":"example","source":"fxembed"}','ready')"""
+            )
+            self.assertIsNone(private_manual.subject(self.db, "example"))
+            with self.assertRaises(fx.Refused):
+                self.manual("profile")
+            self.assertEqual(self.launch.call_count, 1)
+
+    def test_manual_empty_or_unavailable_runs_once_and_never_enqueues_a_retry(self):
+        self.launch.return_value = {"code": 200, "results": [], "cursor": {"bottom": "opaque"}}
+        result = self.manual("replies")
+        self.assertEqual((result["result"], result["more"], result["saved"]), ("empty", False, 0))
+        self.advance()
+        self.launch.side_effect = TimeoutError("transport detail")
+        with self.assertRaises(fx.Refused) as failure:
+            self.manual("media")
+        self.assertNotIn("transport detail", str(failure.exception))
+        self.assertEqual(self.launch.call_count, 2)
+        self.assertEqual(self.summary()["used"], 2)
+        self.assertFalse(self.db.execute("SELECT 1 FROM private_fx_runs").fetchone())
+        self.assertFalse(self.db.execute("SELECT 1 FROM jobs").fetchone())
+
+    def test_manual_articles_never_substitute_a_title_or_preview_for_missing_content(self):
+        preview = post("16", article={"title": "Preview only"}, text="")
+        self.launch.return_value = {"code": 200, "results": [preview]}
+        with self.assertRaisesRegex(fx.Refused, "正文"):
+            self.manual("articles")
+        self.launch.assert_called_once()
+        self.assertFalse(self.db.execute("SELECT 1 FROM posts").fetchone())
+        self.advance()
+        self.launch.return_value["results"].append(post("17", article={"content": "full text"}))
+        self.assertEqual(self.manual("articles")["saved"], 1)
+        self.assertEqual(self.db.execute("SELECT post_id FROM posts").fetchall(), [{"post_id": "17"}])
+
+    def test_manual_revoked_admin_session_never_persists_in_flight_data(self):
+        def revoke(payload):
+            self.db.execute("DELETE FROM site_sessions WHERE user_id=%s", (self.admin_id,))
+            return {"code": 200, "results": [post()]}
+
+        self.launch.side_effect = revoke
+        with self.assertRaises(fx.Refused) as failure:
+            self.manual("statuses")
+        self.assertEqual(failure.exception.code, 401)
+        self.launch.assert_called_once()
+        self.assertFalse(self.db.execute("SELECT 1 FROM posts").fetchone())
+        self.assertFalse(self.db.execute("SELECT 1 FROM private_fx_progress").fetchone())
+
     def run_reposts(self, enabled):
         item = self.summary()["targets"][0]
         response = self.request(

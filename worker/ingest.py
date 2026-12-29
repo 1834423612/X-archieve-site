@@ -148,6 +148,11 @@ def save_public_profile(db, name, profile):
         (author["id"], name.lower(), author["id"]),
     ).fetchone():
         raise ValueError("Tracked account unavailable or identity changed")
+    observe_public_profile(db, author, profile)
+
+
+def observe_public_profile(db, author, profile):
+    """Record a validated public observation independently of sync enrollment."""
     rid = observation(db, "fxembed", "fxembed-v2-profile", "profile")
     upsert_author(db, author, rid, promote=True, raw_profile=snapshot_profile(profile, author["id"]))
     db.execute("UPDATE users SET fx_profile_checked_at=now() WHERE user_id=%s", (author["id"],))
@@ -158,7 +163,7 @@ def save_public_profile(db, name, profile):
             """UPDATE remote_accounts SET resolved_at=clock_timestamp()
                WHERE handle=%s AND reason='suspended' AND resolved_at IS NULL
                  AND (user_id=%s OR user_id IS NULL)""",
-            (name.lower(), author["id"]),
+            (author["handle"].lower(), author["id"]),
         )
 
 

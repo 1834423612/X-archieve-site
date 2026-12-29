@@ -198,7 +198,7 @@ def _payload(target, snapshot, action):
     return data
 
 
-def _matched_posts(target, snap, data, *, db=None):
+def _matched_posts(target, snap, data, *, db=None, article_listing=False):
     single = target["kind"] == "status"
     rows = [data.get("status")] if single else data.get("results")
     if not isinstance(rows, list) or len(rows) > 20:
@@ -240,7 +240,10 @@ def _matched_posts(target, snap, data, *, db=None):
         if not converted:
             continue
         item = converted[0]
-        if not (item.get("text") or item["media"] or item.get("article")):
+        if not (
+            item.get("text") or item["media"] or item.get("article")
+            or (article_listing and isinstance(row.get("article"), dict))
+        ):
             continue
         accepted[item["id"]] = item
     if not accepted and (single or rows):
@@ -308,7 +311,7 @@ def _include_pin(db, target, snap, raw, items):
     return author
 
 
-def _archive(db, target, snap, payload, data, *, current_policy=None):
+def _archive(db, target, snap, payload, data, *, current_policy=None, manual=None):
     profile = payload["kind"] == "profile"
     timeline = target["kind"] == "timeline"
     items = []
@@ -323,6 +326,12 @@ def _archive(db, target, snap, payload, data, *, current_policy=None):
         ):
             raise Refused(MESSAGES["mismatch"])
         uid = identifier(user.get("id"))
+        # The profile page may already know the author before this private
+        # job has a binding. Compare both IDs before recording any observation.
+        if (snap.get("uid") and uid != snap["uid"]) or (
+            manual and manual.expected_uid and uid != manual.expected_uid
+        ):
+            raise Refused(MESSAGES["mismatch"])
         name = handle(user["screen_name"])
         _check_author(db, uid, name)
         author = clean_author(
@@ -339,8 +348,12 @@ def _archive(db, target, snap, payload, data, *, current_policy=None):
         upsert_author(db, author, rid, promote=True, raw_profile=snapshot_profile(user, uid), private=True)
         protected = user.get("protected") is True
     else:
-        items = _matched_posts(target, snap, data, db=db)
-        if timeline:
+        items = _matched_posts(
+            target, snap, data, db=db, article_listing=bool(manual and manual.section == "articles")
+        )
+        if manual:
+            items = manual.select(items)
+        elif timeline:
             pinned_owner = _include_pin(db, target, snap, data.get("pinned"), items)
         if (
             not items
@@ -356,7 +369,7 @@ def _archive(db, target, snap, payload, data, *, current_policy=None):
         ).fetchone():
             raise Refused(MESSAGES["mismatch"])
         protected = any(item["_evidence"]["author"].get("protected") is True for item in items)
-        if timeline:
+        if timeline and not manual:
             _advance(snap, data, payload)
             # The session grant remains mandatory. A per-target selection may
             # only narrow it, never grant permission to read private reposts.
@@ -387,15 +400,19 @@ def _archive(db, target, snap, payload, data, *, current_policy=None):
             (uid, name, uid),
         ).fetchone():
             raise Refused(MESSAGES["mismatch"])
-        remote_state._profile_pin(db, uid, name, user if profile else pinned_owner, items)
+        if not manual or profile:
+            remote_state._profile_pin(db, uid, name, user if profile else pinned_owner, items)
     if protected or target["reason"] == "protected":
         remote_state.mark_protected(db, uid, name)
-    db.execute(
-        """INSERT INTO private_fx_progress(job_id,kind,subject,author_uid,cursor,seen)
+    # A first manual read needs the ownership row for private item visibility.
+    # Existing listing modes, cursors and coverage belong to the regular grant.
+    if not manual or snap["new"]:
+        db.execute(
+            """INSERT INTO private_fx_progress(job_id,kind,subject,author_uid,cursor,seen)
                 VALUES (%s,%s,%s,%s,%s,%s)
                 ON CONFLICT(job_id) DO UPDATE SET cursor=excluded.cursor,seen=excluded.seen""",
-        (target["id"], target["kind"], target["target"], uid, snap["cursor"], snap["seen"]),
-    )
+            (target["id"], target["kind"], target["target"], uid, snap["cursor"], snap["seen"]),
+        )
     if items:
         db.execute(
             """INSERT INTO private_fx_items(job_id,post_id)
@@ -724,6 +741,12 @@ def _exclusive():
         os.close(descriptor)
 
 
+def _check_review(target, reviewed_at):
+    expected = target["observedAt"] if target["reason"] == "sources_forbidden" else None
+    if reviewed_at != expected:
+        raise Refused("公开查询结果已变化，请刷新后核对本次结果。")
+
+
 def authorize_page(db, data, *, auto=False, preview=False):
     """With the session and ingest locks held, validate one page before reserving it."""
     target = _eligible(db, data["id"])
@@ -739,9 +762,7 @@ def authorize_page(db, data, *, auto=False, preview=False):
     # A refreshed public review of the same job must not inherit an older
     # confirmation. Background pages already revalidate the stored observed_at.
     if not auto:
-        expected = target["observedAt"] if target["reason"] == "sources_forbidden" else None
-        if data.get("reviewedAt") != expected:
-            raise Refused("公开查询结果已变化，请刷新后核对本次结果。")
+        _check_review(target, data.get("reviewedAt"))
     tag = session_tag()
     if not tag:
         raise Refused("本机私有 FxEmbed 未就绪。", 503)
@@ -757,8 +778,12 @@ def authorize_page(db, data, *, auto=False, preview=False):
         snap = _progress(db, target, include_reposts=include_reposts)
         action = _action(target, snap["uid"], snap["cursor"])
     payload = _payload(target, snap, action)
+    return _charge(db, data, target, tag, payload, auto=auto, preview=preview)
+
+
+def _charge(db, data, target, tag, payload, *, auto=False, preview=False):
     binding = None
-    if payload["kind"] == "profile":
+    if payload["kind"] == "profile" and not payload["target"].startswith("id:"):
         name = payload["target"].lower()
         if name not in _bound_handles(db, [name]):
             binding = name
@@ -810,18 +835,22 @@ def authorize_page(db, data, *, auto=False, preview=False):
     return seq, target, tag, payload, None
 
 
+def _require_idle(db, job_id):
+    if db.execute(
+        """SELECT 1 FROM private_fx_runs WHERE state IN ('queued','waiting','running')
+            OR (state='retry' AND job_id::text=%s)""",
+        (job_id,),
+    ).fetchone():
+        raise Refused("已有账号正在归档，请等待完成。")
+
+
 def _reserve(data):
     # The legacy single-page endpoint may not interleave with an authorized run.
     with connect() as db:
         db.execute("SELECT pg_advisory_xact_lock(%s)", (LOCK,))
         actor_id = require_admin(db)
         guard(db)
-        if db.execute(
-            """SELECT 1 FROM private_fx_runs WHERE state IN ('queued','waiting','running')
-                OR (state='retry' AND job_id::text=%s)""",
-            (data["id"],),
-        ).fetchone():
-            raise Refused("已有账号正在归档，请等待完成。")
+        _require_idle(db, data["id"])
         seq, target, tag, payload, _ = authorize_page(db, data)
     return seq, target, tag, payload, actor_id
 
@@ -850,7 +879,9 @@ def write_response(save):
             time.sleep(0.2 * (attempt + 1))
 
 
-def _finish(seq, target, tag, payload, data, *, actor_id, include_reposts=False, on_success=None):
+def _finish(
+    seq, target, tag, payload, data, *, actor_id, include_reposts=False, on_success=None, manual=None
+):
     code = data.get("code")
     result = {401: "session", 403: "denied", 404: "missing", 410: "missing", 429: "rate"}.get(
         code, "failed"
@@ -877,8 +908,16 @@ def _finish(seq, target, tag, payload, data, *, actor_id, include_reposts=False,
         raise Refused(MESSAGES[result], 429 if result == "rate" else 409, delay)
 
     def save(db):
+        if manual:
+            # A new grant can be approved while the subprocess is running.
+            # Acquire locks in /run order before accepting any stale page.
+            db.execute("SELECT pg_advisory_xact_lock(%s)", (LOCK,))
+            if require_admin(db) != actor_id:
+                raise Refused("查询期间登录账号已变化，本页未保存。", 403)
+            _require_idle(db, target["id"])
         guard(db)
-        check_authority(db, actor_id)
+        if not manual:
+            check_authority(db, actor_id)
         # Changing content filters in flight does not change the subject.
         # _archive intersects the dispatch and save policies.
         def identity(item):
@@ -890,13 +929,22 @@ def _finish(seq, target, tag, payload, data, *, actor_id, include_reposts=False,
         if tag != session_tag():
             raise Refused("查询期间个人会话已变化。本页未保存，请重新确认。")
         snap = _progress(db, target, include_reposts=include_reposts)
-        if snap["includeReposts"] != include_reposts:
+        if manual:
+            if manual.payload(target, snap) != payload:
+                raise Refused(MESSAGES["mismatch"])
+            snap["includeReposts"] = manual.section == "reposts"
+            previous = manual.events(db, snap["uid"], data)
+        elif snap["includeReposts"] != include_reposts:
             raise Refused("归档范围已变化。本页未保存，请刷新进度再确认。")
-        if _payload(target, snap, _action(target, snap["uid"], snap["cursor"])) != payload:
+        elif _payload(target, snap, _action(target, snap["uid"], snap["cursor"])) != payload:
             raise Refused("查询期间分页断点已更新。已保留新进度，请刷新后核对。")
         policy = current.get("capturePolicy", {})
-        result, uid, count, more = _archive(db, target, snap, payload, data, current_policy=policy)
-        if snap["new"] and include_reposts and uid:
+        result, uid, count, more = _archive(
+            db, target, snap, payload, data, current_policy=policy, manual=manual
+        )
+        if manual:
+            more = False
+        if not manual and snap["new"] and include_reposts and uid:
             db.execute(
                 "UPDATE private_fx_progress SET include_reposts=true WHERE job_id=%s",
                 (target["id"],),
@@ -908,6 +956,10 @@ def _finish(seq, target, tag, payload, data, *, actor_id, include_reposts=False,
                 saved=%s,identified=%s,has_more=%s WHERE seq=%s""",
             (result, count, bool(uid), more, seq),
         )
+        if manual:
+            # History keeps the cumulative total for no_growth_pages. Report
+            # only changes from this response to the interactive caller.
+            count = 1 if manual.section == "profile" else len(manual.events(db, uid, data) - previous)
         return result, uid, count, more
 
     try:
@@ -942,14 +994,18 @@ def refused(exc):
 def query():
     data = _body()
     _validate_request(data)
+    return _read_once(lambda: _reserve(data))
+
+
+def _read_once(reserve, *, manual=None):
     try:
         with _exclusive():
-            seq, target, tag, payload, actor_id = _reserve(data)
+            seq, target, tag, payload, actor_id = reserve()
             try:
                 response = launch(payload)
             except Exception:
                 response = {"code": 502}
-            return _finish(seq, target, tag, payload, response, actor_id=actor_id)
+            return _finish(seq, target, tag, payload, response, actor_id=actor_id, manual=manual)
     except Refused:
         raise
     except Exception:

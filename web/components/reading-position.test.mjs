@@ -3,6 +3,7 @@ import test from "node:test";
 import {
   enterView,
   clearReadingHistory,
+  invalidateProfile,
   switchSection,
   readFeed,
   forgetPosts,
@@ -37,6 +38,21 @@ function browser(t, crypto) {
   }
   return history;
 }
+
+test("手动刷新只使对应资料过期，返回时保留滚动与原始资料", (t) => {
+  const history = browser(t, {});
+  const profile = enterView();
+  profile.y = 580;
+  const data = { account: { id: "41" } };
+  profile.resources.set("/accounts/41", { checked: 1000, data });
+  profile.resources.set("/accounts/42", { checked: 1000 });
+  history.state = {};
+  enterView();
+  invalidateProfile("41");
+  assert.deepEqual(profile.resources.get("/accounts/41"), { checked: 0, data });
+  assert.equal(profile.resources.get("/accounts/42").checked, 1000);
+  assert.equal(profile.y, 580);
+});
 
 test("普通 HTTP 缺少 randomUUID 时仍可进入帖子并恢复分页和滚动位置", (t) => {
   const history = browser(t, {});

@@ -63,6 +63,7 @@ export function useReadingResource(path, revision, watch = false) {
     const controller = new AbortController();
     const { signal } = controller;
     let busy = false;
+    let recheck = false;
     let timer;
     const publish = () => {
       if (signal.aborted) return;
@@ -125,12 +126,26 @@ export function useReadingResource(path, revision, watch = false) {
         }
       } finally {
         busy = force = false;
-        if (watch && !signal.aborted && !document.hidden)
+        if (!signal.aborted && recheck) {
+          recheck = false;
+          refresh();
+        } else if (watch && !signal.aborted && !document.hidden)
           timer = setTimeout(refresh, 45000);
       }
     }
     function resume() {
       if (document.hidden) clearTimeout(timer);
+      else refresh();
+    }
+    function captured({ detail }) {
+      // Revalidate only the active surface. A list keeps its current cursor
+      // and shows the usual new-content notice instead of jumping to the top.
+      const matches =
+        detail?.section === "profile"
+          ? path === "/accounts/" + detail.authorId
+          : path.startsWith("/feed");
+      if (!matches) return;
+      if (busy) recheck = true;
       else refresh();
     }
     let force = manual;
@@ -141,6 +156,7 @@ export function useReadingResource(path, revision, watch = false) {
     ) {
       if (watch) timer = setTimeout(refresh, 45000);
     } else refresh();
+    window.addEventListener("archive-captured", captured);
     if (watch) {
       window.addEventListener("focus", resume);
       document.addEventListener("visibilitychange", resume);
@@ -148,6 +164,7 @@ export function useReadingResource(path, revision, watch = false) {
     return () => {
       controller.abort();
       clearTimeout(timer);
+      window.removeEventListener("archive-captured", captured);
       window.removeEventListener("focus", resume);
       document.removeEventListener("visibilitychange", resume);
     };

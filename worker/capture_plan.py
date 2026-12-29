@@ -8,6 +8,7 @@ import urllib3
 from . import fx_profile, ingest, provider_limit, sources
 
 KINDS = ("original", "reply", "repost")
+SECTIONS = ("profile", "statuses", "replies", "articles", "media", "reposts")
 _preview_slots = BoundedSemaphore(2)
 
 

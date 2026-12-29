@@ -1,5 +1,56 @@
 import { test, expect } from "./reader-fixture";
 
+test("窄屏批量设置只改已选条目，保留未选策略并定位缺少帖子类型的账号", async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 690 });
+  const previews = [];
+  const submissions = [];
+  await page.route("**/api/**", (route) => {
+    const request = route.request();
+    const path = new URL(request.url()).pathname;
+    if (path === "/api/crawl/preview") {
+      previews.push(request.postDataJSON().text);
+      return route.fulfill({ json: { author: null } });
+    }
+    if (path === "/api/crawl" && request.method() === "POST")
+      submissions.push(request.postDataJSON());
+    return route.fulfill({ json: { jobs: [], targets: [], counts: {}, page: 1, pages: 1 } });
+  });
+  await page.goto("/crawl");
+  const text = "@alpha\n@beta\n@ALPHA\nhttps://x.com/name/status/55";
+  const box = page.getByRole("textbox", { name: "帖子链接或账号" });
+  await box.fill(text);
+  await page.getByRole("button", { name: "加入队列" }).click();
+  const panel = page.getByRole("region", { name: "抓取选项" });
+  const batch = panel.getByRole("group", { name: "批量设置" });
+  const alpha = panel.getByRole("group", { name: "@alpha" });
+  const beta = panel.getByRole("group", { name: "@beta" });
+  const reset = batch.getByRole("button", { name: "恢复默认" });
+  await expect(panel.getByText("暂无资料，可直接提交")).toHaveCount(3);
+  expect(previews).toHaveLength(3);
+  await expect(reset).toBeDisabled();
+  await expect(panel.getByRole("group", { name: "post:55" }).getByLabel("转帖")).toHaveCount(0);
+  await alpha.getByLabel("转帖").click();
+  await expect(batch.getByLabel("转帖")).toBeChecked({ indeterminate: true });
+  const height = (await alpha.boundingBox()).height;
+  await panel.getByLabel("选择 @alpha").click();
+  await expect(alpha.getByLabel("转帖")).toBeDisabled();
+  expect((await alpha.boundingBox()).height).toBe(height);
+  await expect(reset).toBeDisabled();
+  for (const type of ["原创", "回复", "转帖"]) await batch.getByLabel(type).click();
+  await panel.getByRole("button", { name: "确认加入队列" }).click();
+  await expect(panel.getByRole("alert")).toContainText("@beta");
+  await expect(beta.getByLabel("原创")).toBeFocused();
+  expect(submissions).toEqual([]);
+  await reset.click();
+  await expect(panel.getByRole("alert")).toHaveCount(0);
+  await expect(beta.getByLabel("转帖")).toBeChecked();
+  await panel.getByLabel("选择 @alpha").click();
+  await expect(alpha.getByLabel("转帖")).not.toBeChecked();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320);
+  await panel.getByRole("button", { name: "返回编辑" }).click();
+  await expect(box).toHaveValue(text);
+});
+
 for (const width of [360, 1360]) {
   test(
     width + " 抓取前按条目选择，任务及资料页可复用并修改策略",

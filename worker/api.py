@@ -8,6 +8,7 @@ from datetime import UTC, date, datetime, time, timezone
 from decimal import Decimal
 from urllib.parse import urlsplit
 
+import urllib3
 from flask import Flask, Response, abort, g, jsonify, request
 from psycopg import DataError, IntegrityError, OperationalError
 from psycopg.pq import TransactionStatus
@@ -23,10 +24,15 @@ from . import (
     force_run,
     membership,
     private_fx,
+    private_manual,
     private_runs,
+    provider_limit,
+    public_once,
     reader,
+    route_health,
     scoped_reads,
     site_auth,
+    sources,
 )
 from .backup import recover_exclusions
 from .database import ROOT, connect, migrate
@@ -34,7 +40,7 @@ from .deletions import remove_posts
 from .export_jobs import exports, prepare_export_retry
 from .imports import import_collection_text
 from .ingest import guard, handle, identifier, queue
-from .media import open_object, readable
+from .media import UpstreamError, open_object, readable
 from .organize import organize
 from .personal_imports import imports as personal_imports
 from .signed_media import signed_url
@@ -43,6 +49,31 @@ from .site_roles import change_role
 from .xkit_import import import_document
 
 app = Flask(__name__)
+
+# All one-off reads are explicit. Never accept a URL, cursor, provider or grant
+# from the client. A private request always goes through the private blueprint.
+
+
+def _manual_choice(data, *, private=False):
+    keys = {"section", "confirm", "authorId"}
+    if private:
+        keys.update(("handle", "reviewedAt"))
+    if (data.keys() - keys or data.get("confirm") is not True or data.get("section") not in capture_plan.SECTIONS
+            or ("reviewedAt" in data and not isinstance(data["reviewedAt"], str))):
+        raise ValueError("请选择一项内容并确认本次抓取。")
+    return data["section"], identifier(data["authorId"]) if "authorId" in data else None
+
+
+@private_fx.private_fx.post("/once")
+def private_capture_once():
+    data = private_fx._body()
+    section, uid = _manual_choice(data, private=True)
+    return private_manual.execute(
+        handle(data.get("handle")).lower(), section, confirm=True,
+        reviewed_at=data.get("reviewedAt"), expected_uid=uid,
+    )
+
+
 site_auth.auth.post("/password")(change_password)
 site_auth.auth.patch("/users/<int:user_id>/role")(change_role)
 app.register_blueprint(site_auth.auth)
@@ -393,6 +424,54 @@ def crawl_batch():
         if "refresh" in data:
             return crawl.enqueue(db, items, refresh=data["refresh"]), 202
         return submit(db, items, policies), 202
+
+
+def _public_grant(db):
+    if g.site_user and (denied := site_auth.lock_admin(db, g.site_user)):
+        abort(denied[1])
+
+
+@app.route("/api/targets/<name>/once", methods=["GET", "POST"])
+def capture_once(name):
+    name = handle(name).lower()
+    if request.method == "POST":
+        section, uid = _manual_choice(body())
+    try:
+        with connect() as db:
+            task = private_manual.subject(db, name)
+    except private_fx.Refused as exc:
+        return private_fx.refused(exc)
+    if request.method != "POST":
+        if not task:
+            return {"mode": "public"}
+        result = {"mode": "private", "needsProfile": not task["resolvedUid"]}
+        if task["reason"] == "sources_forbidden":
+            result["reviewedAt"] = task["observedAt"]
+        return result
+    if task:
+        return {"error": "此账号需使用个人会话，请重新打开单次抓取并确认。"}, 409
+    try:
+        return public_once.execute(name, section, expected_uid=uid, authorize=_public_grant)
+    except (provider_limit.Waiting, route_health.Cooling):
+        return {"error": "公开来源正在冷却，请稍后再试。"}, 429
+    except UpstreamError as exc:
+        if exc.status == 429 or exc.retry_after:
+            return {"error": "来源暂时限流，请稍后再试。"}, 429
+        return {"error": "来源暂时无法提供所选内容，已有归档已保留。"}, 502
+    except sources.SourceError as exc:
+        message = {
+            "manual_busy": "此账号正在抓取，请等待本次抓取结束。",
+            "profile_mismatch": "账号身份已变化，请刷新资料后重新确认。",
+            "profile_protected": "公开来源无权访问此账号，请从抓取管理核对个人会话授权。",
+            "profile_login_required": "需要个人会话授权，请先在抓取管理中核对账号。",
+            "timeline_owner_mismatch": "列表作者与所选账号不符，未保存。",
+            "article_preview": "来源只返回了文章预览，未提供正文。本次未保存。",
+        }.get(exc.code)
+        if message:
+            return {"error": message}, 409
+        return {"error": "未能核对来源数据，已有归档已保留。"}, 502
+    except (OSError, urllib3.exceptions.HTTPError):
+        return {"error": "公开来源暂时无法连接，请稍后再试。"}, 502
 
 
 @app.post("/api/targets/<name>/<action>")

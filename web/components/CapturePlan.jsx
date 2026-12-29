@@ -1,8 +1,9 @@
 "use client";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { AuthorIdentity } from "./Shared";
 import { api, mutate } from "./client";
 import { ArchiveDialog } from "./ArchiveDialog";
+import { CaptureOnce } from "./CaptureOnce";
 import Icon from "./Icon";
 import { button, primary, textButton } from "./styles";
 
@@ -59,7 +60,9 @@ export function CapturePlan({ rows, busy, onConfirm, cancel }) {
   const [authors, setAuthors] = useState({});
   const [options, setOptions] = useState({});
   const [error, setError] = useState("");
+  const firstInvalid = useRef(null);
   const unique = [...new Map(rows.map((r) => [r.key, r])).values()];
+  const hasAccounts = unique.some((row) => !row.post);
   useEffect(() => {
     const controller = new AbortController();
     const pending = [...new Map(rows.map((r) => [r.key, r])).values()];
@@ -102,30 +105,131 @@ export function CapturePlan({ rows, busy, onConfirm, cancel }) {
     });
   }
   const selected = unique.filter((row) => enabled(row, "selected"));
-  function toggle(list, field, label) {
+  const custom = selected.some((row) =>
+    Object.keys(fields).some((key) => !enabled(row, key)),
+  );
+  const invalid = selected.find(
+    (row) =>
+      !row.post &&
+      !["original", "reply", "repost"].some((key) => enabled(row, key)),
+  );
+  function resetSelected() {
+    setError("");
+    setOptions((prev) => {
+      const next = { ...prev };
+      for (const row of selected) delete next[row.key];
+      return next;
+    });
+  }
+
+  function toggle(list, field, label, row) {
+    const selection = field === "selected";
     const checked = list.length > 0 && list.every((row) => enabled(row, field));
+    const mixed = !checked && list.some((row) => enabled(row, field));
+    const disabled =
+      busy ||
+      !list.length ||
+      (!!row && !selection && !enabled(row, "selected"));
+    const showHeading = !selection && (!row || unique.length === 1);
     return (
       <label
         key={field}
-        className="inline-flex min-h-9 cursor-pointer items-center gap-1.5 whitespace-nowrap text-sm"
+        title={mixed ? "部分已选" : label}
+        className={
+          "relative flex min-h-11 items-center gap-1.5 rounded-lg text-sm has-disabled:opacity-45 has-focus-visible:outline-2 has-focus-visible:outline-accent " +
+          (selection
+            ? "min-w-11 justify-end"
+            : "justify-center hover:bg-accent/5") +
+          (showHeading ? " @min-[510px]:flex-col @min-[510px]:py-2" : "") +
+          (field === "comments" && hasAccounts ? " col-start-4" : "")
+        }
       >
         <input
           type="checkbox"
-          disabled={busy || !list.length}
-          className="size-4 accent-accent"
+          aria-label={label}
+          disabled={disabled}
+          className="absolute inset-0 size-full cursor-pointer opacity-0 disabled:cursor-default"
           checked={checked}
           ref={(input) => {
-            if (input)
-              input.indeterminate =
-                !checked && list.some((row) => enabled(row, field));
+            if (input) input.indeterminate = mixed;
+            if (row && row === invalid && field === "original")
+              firstInvalid.current = input;
           }}
           onChange={() => change(list, field, !checked)}
         />
-        {label}
+        {selection ? (
+          <>
+            {!row && <span className="font-medium">{label}</span>}
+            <span
+              className={
+                "grid size-5 place-items-center rounded-full " +
+                (checked || mixed
+                  ? "bg-accent text-white"
+                  : "border-2 border-secondary")
+              }
+            >
+              {(checked || mixed) && (
+                <Icon
+                  icon={mixed ? "lucide:minus" : "lucide:check"}
+                  size={15}
+                  strokeWidth={3}
+                />
+              )}
+            </span>
+          </>
+        ) : (
+          <>
+            <span className={showHeading ? "" : "@min-[510px]:hidden"}>
+              {label}
+            </span>
+            <span
+              className={
+                "pointer-events-none flex h-4 w-7 shrink-0 items-center rounded-full p-0.5 @min-[510px]:h-5 @min-[510px]:w-8 " +
+                (checked ? "bg-accent" : "bg-secondary")
+              }
+            >
+              {mixed ? (
+                <span className="mx-auto h-0.5 w-3 rounded-full bg-white" />
+              ) : (
+                <span
+                  className={
+                    "size-3 rounded-full bg-white motion-safe:transition-transform @min-[510px]:size-4 " +
+                    (checked ? "translate-x-3" : "")
+                  }
+                />
+              )}
+            </span>
+          </>
+        )}
       </label>
     );
   }
+
+  function controls(row) {
+    const list = row ? [row] : selected;
+    const accounts = list.filter((item) => !item.post);
+    return (
+      <div
+        className={
+          "col-span-full grid @min-[510px]:col-start-2 @min-[510px]:col-end-3 @min-[510px]:row-start-1 " +
+          (hasAccounts ? "grid-cols-4" : "justify-end")
+        }
+      >
+        {Object.entries(fields).map(([key, label]) => {
+          if (key !== "comments" && (row?.post || !hasAccounts)) return null;
+          return toggle(key === "comments" ? list : accounts, key, label, row);
+        })}
+      </div>
+    );
+  }
   function confirm() {
+    if (invalid) {
+      setError(
+        "请为 " + invalid.key + " 至少选择一种帖子类型，或取消勾选该账号。",
+      );
+      firstInvalid.current?.focus();
+      return;
+    }
     const chosen = rows.filter((r) => enabled(r, "selected"));
     const strategies = chosen.map((row) =>
       Object.fromEntries(
@@ -134,100 +238,95 @@ export function CapturePlan({ rows, busy, onConfirm, cancel }) {
           .map((key) => [key, false]),
       ),
     );
-    if (
-      strategies.some(
-        (p) => p.original === false && p.reply === false && p.repost === false,
-      )
-    )
-      return setError("每个账号至少选择一种帖子类型，或取消勾选该账号。");
+
     const payload = { text: chosen.map((row) => row.line).join("\n") };
     if (strategies.some((p) => Object.keys(p).length))
       payload.strategies = strategies;
     onConfirm(payload);
   }
-  const columns = Object.entries(fields);
+  const rowLayout =
+    "grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-2 " +
+    (hasAccounts
+      ? "@min-[510px]:grid-cols-[minmax(0,1fr)_16rem_2.75rem]"
+      : "@min-[510px]:grid-cols-[minmax(0,1fr)_5rem_2.75rem]");
   return (
-    <section aria-label="抓取选项" className="min-w-0 flex-1 py-2">
-      <div className="flex flex-wrap items-center justify-between gap-x-3">
-        <b className="text-[17px]">抓取选项</b>
-        {toggle(
-          unique,
-          "selected",
-          "全选（" + selected.length + "/" + unique.length + "）",
-        )}
+    <section aria-label="抓取选项" className="@container min-w-0 flex-1 pb-2">
+      <div className="flex items-center justify-between">
+        <h3 className="text-xl font-bold">抓取选项</h3>
+        <div className="flex items-center gap-3">
+          <span
+            className="text-[13px] tabular-nums text-secondary"
+            aria-live="polite"
+          >
+            已选 {selected.length}/{unique.length}
+          </span>
+          {toggle(unique, "selected", "全选")}
+        </div>
       </div>
-      <p className="text-[13px] text-secondary">
-        回复是作者回复别人的帖子。评论是帖子下的讨论。已有归档直接关联，保留原同步设置。
+      <p className="mb-3 text-[13px] leading-5 text-secondary">
+        回复是作者回复别人的帖子，评论是帖子下的讨论。已有归档直接关联，保留原同步设置。
       </p>
       {unique.length > 1 && (
-        <div className="mt-2 flex flex-wrap items-center gap-x-3 border-t border-line">
-          <span className="text-[13px] text-secondary">批量设置</span>
-          {columns.map(([key, label]) => {
-            const list = selected.filter((r) => key === "comments" || !r.post);
-            return list.length > 0 && toggle(list, key, label);
-          })}
+        <div
+          role="group"
+          aria-label="批量设置"
+          className={rowLayout + " border-t border-line"}
+        >
+          <div className="col-span-full flex items-center justify-between gap-4 @min-[510px]:col-span-1 @min-[510px]:justify-start">
+            <b className="text-[15px]">批量设置</b>
+            <button
+              type="button"
+              className={textButton + " min-h-10"}
+              onClick={resetSelected}
+              disabled={!custom || busy}
+            >
+              恢复默认
+            </button>
+          </div>
+          {controls(null)}
         </div>
       )}
-      <div className="mt-1 max-h-[42dvh] divide-y divide-line overflow-y-auto overscroll-contain border-y border-line">
+      <div className="max-h-[42dvh] divide-y divide-line overflow-y-auto overscroll-contain border-y border-line">
         {unique.map((row) => {
           const author = authors[row.key];
-          const id = author?.id;
-          const checked = enabled(row, "selected");
           return (
             <div
               key={row.key}
-              className="flex items-start gap-3 py-3"
+              className={rowLayout + " pt-3 pb-1 @min-[510px]:py-3"}
               role="group"
               aria-label={row.key}
             >
-              <input
-                type="checkbox"
-                aria-label={"选择 " + row.key}
-                className="mt-3 size-4 shrink-0 accent-accent"
-                checked={checked}
-                disabled={busy}
-                onChange={() => change([row], "selected", !checked)}
-              />
-              <div className="min-w-0 flex-1">
-                <AuthorIdentity
-                  author={author}
-                  href={id ? "/authors/" + id : null}
-                  handle={row.post ? null : row.handle}
-                  fallback={row.post ? "帖子 " + row.post : row.key}
-                >
-                  <span className="block truncate text-[13px] text-secondary">
-                    {author === undefined
-                      ? "正在获取资料…"
-                      : !author
-                        ? "暂无资料，可直接提交"
-                        : row.post
-                          ? "帖子 " + row.post
-                          : "定期同步"}
-                  </span>
-                </AuthorIdentity>
-                {checked && (
-                  <div className="flex flex-wrap gap-x-4">
-                    {columns.map(
-                      ([key, label]) =>
-                        (!row.post || key === "comments") &&
-                        toggle([row], key, label),
-                    )}
-                  </div>
-                )}
-              </div>
+              <AuthorIdentity
+                author={author}
+                href={author?.id ? "/authors/" + author.id : null}
+                handle={row.post ? null : row.handle}
+                fallback={row.post ? "帖子 " + row.post : row.key}
+              >
+                <span className="block truncate text-[13px] text-secondary">
+                  {author === undefined
+                    ? "正在获取资料…"
+                    : !author
+                      ? "暂无资料，可直接提交"
+                      : row.post
+                        ? "帖子 " + row.post
+                        : "定期同步"}
+                </span>
+              </AuthorIdentity>
+              {toggle([row], "selected", "选择 " + row.key, row)}
+              {controls(row)}
             </div>
           );
         })}
       </div>
       {error && (
-        <p role="alert" className="py-2 text-sm text-danger">
+        <p role="alert" className="pt-2 text-sm text-danger">
           {error}
         </p>
       )}
       <div className="flex items-center justify-between pt-3">
         <button
           type="button"
-          className={textButton}
+          className={button}
           onClick={cancel}
           disabled={busy}
         >
@@ -262,6 +361,7 @@ export function CaptureSettings({
   profile = false,
 }) {
   const [draft, setDraft] = useState(null);
+  const [once, setOnce] = useState(false);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const handle = target?.handle || author?.handle;
@@ -315,6 +415,7 @@ export function CaptureSettings({
               : "inline-flex min-h-9 items-center gap-1.5 rounded-full px-1 text-sm font-medium text-link hover:underline"
         }
         onClick={() => {
+          setOnce(false);
           setDraft(target?.capturePolicy || {});
           setError("");
         }}
@@ -325,83 +426,113 @@ export function CaptureSettings({
       {draft && (
         <ArchiveDialog name={title} close={() => setDraft(null)}>
           <AuthorIdentity author={author || target?.author} handle={handle} />
-          <p className="mt-3 mb-1 text-[13px] text-secondary">
-            {target ? (
-              <>
-                修改范围并保存后，正在运行的任务会按新范围从断点自动重启。
-                已发出的请求可能完成，已归档内容会保留。
-                <span className="mt-1 block">
-                  私密任务仍限于本轮授权。若未授权转帖，需在个人会话中开启「包含转推」。
-                </span>
-              </>
-            ) : (
-              <>
-                此账号尚未定期同步。确认后按以下选项加入队列。
-                {author?.protected &&
-                  "私密内容仍需单独授权，转帖还需在私密任务中开启。"}
-              </>
-            )}
-          </p>
-          {Object.entries(fields).map(([key, label]) => {
-            const enabled = draft[key] !== false;
-            return (
+          <div className="-mx-5 mt-2 flex border-b border-line">
+            {["同步设置", "单次抓取"].map((label, index) => (
               <button
-                key={key}
+                key={label}
                 type="button"
-                role="switch"
-                aria-label={label}
-                aria-checked={enabled}
                 disabled={busy}
-                className="flex min-h-16 w-full items-center justify-between gap-4 py-3 text-left"
-                onClick={() => {
-                  setError("");
-                  setDraft({ ...draft, [key]: !enabled });
-                }}
+                aria-pressed={once === Boolean(index)}
+                className="group flex h-12 flex-1 justify-center text-[15px] font-medium text-secondary hover:bg-surface aria-pressed:font-bold aria-pressed:text-content"
+                onClick={() => setOnce(Boolean(index))}
               >
-                <span>
-                  <b>{label}</b>
-                  <span className="mt-1 block text-[13px] text-secondary">
-                    {hints[key]}
-                  </span>
-                </span>
-                <span
-                  className={
-                    "flex h-5 w-[34px] shrink-0 items-center rounded-full p-0.5 " +
-                    (enabled ? "bg-accent" : "bg-secondary")
-                  }
-                >
-                  <span
-                    className={
-                      "size-4 rounded-full bg-white motion-safe:transition-transform " +
-                      (enabled ? "translate-x-[14px]" : "")
-                    }
-                  />
+                <span className="relative flex items-center after:absolute after:inset-x-0 after:bottom-0 after:h-1 after:rounded-full group-aria-pressed:after:bg-accent">
+                  {label}
                 </span>
               </button>
-            );
-          })}
-          {error && (
-            <p className="py-2 text-danger" role="alert">
-              {error}
-            </p>
-          )}
-          <div className="sticky -bottom-5 -mx-5 -mb-5 mt-2 flex items-center justify-end gap-5 border-t border-line bg-canvas px-5 pt-3 pb-[max(16px,env(safe-area-inset-bottom))]">
-            <button
-              type="button"
-              className={textButton}
-              onClick={() => setDraft(null)}
-            >
-              取消
-            </button>
-            <button
-              type="button"
-              className={primary}
-              disabled={busy}
-              onClick={save}
-            >
-              {busy ? "保存中…" : target ? "保存" : "加入同步"}
-            </button>
+            ))}
           </div>
+          {once ? (
+            <CaptureOnce
+              key={handle}
+              handle={handle}
+              author={author || target?.author}
+              busy={busy}
+              setBusy={setBusy}
+              done={refresh}
+              close={() => setDraft(null)}
+            />
+          ) : (
+            <>
+              <p className="mt-3 mb-1 text-[13px] text-secondary">
+                {target ? (
+                  <>
+                    修改范围并保存后，正在运行的任务会按新范围从断点自动重启。
+                    已发出的请求可能完成，已归档内容会保留。
+                    <span className="mt-1 block">
+                      私密任务仍限于本轮授权。若未授权转帖，需在个人会话中开启「包含转推」。
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    此账号尚未定期同步。确认后按以下选项加入队列。
+                    {author?.protected &&
+                      "私密内容仍需单独授权，转帖还需在私密任务中开启。"}
+                  </>
+                )}
+              </p>
+              {Object.entries(fields).map(([key, label]) => {
+                const enabled = draft[key] !== false;
+                return (
+                  <button
+                    key={key}
+                    type="button"
+                    role="switch"
+                    aria-label={label}
+                    aria-checked={enabled}
+                    disabled={busy}
+                    className="flex min-h-16 w-full items-center justify-between gap-4 py-3 text-left"
+                    onClick={() => {
+                      setError("");
+                      setDraft({ ...draft, [key]: !enabled });
+                    }}
+                  >
+                    <span>
+                      <b>{label}</b>
+                      <span className="mt-1 block text-[13px] text-secondary">
+                        {hints[key]}
+                      </span>
+                    </span>
+                    <span
+                      className={
+                        "flex h-5 w-[34px] shrink-0 items-center rounded-full p-0.5 " +
+                        (enabled ? "bg-accent" : "bg-secondary")
+                      }
+                    >
+                      <span
+                        className={
+                          "size-4 rounded-full bg-white motion-safe:transition-transform " +
+                          (enabled ? "translate-x-[14px]" : "")
+                        }
+                      />
+                    </span>
+                  </button>
+                );
+              })}
+              {error && (
+                <p className="py-2 text-danger" role="alert">
+                  {error}
+                </p>
+              )}
+              <div className="sticky -bottom-5 -mx-5 -mb-5 mt-2 flex items-center justify-end gap-5 border-t border-line bg-canvas px-5 pt-3 pb-[max(16px,env(safe-area-inset-bottom))]">
+                <button
+                  type="button"
+                  className={textButton}
+                  onClick={() => setDraft(null)}
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  className={primary}
+                  disabled={busy}
+                  onClick={save}
+                >
+                  {busy ? "保存中…" : target ? "保存" : "加入同步"}
+                </button>
+              </div>
+            </>
+          )}
         </ArchiveDialog>
       )}
     </>
