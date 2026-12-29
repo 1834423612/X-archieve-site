@@ -1,0 +1,135 @@
+"use client";
+
+import { useRef, useState } from "react";
+import { dateLabel, localMedia } from "./client";
+import Icon from "./Icon";
+import useMediaAvailability, { mediaStatusLabel } from "./useMediaAvailability";
+import usePollResult from "./usePollResult";
+
+function ChoiceImage({ item, image, label }) {
+  const [broken, setBroken] = useState(null);
+  const src = localMedia(item?.url) || localMedia(image);
+  if (!item && !src) return <span className="size-10 shrink-0" />;
+  if (!src || src === broken) {
+    const waiting = ["queued", "retrying", "downloading"].includes(item?.status);
+    const status = src ? "图片读取失败" : mediaStatusLabel(item);
+    return (
+      <span
+        role="img"
+        aria-label={label + " · " + status}
+        title={status}
+        className="grid size-10 shrink-0 place-items-center rounded bg-surface text-secondary"
+      >
+        <Icon icon={waiting ? "lucide:image" : "lucide:image-off"} size={17} />
+      </span>
+    );
+  }
+  return (
+    <img
+      alt={item?.alt || label + "配图"}
+      src={src}
+      draggable={false}
+      loading="lazy"
+      decoding="async"
+      onError={() => setBroken(src)}
+      className="size-10 shrink-0 rounded object-cover"
+    />
+  );
+}
+
+const isCount = (n) => Number.isSafeInteger(n) && n >= 0;
+
+function Results({ choices, totalVotes, endsAt, final }) {
+  const images = useMediaAvailability(choices.map((choice) => choice.imageMedia));
+  const illustrated = choices.some((c) => c.imageMedia || localMedia(c.image));
+  const total = isCount(totalVotes)
+    ? totalVotes
+    : choices.every((c) => isCount(c.votes))
+      ? choices.reduce((sum, c) => sum + c.votes, 0)
+      : null;
+  // The source may already have rounded percentages to one decimal place.
+  // Round only for display, using the exact vote distribution when available.
+  const shares = choices.map(({ votes, percentage }) => {
+    if (total === 0) return 0;
+    if (total && isCount(votes) && votes <= total) return (100 * votes) / total;
+    return Number.isFinite(percentage) && percentage >= 0 && percentage <= 100
+      ? percentage
+      : null;
+  });
+  const highest = shares.every(Number.isFinite) ? Math.max(...shares) : 0;
+  // An elapsed deadline cannot turn an earlier snapshot into a final count.
+  const status = final === true
+    ? "最终结果"
+    : final === false
+      ? "抓取时进行中"
+      : "投票快照";
+
+  return (
+    <div role="group" aria-label="投票" dir="ltr" className="mt-4 space-y-1">
+      {choices.map(({ label, votes, image }, i) => {
+        const share = shares[i];
+        return (
+          <div key={i} className="flex items-center gap-1">
+            {illustrated && (
+              <ChoiceImage item={images[i]} image={image} label={label} />
+            )}
+            <div
+              className="relative isolate flex min-h-9 min-w-0 flex-1 items-center justify-between gap-2 rounded-lg px-3 py-1.5 text-[length:calc(15px+var(--reading-adjust,0px))] leading-5 text-content"
+              title={isCount(votes) ? votes.toLocaleString("zh-CN") + " 票" : undefined}
+            >
+              {share > 0 && (
+                <span
+                  aria-hidden="true"
+                  className={
+                    "absolute inset-y-0 left-0 -z-10 rounded-lg " +
+                    (share === highest
+                      ? "bg-accent/55 [[data-theme=dark]_&]:bg-accent/40"
+                      : "bg-outline")
+                  }
+                  style={{ width: share + "%" }}
+                />
+              )}
+              <span dir="auto" className="min-w-0 whitespace-pre-wrap wrap-anywhere">
+                {label}
+              </span>
+              {share !== null ? (
+                <span className="shrink-0 tabular-nums">{Math.round(share)}%</span>
+              ) : isCount(votes) ? (
+                <span className="shrink-0 tabular-nums">{votes.toLocaleString("zh-CN")} 票</span>
+              ) : null}
+            </div>
+          </div>
+        );
+      })}
+      <div className="pt-1.5 text-[13px] leading-5 text-secondary">
+        {total !== null && total.toLocaleString("zh-CN") + " 票 · "}
+        {status}
+        {endsAt && Number.isFinite(Date.parse(endsAt)) && final !== true && (
+          <time dateTime={endsAt}> · 截至 {dateLabel(endsAt, true)}</time>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function LivePoll({ postId, poll }) {
+  const ref = useRef(null);
+  const current = usePollResult(postId, poll, ref);
+  return <div ref={ref}><Snapshot poll={current} /></div>;
+}
+
+function Snapshot({ poll }) {
+  if (poll?.incomplete)
+    return <div className="mt-3 text-[13px] text-secondary">投票 · 选项记录不完整</div>;
+  if (!Array.isArray(poll?.choices) || poll.choices.length < 2 ||
+      !poll.choices.every((c) => typeof c?.label === "string")) return null;
+  return <Results {...poll} />;
+}
+
+export default function PostPoll({ poll, postId }) {
+  if (!poll) return null;
+  // Historical versions deliberately omit the post ID.
+  if (poll.final !== true && /^[1-9]\d{0,31}$/.test(postId))
+    return <LivePoll postId={String(postId)} poll={poll} />;
+  return <Snapshot poll={poll} />;
+}

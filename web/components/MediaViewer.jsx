@@ -4,6 +4,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import ArchiveVideo from "./ArchiveVideo";
+import PostPoll from "./PostPoll";
 import { AuthorLink } from "./AuthorCard";
 import { clipKey, postAuthor, postByline, postEventUrl, RepostHeader } from "./Repost";
 import { downloadUrl, localMedia, mutate, dateLabel, useResource } from "./client";
@@ -263,6 +264,7 @@ function PanelReply({ reply, close }) {
           className="block whitespace-pre-wrap wrap-anywhere after:absolute after:inset-0"
         >
           {reply.text}
+          <PostPoll poll={reply.poll} postId={reply.id} />
           {!!reply.media?.length && (
             <span className="block text-link">
               查看 {reply.media.length} 项媒体
@@ -302,6 +304,7 @@ function PostPanelContent({ post, close, actions }) {
             {post.text}
           </p>
         )}
+        <PostPoll poll={data?.post?.poll ?? post.poll} postId={post.id} />
         {(!post.repostAuthor || createdAt) && (
           <Link
             href={postEventUrl(post)}

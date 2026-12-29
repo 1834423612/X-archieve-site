@@ -16,6 +16,7 @@ import {
 } from "./ArchiveTransferProvider";
 import Icon from "./Icon";
 import { clearReadingHistory } from "./reading-position";
+import { clearPollResults } from "./usePollResult";
 import { button, field, primary } from "./styles";
 
 const Session = createContext(null);
@@ -28,6 +29,7 @@ export const useSession = () => useContext(Session);
 function clearReaderState() {
   endArchiveTransfer();
   clearReadingHistory();
+  clearPollResults();
   for (const name of ["archive_collection", "archive_timeline_kind"]) {
     document.cookie = name + "=; Path=/; Max-Age=0; SameSite=Strict";
   }

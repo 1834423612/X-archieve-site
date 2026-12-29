@@ -33,6 +33,63 @@
     }
     return name;
   }
+  function addPoll(parent, poll) {
+    if (poll?.incomplete) {
+      parent.append(element("div", "投票 · 选项记录不完整", "pt-2 text-sm text-secondary"));
+      return;
+    }
+    const choices = poll?.choices;
+    if (!Array.isArray(choices) || choices.length < 2 || choices.length > 4 ||
+        !choices.every((c) => typeof c?.label === "string")) return;
+    const count = (n) => Number.isSafeInteger(n) && n >= 0;
+    const total = count(poll.totalVotes) ? poll.totalVotes
+      : choices.every((c) => count(c.votes)) ? choices.reduce((n, c) => n + c.votes, 0) : null;
+    const shares = choices.map(({ votes, percentage }) => {
+      if (total === 0) return 0;
+      if (total && count(votes) && votes <= total) return 100 * votes / total;
+      return Number.isFinite(percentage) && percentage >= 0 && percentage <= 100 ? percentage : null;
+    });
+    const highest = shares.every(Number.isFinite) ? Math.max(...shares) : 0;
+    const illustrated = choices.some((c) => objectPath(c.image));
+    const group = element("div", null, "space-y-1 pt-2");
+    group.setAttribute("role", "group");
+    group.setAttribute("aria-label", "投票");
+    choices.forEach(({ label, image, votes }, i) => {
+      const row = element("div", null, "flex items-center gap-1");
+      if (objectPath(image)) {
+        const photo = element("img", null, "size-10 shrink-0 rounded object-cover");
+        photo.alt = label + "配图";
+        photo.loading = "lazy";
+        photo.src = image;
+        row.append(photo);
+      } else if (illustrated) {
+        row.append(element("span", null, "size-10 shrink-0"));
+      }
+      const share = shares[i];
+      const option = element("div", null, "relative isolate flex min-h-9 min-w-0 flex-1 items-center justify-between gap-2 px-3 py-1.5 leading-5");
+      if (share > 0) {
+        const bar = element("span", null, "absolute inset-y-0 left-0 -z-10 rounded-lg " +
+          (share === highest ? "bg-accent/55" : "bg-outline"));
+        bar.style.width = share + "%";
+        option.append(bar);
+      }
+      const name = element("span", label, "min-w-0 whitespace-pre-wrap wrap-anywhere");
+      name.dir = "auto";
+      option.append(name);
+      if (count(votes)) option.title = votes.toLocaleString("zh-CN") + " 票";
+      if (share !== null || count(votes))
+        option.append(element("span", share !== null ? Math.round(share) + "%" : option.title,
+          "shrink-0 tabular-nums"));
+      row.append(option);
+      group.append(row);
+    });
+    let note = total !== null ? total.toLocaleString("zh-CN") + " 票 · " : "";
+    note += poll.final === true ? "最终结果" : poll.final === false ? "抓取时进行中" : "投票快照";
+    if (poll.final !== true && poll.endsAt && Number.isFinite(Date.parse(poll.endsAt)))
+      note += " · 截至 " + new Date(poll.endsAt).toLocaleString("zh-CN");
+    group.append(element("p", note, "pt-1.5 text-[13px] leading-5 text-secondary"));
+    parent.append(group);
+  }
   function card(p) {
     const item = element("article", null, "space-y-2 px-4 py-3");
     const meta = element("header", null, "flex items-center gap-2");
@@ -63,6 +120,7 @@
       item.append(repost);
     }
     item.append(meta, element("p", p.text || "", "whitespace-pre-wrap wrap-anywhere"));
+    addPoll(item, p.poll);
     if (p.article) {
       const article = element("details", null, "rounded-lg border border-line p-3");
       article.append(element("summary", "阅读全文", "font-semibold"), element("p", p.article, "mt-2 whitespace-pre-wrap wrap-anywhere"));

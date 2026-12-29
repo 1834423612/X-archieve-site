@@ -50,6 +50,7 @@ import {
   UnavailableReply,
 } from "./Shared";
 import MediaGrid from "./MediaGrid";
+import PostPoll from "./PostPoll";
 
 const related =
   "inline-flex items-center gap-1.5 py-1 text-[13px] text-link hover:underline";
@@ -501,6 +502,7 @@ function Quote({ id, known }) {
                   {summary.length < text.length && "…"}
                 </p>
               )}
+              <PostPoll poll={quoted.poll} postId={quoted.id} />
             </>
           ) : (
             <span className="flex items-center gap-2 text-secondary">
@@ -865,6 +867,7 @@ function PostCard({
           />
         </div>
       )}
+      <PostPoll poll={post.poll} postId={post.id} />
       {post.article &&
         (detail ? (
           <section className="mt-4 border-t border-line pt-3">
@@ -1505,6 +1508,7 @@ export function PostDetail({ id, eventId, revision, retry }) {
                         {v.article}
                       </p>
                     )}
+                    <PostPoll poll={v.poll} />
                     <MediaGrid
                       items={v.media}
                       canBlock={!data.post.repostAuthor && !!data.post.author.id}
