@@ -181,8 +181,10 @@ function TopBar({
                 >
                   {author?.name ? (
                     <AuthorName author={author} />
+                  ) : !admin && section === "crawl" ? (
+                    "我的抓取"
                   ) : (
-                    !admin && section === "crawl" ? "我的抓取" : titles[section]
+                    titles[section]
                   )}
                 </div>
                 {typeof author?.count === "number" && (
@@ -263,10 +265,15 @@ export default function Reader({ section, id, filters }) {
   const router = useRouter();
   const scope = JSON.stringify([section, id, filters]);
   useReadingHistory(scope);
+  useLayoutEffect(() => {
+    setDialog(null);
+    notify("");
+  }, [scope]);
   const layer = useReaderMotion(section && scope, hasReaderHistory);
   const [revision, setRevision] = useState(0);
   const [statusRevision, setStatusRevision] = useState(0);
   const [cleanupRevision, setCleanupRevision] = useState(0);
+  const onRemoved = useCallback(() => setCleanupRevision((n) => n + 1), []);
   const [dialog, setDialog] = useState(null);
   // Each opening owns its close callback, even if a pending capture finishes later.
   const trigger = useRef(null);
@@ -278,6 +285,7 @@ export default function Reader({ section, id, filters }) {
       if (!history.state?.archiveDrawer)
         history.pushState({ ...history.state, archiveDrawer: true }, "");
     }
+    if (name === "stats") setStatusRevision((r) => r + 1);
     trigger.current = document.activeElement;
     setDialog({ name, initialPage });
   }, []);
@@ -293,11 +301,41 @@ export default function Reader({ section, id, filters }) {
   const [message, notify] = useState("");
   const refresh = useCallback(() => setRevision((x) => x + 1), []);
   const status = useResource(
-    admin && (!directory || dialog?.name === "stats") ? "/status" : null,
+    admin && (!directory || dialog?.name === "stats")
+      ? section === "manage"
+        ? "/status"
+        : "/status?summary=1"
+      : null,
     revision + statusRevision + cleanupRevision,
+    true,
   );
+  useEffect(() => {
+    if (!admin || (directory && dialog?.name !== "stats")) return;
+    let timer;
+    function schedule() {
+      clearTimeout(timer);
+      if (!document.hidden)
+        timer = setTimeout(update, dialog?.name === "stats" ? 10000 : 40000);
+    }
+    function update() {
+      if (!document.hidden) setStatusRevision((r) => r + 1);
+      schedule();
+    }
+    schedule();
+    document.addEventListener("visibilitychange", update);
+    window.addEventListener("archive-updated", update);
+    return () => {
+      clearTimeout(timer);
+      document.removeEventListener("visibilitychange", update);
+      window.removeEventListener("archive-updated", update);
+    };
+  }, [admin, directory, dialog?.name]);
   const accounts = useReadingResource(
-    directory ? null : section === "authors" && !id ? "/accounts" : "/accounts?limit=5",
+    directory
+      ? null
+      : section === "authors" && !id
+        ? "/accounts"
+        : "/accounts?limit=5",
     revision + cleanupRevision,
     section === "authors" && !id,
   );
@@ -396,9 +434,9 @@ export default function Reader({ section, id, filters }) {
   }
   return (
     <InlineCleanupProvider
-      key={JSON.stringify([section, id, filters])}
+      scope={scope}
       focusedId={section === "posts" ? id : null}
-      onRemoved={() => setCleanupRevision((n) => n + 1)}
+      onRemoved={onRemoved}
     >
       <div className="mx-auto flex min-h-dvh w-full justify-center overflow-x-clip min-[1070px]:pr-2.5">
         <a
@@ -412,8 +450,12 @@ export default function Reader({ section, id, filters }) {
         <div
           ref={layer}
           data-reading-layer=""
-          className={"min-h-dvh w-full min-w-0 border-line bg-canvas pb-[calc(80px+env(safe-area-inset-bottom))] min-[600px]:border-x min-[680px]:pb-16 " +
-            (directory ? "max-w-[600px] min-[920px]:max-w-[960px] min-[920px]:pb-0" : "max-w-[600px]")}
+          className={
+            "min-h-dvh w-full min-w-0 border-line bg-canvas pb-[calc(80px+env(safe-area-inset-bottom))] min-[600px]:border-x min-[680px]:pb-16 " +
+            (directory
+              ? "max-w-[600px] min-[920px]:max-w-[960px] min-[920px]:pb-0"
+              : "max-w-[600px]")
+          }
           onTouchStart={(e) => {
             gesture.current =
               !section &&
@@ -438,19 +480,24 @@ export default function Reader({ section, id, filters }) {
             gesture.current = null;
           }}
         >
-          {(!directory || !id) && <TopBar
-            {...{ section, id, filters, profile, accounts, open }}
-            drawerButton={drawerButton}
-            drawerOpen={dialog?.name === "drawer"}
-          />}
+          {(!directory || !id) && (
+            <TopBar
+              {...{ section, id, filters, profile, accounts, open }}
+              drawerButton={drawerButton}
+              drawerOpen={dialog?.name === "drawer"}
+            />
+          )}
           <main
+            key={JSON.stringify([section, id])}
             id="reading"
             className="min-w-0 focus:outline-none"
             tabIndex={-1}
           >
             {!section && capture && <Composer done={done} />}
             {admin && section === "media" && (
-              <StorageUsage revision={revision + cleanupRevision} />
+              <StorageUsage
+                revision={revision + cleanupRevision + statusRevision}
+              />
             )}
             {!admin && ["manage", "exports", "users"].includes(section) ? (
               <Restricted />
@@ -459,9 +506,11 @@ export default function Reader({ section, id, filters }) {
             ) : section === "account-import" ? (
               <AccountImport user={user} onChange={refresh} />
             ) : section === "crawl" ? (
-              admin
-                ? <Crawl onChange={() => setStatusRevision((r) => r + 1)} />
-                : <MyCaptures revision={statusRevision} done={done} />
+              admin ? (
+                <Crawl onChange={() => setStatusRevision((r) => r + 1)} />
+              ) : (
+                <MyCaptures revision={statusRevision} done={done} />
+              )
             ) : section === "exports" ? (
               <Exports />
             ) : section === "manage" ? (
@@ -492,7 +541,9 @@ export default function Reader({ section, id, filters }) {
             )}
           </main>
         </div>
-        {!directory && <Sidebar {...{ section, id, filters, actions, accounts, open }} />}
+        {!directory && (
+          <Sidebar {...{ section, id, filters, actions, accounts, open }} />
+        )}
         {dialog?.name === "drawer" && <Drawer {...{ section, open, close }} />}
         {capture && dialog?.name === "capture" && (
           <ArchiveDialog name="备份帖子" close={close}>
@@ -505,10 +556,23 @@ export default function Reader({ section, id, filters }) {
             />
           </ArchiveDialog>
         )}
-        {dialog?.name === "switcher" && <AccountSwitcher anchor={dialog.initialPage} close={close} open={open} />}
-        {dialog?.name === "settings" && <Settings close={close} initialPage={dialog.initialPage} />}
+        {dialog?.name === "switcher" && (
+          <AccountSwitcher
+            anchor={dialog.initialPage}
+            close={close}
+            open={open}
+          />
+        )}
+        {dialog?.name === "settings" && (
+          <Settings close={close} initialPage={dialog.initialPage} />
+        )}
         {admin && dialog?.name === "stats" && (
-          <Summary status={status} retry={refresh} close={close} />
+          <Summary
+            revision={statusRevision + cleanupRevision}
+            status={status}
+            retry={refresh}
+            close={close}
+          />
         )}
         {message && (
           <div

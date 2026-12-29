@@ -64,7 +64,7 @@ function Counts({ data }) {
   );
 }
 
-export default function Summary({ status, retry, close }) {
+export default function Summary({ status, retry, close, revision }) {
   const { admin } = useSession();
   if (!admin) return null;
   return (
@@ -83,7 +83,7 @@ export default function Summary({ status, retry, close }) {
           <Loading />
         )}
       </section>
-      <StorageUsage summary />
+      <StorageUsage summary revision={revision} />
     </ArchiveDialog>
   );
 }

@@ -128,7 +128,8 @@ test("归档列表、搜索与侧栏复用作者头像、用户名和唯一保�
   for (const entry of [
     main.getByRole("listitem"),
     sidebar.getByRole("listitem"),
-    sidebar.locator('a[href="/authors/42"]'),
+    sidebar.locator('a[href="/authors/42"]').first(),
+    sidebar.locator('a[href="/authors/42"]').last(),
   ]) {
     await expect(entry.getByRole("img", { name: "受保护账号" })).toHaveCount(1);
     await expect(entry.locator("img")).toHaveJSProperty("naturalWidth", 40);

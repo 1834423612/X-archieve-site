@@ -11,6 +11,7 @@ import {
 } from "react";
 import { api, mutate, setViewer } from "./client";
 import Icon from "./Icon";
+import { clearReadingHistory } from "./reading-position";
 import { button, field, primary } from "./styles";
 
 const Session = createContext(null);
@@ -18,6 +19,7 @@ const sessionEvent = "archive.session.changed";
 export const useSession = () => useContext(Session);
 
 function clearReaderState() {
+  clearReadingHistory();
   for (const name of ["archive_collection", "archive_timeline_kind"]) {
     document.cookie = name + "=; Path=/; Max-Age=0; SameSite=Strict";
   }
@@ -189,6 +191,16 @@ export function AuthForm({ setup = false, adding = false }) {
 }
 
 export default function SessionGate({ children }) {
+  useEffect(() => {
+    // Reserve space only on platforms whose scrollbars actually take space.
+    const probe = document.createElement("div");
+    probe.style.cssText =
+      "position:fixed;visibility:hidden;overflow:scroll;width:60px;height:60px";
+    document.body.append(probe);
+    if (probe.offsetWidth > probe.clientWidth)
+      document.documentElement.style.scrollbarGutter = "stable";
+    probe.remove();
+  }, []);
   const [session, setSession] = useState(null);
   const [attempt, retry] = useState(0);
   const scope = useRef();

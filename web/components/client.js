@@ -115,14 +115,18 @@ export const kinds = {
   article: "文章",
   quote: "引用",
 };
+const dateFormats = [false, true].map(
+  (time) =>
+    new Intl.DateTimeFormat("zh-CN", {
+      year: "numeric",
+      month: "short",
+      day: "numeric",
+      ...(time ? { hour: "2-digit", minute: "2-digit" } : {}),
+    }),
+);
 export const dateLabel = (value, time = false) => {
   if (!value || Number.isNaN(Date.parse(value))) return "日期未知";
-  return new Intl.DateTimeFormat("zh-CN", {
-    year: "numeric",
-    month: "short",
-    day: "numeric",
-    ...(time ? { hour: "2-digit", minute: "2-digit" } : {}),
-  }).format(new Date(value));
+  return dateFormats[time ? 1 : 0].format(new Date(value));
 };
 
 export function queryPath(path, values) {

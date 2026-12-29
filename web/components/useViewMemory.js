@@ -85,6 +85,8 @@ export function useReadingHistory(scope) {
     const main = document.getElementById("reading");
     const y = view.y;
     let restoring = y > 0;
+    if (!restoring && !location.hash && !history.state?.archivePanel)
+      window.scrollTo({top:0,behavior:"instant"});
     let frame, observer, timeout;
     function finish() {
       restoring = false;

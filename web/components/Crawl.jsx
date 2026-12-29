@@ -1,6 +1,7 @@
 "use client";
 
 import Link from "next/link";
+import { CapturePlan, planFor } from "./CapturePlan";
 import { useEffect, useRef, useState } from "react";
 import { Cooldowns, QueueActivity, TimelineRequests } from "./QueueActivity";
 import { useQueueData } from "./useQueueData";
@@ -42,6 +43,8 @@ const empty = {
 
 function Intake({ data, busy, submit }) {
   const [text, setText] = useState("");
+  const [plan, setPlan] = useState(null);
+  const [planError, setPlanError] = useState("");
   const count = text.split(/\r?\n/).filter((line) => line.trim()).length;
   const locked = busy || count < 1 || count > 50;
   return (
@@ -49,10 +52,36 @@ function Intake({ data, busy, submit }) {
       className="grid grid-cols-[auto_1fr] items-center gap-y-1 px-4 pt-3 pb-1.5"
       onSubmit={async (e) => {
         e.preventDefault();
-        if (!locked && (await submit(text))) setText("");
+        if (locked || plan) return;
+        try {
+          setPlanError("");
+          setPlan(planFor(text));
+        } catch (err) {
+          setPlanError(err.message);
+        }
       }}
     >
-      <div className="col-span-full flex items-start gap-3">
+      {plan && (
+        <div className="col-span-full min-w-0">
+          <CapturePlan
+            rows={plan}
+            busy={busy}
+            cancel={() => setPlan(null)}
+            onConfirm={async (payload) => {
+              if (await submit(payload)) {
+                setText("");
+                setPlan(null);
+              }
+            }}
+          />
+        </div>
+      )}
+      {planError && (
+        <p role="alert" className="col-span-full text-sm text-danger">
+          {planError}
+        </p>
+      )}
+      <div hidden={!!plan} className="col-span-full flex items-start gap-3">
         <label
           htmlFor="crawl-input"
           className="grid size-10 shrink-0 cursor-text place-items-center rounded-full bg-content text-canvas"
@@ -91,7 +120,10 @@ function Intake({ data, busy, submit }) {
           </p>
         </div>
       </div>
-      <div className="z-10 col-start-2 row-start-2 flex flex-wrap items-center justify-end gap-x-1 self-start justify-self-end sm:gap-x-4">
+      <div
+        hidden={!!plan}
+        className="z-10 col-start-2 row-start-2 flex flex-wrap items-center justify-end gap-x-1 self-start justify-self-end sm:gap-x-4"
+      >
         <Link href="/manage" className={textButton}>
           <Icon icon="lucide:file-up" size={17} />
           导入文件
@@ -112,7 +144,10 @@ function Intake({ data, busy, submit }) {
           </button>
         </div>
       </div>
-      <details className="col-start-1 row-start-2 text-[13px] leading-5 text-secondary open:col-span-full">
+      <details
+        hidden={!!plan}
+        className="col-start-1 row-start-2 text-[13px] leading-5 text-secondary open:col-span-full"
+      >
         <summary className="flex min-h-10 w-fit list-none items-center gap-1.5 hover:text-link">
           <Icon icon="lucide:globe-2" size={15} />
           {(data?.dualSource || data?.poolEnabled) && (
@@ -431,7 +466,7 @@ export function Crawl({ onChange }) {
         <Intake
           data={dashboard}
           busy={busy}
-          submit={(text) => act("/crawl", null, { text })}
+          submit={(payload) => act("/crawl", null, payload)}
         />
         {notice && !notice.run && (
           <div className="px-4 pb-3">
@@ -522,12 +557,19 @@ export function Crawl({ onChange }) {
         {notice?.run && (
           <div className="sticky top-[102px] z-10 flex items-center gap-2 border-b border-line bg-canvas py-1 pr-2 pl-4 text-[13px]">
             <p
-              className={"flex-1 " + (notice.error ? "text-danger" : "text-link")}
+              className={
+                "flex-1 " + (notice.error ? "text-danger" : "text-link")
+              }
               role={notice.error ? "alert" : "status"}
             >
               {notice.error || notice.text}
             </p>
-            <button type="button" className={iconButton} aria-label="关闭运行提示" onClick={() => setNotice(null)}>
+            <button
+              type="button"
+              className={iconButton}
+              aria-label="关闭运行提示"
+              onClick={() => setNotice(null)}
+            >
               <Icon icon="lucide:x" size={16} />
             </button>
           </div>
@@ -541,7 +583,10 @@ export function Crawl({ onChange }) {
             <div className="flex items-center justify-between gap-3">
               <div>
                 <h3 className="text-[15px] font-bold">
-                  {viewName}{data?.pages > 1 ? " · 全部 " + data.pages + " 页" : " · 全部任务"}
+                  {viewName}
+                  {data?.pages > 1
+                    ? " · 全部 " + data.pages + " 页"
+                    : " · 全部任务"}
                 </h3>
                 <p className="mt-0.5 text-secondary">
                   优先安排可运行的任务。跳过手动暂停、受限和执行中的任务，限流仍生效。
@@ -624,6 +669,8 @@ export function Crawl({ onChange }) {
           session ? (
             <PrivateList
               session={session}
+              policies={data.privatePolicies}
+              refresh={() => refresh()}
               providerUntil={providerUntil}
               open={setPrivateId}
               busy={busy || !!privateActions.pending}
@@ -639,6 +686,7 @@ export function Crawl({ onChange }) {
             {targets
               ? rows.map((target) => (
                   <TargetRow
+                    onPolicyChange={() => refresh()}
                     key={target.handle}
                     target={target}
                     providerUntil={providerUntil}

@@ -41,6 +41,7 @@ for (const origin of ["时间线", "已关闭的弹窗"]) {
     await first.getByRole("textbox").fill("@first");
     const submitted = page.waitForRequest("**/api/crawl");
     await first.getByRole("button", { name: "加入队列" }).click();
+    await first.getByRole("button", { name: "确认加入队列" }).click();
     await submitted;
     if (!inline) {
       await page.keyboard.press("Escape");
@@ -54,6 +55,7 @@ for (const origin of ["时间线", "已关闭的弹窗"]) {
     );
     await expect(modal.getByRole("textbox")).toHaveValue("@second");
     await modal.getByRole("button", { name: "加入队列" }).click();
+    await modal.getByRole("button", { name: "确认加入队列" }).click();
     await expect(modal).toBeHidden();
   });
 }

@@ -43,6 +43,7 @@ test("手机批量提交，查看回复范围，暂停并恢复同一任务", as
     const req = route.request();
     const url = new URL(req.url());
     if (req.method() === "POST") {
+      if (url.pathname === "/api/crawl/preview") return route.fulfill({json:{}});
       requests.push([url.pathname, req.postDataJSON()]);
       if (url.pathname === "/api/crawl") {
         return route.fulfill({
@@ -84,6 +85,7 @@ test("手机批量提交，查看回复范围，暂停并恢复同一任务", as
     "https://x.com/folio/status/1234567890123456789\n@folio\n@Folio";
   await input.fill(batch);
   await main.getByRole("button", { name: "加入队列" }).click();
+  await main.getByRole("button", { name: "确认加入队列" }).click();
   await expect(main.getByText(/跳过 1 个重复项/)).toBeVisible();
   await expect(main.getByText(/正在关联已有归档 1 项/)).toBeVisible();
   await expect(input).toHaveValue("");
@@ -93,7 +95,8 @@ test("手机批量提交，查看回复范围，暂停并恢复同一任务", as
   await expect(row).toContainText("已保存 30 条评论");
   await expect(row).toContainText("直接回复 26 条");
   await expect(row).toContainText("来源显示 44 条");
-  await expect(row.getByRole("link")).toHaveAttribute(
+  await expect(row.getByRole("link",{name:/读书笔记/})).toHaveAttribute("href","/authors/12");
+  await expect(row.getByRole("link",{name:/帖子 123/})).toHaveAttribute(
     "href",
     "/posts/1234567890123456789",
   );

@@ -55,7 +55,7 @@ test("时间线能原地展开长文，提及、话题与引用均指向本地",
   await page.goto("/");
   const article = page.getByRole("article");
   await expect(
-    article.getByRole("link", { name: "@reader", exact: true }).first(),
+    article.locator('a[href="/search?author=reader"]').filter({hasText:"@reader"}).first(),
   ).toHaveAttribute("href", "/search?author=reader");
   await expect(article.getByRole("link", { name: "#reading" })).toHaveAttribute(
     "href",
@@ -147,7 +147,7 @@ test("作者悬停、操作菜单和 Escape 都留在原帖，标记写入失败
 }) => {
   await page.goto("/");
   const post = page.getByRole("article");
-  const authorButton = post.getByRole("button", { name: "读书人的作者资料" });
+  const authorButton = post.getByRole("link", { name: "读书人", exact:true });
   await authorButton.hover();
   await expect(page.getByRole("dialog", { name: "作者资料" })).toBeVisible();
   await page.keyboard.press("Escape");

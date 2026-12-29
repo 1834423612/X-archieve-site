@@ -86,30 +86,30 @@ test("作者主页仅按来源证据展示置顶，其他页面仍按时间排�
   await expect(label).toHaveCount(0);
 });
 
-test("归档作者可同时按名称和来源异常筛选，含仅帖子受影响的作者", async ({
+test("归档作者可同时按名称和停用状态筛选，排除仅帖子不可见的作者", async ({
   page,
 }) => {
   await mockArchive(page);
   await page.goto("/authors");
   const main = page.getByRole("main");
   const reported = main.getByRole("listitem").filter({ hasText: "青山" });
-  await expect(reported.getByText("来源报告账号停用")).toBeVisible();
-  await expect(reported).toContainText("本站未独立核实，已保留现有归档");
+  await expect(reported.getByText("X 显示账号已停用")).toBeVisible();
+  await expect(reported).not.toContainText("本站未独立核实");
   await expect(main).not.toContainText("原账号已封禁");
   await expect(main.getByText("原账号已设为私密")).toHaveCount(0);
   await expect(main.getByRole("img", { name: "受保护账号" })).toBeVisible();
   const unavailable = main.getByRole("listitem").filter({ hasText: "海岛" });
-  await expect(unavailable).toContainText("暂时无法读取账号");
-  await expect(unavailable).toContainText("不代表账号已停用");
-  await expect(unavailable).not.toContainText("来源报告账号停用");
+  await expect(unavailable).not.toContainText("暂时无法读取账号");
+  await expect(unavailable).not.toContainText("不代表账号已停用");
+  await expect(unavailable).not.toContainText("X 显示账号已停用");
   await expect(main.getByText("蓝天")).toBeVisible();
   const legacy = main.getByRole("listitem").filter({ hasText: "@legacy" });
-  await expect(legacy).toContainText("账号状态待核实");
-  await expect(legacy).not.toContainText("来源报告账号停用");
-  await main.getByRole("link", { name: /来源异常.*4/ }).click();
+  await expect(legacy).not.toContainText("账号状态待核实");
+  await expect(legacy).not.toContainText("X 显示账号已停用");
+  await main.getByRole("link", { name: /原站已停用.*1/ }).click();
   await expect(page).toHaveURL(/\/authors\?remote=unavailable$/);
   await expect(main.getByText("蓝天")).toHaveCount(0);
-  await expect(main.getByText("月色")).toBeVisible();
+  await expect(main.getByText("月色")).toHaveCount(0);
   const search = main.getByLabel("查找作者");
   await search.fill("山");
   await expect(main.getByText("海岛")).toHaveCount(0);
@@ -117,7 +117,7 @@ test("归档作者可同时按名称和来源异常筛选，含仅帖子受影�
   await main.getByRole("link", { name: /青山/ }).click();
   await expect(main.getByRole("heading", { name: "青山" })).toBeVisible();
   await page.goBack();
-  await expect(main.getByRole("link", { name: /来源异常/ })).toHaveAttribute(
+  await expect(main.getByRole("link", { name: /原站已停用/ })).toHaveAttribute(
     "aria-current",
     "page",
   );
@@ -131,7 +131,7 @@ test("窄屏作者列表直接进入异常帖子，按内容类型筛选保留�
   const requests = await mockArchive(page);
   await page.setViewportSize({ width: 320, height: 620 });
   await page.goto("/authors?remote=unavailable");
-  await page.getByRole("link", { name: "查看 3 条原站不可用的帖子" }).click();
+  await page.getByRole("link", { name: "3 条帖子在 X 不可见" }).click();
   await expect(
     page.getByRole("heading", { name: "原站不可用的帖子" }),
   ).toBeVisible();
@@ -157,10 +157,10 @@ test("个人页来源分区能排序、清除并返回，已删除和读取受�
   await page.setViewportSize({ width: 320, height: 640 });
   await page.goto("/authors/1001");
   const profile = page.getByRole("region", { name: "作者资料" });
-  await expect(profile.getByText("来源报告账号停用")).toBeVisible();
-  await expect(profile).toContainText("本站未独立核实，已保留现有归档");
+  await expect(profile.getByText("X 显示账号已停用")).toBeVisible();
+  await expect(profile).not.toContainText("本站未独立核实");
   await profile
-    .getByRole("link", { name: /查看 3 条原站不可用的帖子/ })
+    .getByRole("link", { name: /3 条帖子在 X 不可见/ })
     .click();
   await expect(page).toHaveURL(/1001\?kind=all&remote=unavailable$/);
   const items = page.getByRole("article");
@@ -169,9 +169,9 @@ test("个人页来源分区能排序、清除并返回，已删除和读取受�
     owner: author.id,
     remote: "unavailable",
   });
-  await expect(items.nth(0)).toContainText("原帖已删除");
-  await expect(items.nth(1)).toContainText("原帖访问受限");
-  await expect(items.nth(2)).toContainText("原帖暂不可用");
+  await expect(items.nth(0)).toContainText("X 已删除原帖");
+  await expect(items.nth(1)).toContainText("X 已限制访问");
+  await expect(items.nth(2)).toContainText("原帖在 X 暂不可见");
   await expect(items.nth(2)).not.toContainText("删除");
   await expect(items.nth(0)).toContainText(archived[0].text);
   const filter = page.getByRole("button", { name: "筛选条件" });
@@ -209,7 +209,7 @@ test("详情保留原帖正文和上次核对时间，来历不明的筛选参�
   const requests = await mockArchive(page);
   await page.goto("/posts/400");
   const focused = page.locator("#focused-post");
-  await expect(focused).toContainText("原帖已删除");
+  await expect(focused).toContainText("X 已删除原帖");
   await expect(focused).toContainText(archived[0].text);
   await expect(
     focused.locator('time[datetime="2025-05-17T11:15:00Z"]'),

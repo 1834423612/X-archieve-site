@@ -292,7 +292,7 @@ test("悬浮名片内的清理弹窗在指针移开后仍可操作，Esc 逐层�
 }) => {
   const { writes } = await archive(page);
   await page.goto("/");
-  await page.getByRole("button", { name: "访客的作者资料" }).first().hover();
+  await page.getByRole("link", { name: "访客", exact:true }).first().hover();
   const card = page.getByRole("dialog", { name: "作者资料" });
   await button(card, "guest").click();
   const panel = dialog(page, "guest");

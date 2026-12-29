@@ -363,7 +363,7 @@ test("停用会话仍可直接访问普通归档，无需管理码，关闭查�
   await expect(
     dialog.getByRole("button", { name: "确认归档", exact: true }),
   ).toHaveCount(0);
-  await dialog.getByRole("link").click();
+  await dialog.getByRole("link", { name: "查看归档帖子" }).click();
   await expect(main.getByText("已归档的示例内容")).toBeVisible();
   expect(calls).toEqual([]);
 });
@@ -468,7 +468,10 @@ test("站内管理员无额外登录，确认一次即可交给后台", async ({
   await expect(dialog).toContainText("等待来源恢复", { timeout: 4500 });
   await expect(dialog).toContainText("4 次请求");
   await expect(dialog).toContainText("自动继续");
-  for (const scope of [dialog, account(main)]) {
+  for (const scope of [
+    dialog,
+    account(main).locator("xpath=ancestor::li[1]"),
+  ]) {
     await expect(scope).toContainText(boundAuthor.name);
     await expect(scope).toContainText("@journal");
     await expect(
@@ -846,7 +849,11 @@ test("已绑定的账号和单帖区分作者和帖子编号，外部头像显�
     ],
   });
   await filter.click();
-  const row = account(main);
+  const row = account(main).locator("xpath=ancestor::li[1]");
+  await expect(row.getByRole("link", { name: /@journal/ })).toHaveAttribute(
+    "href",
+    "/authors/" + boundAuthor.id,
+  );
   await expect(row).toContainText(nickname);
   await expect(row).toContainText("@journal");
   await expect(row).toContainText("需处理");
@@ -854,7 +861,7 @@ test("已绑定的账号和单帖区分作者和帖子编号，外部头像显�
   await expect(row.getByRole("img", { name: "受保护账号" })).toBeVisible();
   await expect(row.locator("time")).toHaveCount(0);
   await expect(row).not.toContainText("自动继续");
-  await row.click();
+  await account(main).click();
   await expect(dialog).toContainText(nickname);
   await expect(dialog.getByRole("img", { name: "受保护账号" })).toHaveCount(1);
   await expect(dialog).toContainText("接口拒绝访问");
@@ -865,7 +872,7 @@ test("已绑定的账号和单帖区分作者和帖子编号，外部头像显�
   ).toBeTruthy();
   await page.keyboard.press("Escape");
   await status(main).click();
-  for (const scope of [dialog, status(main)]) {
+  for (const scope of [dialog, status(main).locator("xpath=ancestor::li[1]")]) {
     await expect(scope).toContainText("普通作者");
     await expect(scope).toContainText("@owner");
     await expect(scope).toContainText("帖子 " + postId);
@@ -937,14 +944,17 @@ test("刚绑定但没有帖子时也显示作者资料，不误用其他同名�
   });
   await filter.click();
   const row = account(main);
-  await expect(row.locator("img")).toHaveAttribute(
+  const author = row.locator("xpath=ancestor::li[1]").getByRole("link", {name: /@journal/});
+  await expect(author).toHaveAttribute("href", "/authors/" + boundAuthor.id);
+  await expect(author.locator("img")).toHaveAttribute(
     "src",
     boundAuthor.avatar + "?viewer=1",
   );
   await expect(row).toHaveAccessibleDescription(/林间日记.*受保护账号/);
   await expect(row).toContainText("已存 0 条");
-  await expect(status(main)).not.toContainText(boundAuthor.name);
-  await expect(status(main).locator("img")).toHaveCount(0);
+  const postRow = status(main).locator("xpath=ancestor::li[1]");
+  await expect(postRow).not.toContainText(boundAuthor.name);
+  await expect(postRow.locator("img")).toHaveCount(0);
   await row.click();
   await expect(dialog).toContainText(boundAuthor.name);
   await expect(dialog).toContainText("@journal");

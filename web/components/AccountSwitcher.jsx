@@ -6,24 +6,13 @@ import { mutate, useResource } from "./client";
 import { AuthForm, useSession } from "./SessionGate";
 import { button, iconButton } from "./styles";
 
-import { AccountName, AccountAvatar } from "./AccountIdentity";
+import { AccountLabel, AccountAvatar } from "./AccountIdentity";
 
 function Identity({ account, rail }) {
   return (
     <>
       <AccountAvatar account={account} />
-      <span
-        className={
-          "min-w-0 flex-1 text-left " + (rail ? "hidden xl:block" : "")
-        }
-      >
-        <strong className="block truncate text-[15px]">
-          <AccountName account={account} />
-        </strong>
-        <span className="block truncate text-sm text-secondary">
-          {account.role === "admin" ? "管理员" : "普通用户"}
-        </span>
-      </span>
+      <AccountLabel account={account} rail={rail} />
     </>
   );
 }
@@ -43,7 +32,7 @@ export function AccountTrigger({ open, placement }) {
           ? "flex h-full min-w-11 flex-1 items-center justify-center rounded-full active:bg-content/10"
           : "flex w-full shrink-0 items-center gap-3 rounded-full p-2 text-content transition-colors hover:bg-content/[.06] active:bg-content/10 " +
             (rail
-              ? "justify-center xl:justify-start xl:gap-2 xl:pr-3 xl:pl-1"
+              ? "scroll-my-1 justify-center xl:justify-start xl:gap-2 xl:pr-3 xl:pl-1"
               : "min-h-14")
       }
     >

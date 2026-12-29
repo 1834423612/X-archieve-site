@@ -145,10 +145,11 @@ function StorageBreakdown({ stats, cost }) {
 export default function StorageUsage({ revision = 0, summary = false }) {
   const { admin } = useSession();
   const [refresh, setRefresh] = useState(0);
-  const { data, error } = useResource(admin ? "/storage" : null, [
-    revision,
-    refresh,
-  ]);
+  const { data, error } = useResource(
+    admin ? "/storage" : null,
+    [revision, refresh],
+    true,
+  );
   if (!admin) return null;
   // Missing statistics must not turn into a misleading zero-byte count.
   const stats = [data?.bytes, data?.files].every(

@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   enterView,
+  clearReadingHistory,
+  switchSection,
   readFeed,
   forgetPosts,
   rememberPostMarks,
@@ -16,7 +18,15 @@ function browser(t, crypto) {
       this.state = state;
     },
   };
-  const globals = { crypto, history, window: { scrollY: 415 } };
+  clearReadingHistory();
+  t.after(clearReadingHistory);
+  const location = { pathname: "/", search: "" };
+  const globals = {
+    crypto,
+    history,
+    location,
+    window: { scrollY: 415, location },
+  };
   for (const [key, value] of Object.entries(globals)) {
     const original = Object.getOwnPropertyDescriptor(globalThis, key);
     Object.defineProperty(globalThis, key, { configurable: true, value });
@@ -105,4 +115,31 @@ test("新动态、首屏、详情的标记同步，删除时清除嵌入数据�
   function expectMarked(post) {
     assert.equal(post.bookmarked, true);
   }
+});
+
+test("切换一级导航时复用阅读位置，退出账号后清空", (t) => {
+  const history = browser(t, {});
+  const router = {
+    push(href) {
+      history.state = {};
+      location.pathname = href;
+      location.search = "";
+      enterView();
+    },
+    replace(href) {
+      this.push(href);
+    },
+  };
+  enterView();
+  switchSection(router, "/authors");
+  const authors = enterView();
+  authors.y = 372;
+  authors.fields.set("query", "writer");
+  switchSection(router, "/search");
+  switchSection(router, "/authors");
+  assert.equal(enterView().y, 372);
+  assert.equal(enterView().fields.get("query"), "writer");
+  clearReadingHistory();
+  assert.equal(enterView().y, 0);
+  assert.equal(enterView().fields.size, 0);
 });

@@ -32,11 +32,15 @@ async function fixture(page, initial = [keeper, reader]) {
         Object.assign(state.profile, fields);
         const { profiles, selectedUid, showAvatar } = state.profile;
         const item = profiles.find((p) => p.uid === selectedUid) || profiles[0];
-        user.xProfile = { ...item, avatar: showAvatar ? item.avatar : null };
+        user.xProfile = fields.unlink
+          ? null
+          : { ...item, avatar: showAvatar ? item.avatar : null };
       }
       return ok({ ...state.profile, xProfile: user.xProfile });
     }
     if (path === "/auth/accounts") return accounts();
+    if (path === "/personal/bindings") return ok({ items: [], requests: [] });
+    if (path === "/personal/library") return ok({ accounts: [] });
     if (path === "/auth/add") {
       if (req.postDataJSON().password !== "mock-password")
         return ok({ error: "用户名或密码不正确" }, 401);
@@ -99,6 +103,40 @@ const beach = {
   avatar: "/api/media/92",
   source: "binding",
 };
+test("解绑保留可选的 X 资料，单个账号也能从绑定页重新选用", async ({
+  page,
+}) => {
+  const state = await fixture(page, [{ ...keeper, xProfile: mountain }]);
+  state.profile = {
+    profiles: [mountain],
+    selectedUid: "80",
+    showAvatar: true,
+  };
+  await button(page, "账号菜单").click();
+  await button(page, "管理账号").click();
+  const settings = page.getByRole("dialog", { name: "设置" });
+  await expect(
+    settings.getByRole("link", { name: "查看 @mountains 的归档" }),
+  ).toHaveAttribute("href", "/authors/80");
+  await button(settings, "解绑 X 账号").click();
+  await expect(button(page, "账号菜单")).not.toContainText("山间来信");
+  await expect(
+    settings.getByRole("switch", { name: "显示 X 头像" }),
+  ).toHaveCount(0);
+  await page.goto("/account-import");
+  const source = page.getByLabel("同步的 X 账号");
+  await expect(source).toHaveValue("unlinked");
+  await source.selectOption("80");
+  await expect(button(page, "账号菜单")).toContainText("山间来信");
+  await expect(button(page, "账号菜单").locator("img")).toBeVisible();
+  await button(page, "账号菜单").click();
+  await button(page, "管理账号").click();
+  await settings.getByRole("link", { name: "查看 @mountains 的归档" }).click();
+  await expect(page).toHaveURL(/\/authors\/80$/);
+  await expect(settings).toHaveCount(0);
+  expect(state.bad).toEqual([]);
+});
+
 test("绑定昵称与头像按本站账号显示，可改来源、隐藏并记住选择", async ({
   page,
 }) => {

@@ -294,7 +294,7 @@ function Account({ close, show }) {
   return (
     <>
       <div className="mb-4 flex items-center gap-3">
-        <AccountAvatar account={user} />
+        <AccountAvatar account={user} linked onNavigate={close} />
         <div className="min-w-0 grow">
           <strong className="block truncate"><AccountName account={user} /></strong>
           <p className={muted}>{admin ? "管理员" : "普通用户"}</p>

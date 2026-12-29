@@ -407,7 +407,8 @@ test("手机上昵称、保护标志和账号只显示一次，任务详情独�
     item.getByText("@" + author.handle, { exact: true }),
   ).toHaveCount(1);
   await expect(item.getByRole("img", { name: "受保护账号" })).toHaveCount(1);
-  await expect(item.getByRole("link")).toHaveAttribute(
+  await expect(item.getByRole("link",{name:/archive_reader/})).toHaveAttribute("href","/authors/42");
+  await expect(item.getByRole("link",{name:/帖子 1234/})).toHaveAttribute(
     "href",
     "/posts/1234567890123456789",
   );

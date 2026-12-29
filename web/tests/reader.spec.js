@@ -191,11 +191,7 @@ test("分页、标记、作者主页、搜索和日期筛选", async ({ page }) 
   await nav.getByRole("link", { name: "喜欢" }).click();
   await page
     .getByRole("article")
-    .getByRole("button", { name: "林清的作者资料" })
-    .click();
-  await page
-    .getByRole("dialog", { name: "作者资料" })
-    .getByRole("link", { name: "作者主页" })
+    .getByRole("link", { name: "林清", exact:true })
     .click();
   await expect(page.getByRole("heading", { name: "林清" })).toBeVisible();
   await expect
@@ -414,12 +410,14 @@ test("导入验证、账号来源、失败任务重试", async ({ page }) => {
   await page.getByRole("button", { name: "账号来源" }).click();
   await page.getByLabel("X 用户名").fill("@lin");
   await page.getByRole("button", { name: "添加账号" }).click();
+  await page.getByRole("button", { name: "确认加入队列" }).click();
   await expect(
     page.getByRole("main").getByRole("list").getByText("@lin"),
   ).toBeVisible();
   await page.getByRole("button", { name: "帖子链接" }).click();
   await page.getByLabel("X 帖子链接").fill("https://x.com/lin/status/100");
   await page.getByRole("button", { name: "保存帖子" }).click();
+  await page.getByRole("button", { name: "确认加入队列" }).click();
   await expect(page.getByText("连接失败")).toBeVisible();
   await page.getByRole("button", { name: "重试", exact: true }).click();
   await expect(page.getByText("排队中")).toBeVisible();
@@ -1047,6 +1045,7 @@ test("快捷备份只加入本地队列，手机抽屉可进入抓取管理", as
   const modal = page.getByRole("dialog", { name: "备份帖子" });
   await modal.getByRole("textbox").fill("https://x.com/lin/status/100");
   await modal.getByRole("button", { name: "加入队列" }).click();
+  await modal.getByRole("button", { name: "确认加入队列" }).click();
   await expect(modal).not.toBeVisible();
   await expect(page.getByText("已加入 1 个抓取任务")).toBeVisible();
   expect(submitted).toEqual([{ text: "https://x.com/lin/status/100" }]);

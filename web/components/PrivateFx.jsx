@@ -5,6 +5,7 @@ import { useEffect, useRef, useState } from "react";
 import { ArchiveDialog } from "./ArchiveDialog";
 import { api, dateLabel } from "./client";
 import Icon from "./Icon";
+import { CaptureSettings } from "./CapturePlan";
 import { AuthorIdentity } from "./Shared";
 import { button, primary } from "./styles";
 
@@ -130,8 +131,14 @@ export function usePrivateActions(session, refresh) {
 
 function TargetIdentity({ item, children }) {
   const post = item.kind === "status";
+  const uid = item.author?.id ?? item.authorId;
   return (
     <AuthorIdentity
+      href={
+        uid && (item.author || !post)
+          ? "/authors/" + encodeURIComponent(uid)
+          : undefined
+      }
       as="span"
       author={item.author}
       handle={post ? null : item.target}
@@ -501,6 +508,8 @@ function ArchiveLink({ item }) {
 
 export function PrivateList({
   session,
+  policies = {},
+  refresh,
   providerUntil,
   open,
   busy,
@@ -534,63 +543,85 @@ export function PrivateList({
               data-reading-item={"crawl-private-" + item.id}
               className="border-b border-line"
             >
-              <button
-                type="button"
-                className="flex w-full items-start gap-3 px-4 pt-3 pb-1 text-left hover:bg-hover"
-                aria-label={
-                  "查看" +
-                  (item.kind === "timeline" ? "账号 " : "") +
-                  name(item)
-                }
-                aria-description={
-                  [
-                    item.author?.name,
-                    item.author?.protected && "受保护账号",
-                    reason(item),
-                    item.run && runLabels[item.run.state],
-                  ]
-                    .filter(Boolean)
-                    .join("，") || undefined
-                }
-                aria-haspopup="dialog"
-                onClick={() => open(item.id)}
-              >
+              <div className="flex w-full items-start gap-3 px-4 pt-3 pb-1 text-left hover:bg-hover">
                 <TargetIdentity item={item}>
-                  <span className="block">
-                    <span
-                      className={
-                        needsReview(item)
-                          ? "font-medium text-amber-700 dark:text-amber-400"
-                          : ""
-                      }
-                    >
-                      {reason(item)}
-                    </span>
-                    {!item.run && <> · 已存 {item.saved} 条</>}
-                  </span>
-                  {firstBinding(item) && (
-                    <span className="block text-link">首次绑定不计入额度</span>
-                  )}
-                  {item.run ? (
-                    <RunProgress
-                      compact
-                      item={item}
-                      session={session}
-                      providerUntil={providerUntil}
-                    />
-                  ) : (
+                  <button
+                    type="button"
+                    className="block min-h-9 w-full text-left"
+                    aria-label={
+                      "查看" +
+                      (item.kind === "timeline" ? "账号 " : "") +
+                      name(item)
+                    }
+                    aria-description={
+                      [
+                        item.author?.name,
+                        item.author?.protected && "受保护账号",
+                        reason(item),
+                        item.run && runLabels[item.run.state],
+                      ]
+                        .filter(Boolean)
+                        .join("，") || undefined
+                    }
+                    aria-haspopup="dialog"
+                    onClick={() => open(item.id)}
+                  >
                     <span className="block">
-                      {outcomes[item.lastResult] ?? "发现于"} ·{" "}
-                      {dateLabel(item.lastAt ?? item.observedAt, true)}
+                      <span
+                        className={
+                          needsReview(item)
+                            ? "font-medium text-amber-700 dark:text-amber-400"
+                            : ""
+                        }
+                      >
+                        {reason(item)}
+                      </span>
+                      {!item.run && <> · 已存 {item.saved} 条</>}
                     </span>
-                  )}
+                    {firstBinding(item) && (
+                      <span className="block text-link">
+                        首次绑定不计入额度
+                      </span>
+                    )}
+                    {item.run ? (
+                      <RunProgress
+                        compact
+                        item={item}
+                        session={session}
+                        providerUntil={providerUntil}
+                      />
+                    ) : (
+                      <span className="block">
+                        {outcomes[item.lastResult] ?? "发现于"} ·{" "}
+                        {dateLabel(item.lastAt ?? item.observedAt, true)}
+                      </span>
+                    )}
+                  </button>
                 </TargetIdentity>
-                <span className="mt-2 shrink-0 text-secondary">
+                <button
+                  type="button"
+                  className="grid size-10 shrink-0 place-items-center rounded-full text-secondary hover:bg-surface"
+                  aria-label={"任务详情 " + name(item)}
+                  aria-haspopup="dialog"
+                  onClick={() => open(item.id)}
+                >
                   <Icon icon="lucide:chevron-right" size={16} />
-                </span>
-              </button>
+                </button>
+              </div>
               <div className="ml-[68px] flex flex-wrap gap-x-4 empty:h-2">
                 <ArchiveLink item={item} />
+                {item.kind === "timeline" &&
+                  Object.hasOwn(policies, item.target.toLowerCase()) && (
+                    <CaptureSettings
+                      compact
+                      refresh={refresh}
+                      target={{
+                        handle: item.target,
+                        author: item.author,
+                        capturePolicy: policies[item.target.toLowerCase()],
+                      }}
+                    />
+                  )}
                 {needsReview(item) &&
                   item.canRetryPublic &&
                   !isActive(item) && (

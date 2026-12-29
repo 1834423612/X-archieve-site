@@ -51,7 +51,7 @@ export default {
             key: "Content-Security-Policy",
             value:
               "base-uri 'self'; frame-ancestors 'none'; object-src 'none'; img-src " +
-              mediaSources + " data:; media-src " + mediaSources + "; font-src 'self'; form-action 'self'",
+              mediaSources + " https://pbs.twimg.com/profile_images/ data:; media-src " + mediaSources + "; font-src 'self'; form-action 'self'",
           },
         ],
       },

@@ -9,7 +9,8 @@ import AuthorCleanup from "./AuthorCleanup";
 import StorageUsage from "./StorageUsage";
 import { button, field, muted, panel, primary, textButton } from "./styles";
 import { dateLabel, mutate } from "./client";
-import { AuthorName, ErrorBox, Loading } from "./Shared";
+import { CapturePlan, CaptureSettings, planFor } from "./CapturePlan";
+import { AuthorIdentity, ErrorBox, Loading } from "./Shared";
 
 const records =
   panel +
@@ -76,6 +77,7 @@ const typeNames = {
 const textState = (state) => stateNames[state] || state;
 
 function Intake({ refresh, paidSearchConfigured }) {
+  const [plan, setPlan] = useState(null);
   const [mode, setMode] = useState("json");
   const [busy, setBusy] = useState(false);
   const [file, setFile] = useState(null);
@@ -90,6 +92,7 @@ function Intake({ refresh, paidSearchConfigured }) {
   const picker = useRef(null);
   const switchMode = (next) => {
     setMode(next);
+    setPlan(null);
     setError("");
     setMessage("");
     setValue("");
@@ -97,8 +100,18 @@ function Intake({ refresh, paidSearchConfigured }) {
     setEnrich(false);
     setConsent(false);
   };
-  async function submit(event) {
-    event.preventDefault();
+  async function submit(event, request) {
+    event?.preventDefault();
+    if (!request && (mode === "url" || mode === "handle")) {
+      try {
+        setError("");
+        setPlan(planFor(value));
+      } catch (e) {
+        setError(e.message);
+      }
+      return;
+    }
+    const strategies = request?.strategies;
     if (busy) return;
     setBusy(true);
     setError("");
@@ -135,13 +148,17 @@ function Intake({ refresh, paidSearchConfigured }) {
         setFile(null);
         if (picker.current) picker.current.value = "";
       } else if (mode === "url") {
-        const result = await mutate("/capture", "POST", { url: value.trim() });
+        const result = await mutate("/capture", "POST", {
+          url: value.trim(),
+          strategies,
+        });
         setValue("");
         setMessage(
-          result.linked ? "正在关联已有归档。"
-          : result.duplicate
-            ? "此帖已添加过，已跳过重复抓取。可在帖子菜单更新归档快照。"
-            : "已提交帖子链接，可在抓取管理中查看进度。",
+          result.linked
+            ? "正在关联已有归档。"
+            : result.duplicate
+              ? "此帖已添加过，已跳过重复抓取。可在帖子菜单更新归档快照。"
+              : "已提交帖子链接，可在抓取管理中查看进度。",
         );
       } else if (mode === "window") {
         const result = await mutate("/backfill", "POST", {
@@ -155,14 +172,22 @@ function Intake({ refresh, paidSearchConfigured }) {
       } else {
         const result = await mutate("/targets", "POST", {
           handle: value.trim().replace(/^@/, ""),
+          strategies,
         });
         setValue("");
-        setMessage(result.linked ? "正在关联已有归档。" : result.duplicate ? "此账号已在同步列表中。" : "账号来源已保存。");
+        setMessage(
+          result.linked
+            ? "正在关联已有归档。"
+            : result.duplicate
+              ? "此账号已在同步列表中。"
+              : "账号来源已保存。",
+        );
       }
       refresh();
     } catch (e) {
       setError(e.message);
     } finally {
+      setPlan(null);
       setBusy(false);
     }
   }
@@ -258,6 +283,7 @@ function Intake({ refresh, paidSearchConfigured }) {
                 mode === "url" ? "https://x.com/用户名/status/…" : "@用户名"
               }
               value={value}
+              readOnly={!!plan}
               onChange={(event) => {
                 setValue(event.target.value);
                 setConsent(false);
@@ -311,7 +337,16 @@ function Intake({ refresh, paidSearchConfigured }) {
             )}
           </div>
         )}
+        {plan && (
+          <CapturePlan
+            rows={plan}
+            busy={busy}
+            cancel={() => setPlan(null)}
+            onConfirm={(data) => submit(null, data)}
+          />
+        )}
         <button
+          hidden={!!plan}
           className={primary + " mt-3"}
           type="submit"
           disabled={
@@ -497,12 +532,14 @@ export function Manage({ status, refresh }) {
             <ul className={records}>
               {status.data.targets.map((t) => (
                 <li key={t.handle + ":" + t.source}>
-                  <div>
-                    <b>
-                      <AuthorName author={t.author}>@{t.handle}</AuthorName>
-                    </b>
+                  <AuthorIdentity
+                    author={t.author}
+                    handle={t.handle}
+                    href={t.author?.id ? "/authors/" + t.author.id : null}
+                  >
                     <small>{providerName(t.source)}</small>
-                  </div>
+                    <CaptureSettings target={t} compact />
+                  </AuthorIdentity>
                   <span className="shrink-0 text-xs text-secondary">
                     {textState(t.state)}
                   </span>
@@ -531,7 +568,10 @@ export function Manage({ status, refresh }) {
                         {textState(w.state)}
                         {w.jobState &&
                         w.jobState !== w.state &&
-                        !(["media_only", "posts_only"].includes(w.state) && w.jobState === "succeeded")
+                        !(
+                          ["media_only", "posts_only"].includes(w.state) &&
+                          w.jobState === "succeeded"
+                        )
                           ? " · " + textState(w.jobState)
                           : ""}
                       </small>

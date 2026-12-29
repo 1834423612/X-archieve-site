@@ -1,5 +1,8 @@
 "use client";
 
+import ProfileFacts from "./ProfileFacts";
+import { CaptureSettings } from "./CapturePlan";
+
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useRef, useState } from "react";
@@ -212,8 +215,10 @@ function SyncControl({ author: a, status, refresh, notify, dock }) {
   const [pending, setPending] = useState(false);
   const targets = status.data?.targets;
   if (!a.handle || !Array.isArray(targets)) return null;
-  const target = targets.find(
-    (t) => t.handle.toLowerCase() === a.handle.toLowerCase(),
+  const target = targets.find((t) =>
+    t.author?.id && a.id
+      ? t.author.id === a.id
+      : t.handle.toLowerCase() === a.handle.toLowerCase(),
   );
   const active = ["ready", "waiting", "syncing"].includes(target?.state);
   if (target && !active && target.state !== "disabled")
@@ -245,7 +250,11 @@ function SyncControl({ author: a, status, refresh, notify, dock }) {
         notify(
           "@" +
             a.handle +
-            (result.linked ? " 正在关联已有归档" : result.added ? " 已加入定期同步" : " 已在同步列表中"),
+            (result.linked
+              ? " 正在关联已有归档"
+              : result.added
+                ? " 已加入定期同步"
+                : " 已在同步列表中"),
         );
       }
       refresh();
@@ -274,49 +283,26 @@ function SyncControl({ author: a, status, refresh, notify, dock }) {
   return dock ? createPortal(control, dock) : control;
 }
 
-const accountStates = {
-  suspended: {
-    label: "来源报告账号停用",
-    note: "本站未独立核实，已保留现有归档。",
-  },
-  unavailable: {
-    label: "暂时无法读取账号",
-    note: "不代表账号已停用，本站已保留现有归档。",
-  },
-  unconfirmed: {
-    label: "账号状态待核实",
-    note: "仅凭用户名无法确认账号是否停用。",
-  },
-};
-
-function sourceIssue(a) {
-  if (a.remoteState === "suspended" && !a.id) return accountStates.unconfirmed;
-  return Object.hasOwn(accountStates, a.remoteState)
-    ? accountStates[a.remoteState]
-    : null;
-}
-
 function hasSourceIssue(a) {
-  return !!sourceIssue(a) || a.unavailablePosts > 0;
+  return a.remoteState === "suspended" && !!a.id;
 }
 
 function AuthorSource({ a, viewing = false }) {
-  if (!viewing && !hasSourceIssue(a)) return null;
-  const state = sourceIssue(a);
+  if (!viewing && !hasSourceIssue(a) && !a.unavailablePosts) return null;
   const path = authorPath(a);
   return (
     <div className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1 text-[13px] leading-5">
-      <span className="inline-flex items-center gap-1 rounded-md bg-surface px-2 py-0.5 font-bold">
-        <Icon icon="lucide:circle-alert" size={14} />
-        {state?.label ||
-          (a.unavailablePosts > 0 ? "部分原帖不可用" : "原站状态筛选")}
-      </span>
-      <span className="text-secondary">
-        {state?.note || "本站保留已有备份"}
-      </span>
+      {hasSourceIssue(a) && (
+        <span
+          title="本站已保留现有归档。"
+          className="inline-flex items-center gap-1 rounded-full bg-surface px-2.5 py-1 text-secondary"
+        >
+          <Icon icon="lucide:user-round-minus" size={14} />X 显示账号已停用
+        </span>
+      )}
       {a.id && (viewing || a.unavailablePosts > 0) && (
         <Link
-          className="relative inline-flex min-h-7 items-center gap-0.5 font-medium text-link hover:underline"
+          className="relative inline-flex min-h-7 items-center gap-0.5 text-secondary hover:text-link hover:underline"
           href={
             viewing
               ? path
@@ -326,9 +312,7 @@ function AuthorSource({ a, viewing = false }) {
         >
           {viewing
             ? "返回作者时间线"
-            : "查看 " +
-              a.unavailablePosts.toLocaleString("zh-CN") +
-              " 条原站不可用的帖子"}
+            : a.unavailablePosts.toLocaleString("zh-CN") + " 条帖子在 X 不可见"}
           <Icon icon="lucide:chevron-right" size={15} />
         </Link>
       )}
@@ -398,12 +382,17 @@ export function Authors({ accounts, actions, filters }) {
             ["all", "全部作者（" + all.length + "）", "/authors"],
             [
               "unavailable",
-              "来源异常（" + affected.length + "）",
+              "原站已停用（" + affected.length + "）",
               "/authors?remote=unavailable",
             ],
           ]}
         />
       </div>
+      {filters.remote && (
+        <p className="border-b border-line px-4 py-3 text-[13px] text-secondary">
+          只列出 X 明确标为停用的账号。你仍可阅读已保存的内容。
+        </p>
+      )}
       {list.length ? (
         <ul>
           {list.map((a) => (
@@ -414,7 +403,7 @@ export function Authors({ accounts, actions, filters }) {
         <Empty
           title={
             filters.remote && !affected.length
-              ? "暂无来源异常记录"
+              ? "暂无已停用账号"
               : "没有找到作者"
           }
           info={
@@ -447,7 +436,11 @@ export function Profile({ profile, filters, revision, actions }) {
     kind,
     <>
       <Icon icon={"lucide:" + icon} size={19} className="min-[680px]:hidden" />
-      <span className={kind === filters.kind ? "max-[679px]:ml-1.5" : "max-[679px]:sr-only"}>
+      <span
+        className={
+          kind === filters.kind ? "max-[679px]:ml-1.5" : "max-[679px]:sr-only"
+        }
+      >
         {label}
       </span>
     </>,
@@ -466,10 +459,16 @@ export function Profile({ profile, filters, revision, actions }) {
             <div className="relative -mt-[12.5%] aspect-square w-1/4 overflow-hidden rounded-full border-4 border-canvas bg-canvas">
               <Avatar author={a} large />
             </div>
-            <div data-sync-anchor className="flex min-h-[52px] items-center gap-2 pt-3">
+            <div
+              data-sync-anchor
+              className="flex min-h-[52px] items-center gap-2 pt-3"
+            >
               <AuthorCleanupButton author={a} />
               <button
-                className={iconButton + " border border-outline text-content max-[679px]:hidden"}
+                className={
+                  iconButton +
+                  " border border-outline text-content max-[679px]:hidden"
+                }
                 title="搜索作者帖子"
                 aria-label="搜索作者帖子"
                 onClick={() =>
@@ -490,6 +489,18 @@ export function Profile({ profile, filters, revision, actions }) {
           <AuthorSource a={a} viewing={filters.remote === "unavailable"} />
           {a.bio && (
             <p className="mt-3 whitespace-pre-wrap wrap-anywhere">{a.bio}</p>
+          )}
+          <ProfileFacts author={a} />
+          {admin && Array.isArray(actions.status.data?.targets) && a.handle && (
+            <CaptureSettings
+              author={a}
+              notify={actions.notify}
+              target={actions.status.data.targets.find((t) =>
+                t.author?.id && a.id
+                  ? t.author.id === a.id
+                  : t.handle.toLowerCase() === a.handle.toLowerCase(),
+              )}
+            />
           )}
           {admin && <AuthorExport key={a.id} accountId={a.id} />}
         </div>
@@ -533,8 +544,9 @@ export function Sidebar({ section, filters, actions, accounts, open }) {
     .sort()
     .at(-1);
   const pending =
-    data?.jobs?.filter((j) => ["leased", "ready"].includes(j.state)).length ||
-    0;
+    data?.pending ??
+    (data?.jobs?.filter((j) => ["leased", "ready"].includes(j.state)).length ||
+      0);
   const container = "overflow-hidden rounded-2xl border border-line";
   const heading = "px-4 py-3 text-xl leading-6 font-extrabold";
   return (
@@ -561,10 +573,14 @@ export function Sidebar({ section, filters, actions, accounts, open }) {
               {targets.slice(0, 3).map((target) => (
                 <li key={target.handle}>
                   <Link
-                    href={queryPath("/search", {
-                      author: target.handle,
-                      kind: "all",
-                    })}
+                    href={
+                      target.author?.id
+                        ? authorPath(target.author)
+                        : queryPath("/search", {
+                            author: target.handle,
+                            kind: "all",
+                          })
+                    }
                     prefetch={false}
                     title={"查看 @" + target.handle + " 的本地帖子"}
                     className="flex items-center gap-3 px-4 py-3 transition-colors hover:bg-hover"
@@ -603,64 +619,76 @@ export function Sidebar({ section, filters, actions, accounts, open }) {
         <section className={container}>
           <h2 className={heading}>我的归档</h2>
           <p className="px-4 pb-3 break-all text-secondary">{user.username}</p>
-          <Link className="block px-4 py-3 text-link hover:bg-hover" href="/account-import">X 绑定与导入</Link>
+          <Link
+            className="block px-4 py-3 text-link hover:bg-hover"
+            href="/account-import"
+          >
+            X 绑定与导入
+          </Link>
         </section>
       ) : section === "crawl" ? (
         <div id="crawl-performance" className={container + " empty:hidden"} />
-      ) : data && (
-        <section className={container}>
-          <h2 className={heading}>归档动态</h2>
-          {[
-            [
-              "本地归档",
-              data.posts.toLocaleString() + " 条帖子",
-              "已归档 " + data.accounts + " 位作者",
-              "/?collection=all&kind=all",
-            ],
-            [
-              "媒体库",
-              Number.isFinite(data.verifiedMedia) ? data.verifiedMedia + " 个文件已校验" : "查看媒体库",
-              Number.isFinite(data.discoveredMedia - data.verifiedMedia)
-                ? Math.max(0, data.discoveredMedia - data.verifiedMedia) + " 个文件尚未校验"
-                : "查看存储与校验情况",
-              "/media",
-            ],
-            [
-              "抓取队列",
-              pending ? pending + " 个近期任务待处理" : "查看抓取任务",
-              latest
-                ? "上次同步 " + dateLabel(latest)
-                : "查看来源和评论覆盖情况",
-              "/crawl",
-            ],
-          ].map(([label, name, info, url]) => (
-            <Link
-              key={label}
-              href={url}
-              prefetch={false}
-              className="block px-4 py-3 leading-5 transition-colors hover:bg-hover"
+      ) : (
+        data && (
+          <section className={container}>
+            <h2 className={heading}>归档动态</h2>
+            {[
+              [
+                "本地归档",
+                data.posts.toLocaleString() + " 条帖子",
+                "已归档 " + data.accounts + " 位作者",
+                "/?collection=all&kind=all",
+              ],
+              [
+                "媒体库",
+                Number.isFinite(data.verifiedMedia)
+                  ? data.verifiedMedia + " 个文件已校验"
+                  : "查看媒体库",
+                Number.isFinite(data.discoveredMedia - data.verifiedMedia)
+                  ? Math.max(0, data.discoveredMedia - data.verifiedMedia) +
+                    " 个文件尚未校验"
+                  : "查看存储与校验情况",
+                "/media",
+              ],
+              [
+                "抓取队列",
+                pending ? pending + " 个近期任务待处理" : "查看抓取任务",
+                latest
+                  ? "上次同步 " + dateLabel(latest)
+                  : "查看来源和评论覆盖情况",
+                "/crawl",
+              ],
+            ].map(([label, name, info, url]) => (
+              <Link
+                key={label}
+                href={url}
+                prefetch={false}
+                className="block px-4 py-3 leading-5 transition-colors hover:bg-hover"
+              >
+                <span className="block text-[13px] leading-4 text-secondary">
+                  {label}
+                </span>
+                <b className="my-0.5 block">{name}</b>
+                <span className="block text-[13px] leading-4 text-secondary">
+                  {info}
+                </span>
+              </Link>
+            ))}
+            <button
+              onClick={() => open("stats")}
+              className="w-full p-4 text-left text-link hover:bg-hover"
             >
-              <span className="block text-[13px] leading-4 text-secondary">
-                {label}
-              </span>
-              <b className="my-0.5 block">{name}</b>
-              <span className="block text-[13px] leading-4 text-secondary">
-                {info}
-              </span>
-            </Link>
-          ))}
-          <button
-            onClick={() => open("stats")}
-            className="w-full p-4 text-left text-link hover:bg-hover"
-          >
-            查看统计
-          </button>
-        </section>
+              查看统计
+            </button>
+          </section>
+        )
       )}
       <footer className="flex flex-wrap gap-x-3 gap-y-1 px-4 text-[13px] leading-4 text-secondary">
-        {admin && <Link className="hover:underline" href="/manage" prefetch={false}>
-          导入与整理
-        </Link>}
+        {admin && (
+          <Link className="hover:underline" href="/manage" prefetch={false}>
+            导入与整理
+          </Link>
+        )}
         <Link className="hover:underline" href="/crawl" prefetch={false}>
           {admin ? "抓取队列" : "我的抓取"}
         </Link>

@@ -92,8 +92,18 @@ export function useReadingResource(path, revision, watch = false) {
       busy = true;
       clearTimeout(timer);
       try {
-        const data = await api(path, { signal });
+        const previous = record.pending ?? record.data;
+        const check = !force && previous?.posts && path.startsWith("/feed");
+        const url = check
+          ? path +
+            (path.includes("?") ? "&" : "?") +
+            "checkHead=" +
+            encodeURIComponent(previous.posts.map(identity).join(","))
+          : path;
+        const data = await api(url, { signal });
         if (signal.aborted) return;
+        record.checked = Date.now();
+        if (check && data.unchanged) return;
         const notice = !force && changes(record.data, data);
         record.error = null;
         if (notice) {
@@ -122,7 +132,13 @@ export function useReadingResource(path, revision, watch = false) {
       else refresh();
     }
     let force = manual;
-    refresh();
+    if (
+      restored &&
+      path.startsWith("/accounts") &&
+      Date.now() - record.checked < 20000
+    ) {
+      if (watch) timer = setTimeout(refresh, 45000);
+    } else refresh();
     if (watch) {
       window.addEventListener("focus", resume);
       document.addEventListener("visibilitychange", resume);

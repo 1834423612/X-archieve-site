@@ -2,6 +2,29 @@
 @import "tailwindcss";
 @source "../components";
 
+article[data-post-id][data-selected="true"] {
+  background-color: color-mix(in srgb, var(--color-accent) 11%, var(--color-canvas));
+  box-shadow: inset 4px 0 var(--color-accent), inset 0 0 0 1px color-mix(in srgb, var(--color-accent) 32%, transparent);
+}
+article[data-post-id][data-selected="true"].aspect-square::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  box-shadow: inset 0 0 0 3px var(--color-accent);
+  pointer-events: none;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  @keyframes archive-reveal {
+    from { opacity: 0.45; }
+    to { opacity: 1; }
+  }
+  main article[data-post-id]:nth-child(-n + 12),
+  [aria-label="作者资料"] [data-profile-cover] img {
+    animation: archive-reveal 160ms ease-out;
+  }
+}
+
 @theme {
   --color-canvas: #fff;
   --color-surface: #f7f9f9;

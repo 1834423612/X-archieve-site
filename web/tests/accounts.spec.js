@@ -30,6 +30,15 @@ async function mock(page, initial) {
       case "/auth/session":
         if (state.unavailable) return route.abort();
         return ok({ user: state.user, setupRequired: !!state.setup });
+      case "/auth/profile":
+        state.savedProfiles ??= state.user.xProfile ? [state.user.xProfile] : [];
+        if (req.method() === "PATCH" && req.postDataJSON().unlink) state.user.xProfile = null;
+        return ok({
+          profiles: state.savedProfiles,
+          xProfile: state.user.xProfile,
+          selectedUid: state.user.xProfile?.uid,
+          showAvatar: true,
+        });
       case "/auth/login":
       case "/auth/register":
         state.user = state.setup ? admin : state.member;
@@ -40,11 +49,11 @@ async function mock(page, initial) {
         return ok({ user: null });
       case "/auth/users":
         return ok({
-          users: [admin, state.member],
+          users: [state.user, state.member],
           pendingCounts: { 2: bindings.filter((b) => b.state === "pending").length },
         });
       case "/auth/users/1":
-        return ok({ user: admin, bindings: [{ id: 9, handle: "other_owner", state: "pending" }] });
+        return ok({ user: state.user, bindings: [{ id: 9, handle: "other_owner", state: "pending" }] });
       case "/auth/users/2/role": {
         if (state.staleActor)
           return route.fulfill({ status: 409, json: { error: "当前登录账号已切换，请刷新页面后重试。" } });
@@ -74,7 +83,7 @@ async function mock(page, initial) {
         return state.expired ? denied() : ok({ posts: state.posts, total: state.posts.length });
       case "/mine":
         return ok({ items: [
-          { kind: "handle", target: "writer", state: "linked", uid: "50" },
+          { kind: "handle", target: "writer", state: "linked", uid: "50", author: sample.author },
           { kind: "status", target: "857", state: "pending", uid: null },
           { kind: "handle", target: "private", state: "restricted", uid: "51" },
         ] });
@@ -102,6 +111,53 @@ async function mock(page, initial) {
   return state;
 }
 const button = (page, name) => page.getByRole("button", { name, exact: true });
+
+test("用户列表和详情共用当前绑定的昵称、头像和归档链接", async ({ page }) => {
+  const s = await mock(page, admin);
+  s.member.xProfile = {
+    uid: "50", name: "书房", handle: "writer", source: "binding", avatar: "/api/media/102",
+  };
+  await page.goto("/users");
+  const list = page.getByRole("region", { name: "站点用户" });
+  const details = page.getByRole("region", { name: "用户详情" });
+  const row = list.getByRole("link", { name: "管理用户 reader" });
+  await expect(row).toContainText("reader（书房）");
+  await row.click();
+  await expect(details).toContainText("reader（书房）");
+  for (const region of [list, details]) {
+    const profile = region.getByRole("link", { name: "查看 @writer 的归档" });
+    await expect(profile).toHaveAttribute("href", "/authors/50");
+    await expect(profile.locator("img")).toHaveAttribute("src", "/api/media/102?viewer=1");
+  }
+  const avatar = list.getByRole("link", { name: "查看 @writer 的归档" });
+  await avatar.hover();
+  await expect(page.getByRole("dialog", { name: "作者资料" })).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("dialog", { name: "作者资料" })).toHaveCount(0);
+  delete s.member.xProfile;
+  await button(list, "刷新用户列表").click();
+  await expect(row).not.toContainText("书房");
+  await expect(details).not.toContainText("书房");
+});
+
+test("管理员在设置中解绑后用户管理同步更新，无需手动刷新", async ({ page }) => {
+  await mock(page, {
+    ...admin,
+    xProfile: { uid: "50", name: "书房", handle: "writer", source: "binding", avatar: "/api/media/102" },
+  });
+  await page.goto("/users/1");
+  const row = page.getByRole("link", { name: "管理用户 keeper" });
+  const details = page.getByRole("region", { name: "用户详情" });
+  await expect(row).toContainText("书房");
+  await expect(details).toContainText("书房");
+  await button(page, "账号菜单").click();
+  await button(page, "管理账号").click();
+  await button(page, "解绑 X 账号").click();
+  await expect(button(page, "解绑 X 账号")).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  await expect(row).not.toContainText("书房");
+  await expect(details).not.toContainText("书房");
+});
 
 test("匿名和网络异常均不加载档案，首次注册要求本地初始化码", async ({ page }) => {
   await page.setViewportSize({ width: 320, height: 680 });
@@ -289,7 +345,7 @@ test("普通用户看不到管理员工具，直接访问受限页面不调用�
   await page.goto("/manage");
   await expect(page.getByText("仅管理员可访问此页")).toBeVisible();
   await page.goto("/crawl");
-  await expect(page.getByRole("link", { name: "@writer" })).toHaveAttribute("href", "/authors/50");
+  await expect(page.getByRole("link", { name: /书房.*@writer/ })).toHaveAttribute("href", "/authors/50");
   await expect(page.getByText("关联中")).toBeVisible();
   await expect(page.getByText("受保护 · 需管理员授权")).toBeVisible();
   await expect(page.getByRole("link", { name: "@private" })).toHaveCount(0);
@@ -308,6 +364,7 @@ test("普通用户只可按授权关联帖子，API 会话失效后退回登录"
   expect(s.calls.some(([, path]) => path === "/crawl")).toBe(false);
   await box.fill("https://x.com/writer/status/854");
   await box.press("Control+Enter");
+  await page.getByRole("button",{name:"确认加入队列"}).click();
   await expect(page.getByText(/正在关联已有归档.*1/)).toBeVisible();
   await expect(page.getByText(/跳过.*重复项/)).toHaveCount(0);
   s.expired = true;

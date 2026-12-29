@@ -1,6 +1,9 @@
 import { test, expect } from "./reader-fixture";
 import { clip } from "./clip";
 
+// Exercise the geometry of desktop dialogs with a real scrollbar gutter.
+test.use({ launchOptions: { ignoreDefaultArgs: ["--hide-scrollbars"] } });
+
 async function library(page) {
   const posts = [1, 2, 3, 4, 5, 6].map((n) => ({
     id: String(n),
@@ -253,4 +256,141 @@ test("键盘切换视频时右栏、链接和返回记录跟随当前帖子", as
   await expect(page).toHaveURL(/#media-1-1$/);
   await page.keyboard.press("Escape");
   await expect(viewer).toBeHidden();
+});
+
+test("桌面滚轮换帖时面板保持原位，加载中的回复由当前帖的回复替换", async ({
+  page,
+}) => {
+  const { viewer } = await library(page);
+  const reply = (id) => ({
+    id: String(100 + id),
+    author: { id: "73", name: "山野", handle: "hills" },
+    kind: "reply",
+    text: "回复 " + id,
+    media: [],
+  });
+  const pending = Promise.withResolvers();
+  await page.route("**/api/posts/1", (route) =>
+    route.fulfill({
+      json: { replies: Array.from({ length: 24 }, (_, i) => reply(i)) },
+    }),
+  );
+  await page.route("**/api/posts/4", async (route) => {
+    await pending.promise;
+    await route.fulfill({ json: { replies: [reply(42)] } });
+  });
+  await page.locator("article video").first().hover();
+  await page.getByRole("button", { name: "展开视频" }).first().click();
+  const side = viewer.getByRole("complementary", { name: "帖子和回复" });
+  await expect(side.getByText("回复 23")).toBeAttached();
+  await side.evaluate(async (el) => {
+    await Promise.all(el.getAnimations().map((a) => a.finished));
+    el.scrollTop = 300;
+  });
+  await expect(side).toHaveJSProperty("scrollTop", 300);
+  const initial = await side.boundingBox();
+  const original = await side.elementHandle();
+  try {
+    await viewer.locator("video").hover();
+    await page.mouse.wheel(0, 100);
+    await expect(page).toHaveURL(/#media-4-1$/);
+    expect(await original.evaluate((el) => el.isConnected)).toBe(true);
+    expect(await side.boundingBox()).toEqual(initial);
+    await expect(side).toHaveJSProperty("scrollTop", 0);
+    await expect(side.getByText("片段 4")).toBeVisible();
+    await expect(side.getByText("回复 23")).toHaveCount(0);
+    await expect(
+      side.getByRole("status", { name: "正在读取回复" }),
+    ).toBeVisible();
+  } finally {
+    pending.resolve();
+  }
+  await expect(side.getByText("回复 42")).toBeVisible();
+  await expect(side.getByRole("status", { name: "正在读取回复" })).toHaveCount(
+    0,
+  );
+  expect(await side.boundingBox()).toEqual(initial);
+  const author = side.getByRole("link", { name: "查看作者主页" });
+  await expect(author).toHaveAttribute("href", "/authors/73");
+  await expect(side.getByText("回复 42")).toHaveAttribute("href", "/posts/142");
+  await side.getByText("山野", { exact: true }).click();
+  await expect(page).toHaveURL(/\/authors\/73$/);
+  await expect(viewer).toBeHidden();
+});
+
+for (const kind of ["视频", "图片"]) {
+  test("桌面单击" + kind + "只切换媒体工具，右栏继续可用", async ({ page }) => {
+    const { viewer } = await library(page);
+    if (kind === "视频") {
+      await page.locator("article video").first().hover();
+      await page.getByRole("button", { name: "展开视频" }).first().click();
+    } else {
+      await page.getByRole("button", { name: "查看图片 1" }).first().click();
+    }
+    const side = viewer.getByRole("complementary", { name: "帖子和回复" });
+    const media =
+      kind === "视频"
+        ? viewer.locator("video")
+        : viewer.getByRole("img", { name: "画面2" });
+    const close = viewer.getByRole("button", { name: "关闭媒体" });
+    await expect(close).toBeVisible();
+    await side.evaluate((el) =>
+      Promise.all(el.getAnimations().map((a) => a.finished)),
+    );
+    const initial = await side.boundingBox();
+    const frame = await media.boundingBox();
+    await media.click();
+    await expect(close).toBeHidden();
+    await expect(side).toBeVisible();
+    expect(await side.boundingBox()).toEqual(initial);
+    expect(await media.boundingBox()).toEqual(frame);
+    await side.getByRole("button", { name: "分享帖子" }).click();
+    await expect(page.getByRole("dialog", { name: "分享帖子" })).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(viewer).toBeVisible();
+    await media.click();
+    await expect(close).toBeVisible();
+    expect(await side.boundingBox()).toEqual(initial);
+    expect(await media.boundingBox()).toEqual(frame);
+    if (kind === "图片") {
+      await media.dblclick();
+      await expect(
+        viewer.getByRole("button", { name: "还原图片" }),
+      ).toBeVisible();
+      expect((await media.boundingBox()).width).toBe(frame.width * 2);
+    }
+  });
+}
+
+test("桌面分享和更多菜单贴近按钮边缘，弹出和关闭都不改变页面宽度", async ({
+  page,
+}) => {
+  await library(page);
+  const article = page.getByRole("article").first();
+  for (const [label, name] of [
+    ["分享帖子", "分享帖子"],
+    ["更多帖子操作", "帖子操作"],
+  ]) {
+    const button = article.getByRole("button", { name: label });
+    await button.scrollIntoViewIfNeeded();
+    const before = await article.boundingBox();
+    const anchor = await button.boundingBox();
+    await button.click();
+    const dialog = page.getByRole("dialog", { name, exact: true });
+    await expect(dialog).toBeVisible();
+    const box = await dialog.boundingBox();
+    expect(await article.boundingBox()).toEqual(before);
+    expect(Math.abs(box.x + box.width - anchor.x - anchor.width)).toBeLessThan(
+      2,
+    );
+    const gap = Math.max(
+      box.y - anchor.y - anchor.height,
+      anchor.y - box.y - box.height,
+    );
+    expect(gap).toBeGreaterThanOrEqual(0);
+    expect(gap).toBeLessThanOrEqual(8);
+    await page.keyboard.press("Escape");
+    await expect(button).toBeFocused();
+    expect(await article.boundingBox()).toEqual(before);
+  }
 });

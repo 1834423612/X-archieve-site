@@ -1,6 +1,6 @@
 import { cookies } from "next/headers";
 import { notFound, redirect } from "next/navigation";
-import Reader from "../../components/Reader";
+import { ReaderRoute } from "../../components/ReaderFrame";
 
 const titles = {
   "": "时间线",
@@ -80,7 +80,7 @@ export default async function Page({ params, searchParams }) {
     filters.kind = "original";
   if (filters.kind === "all") delete filters.kind;
   return (
-    <Reader
+    <ReaderRoute
       key={segments.join("/")}
       section={section}
       id={id}

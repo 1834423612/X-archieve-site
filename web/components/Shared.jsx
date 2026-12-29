@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { useState } from "react";
 import Icon from "./Icon";
+import { VerifiedBadge } from "./ProfileFacts";
 import { useSession } from "./SessionGate";
 import { button, primary, textButton } from "./styles";
 import { localMedia } from "./client";
@@ -39,17 +40,23 @@ export function UnavailableReply({ reason, panel = false }) {
 
 export function AuthorName({ author, children, wrap = false }) {
   const name = children ?? author?.name;
-  if (author?.protected !== true && author?.remoteState !== "protected")
-    return name;
+  const locked =
+    author?.protected === true || author?.remoteState === "protected";
+  if (!locked && !author?.profile?.verification?.verified) return name;
   const badge = (
-    <span
-      className="ms-1 inline-flex shrink-0 align-[-0.15em]"
-      role="img"
-      aria-label="受保护账号"
-      title="受保护账号"
-    >
-      <Icon icon="archive:lock" size="1.1em" />
-    </span>
+    <>
+      <VerifiedBadge author={author} />
+      {locked && (
+        <span
+          className="ms-1 inline-flex shrink-0 align-[-0.15em]"
+          role="img"
+          aria-label="受保护账号"
+          title="受保护账号"
+        >
+          <Icon icon="archive:lock" size="1.1em" />
+        </span>
+      )}
+    </>
   );
   if (wrap)
     return (
@@ -69,7 +76,13 @@ export function AuthorName({ author, children, wrap = false }) {
 }
 
 export function Avatar({ author, small = false, large = false }) {
-  const url = localMedia(author.avatar);
+  const url =
+    localMedia(author.avatar) ||
+    (/^https:\/\/pbs\.twimg\.com\/profile_images\/\d+\/[\w.-]+$/.test(
+      author.previewAvatar,
+    )
+      ? author.previewAvatar
+      : null);
   const colors = [
     "#0067a2",
     "#167258",
@@ -99,9 +112,15 @@ export function Avatar({ author, small = false, large = false }) {
       aria-hidden="true"
     >
       {url && failed !== url ? (
-        <img alt="" src={url} onError={() => setFailed(url)} />
+        <img
+          alt=""
+          referrerPolicy="no-referrer"
+          src={url}
+          onError={() => setFailed(url)}
+        />
       ) : (
-        author.avatarInitial || Array.from(author.name || author.handle || "?")[0]
+        author.avatarInitial ||
+        Array.from(author.name || author.handle || "?")[0]
       )}
     </span>
   );
@@ -139,13 +158,15 @@ export function AuthorIdentity({
       )}
     </span>
   );
+  const image =
+    author || !fallbackAvatar ? (
+      <Avatar author={author ?? { id: user, handle: user }} />
+    ) : (
+      fallbackAvatar
+    );
   return (
-    <Container className="flex min-w-0 flex-1 items-start gap-3">
-      {author || !fallbackAvatar ? (
-        <Avatar author={author ?? { id: user, handle: user }} />
-      ) : (
-        fallbackAvatar
-      )}
+    <Container className="relative flex min-h-10 min-w-0 flex-1 items-start gap-3 pl-[52px]">
+      {!href && <span className="absolute left-0 top-0">{image}</span>}
       <Container className="min-w-0 flex-1">
         <span className="flex items-start justify-between gap-2 text-[15px] leading-5">
           {href ? (
@@ -154,6 +175,9 @@ export function AuthorIdentity({
               prefetch={false}
               className={"block min-w-0 hover:[&_b]:underline " + linkClassName}
             >
+              <span className="absolute left-0 top-0 rounded-full hover:brightness-90">
+                {image}
+              </span>
               {label}
             </Link>
           ) : (
@@ -169,10 +193,18 @@ export function AuthorIdentity({
 
 export function Loading() {
   return (
-    <p className="flex justify-center p-5 text-accent" role="status">
-      <span className="size-6 animate-spin rounded-full border-[3px] border-accent/20 border-t-accent" />
+    <div
+      className="flex gap-3 px-4 py-5 text-secondary motion-safe:animate-pulse"
+      role="status"
+    >
+      <span className="size-10 shrink-0 rounded-full bg-current/10" />
+      <span className="flex flex-1 flex-col gap-2.5 pt-1">
+        <span className="h-3 w-2/5 rounded-full bg-current/15" />
+        <span className="h-3 w-full rounded-full bg-current/10" />
+        <span className="h-3 w-2/3 rounded-full bg-current/10" />
+      </span>
       <span className="sr-only">正在读取归档…</span>
-    </p>
+    </div>
   );
 }
 export function ErrorBox({ text, retry }) {

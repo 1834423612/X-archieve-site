@@ -1,5 +1,7 @@
 "use client";
 
+import Link from "next/link";
+import { CaptureSettings } from "./CapturePlan";
 import { useEffect, useRef, useState } from "react";
 import { anchorRequest, canVerifyAuthor } from "./crawl-anchor.mjs";
 import { dateLabel } from "./client";
@@ -787,9 +789,10 @@ export function JobRow({
           ) : null
         }
         href={
-          job.saved && job.mode === "status"
+          authorHref(job.author) ||
+          (job.saved && job.mode === "status"
             ? "/posts/" + encodeURIComponent(job.target)
-            : authorHref(job.author)
+            : null)
         }
         trailing={
           <State
@@ -803,15 +806,36 @@ export function JobRow({
           />
         }
       >
-        {job.mode === "status" && job.author?.handle && (
-          <p className="truncate">{name}</p>
+        {job.mode === "status" && job.author?.id && (
+          <p className="truncate">
+            {job.saved ? (
+              <Link
+                prefetch={false}
+                className="hover:underline text-link"
+                href={"/posts/" + encodeURIComponent(job.target)}
+              >
+                {name}
+              </Link>
+            ) : (
+              name
+            )}
+          </p>
         )}
         <JobProgress job={job} />
         {["paused", "dead_letter"].includes(job.state) &&
-          /^(sources_forbidden|pool_restricted|(post|profile)_(restricted|protected|login_required))$/.test(job.error) && (
-            <span className={"mt-1 inline-flex items-center gap-1 rounded-full bg-amber-500/10 px-2 py-0.5 font-medium " + warning}>
+          /^(sources_forbidden|pool_restricted|(post|profile)_(restricted|protected|login_required))$/.test(
+            job.error,
+          ) && (
+            <span
+              className={
+                "mt-1 inline-flex items-center gap-1 rounded-full bg-amber-500/10 px-2 py-0.5 font-medium " +
+                warning
+              }
+            >
               <Icon icon="lucide:lock-keyhole" size={13} />
-              {job.error === "sources_forbidden" ? "多源 403 · 待核实" : "访问受限"}
+              {job.error === "sources_forbidden"
+                ? "多源 403 · 待核实"
+                : "访问受限"}
             </span>
           )}
         {active && (job.coverageCheck || job.replyRechecks > 0) && (
@@ -840,7 +864,10 @@ export function JobRow({
           {forceFilter && (
             <button
               type="button"
-              className={textButton + " min-h-10 shrink-0 px-1 font-semibold disabled:opacity-50"}
+              className={
+                textButton +
+                " min-h-10 shrink-0 px-1 font-semibold disabled:opacity-50"
+              }
               disabled={busy}
               onClick={() =>
                 refreshPost
@@ -857,29 +884,32 @@ export function JobRow({
               {refreshPost ? "更新公开快照" : forceLabel}
             </button>
           )}
-          {(active || (!forceFilter && ["paused", "dead_letter"].includes(job.state))) &&
+          {(active ||
+            (!forceFilter && ["paused", "dead_letter"].includes(job.state))) &&
             !["unavailable", "inactive"].includes(job.replyScope) && (
-            <button
-              type="button"
-              aria-label={label}
-              title={label}
-              className={forceFilter ? iconButton : button + " my-0.5 shrink-0"}
-              disabled={busy}
-              onClick={() =>
-                act(
-                  "/jobs/" + job.id + (active ? "/pause" : "/retry"),
-                  active
-                    ? "任务已暂停，进度已保留。"
-                    : job.provider === "fxembed" &&
-                        Date.parse(providerUntil) > now
-                      ? "任务已重新排队，限流解除后自动继续。"
-                      : "任务已重新排队，按原进度继续。",
-                )
-              }
-            >
-              {forceFilter ? <Icon icon="lucide:pause" size={17} /> : label}
-            </button>
-          )}
+              <button
+                type="button"
+                aria-label={label}
+                title={label}
+                className={
+                  forceFilter ? iconButton : button + " my-0.5 shrink-0"
+                }
+                disabled={busy}
+                onClick={() =>
+                  act(
+                    "/jobs/" + job.id + (active ? "/pause" : "/retry"),
+                    active
+                      ? "任务已暂停，进度已保留。"
+                      : job.provider === "fxembed" &&
+                          Date.parse(providerUntil) > now
+                        ? "任务已重新排队，限流解除后自动继续。"
+                        : "任务已重新排队，按原进度继续。",
+                  )
+                }
+              >
+                {forceFilter ? <Icon icon="lucide:pause" size={17} /> : label}
+              </button>
+            )}
         </JobDetails>
       </AuthorIdentity>
     </li>
@@ -887,6 +917,7 @@ export function JobRow({
 }
 
 export function TargetRow({
+  onPolicyChange,
   dualSource,
   target,
   busy,
@@ -948,6 +979,7 @@ export function TargetRow({
           <p>已到同步时间，等待安排任务。</p>
         )}
         <div className="mt-2 flex flex-wrap items-center justify-end gap-4">
+          <CaptureSettings compact target={target} refresh={onPolicyChange} />
           {failed ? (
             <button className={textButton} onClick={onFailures}>
               查看待处理任务

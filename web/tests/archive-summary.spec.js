@@ -148,6 +148,18 @@ test("数量请求失败仍展示容量，重新获取空库不展示虚假进�
   await expect(panel.getByRole("progressbar")).toHaveCount(0);
 });
 
+test("统计保持打开时自动更新，不重复读取初始容量", async ({ page }) => {
+  await page.clock.install();
+  const state = await setup(page);
+  await entry(page).click();
+  await expect(dialog(page)).toContainText("21,030");
+  await expect(dialog(page)).toContainText("1.5 GiB");
+  expect(state.calls.filter((p) => p === "storage")).toHaveLength(1);
+  state.status = { ...counts, posts: 21031 };
+  await page.clock.fastForward(10_100);
+  await expect(dialog(page)).toContainText("21,031");
+});
+
 test("普通账号不展示统计入口，也不查询全站容量", async ({ page }) => {
   const state = await setup(page, "user");
   await expect(entry(page)).toHaveCount(0);

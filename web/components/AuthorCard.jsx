@@ -4,6 +4,7 @@ import Link from "next/link";
 import { useState } from "react";
 import AuthorCleanupButton from "./AuthorCleanupButton";
 import Icon from "./Icon";
+import ProfileFacts from "./ProfileFacts";
 import { PostPopover } from "./PostMenus";
 import { AuthorName, Avatar } from "./Shared";
 import { localMedia, useResource } from "./client";
@@ -33,12 +34,19 @@ function ProfilePreview({ author, close }) {
       </div>
       <div className="px-4 pb-4">
         <div className="flex h-12 items-end justify-between gap-2">
-          <div className="relative size-[76px] shrink-0 overflow-hidden rounded-full border-4 border-canvas bg-canvas [&>span]:text-2xl!">
+          <Link
+            href={"/authors/" + id}
+            prefetch={false}
+            onClick={close}
+            aria-label="查看作者头像和资料"
+            className="relative size-[76px] shrink-0 overflow-hidden rounded-full border-4 border-canvas bg-canvas [&>span]:text-2xl!"
+          >
             <Avatar author={profile} large />
-          </div>
+          </Link>
           <div className="flex items-center gap-1.5">
             <AuthorCleanupButton author={profile} />
             <Link
+              data-profile-action
               href={"/authors/" + id}
               prefetch={false}
               onClick={close}
@@ -48,12 +56,20 @@ function ProfilePreview({ author, close }) {
             </Link>
           </div>
         </div>
-        <h3 className="mt-4 line-clamp-2 text-[17px] leading-[22px] font-bold wrap-anywhere">
-          <AuthorName author={profile} wrap />
-        </h3>
-        {profile.handle && (
-          <p className="truncate text-sm text-secondary">@{profile.handle}</p>
-        )}
+        <Link
+          href={"/authors/" + id}
+          onClick={close}
+          prefetch={false}
+          className="block hover:[&_h3]:underline"
+        >
+          <h3 className="mt-4 line-clamp-2 text-[17px] leading-[22px] font-bold wrap-anywhere">
+            <AuthorName author={profile} wrap />
+          </h3>
+          {profile.handle && (
+            <p className="truncate text-sm text-secondary">@{profile.handle}</p>
+          )}
+        </Link>
+        <ProfileFacts author={profile} compact />
         {profile.bio && (
           <p
             dir="auto"

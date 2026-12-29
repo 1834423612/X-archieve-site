@@ -2,7 +2,15 @@
 
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import {
+  memo,
+  useMemo,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import Icon from "./Icon";
 import { previewText, textParts } from "./post-text.mjs";
 import Share from "./Share";
@@ -368,12 +376,12 @@ function PostText({ text, detail, itemId }) {
 }
 
 const postStates = {
-  deleted: "原帖已删除",
-  restricted: "原帖访问受限",
-  unavailable: "原帖暂不可用",
+  deleted: "X 已删除原帖",
+  restricted: "X 已限制访问",
+  unavailable: "原帖在 X 暂不可见",
 };
 
-function PostSource({ post, tile = false }) {
+function PostSource({ post, tile = false, detail = false }) {
   if (!Object.hasOwn(postStates, post.remoteState)) return null;
   const label = postStates[post.remoteState];
   if (tile)
@@ -384,12 +392,18 @@ function PostSource({ post, tile = false }) {
     );
   return (
     <div className="my-1.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[13px] leading-5 text-secondary">
-      <span className="inline-flex items-center gap-1 font-medium text-content">
-        <Icon icon="lucide:archive" size={14} />
+      <span
+        className="inline-flex items-center gap-1 rounded-full bg-surface px-2 py-0.5 text-xs"
+        title={
+          post.remoteObservedAt
+            ? "核对于 " + dateLabel(post.remoteObservedAt, true)
+            : undefined
+        }
+      >
+        <Icon icon="lucide:archive" size={13} />
         {label}
       </span>
-      <span>本站已备份</span>
-      {post.remoteObservedAt && (
+      {detail && post.remoteObservedAt && (
         <time dateTime={post.remoteObservedAt}>
           核对于 {dateLabel(post.remoteObservedAt, true)}
         </time>
@@ -754,20 +768,32 @@ function PostCard({
             : "items-baseline max-[359px]:flex-wrap max-[359px]:[&>button]:max-w-[calc(100%-4.25rem)] min-[360px]:[&>button]:max-w-[55%]")
         }
       >
-        <AuthorCard author={author} />
-        {author.handle && (
-          <AuthorHover
+        {author.id ? (
+          <AuthorLink
             author={author}
-            className={
-              "min-w-0 truncate text-secondary " +
-              (!detail
-                ? "max-[359px]:order-last max-[359px]:w-full max-[420px]:text-[13px]"
-                : "")
-            }
+            className="min-w-0 max-w-[55%] truncate font-bold hover:underline"
           >
-            @{author.handle}
-          </AuthorHover>
+            <AuthorName author={author} />
+          </AuthorLink>
+        ) : (
+          <AuthorCard author={author} />
         )}
+        {author.handle &&
+          (author.id ? (
+            <AuthorLink
+              author={author}
+              className={
+                "min-w-0 truncate text-secondary " +
+                (!detail
+                  ? "max-[359px]:order-last max-[359px]:w-full max-[420px]:text-[13px]"
+                  : "")
+              }
+            >
+              @{author.handle}
+            </AuthorLink>
+          ) : (
+            <span className="truncate text-secondary">@{author.handle}</span>
+          ))}
         {!detail && (!post.repostAuthor || createdAt) && (
           <>
             <span className="text-secondary">·</span>
@@ -791,7 +817,7 @@ function PostCard({
   const body = (
     <>
       {byline}
-      <PostSource post={post} />
+      <PostSource post={post} detail={detail} />
       {post.replyTo && parent === null && !directReply && (
         <span className="block text-[15px] leading-5 text-secondary">
           上文未归档
@@ -819,7 +845,11 @@ function PostCard({
       )}
       {post.text && (
         <div className="pt-0.5">
-          <PostText text={post.text} detail={detail} itemId={post.eventId || post.id} />
+          <PostText
+            text={post.text}
+            detail={detail}
+            itemId={post.eventId || post.id}
+          />
         </div>
       )}
       {post.article &&
@@ -898,7 +928,11 @@ function PostCard({
       }
       onClick={(e) => {
         if (
-          e.target.closest("a,button,input,dialog,video,label,summary") ||
+          e.defaultPrevented ||
+          !e.currentTarget.contains(e.target) ||
+          e.target.closest(
+            "a,button,input,dialog,video,label,summary,select,textarea,[role=button]",
+          ) ||
           window.getSelection()?.toString()
         )
           return;
@@ -974,9 +1008,9 @@ function PostCard({
 }
 // Wait for a deliberate scroll. Short feeds and restored history keep a manual
 // pager, so a stalled or empty cursor cannot trigger a loop of requests.
-function MorePosts({ load, busy, error, restored }) {
+function MorePosts({ load, busy, error }) {
   const end = useRef(null);
-  const waitingForInput = useRef(restored);
+  const waitingForInput = useRef(true);
   useEffect(() => {
     if (busy || error) return;
     let timer;
@@ -990,7 +1024,13 @@ function MorePosts({ load, busy, error, restored }) {
       }
     };
     const intent = (event) => {
-      if (event.type === "keydown" && !["ArrowDown", "PageDown", "End", " "].includes(event.key)) return;
+      if (
+        event.type === "keydown" &&
+        !["ArrowUp", "PageUp", "ArrowDown", "PageDown", "End", " "].includes(
+          event.key,
+        )
+      )
+        return;
       waitingForInput.current = false;
       // At the physical end a downward wheel event need not scroll at all.
       if (event.type === "wheel" && event.deltaY > 0) nearEnd();
@@ -998,7 +1038,10 @@ function MorePosts({ load, busy, error, restored }) {
     const controller = new AbortController();
     if (waitingForInput.current)
       for (const type of ["wheel", "touchmove", "keydown", "pointerdown"])
-        window.addEventListener(type, intent, { passive: true, signal: controller.signal });
+        window.addEventListener(type, intent, {
+          passive: true,
+          signal: controller.signal,
+        });
     window.addEventListener("scroll", nearEnd, { passive: true });
     return () => {
       controller.abort();
@@ -1020,6 +1063,8 @@ function MorePosts({ load, busy, error, restored }) {
     </div>
   );
 }
+
+const FeedCard = memo(PostCard);
 
 function FeedResults({
   grid,
@@ -1050,26 +1095,27 @@ function FeedResults({
       first.view,
     );
   }, [endpoint, extra, marks, cleanup?.deleted, first.view]);
-  if (first.error) return <ErrorBox text={first.error} retry={retry} />;
-  if (!first.data) return <Loading />;
-  const combined = new Map(
-    [...first.data.posts, ...(extra?.posts || [])].map((p) => [
-      p.eventId || p.id,
-      { ...p, ...marks[p.id] },
-    ]),
-  );
-  const posts = [...combined.values()].filter(
-    (p) =>
-      !cleanup?.isRemoved(p.id) &&
-      (section === "likes"
-        ? p.liked
-        : section === "bookmarks"
-          ? p.bookmarked
-          : true),
-  );
-  const byId = new Map(posts.map((post) => [post.id, post]));
-  const cursor = extra ? extra.nextCursor : first.data.nextCursor;
-  const loadMore = async () => {
+  const removed = cleanup?.deleted;
+  const { posts, byId } = useMemo(() => {
+    const combined = new Map(
+      [...(first.data?.posts || []), ...(extra?.posts || [])].map((p) => [
+        p.eventId || p.id,
+        marks[p.id] ? { ...p, ...marks[p.id] } : p,
+      ]),
+    );
+    const posts = [...combined.values()].filter(
+      (p) =>
+        !removed?.has(p.id) &&
+        (section === "likes"
+          ? p.liked
+          : section === "bookmarks"
+            ? p.bookmarked
+            : true),
+    );
+    return { posts, byId: new Map(posts.map((post) => [post.id, post])) };
+  }, [first.data?.posts, extra, marks, removed, section]);
+  const cursor = extra ? extra.nextCursor : first.data?.nextCursor;
+  const loadMore = useCallback(async () => {
     if (!cursor || busy) return;
     setBusy(true);
     setMoreError("");
@@ -1090,7 +1136,13 @@ function FeedResults({
     } finally {
       setBusy(false);
     }
-  };
+  }, [endpoint, cursor, busy]);
+  const videoFeed = useMemo(
+    () => ({ posts, hasMore: !!cursor, loadMore, busy, moreError }),
+    [posts, cursor, loadMore, busy, moreError],
+  );
+  if (first.error) return <ErrorBox text={first.error} retry={retry} />;
+  if (!first.data) return <Loading />;
   const filtered = hasFilters(section, filters);
   const [title, info] = filtered
     ? ["没有匹配的帖子", "试试其他关键词，或放宽日期和内容类型。"]
@@ -1142,9 +1194,9 @@ function FeedResults({
         }
       >
         {posts.map((p) => (
-          <PostCard
+          <FeedCard
             tile={grid}
-            videoFeed={{ posts, hasMore: !!cursor, loadMore, busy, moreError }}
+            videoFeed={videoFeed}
             quote={byId.get(p.quoteId)}
             key={p.eventId || p.id}
             post={p}
@@ -1152,7 +1204,7 @@ function FeedResults({
         ))}
       </div>
       {cursor && (
-        <MorePosts key={cursor} load={loadMore} busy={busy} error={moreError} restored={first.restored} />
+        <MorePosts key={cursor} load={loadMore} busy={busy} error={moreError} />
       )}
     </>
   );

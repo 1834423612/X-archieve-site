@@ -4,13 +4,12 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import ArchiveVideo from "./ArchiveVideo";
-import { AuthorHover, AuthorLink } from "./AuthorCard";
+import { AuthorLink } from "./AuthorCard";
 import { clipKey, postAuthor, postByline, postEventUrl, RepostHeader } from "./Repost";
 import { downloadUrl, localMedia, mutate, dateLabel, useResource } from "./client";
 import {
   AuthorName,
   Avatar,
-  Loading,
   ErrorBox,
   UnavailableReply,
 } from "./Shared";
@@ -181,16 +180,106 @@ function MediaByline({ post, close, overlay }) {
   );
 }
 
-function PostPanel({ post, close, actions, collapsed }) {
+function ReplySkeleton() {
+  return (
+    <div
+      role="status"
+      aria-label="正在读取回复"
+      className="motion-safe:animate-pulse"
+    >
+      {[0, 1, 2].map((row) => (
+        <div
+          key={row}
+          aria-hidden="true"
+          className="flex gap-2 border-b border-line px-4 py-3"
+        >
+          <div className="size-10 shrink-0 rounded-full bg-line" />
+          <div className="flex-1 space-y-2 py-1">
+            <div className="h-3 w-2/5 rounded-full bg-outline/70" />
+            <div className="h-3 rounded-full bg-line" />
+            <div
+              className={
+                "h-3 rounded-full bg-line " + (row === 1 ? "w-1/2" : "w-3/4")
+              }
+            />
+          </div>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function PanelReply({ reply, close }) {
+  const { author, createdAt } = postByline(reply);
+  const name = (
+    <>
+      <b>
+        <AuthorName author={author} />
+      </b>
+      {author.handle && (
+        <span className="text-secondary"> @{author.handle}</span>
+      )}
+    </>
+  );
+  return (
+    <div className="relative flex gap-2 border-b border-line px-4 py-3 hover:bg-hover">
+      {author.id ? (
+        <AuthorLink
+          author={author}
+          onClick={close}
+          aria-label="查看作者主页"
+          className="relative z-10 h-fit shrink-0"
+        >
+          <Avatar author={author} />
+        </AuthorLink>
+      ) : (
+        <Avatar author={author} />
+      )}
+      <div className="min-w-0 flex-1 leading-5">
+        <div className="relative z-10 w-fit max-w-full">
+          <RepostHeader post={reply} compact onClick={close} />
+        </div>
+        <p className="truncate">
+          {author.id ? (
+            <AuthorLink
+              author={author}
+              onClick={close}
+              className="relative z-10 hover:[&_b]:underline"
+            >
+              {name}
+            </AuthorLink>
+          ) : (
+            name
+          )}
+          {createdAt && (
+            <span className="text-secondary"> · {dateLabel(createdAt)}</span>
+          )}
+        </p>
+        <Link
+          href={postEventUrl(reply)}
+          prefetch={false}
+          onClick={close}
+          dir="auto"
+          className="block whitespace-pre-wrap wrap-anywhere after:absolute after:inset-0"
+        >
+          {reply.text}
+          {!!reply.media?.length && (
+            <span className="block text-link">
+              查看 {reply.media.length} 项媒体
+            </span>
+          )}
+        </Link>
+      </div>
+    </div>
+  );
+}
+
+function PostPanelContent({ post, close, actions }) {
   const { data, error } = useResource(postEventUrl(post));
   const { createdAt } = postByline(post);
   const metrics = post.metrics || {};
   return (
-    <aside
-      hidden={collapsed}
-      aria-label="帖子和回复"
-      className="w-[350px] shrink-0 cursor-default overflow-y-auto overscroll-contain border-l border-line bg-canvas text-content motion-safe:transition-[translate,opacity] motion-safe:duration-200 motion-safe:ease-out motion-safe:starting:translate-x-4 motion-safe:starting:opacity-0"
-    >
+    <>
       <div className="border-b border-line px-4 pt-3">
         <RepostHeader post={post} onClick={close} compact />
         <div className="flex items-center gap-2">
@@ -247,7 +336,7 @@ function PostPanel({ post, close, actions, collapsed }) {
       {error ? (
         <ErrorBox text={error} />
       ) : !data ? (
-        <Loading />
+        <ReplySkeleton />
       ) : data.replies?.length ? (
         data.replies.map((reply) => {
           if (reply.unavailable)
@@ -258,40 +347,7 @@ function PostPanel({ post, close, actions, collapsed }) {
                 panel
               />
             );
-          const { author, createdAt } = postByline(reply);
-          return (
-            <Link
-              key={reply.id}
-              href={postEventUrl(reply)}
-              prefetch={false}
-              onClick={close}
-              className="flex gap-2 border-b border-line px-4 py-3 hover:bg-hover"
-            >
-              <AuthorHover author={author} className="h-fit shrink-0">
-                <Avatar author={author} />
-              </AuthorHover>
-              <div className="min-w-0 flex-1 leading-5">
-                <RepostHeader post={reply} compact embedded />
-                <p className="truncate">
-                  <AuthorHover author={author} as="b">
-                    <AuthorName author={author} />
-                  </AuthorHover>{" "}
-                  <span className="text-secondary">
-                    {author.handle && "@" + author.handle}
-                    {createdAt && " · " + dateLabel(createdAt)}
-                  </span>
-                </p>
-                <p dir="auto" className="whitespace-pre-wrap wrap-anywhere">
-                  {reply.text}
-                </p>
-                {!!reply.media?.length && (
-                  <span className="text-link">
-                    查看 {reply.media.length} 项媒体
-                  </span>
-                )}
-              </div>
-            </Link>
-          );
+          return <PanelReply key={reply.id} reply={reply} close={close} />;
         })
       ) : (
         <p className="px-4 py-6 text-center text-sm text-secondary">
@@ -303,7 +359,7 @@ function PostPanel({ post, close, actions, collapsed }) {
           仅展示前 500 条已归档回复。
         </p>
       )}
-    </aside>
+    </>
   );
 }
 
@@ -318,17 +374,23 @@ function Photograph({ item, zoom, toggle, dismiss, onTap }) {
     toggle();
   }
   function tap(e) {
-    if (dismissOutside(e) || !onTap || e.target.tagName !== "IMG") return;
+    if (dismissOutside(e) || e.target.tagName !== "IMG") return;
     const previous = lastTap.current;
-    if (
-      previous &&
-      e.timeStamp - previous.at < 300 &&
-      Math.hypot(e.clientX - previous.x, e.clientY - previous.y) < 28
-    ) {
+    // A click in the panel between two image clicks breaks a mouse double
+    // click. Touch browsers need their own timing when pinch zoom is enabled.
+    const mouse = e.nativeEvent.pointerType === "mouse";
+    const doubleTap = mouse
+      ? e.detail === 2
+      : previous &&
+        e.timeStamp - previous.at < 300 &&
+        Math.hypot(e.clientX - previous.x, e.clientY - previous.y) < 28;
+    if (doubleTap) {
       lastTap.current = null;
       return magnify(e);
     }
-    lastTap.current = { at: e.timeStamp, x: e.clientX, y: e.clientY };
+    lastTap.current = mouse
+      ? null
+      : { at: e.timeStamp, x: e.clientX, y: e.clientY };
     onTap();
   }
   const drag = useRef(null);
@@ -389,7 +451,6 @@ function Photograph({ item, zoom, toggle, dismiss, onTap }) {
       onLostPointerCapture={() => {
         drag.current = null;
       }}
-      onDoubleClick={onTap ? undefined : magnify}
       onClick={tap}
       onTouchEnd={dismissOutside}
       className={
@@ -777,7 +838,7 @@ export default function MediaViewer(view) {
   const router = useRouter();
   const { initial, close, post: origin } = view;
   const cleanup = useInlineCleanup();
-  const [hidden, setHidden] = useState(false);
+  const [controlsHidden, setHidden] = useState(false);
   const [more, setMore] = useState(false);
   const {
     index,
@@ -800,6 +861,7 @@ export default function MediaViewer(view) {
   const [desktop, setDesktop] = useState(() => matchMedia(wide).matches);
   const [collapsed, setCollapsed] = useState(false);
   const dialog = useRef(null);
+  const side = useRef(null);
   const startUrl = useRef(null);
   const closeRef = useRef(close);
   useLayoutEffect(() => {
@@ -811,7 +873,12 @@ export default function MediaViewer(view) {
   const url = localMedia(item.url);
   const panel = !!post && desktop;
   const pullToClose = !desktop && !video && url ? dismiss : null;
-  const controlsHidden = hidden && (!desktop || video);
+  // Swapping clips replaces the contents, never the panel. Keep its reading
+  // position when stepping between attachments of the same post.
+  const postKey = clipKey(post);
+  useLayoutEffect(() => {
+    if (side.current) side.current.scrollTop = 0;
+  }, [postKey]);
   const toggle = () => {
     setZoom((z) => !z);
     setHidden(false);
@@ -1113,14 +1180,10 @@ export default function MediaViewer(view) {
                       item={slide}
                       zoom={active && zoom}
                       {...{ toggle, dismiss }}
-                      onTap={
-                        !desktop
-                          ? () => {
-                              if (more) setMore(false);
-                              else setHidden((value) => !value);
-                            }
-                          : undefined
-                      }
+                      onTap={() => {
+                        if (more) setMore(false);
+                        else setHidden((value) => !value);
+                      }}
                     />
                   ) : active ? (
                     <ArchiveVideo
@@ -1204,9 +1267,11 @@ export default function MediaViewer(view) {
         </div>
         {dock ? (
           !video && dock
-        ) : controlsHidden ? null : actions ? (
+        ) : actions ? (
           <div
-            className="mx-auto flex w-full shrink-0 items-center justify-between px-4 pb-[env(safe-area-inset-bottom)] h-[calc(48px+env(safe-area-inset-bottom))] max-w-[390px] min-[900px]:max-w-[576px]"
+            inert={controlsHidden}
+            aria-hidden={controlsHidden}
+            className="mx-auto flex w-full shrink-0 items-center justify-between px-4 pb-[env(safe-area-inset-bottom)] h-[calc(48px+env(safe-area-inset-bottom))] max-w-[390px] min-[900px]:max-w-[576px] aria-hidden:opacity-0 motion-safe:transition-opacity motion-safe:duration-150"
             onClick={(e) => {
               if (e.target.closest('a[href^="/posts/"]')) dismiss(true);
             }}
@@ -1215,20 +1280,26 @@ export default function MediaViewer(view) {
           </div>
         ) : (
           item.alt && (
-            <p className="max-h-24 overflow-y-auto px-4 py-3 text-center text-sm wrap-anywhere">
+            <p aria-hidden={controlsHidden} className="max-h-24 overflow-y-auto px-4 py-3 text-center text-sm wrap-anywhere aria-hidden:invisible">
               {item.alt}
             </p>
           )
         )}
       </div>
       {panel && (
-        <PostPanel
-          key={clipKey(post)}
-          collapsed={collapsed || controlsHidden}
-          post={post}
-          close={() => dismiss(true)}
-          actions={sideActions}
-        />
+        <aside
+          ref={side}
+          hidden={collapsed}
+          aria-label="帖子和回复"
+          className="w-[350px] shrink-0 cursor-default overflow-y-auto overscroll-contain border-l border-line bg-canvas text-content [scrollbar-gutter:stable]"
+        >
+          <PostPanelContent
+            key={postKey}
+            post={post}
+            close={() => dismiss(true)}
+            actions={sideActions}
+          />
+        </aside>
       )}
     </dialog>
   );

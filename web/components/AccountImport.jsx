@@ -4,11 +4,12 @@ import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { api, mutate, dateLabel, queryPath, useResource, viewerUrl } from "./client";
 import { useSession } from "./SessionGate";
+import { ProfilePreferences } from "./AccountIdentity";
 import { inspectArchive, sendArchive } from "./x-export.mjs";
 import Icon from "./Icon";
 import { button, field, muted, panel, primary, smallHeading } from "./styles";
 
-function Bindings({ user, onChange }) {
+function Bindings({ user, onChange, imports }) {
   const { refreshSession } = useSession();
   const [value, setValue] = useState("");
   const [data, setData] = useState(null);
@@ -36,6 +37,7 @@ function Bindings({ user, onChange }) {
       setMessage(result.message);
       setData(result);
       if (body.handle) setValue("");
+      refresh((n) => n + 1);
       refreshSession();
       onChange?.();
     } catch (e) {
@@ -72,6 +74,9 @@ function Bindings({ user, onChange }) {
           : "管理员批准后才会关联或抓取这个账号。"}
         绑定仅用于整理归档，不能登录 X 或证明账号所有权。
       </p>
+      <ProfilePreferences
+        version={[imports, revision, user.xProfile?.uid, user.xProfile?.avatar]}
+      />
       <form
         className="flex items-end gap-2"
         onSubmit={(e) => {
@@ -107,15 +112,21 @@ function Bindings({ user, onChange }) {
           key={item.id}
           className="flex items-center justify-between gap-2 border-t border-line pt-3 text-sm"
         >
-          <strong>@{item.handle}</strong>
+          <strong className="min-w-0 wrap-anywhere">@{item.handle}</strong>
           {item.uid && item.state === "approved" ? (
-            <Link
-              href={"/authors/" + item.uid}
-              prefetch={false}
-              className="text-link"
-            >
-              查看归档
-            </Link>
+            <span className="flex shrink-0 items-center gap-3">
+              <span className={muted}>
+                {user.xProfile?.uid === item.uid && user.xProfile.source === "binding"
+                  ? "当前绑定" : "已保存"}
+              </span>
+              <Link
+                href={"/authors/" + item.uid}
+                prefetch={false}
+                className="text-link"
+              >
+                查看归档
+              </Link>
+            </span>
           ) : (
             <span className={muted}>
               {
@@ -123,7 +134,7 @@ function Bindings({ user, onChange }) {
                   pending: "等待管理员审批",
                   approved:
                     item.availability === "restricted"
-                      ? "已绑定 · 查看受保护归档需授权"
+                      ? "已保存 · 查看受保护归档需授权"
                       : item.availability === "failed"
                         ? "关联失败，请联系管理员恢复任务"
                         : "已批准，等待入库",
@@ -241,7 +252,7 @@ function Uploader({ onImported }) {
       );
       if (signal.aborted) return;
       setNotice(
-        "已绑定 @" +
+        "已导入 @" +
           preview.account.handle +
           "。新增 " +
           result.added +
@@ -582,7 +593,7 @@ export default function AccountImport({ user, onChange }) {
   const [library, setLibrary] = useState({ uid: "", revision: 0 });
   return (
     <>
-      <Bindings user={user} onChange={onChange} />
+      <Bindings user={user} onChange={onChange} imports={library.revision} />
       <Uploader
         onImported={(uid) => {
           setLibrary((previous) => ({ uid, revision: previous.revision + 1 }));

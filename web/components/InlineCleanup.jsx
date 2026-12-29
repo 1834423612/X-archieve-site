@@ -6,6 +6,7 @@ import {
   useEffect,
   useLayoutEffect,
   useRef,
+  useMemo,
   useState,
 } from "react";
 import { useRouter } from "next/navigation";
@@ -40,7 +41,7 @@ export function InlineCleanupProvider(props) {
   return admin ? <AdminCleanup {...props} /> : props.children;
 }
 
-function AdminCleanup({ children, focusedId, onRemoved }) {
+function AdminCleanup({ children, focusedId, onRemoved, scope }) {
   const [selected, select] = useState(new Map());
   const [deleted, setDeleted] = useState(new Set());
   const [reviewing, setReview] = useState(null);
@@ -48,6 +49,16 @@ function AdminCleanup({ children, focusedId, onRemoved }) {
   const anchor = useRef(null);
   const router = useRouter();
   const cancel = () => select(new Map());
+  const current = useRef(scope);
+  useLayoutEffect(() => {
+    if (current.current === scope) return;
+    current.current = scope;
+    select(new Map());
+    setDeleted(new Set());
+    setReview(null);
+    announce("");
+    anchor.current = null;
+  }, [scope]);
   useEffect(() => {
     if (!notice) return;
     const timeout = setTimeout(() => announce(""), 3500);
@@ -124,19 +135,22 @@ function AdminCleanup({ children, focusedId, onRemoved }) {
       else router.replace("/");
     }
   }
-  const cleanup = {
-    active: selected.size > 0,
-    count: selected.size,
-    reviewing: !!reviewing,
-    has: (id) => selected.has(id),
-    isRemoved: (id) => deleted.has(id),
-    deleted,
-    addPosts,
-    toggle,
-    review,
-    removed,
-    cancel,
-  };
+  const cleanup = useMemo(
+    () => ({
+      active: selected.size > 0,
+      count: selected.size,
+      reviewing: !!reviewing,
+      has: (id) => selected.has(id),
+      isRemoved: (id) => deleted.has(id),
+      deleted,
+      addPosts,
+      toggle,
+      review,
+      removed,
+      cancel,
+    }),
+    [selected, deleted, reviewing, focusedId, onRemoved, router, scope],
+  );
   return (
     <Context.Provider value={cleanup}>
       {children}
@@ -144,6 +158,7 @@ function AdminCleanup({ children, focusedId, onRemoved }) {
         <div className="pointer-events-none fixed inset-x-0 bottom-[calc(5.5rem+env(safe-area-inset-bottom))] z-40 flex justify-center px-3 min-[680px]:bottom-6">
           <div
             role="group"
+            aria-live="polite"
             aria-label="已选帖子"
             className="pointer-events-auto flex min-h-14 w-full max-w-[430px] items-center justify-between gap-1 rounded-full border border-outline bg-canvas px-2 shadow-lg"
           >
@@ -226,13 +241,14 @@ export function PostCleanupButton({ post, quoted = false }) {
         "inline-flex size-9 shrink-0 items-center justify-center rounded-full motion-safe:transition-colors pointer-coarse:size-10 " +
         (quoted ? "absolute right-1.5 top-1.5 " : "-my-2 -mr-1 ") +
         (cleanup.active
-          ? "text-link hover:bg-accent/10"
+          ? checked
+            ? "bg-link text-canvas hover:brightness-90"
+            : "text-link hover:bg-accent/10"
           : "text-secondary hover:bg-danger/10 hover:text-danger")
       }
       onClick={(e) => {
         e.stopPropagation();
-        if (cleanup.active) cleanup.toggle(post);
-        else cleanup.review(post);
+        cleanup.toggle(post);
       }}
     >
       <Icon

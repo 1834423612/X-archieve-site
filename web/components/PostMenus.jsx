@@ -11,7 +11,7 @@ import { mutate } from "./client";
 import { iconButton } from "./styles";
 
 export const actionIcon =
-  "inline-flex size-9 shrink-0 items-center justify-center rounded-full transition-colors duration-200 hover:bg-accent/10 hover:text-accent focus-visible:bg-accent/10 focus-visible:text-accent";
+  "inline-flex size-9 shrink-0 items-center justify-center rounded-full transition-colors duration-200 hover:bg-accent/10 hover:text-accent focus-visible:bg-accent/10 focus-visible:text-accent aria-expanded:bg-accent/10 aria-expanded:text-accent";
 export const menuItem =
   "flex min-h-12 w-full items-center gap-3 px-4 py-3 text-left text-[15px] leading-5 font-bold transition-colors duration-200 hover:bg-hover focus-visible:-outline-offset-2 sm:min-h-11";
 
@@ -82,7 +82,7 @@ export function PostPopover({
     if (mode === "pinned") {
       el.showModal();
       if (preview)
-        el.querySelector('a[href^="/authors/"]')?.focus({
+        el.querySelector("[data-profile-action]")?.focus({
           preventScroll: true,
         });
     }
@@ -98,17 +98,18 @@ export function PostPopover({
       const x = preview
         ? anchor.left + (anchor.width - width) / 2
         : anchor.right - width;
-      const y = preview ? anchor.bottom + 10 : anchor.top;
-      const roomAbove = anchor.top - 18;
+      // Keep the trigger visible on both sides. A menu that covers its own
+      // button makes the first choice look like a second, displaced trigger.
+      const gap = preview ? 10 : 4;
+      const y = anchor.bottom + gap;
+      const roomAbove = anchor.top - gap - 8;
       const roomBelow = innerHeight - y - 8;
-      // Keep the anchor exposed, even with a long bio on a short screen.
-      const up = preview
-        ? roomBelow < 440 && roomAbove > roomBelow
-        : el.offsetHeight > roomBelow && anchor.bottom - el.offsetHeight >= 8;
-      if (preview && matchMedia("(min-width: 640px)").matches)
-        el.style.maxHeight = Math.max(96, up ? roomAbove : roomBelow) + "px";
+      const up =
+        roomAbove > roomBelow && roomBelow < (preview ? 440 : el.scrollHeight);
+      if (matchMedia("(min-width: 640px)").matches)
+        el.style.maxHeight = Math.max(48, up ? roomAbove : roomBelow) + "px";
       const height = el.offsetHeight;
-      const above = preview ? anchor.top - height - 10 : anchor.bottom - height;
+      const above = anchor.top - height - gap;
       el.style.setProperty(
         "--menu-start",
         up ? "inset(100% 0 0)" : "inset(0 0 100%)",
@@ -166,7 +167,7 @@ export function PostPopover({
       onPointerEnter={() => clearTimeout(timer.current)}
       onPointerLeave={leave}
       onClick={(e) => {
-        if (preview) e.stopPropagation();
+        e.stopPropagation();
         if (e.target !== panel.current) return;
         const b = e.currentTarget.getBoundingClientRect();
         if (

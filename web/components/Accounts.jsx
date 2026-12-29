@@ -5,11 +5,12 @@ import { useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
 import { dateLabel, mutate, useResource } from "./client";
 import { useSession } from "./SessionGate";
+import { AccountAvatar, AccountLabel } from "./AccountIdentity";
 import { ArchiveDialog } from "./ArchiveDialog";
 import { useViewState } from "./useViewMemory";
 import { switchTab } from "./reading-position";
 import { Composer } from "./Navigation";
-import { ErrorBox, Loading } from "./Shared";
+import { AuthorIdentity, ErrorBox, Loading } from "./Shared";
 import Icon from "./Icon";
 import { button, iconButton, primary, textButton } from "./styles";
 
@@ -20,23 +21,6 @@ const permissions = [
   ["canDeleteMedia", "删除媒体", "仅从该用户的个人归档移除媒体"],
   ["canViewProtected", "查看受保护归档", "仅限已关联的受保护账号和帖子"],
 ];
-
-function Identity({ user, pending = 0 }) {
-  return (
-    <>
-      <span aria-hidden="true" className="grid size-10 shrink-0 place-items-center rounded-full bg-content/10 text-lg font-bold uppercase">
-        {user.username[0]}
-      </span>
-      <span className="min-w-0 grow">
-        <b className="block break-all">{user.username}</b>
-        <span className="block text-[13px] leading-5 text-secondary">
-          {user.role === "admin" ? "管理员" : "普通用户"}
-          {pending > 0 && <span className="ml-2 font-semibold text-link">{pending} 项待审批</span>}
-        </span>
-      </span>
-    </>
-  );
-}
 
 function revealCurrent(node) {
   if (node?.offsetWidth) node.scrollIntoView({ block: "nearest" });
@@ -90,7 +74,10 @@ function Directory({ id, revision, refresh }) {
               const href = "/users/" + user.id;
               const active = String(user.id) === id;
               return (
-                <li key={user.id}>
+                <li key={user.id} className="relative">
+                  <span className="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2">
+                    <AccountAvatar account={user} linked />
+                  </span>
                   <Link href={href} prefetch={false} aria-label={"管理用户 " + user.username}
                     aria-current={active ? "page" : undefined}
                     ref={active ? revealCurrent : undefined}
@@ -98,8 +85,8 @@ function Directory({ id, revision, refresh }) {
                       e.preventDefault();
                       switchTab(router, href, false, "users");
                     }}
-                    className="flex items-center gap-3 rounded-xl px-3 py-2.5 hover:bg-hover aria-[current=page]:bg-content/[.07] motion-safe:transition-colors">
-                    <Identity user={user} pending={pending[user.id]} />
+                    className="flex items-center gap-3 rounded-xl py-2.5 pr-3 pl-16 hover:bg-hover aria-[current=page]:bg-content/[.07] motion-safe:transition-colors">
+                    <AccountLabel account={user} pending={pending[user.id]} />
                     <Icon icon="lucide:chevron-right" size={17} className="shrink-0 text-secondary" />
                   </Link>
                 </li>
@@ -146,7 +133,7 @@ function UserRole({ target, disabled, change }) {
   );
 }
 
-function Permissions({ initial, disabled, busy, setBusy }) {
+function Permissions({ initial, disabled, busy, setBusy, refresh }) {
   const [user, setUser] = useState(initial);
   const [error, setError] = useState("");
   async function save(name) {
@@ -156,6 +143,7 @@ function Permissions({ initial, disabled, busy, setBusy }) {
     try {
       const result = await mutate("/auth/users/" + user.id, "PATCH", { [name]: !user[name] });
       setUser(result.user);
+      if (name === "canViewProtected") refresh();
     } catch (e) {
       setError(e.message);
     } finally {
@@ -188,9 +176,8 @@ function Permissions({ initial, disabled, busy, setBusy }) {
   );
 }
 
-function UserDetails({ id, refresh }) {
+function UserDetails({ id, revision, refresh }) {
   const router = useRouter();
-  const [revision, reload] = useState(0);
   const detail = useResource("/auth/users/" + id, revision, true);
   const [deciding, setDeciding] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -210,7 +197,6 @@ function UserDetails({ id, refresh }) {
       setError(e.message);
     } finally {
       // Re-read this user's role, grants and bindings even after a conflict.
-      reload((v) => v + 1);
       refresh();
     }
   }
@@ -235,11 +221,12 @@ function UserDetails({ id, refresh }) {
           <Icon icon="lucide:x" />
         </Link>
       </header>
-      {detail.error ? <ErrorBox text={detail.error} retry={() => reload((n) => n + 1)} /> :
+      {detail.error ? <ErrorBox text={detail.error} retry={refresh} /> :
         !data ? <Loading /> : (
           <>
             <div className="flex flex-wrap items-center gap-3 border-b border-line px-5 py-4">
-              <Identity user={data.user} />
+              <AccountAvatar account={data.user} linked />
+              <AccountLabel account={data.user} />
               {data.createdAt && <span className="text-[13px] text-secondary">{dateLabel(data.createdAt)} 注册</span>}
             </div>
             <UserRole target={data.user} disabled={disabled}
@@ -247,7 +234,7 @@ function UserDetails({ id, refresh }) {
             {error && <ErrorBox text={error} />}
             {message && <p role="status" className="px-5 py-2 text-sm text-link">{message}</p>}
             <Permissions key={data.user.role} initial={data.user}
-              disabled={disabled} busy={saving} setBusy={setSaving} />
+              disabled={disabled} busy={saving} setBusy={setSaving} refresh={refresh} />
             <section className="border-t border-line py-4" aria-label="绑定申请">
               <h3 className="px-5 text-lg font-bold">X 账号绑定申请</h3>
               <p className="px-5 pt-1 pb-2 text-[13px] leading-5 text-secondary">
@@ -285,12 +272,15 @@ function UserDetails({ id, refresh }) {
 }
 
 export function Users({ id }) {
-  const [revision, reload] = useState(0);
+  const { user } = useSession();
+  const [version, reload] = useState(0);
+  // Settings can change this viewer's identity while the directory stays open.
+  const revision = [version, user.xProfile];
   const refresh = () => reload((n) => n + 1);
   return (
     <div className="min-[920px]:grid min-[920px]:grid-cols-[280px_minmax(0,1fr)]">
       <Directory {...{ id, revision, refresh }} />
-      {id ? <UserDetails key={id} id={id} refresh={refresh} /> : (
+      {id ? <UserDetails key={id} id={id} revision={revision} refresh={refresh} /> : (
         <div className="hidden h-dvh items-center justify-center px-5 min-[920px]:flex">
           <div className="max-w-72">
             <h2 className="text-3xl font-extrabold">选择用户</h2>
@@ -321,40 +311,104 @@ export function MyCaptures({ revision, done }) {
   }, [data]);
   return (
     <>
-      {capture ? <Composer embedded done={done} /> : (
+      {capture ? (
+        <Composer embedded done={done} />
+      ) : (
         <p className="border-b border-line px-4 py-4 text-sm text-secondary">
           当前账号未开通抓取权限。你仍可
-          <Link href="/account-import" className={textButton}>绑定 X 账号并导入自己的数据</Link>。
+          <Link href="/account-import" className={textButton}>
+            绑定 X 账号并导入自己的数据
+          </Link>
+          。
         </p>
       )}
       <div className="flex items-center justify-between border-b border-line px-4 py-2">
         <h2 className="text-lg font-bold">我的归档请求</h2>
-        <button className={iconButton} aria-label="刷新我的抓取" onClick={refresh}>
+        <button
+          className={iconButton}
+          aria-label="刷新我的抓取"
+          onClick={refresh}
+        >
           <Icon icon="lucide:refresh-cw" size={17} />
         </button>
       </div>
-      {error ? <ErrorBox text={error} retry={refresh} /> : !data ? <Loading /> : data.items.length ? (
+      {error ? (
+        <ErrorBox text={error} retry={refresh} />
+      ) : !data ? (
+        <Loading />
+      ) : data.items.length ? (
         <ul className="divide-y divide-line border-b border-line">
-          {data.items.map(({ kind, target, state, uid }) => {
+          {data.items.map(({ kind, target, state, uid, author }) => {
             const account = kind === "handle";
             const label = account ? "@" + target : "帖子 " + target;
-            const href = account ? uid && "/authors/" + encodeURIComponent(uid) : "/posts/" + encodeURIComponent(target);
+            const href = account
+              ? uid && "/authors/" + encodeURIComponent(uid)
+              : "/posts/" + encodeURIComponent(target);
             return (
-              <li key={kind + ":" + target} className="flex items-center gap-3 px-4 py-3">
-                <span className="grid size-10 shrink-0 place-items-center rounded-full bg-surface text-secondary">
-                  <Icon icon={account ? "lucide:user-round" : "lucide:file-text"} />
-                </span>
-                <div className="min-w-0 flex-1 break-all font-semibold">
-                  {state === "linked" && href ? <Link className="hover:underline" href={href}>{label}</Link> : label}
-                </div>
-                <span className={"shrink-0 text-sm " + (state === "failed" ? "text-danger" : "text-secondary")}>
-                  {{ pending: "关联中", linked: "已关联", failed: "关联失败", restricted: "受保护 · 需管理员授权" }[state]}
+              <li
+                key={kind + ":" + target}
+                className="flex items-center gap-3 px-4 py-3"
+              >
+                {account || (author && state === "linked") ? (
+                  <AuthorIdentity
+                    author={state === "linked" ? author : null}
+                    handle={account ? target : undefined}
+                    href={
+                      state === "linked" && uid
+                        ? "/authors/" + encodeURIComponent(uid)
+                        : undefined
+                    }
+                  >
+                    {!account && (
+                      <Link
+                        prefetch={false}
+                        className="text-sm text-link hover:underline"
+                        href={href}
+                      >
+                        {label}
+                      </Link>
+                    )}
+                  </AuthorIdentity>
+                ) : (
+                  <>
+                    <span className="grid size-10 shrink-0 place-items-center rounded-full bg-surface text-secondary">
+                      <Icon icon="lucide:file-text" />
+                    </span>
+                    <div className="min-w-0 flex-1 break-all font-semibold">
+                      {state === "linked" && href ? (
+                        <Link className="hover:underline" href={href}>
+                          {label}
+                        </Link>
+                      ) : (
+                        label
+                      )}
+                    </div>
+                  </>
+                )}
+                <span
+                  className={
+                    "shrink-0 text-sm " +
+                    (state === "failed" ? "text-danger" : "text-secondary")
+                  }
+                >
+                  {
+                    {
+                      pending: "关联中",
+                      linked: "已关联",
+                      failed: "关联失败",
+                      restricted: "受保护 · 需管理员授权",
+                    }[state]
+                  }
                 </span>
               </li>
             );
           })}
         </ul>
-      ) : <p className="px-4 py-9 text-center text-secondary">还没有提交过账号或帖子</p>}
+      ) : (
+        <p className="px-4 py-9 text-center text-secondary">
+          还没有提交过账号或帖子
+        </p>
+      )}
     </>
   );
 }

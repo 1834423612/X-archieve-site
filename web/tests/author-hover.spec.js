@@ -117,7 +117,7 @@ test("回复昵称和头像共用资料卡，读取失败只显示当前作者�
   const requests = await mock(page);
   await page.goto("/posts/101");
   const row = page.locator('article[data-post-id="102"]');
-  const name = row.getByRole("button", { name: /旅人的作者资料/ });
+  const name = row.getByRole("link", { name: /旅人/ });
   await name.hover();
   await expect(card(page)).toBeVisible();
   await expect.poll(() => requests).toContain("/api/accounts/74");
@@ -129,7 +129,7 @@ test("回复昵称和头像共用资料卡，读取失败只显示当前作者�
   await page.keyboard.press("Escape");
   await expect(card(page)).toHaveCount(0);
   await name.focus();
-  await name.press("Enter");
+  await name.press("ArrowDown");
   await expect(card(page)).toBeVisible();
   await expect(card(page).locator(":focus")).toHaveCount(1);
   await page.keyboard.press("Escape");
@@ -212,13 +212,13 @@ test.describe("触屏", () => {
     isMobile: true,
     viewport: { width: 390, height: 844 },
   });
-  test("轻触昵称打开原有底部面板，轻触头像直接前往资料", async ({ page }) => {
+  test("轻触昵称直接前往资料，轻触头像直接前往资料", async ({ page }) => {
     await mock(page);
     await page.goto("/");
     const row = page.getByRole("article");
-    await row.getByRole("button", { name: "山野日记的作者资料" }).tap();
-    await expect(card(page)).toBeVisible();
-    await card(page).getByRole("button", { name: "关闭作者资料" }).tap();
+    await row.getByRole("link", { name: "山野日记",exact:true }).tap();
+    await expect(page).toHaveURL(/\/authors\/73$/);
+    await page.goBack();
     await expect(card(page)).toHaveCount(0);
     await row.getByRole("link", { name: "查看作者主页" }).tap();
     await expect(page).toHaveURL(/\/authors\/73$/);

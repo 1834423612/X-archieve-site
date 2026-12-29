@@ -350,7 +350,7 @@ for (const width of [360, 1440]) {
       await page.goto("/authors/10");
       await expect(main.locator("h1").locator(locks)).toBeVisible();
       const original = main.locator("article").first();
-      const button = original.getByRole("button", { name: /作者资料/ });
+      const button = original.getByRole("link", { name: /受保护账号/ }).first();
       await expect(button).toHaveAccessibleName(/受保护账号/);
       const icon = button.locator(locks);
       await expect(icon.locator("svg")).toBeVisible();
@@ -367,9 +367,10 @@ for (const width of [360, 1440]) {
         reposted.getByLabel("查看引用的帖子").locator(locks),
       ).toBeVisible();
       await expect(
-        reposted.getByRole("button", { name: /作者资料/ }).locator(locks),
+        reposted.getByRole("link", {name:"公开账号",exact:true}).locator(locks),
       ).toHaveCount(0);
-      await button.click();
+      await expect(reposted.getByRole("link", {name:"公开账号",exact:true})).toBeVisible();
+      await button.press("ArrowDown");
       await expect(
         page.getByRole("dialog").locator("h3").locator(locks),
       ).toBeVisible();

@@ -1,5 +1,6 @@
 import "./reader.css";
 import { cookies } from "next/headers";
+import ReaderFrame from "../components/ReaderFrame";
 import SessionGate from "../components/SessionGate";
 
 export const metadata = {
@@ -24,7 +25,7 @@ export default async function Layout({ children }) {
     >
       {/* Browser extensions can add attributes before hydration. Only the
           static body wrapper is exempt, descendants keep normal checks. */}
-      <body suppressHydrationWarning><SessionGate>{children}</SessionGate></body>
+      <body suppressHydrationWarning><SessionGate><ReaderFrame>{children}</ReaderFrame></SessionGate></body>
     </html>
   );
 }

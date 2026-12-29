@@ -309,11 +309,17 @@ test("提交后未收到确认会解除操作锁并保留输入，只重新查�
   const input = page.getByRole("textbox", { name: "帖子链接或账号" });
   await input.fill("@archived");
   await input.press("Control+Enter");
-  await expect(input).toBeDisabled();
+  await page.getByRole("button",{name:"确认加入队列"}).click();
+  await expect(page.getByRole("button",{name:"提交中…"})).toBeDisabled();
   await page.clock.fastForward(30_000);
-  await expect(input).toBeDisabled();
+  await expect(page.getByRole("button",{name:"提交中…"})).toBeDisabled();
   live.jobs = [sample(92)];
   await page.clock.fastForward(100_000);
+  // Preserve the per-account choices on a missing acknowledgement. The user
+  // can inspect the queue without resubmitting, then reopen the original text.
+  await expect(page.getByRole("button", { name: "确认加入队列" })).toBeEnabled();
+  await expect(page.getByText(/操作结果未确认/)).toBeVisible();
+  await page.getByRole("button", { name: "返回编辑" }).click();
   await expect(input).toBeEnabled();
   await expect(input).toHaveValue("@archived");
   await expect(page.getByText(/操作结果未确认/)).toBeVisible();

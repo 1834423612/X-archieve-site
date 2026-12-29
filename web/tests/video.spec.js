@@ -537,7 +537,7 @@ test("信息流全屏和媒体查看器共用声音设置，退出全屏恢复�
   await expect(video).toHaveJSProperty("muted", true);
 });
 
-test("桌面视频单击收起侧栏并保留暂停，双击以播放器中心为界，切片取消待定单击", async ({
+test("桌面视频单击只收起控件并保留暂停，双击以播放器中心为界，切片取消待定单击", async ({
   page,
 }) => {
   const inline = (await feed(page)).first();
@@ -557,14 +557,16 @@ test("桌面视频单击收起侧栏并保留暂停，双击以播放器中心�
   await expect(video).toHaveJSProperty("currentTime", 12);
   await expect(panel).toBeVisible();
   await video.click({ position });
-  await expect(panel).toBeHidden();
   await expect(controls).toHaveCSS("opacity", "0");
+  await expect(panel).toBeVisible();
+  expect(await video.boundingBox()).toEqual(rect);
   await video.hover();
   await video.dblclick({ position: { x: 90, y: 210 } });
   await expect(video).toHaveJSProperty("currentTime", 2);
   await expect(video).toHaveJSProperty("paused", true);
   await expect(controls).toHaveCSS("opacity", "0");
   await video.click();
+  await expect(controls).toHaveCSS("opacity", "1");
   await expect(panel).toBeVisible();
   await video.click();
   await viewer.getByRole("button", { name: "下一个视频" }).click();

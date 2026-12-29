@@ -1,6 +1,7 @@
 "use client";
 
 import Link from "next/link";
+import { CapturePlan, planFor } from "./CapturePlan";
 import { useRouter } from "next/navigation";
 import { useLayoutEffect, useRef, useState } from "react";
 import { useInlineCleanup } from "./InlineCleanup";
@@ -369,7 +370,7 @@ export function Navigation({ section, open }) {
             </span>
           </button>
         )}
-        <div className="mt-auto w-full pt-3 pb-2">
+        <div className="mt-auto w-full shrink-0 pt-3 pb-2">
           <AccountTrigger open={open} placement="rail" />
         </div>
       </aside>
@@ -534,6 +535,7 @@ export function Drawer({ section, open, close }) {
 export function Composer({ modal = false, embedded = false, done }) {
   const { user, admin } = useSession();
   const [text, setText] = useState("");
+  const [plan, setPlan] = useState(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const box = useRef(null);
@@ -551,10 +553,19 @@ export function Composer({ modal = false, embedded = false, done }) {
           return setError("没有抓取账号权限，请只提交帖子链接。");
       }
     }
+    try {
+      setError("");
+      setPlan(planFor(text));
+    } catch (err) {
+      setError(err.message);
+    }
+  }
+  async function confirm(payload) {
+    if (busy) return;
     setBusy(true);
     setError("");
     try {
-      const data = await mutate("/crawl", "POST", { text: text.trim() });
+      const data = await mutate("/crawl", "POST", payload);
       const skipped = data.duplicates - (data.linked || 0);
       const result = [
         data.queued && "已加入 " + data.queued + " 个抓取任务",
@@ -566,6 +577,7 @@ export function Composer({ modal = false, embedded = false, done }) {
         .filter(Boolean)
         .join("，");
       setText("");
+      setPlan(null);
       done(result || "已处理");
     } catch (err) {
       setError(err.message);
@@ -584,8 +596,26 @@ export function Composer({ modal = false, embedded = false, done }) {
             (embedded ? "" : "max-[679px]:hidden"))
       }
     >
-      <AccountAvatar account={user} />
-      <div className="min-w-0 flex-1">
+      {plan && (
+        <div className="min-w-0 flex-1">
+          <CapturePlan
+            rows={plan}
+            busy={busy}
+            cancel={() => {
+              setPlan(null);
+              setError("");
+            }}
+            onConfirm={confirm}
+          />
+          {error && (
+            <p role="alert" className="text-sm text-danger">
+              {error}
+            </p>
+          )}
+        </div>
+      )}
+      {!plan && <AccountAvatar account={user} />}
+      <div hidden={!!plan} className="min-w-0 flex-1">
         <textarea
           ref={box}
           rows={modal ? 4 : 1}

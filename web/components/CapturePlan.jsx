@@ -1,0 +1,396 @@
+"use client";
+import { useEffect, useState } from "react";
+import { AuthorIdentity } from "./Shared";
+import { api, mutate } from "./client";
+import { ArchiveDialog } from "./ArchiveDialog";
+import Icon from "./Icon";
+import { primary, textButton } from "./styles";
+
+const fields = {
+  original: "原创",
+  reply: "回复",
+  repost: "转帖",
+  comments: "评论",
+};
+
+function entry(line, i) {
+  let handle = line.trim().replace(/^@/, "");
+  let post;
+  if (!/^\w{1,15}$/.test(handle)) {
+    try {
+      const url = new URL(/^https:\/\//i.test(line) ? line : "https://" + line);
+      const match = url.pathname.match(
+        /^\/(@?\w{1,15}|i\/web)(?:\/(?:status(?:es)?\/([1-9]\d{0,31})(?:\/(?:photo|video)\/[1-4])?|with_replies|reposts|media|articles|highlights|photo|header_photo))?\/?$/,
+      );
+      if (
+        !match ||
+        !/^(?:(?:www|mobile)\.)?(?:x|twitter)\.com$/.test(url.host) ||
+        url.username ||
+        url.password ||
+        /[\s\\]/.test(line)
+      )
+        throw new Error();
+      handle = match[1].replace(/^@/, "");
+      post = match[2];
+    } catch {
+      throw Error(
+        "第 " + (i + 1) + " 行格式有误，请检查链接或用户名。整批尚未提交。",
+      );
+    }
+  }
+  return {
+    line,
+    handle,
+    post,
+    key: post ? "post:" + post : "@" + handle.toLowerCase(),
+  };
+}
+
+export function planFor(text) {
+  const lines = text
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  if (lines.length > 50) throw Error("每批最多 50 项。");
+  return lines.map(entry);
+}
+
+export function CapturePlan({ rows, busy, onConfirm, cancel }) {
+  const [authors, setAuthors] = useState({});
+  const [options, setOptions] = useState({});
+  const [error, setError] = useState("");
+  const unique = [...new Map(rows.map((r) => [r.key, r])).values()];
+  useEffect(() => {
+    const controller = new AbortController();
+    const pending = [...new Map(rows.map((r) => [r.key, r])).values()];
+    async function fetchNext() {
+      while (pending.length && !controller.signal.aborted) {
+        const row = pending.shift();
+        let author = null;
+        try {
+          const result = await api("/crawl/preview", {
+            method: "POST",
+            body: JSON.stringify({ text: row.line.split(/[?#]/)[0] }),
+            signal: AbortSignal.any([
+              controller.signal,
+              AbortSignal.timeout(8000),
+            ]),
+          });
+          author = result.author ?? null;
+        } catch {
+          /* An unavailable profile must not prevent submitting the original link. */
+        }
+        if (!controller.signal.aborted)
+          setAuthors((a) => ({ ...a, [row.key]: author }));
+      }
+    }
+    fetchNext();
+    fetchNext();
+    return () => controller.abort();
+  }, [rows]);
+
+  function enabled(row, field) {
+    return options[row.key]?.[field] !== false;
+  }
+  function change(list, field, checked) {
+    setError("");
+    setOptions((prev) => {
+      const next = { ...prev };
+      for (const row of list)
+        next[row.key] = { ...prev[row.key], [field]: checked };
+      return next;
+    });
+  }
+  const selected = unique.filter((row) => enabled(row, "selected"));
+  function toggle(list, field, label) {
+    const checked = list.length > 0 && list.every((row) => enabled(row, field));
+    return (
+      <label
+        key={field}
+        className="inline-flex min-h-9 cursor-pointer items-center gap-1.5 whitespace-nowrap text-sm"
+      >
+        <input
+          type="checkbox"
+          disabled={busy || !list.length}
+          className="size-4 accent-accent"
+          checked={checked}
+          ref={(input) => {
+            if (input)
+              input.indeterminate =
+                !checked && list.some((row) => enabled(row, field));
+          }}
+          onChange={() => change(list, field, !checked)}
+        />
+        {label}
+      </label>
+    );
+  }
+  function confirm() {
+    const chosen = rows.filter((r) => enabled(r, "selected"));
+    const strategies = chosen.map((row) =>
+      Object.fromEntries(
+        Object.keys(fields)
+          .filter((key) => !enabled(row, key))
+          .map((key) => [key, false]),
+      ),
+    );
+    if (
+      strategies.some(
+        (p) => p.original === false && p.reply === false && p.repost === false,
+      )
+    )
+      return setError("每个账号至少选择一种帖子类型，或取消勾选该账号。");
+    const payload = { text: chosen.map((row) => row.line).join("\n") };
+    if (strategies.some((p) => Object.keys(p).length))
+      payload.strategies = strategies;
+    onConfirm(payload);
+  }
+  const columns = Object.entries(fields);
+  return (
+    <section aria-label="抓取选项" className="min-w-0 flex-1 py-2">
+      <div className="flex flex-wrap items-center justify-between gap-x-3">
+        <b className="text-[17px]">抓取选项</b>
+        {toggle(
+          unique,
+          "selected",
+          "全选（" + selected.length + "/" + unique.length + "）",
+        )}
+      </div>
+      <p className="text-[13px] text-secondary">
+        回复是作者回复别人的帖子。评论是帖子下的讨论。已有归档直接关联，保留原同步设置。
+      </p>
+      {unique.length > 1 && (
+        <div className="mt-2 flex flex-wrap items-center gap-x-3 border-t border-line">
+          <span className="text-[13px] text-secondary">批量设置</span>
+          {columns.map(([key, label]) => {
+            const list = selected.filter((r) => key === "comments" || !r.post);
+            return list.length > 0 && toggle(list, key, label);
+          })}
+        </div>
+      )}
+      <div className="mt-1 max-h-[42dvh] divide-y divide-line overflow-y-auto overscroll-contain border-y border-line">
+        {unique.map((row) => {
+          const author = authors[row.key];
+          const id = author?.id;
+          const checked = enabled(row, "selected");
+          return (
+            <div
+              key={row.key}
+              className="flex items-start gap-3 py-3"
+              role="group"
+              aria-label={row.key}
+            >
+              <input
+                type="checkbox"
+                aria-label={"选择 " + row.key}
+                className="mt-3 size-4 shrink-0 accent-accent"
+                checked={checked}
+                disabled={busy}
+                onChange={() => change([row], "selected", !checked)}
+              />
+              <div className="min-w-0 flex-1">
+                <AuthorIdentity
+                  author={author}
+                  href={id ? "/authors/" + id : null}
+                  handle={row.post ? null : row.handle}
+                  fallback={row.post ? "帖子 " + row.post : row.key}
+                >
+                  <span className="block truncate text-[13px] text-secondary">
+                    {author === undefined
+                      ? "正在获取资料…"
+                      : !author
+                        ? "暂无资料，可直接提交"
+                        : row.post
+                          ? "帖子 " + row.post
+                          : "定期同步"}
+                  </span>
+                </AuthorIdentity>
+                {checked && (
+                  <div className="flex flex-wrap gap-x-4">
+                    {columns.map(
+                      ([key, label]) =>
+                        (!row.post || key === "comments") &&
+                        toggle([row], key, label),
+                    )}
+                  </div>
+                )}
+              </div>
+            </div>
+          );
+        })}
+      </div>
+      {error && (
+        <p role="alert" className="py-2 text-sm text-danger">
+          {error}
+        </p>
+      )}
+      <div className="flex items-center justify-between pt-3">
+        <button
+          type="button"
+          className={textButton}
+          onClick={cancel}
+          disabled={busy}
+        >
+          返回编辑
+        </button>
+        <button
+          type="button"
+          className={primary}
+          disabled={busy || !selected.length}
+          onClick={confirm}
+        >
+          {busy ? "提交中…" : "确认加入队列"}
+        </button>
+      </div>
+    </section>
+  );
+}
+
+const hints = {
+  original: "作者发布的帖子及其中的媒体",
+  reply: "作者对其他帖子发表的回复",
+  repost: "作者转发的帖子，复用已归档的原帖",
+  comments: "自动获取作者帖子下的公开讨论",
+};
+
+export function CaptureSettings({
+  target,
+  author,
+  refresh,
+  notify,
+  compact = false,
+}) {
+  const [draft, setDraft] = useState(null);
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const handle = target?.handle || author?.handle;
+  if (!handle) return null;
+  const title = "抓取设置 @" + handle;
+  async function save() {
+    if (busy) return;
+    if (["original", "reply", "repost"].every((key) => draft[key] === false))
+      return setError(
+        "请至少选择一种帖子类型。要停止全部抓取，请使用暂停同步。",
+      );
+    setBusy(true);
+    try {
+      if (target)
+        await mutate(
+          "/targets/" + encodeURIComponent(handle) + "/policy",
+          "POST",
+          { strategy: draft },
+        );
+      else
+        await mutate("/crawl", "POST", {
+          text: "@" + handle,
+          strategies: [draft],
+        });
+      setDraft(null);
+      refresh?.();
+      window.dispatchEvent(new Event("archive-updated"));
+      notify?.(
+        target
+          ? "已保存 @" + handle + " 的抓取设置"
+          : "已提交 @" + handle + " 的同步请求",
+      );
+    } catch (e) {
+      setError(e.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <>
+      <button
+        type="button"
+        aria-label={title}
+        title={title}
+        aria-haspopup="dialog"
+        className={
+          compact
+            ? textButton
+            : "inline-flex min-h-9 items-center gap-1.5 rounded-full px-1 text-sm font-medium text-link hover:underline"
+        }
+        onClick={() => {
+          setDraft(target?.capturePolicy || {});
+          setError("");
+        }}
+      >
+        <Icon icon="lucide:sliders-horizontal" size={16} />
+        抓取设置
+      </button>
+      {draft && (
+        <ArchiveDialog name={title} close={() => setDraft(null)}>
+          <AuthorIdentity author={author || target?.author} handle={handle} />
+          <p className="mt-3 mb-1 text-[13px] text-secondary">
+            {target
+              ? "这些设置只影响此账号以后的抓取。已归档的帖子和媒体会保留。"
+              : "此账号尚未定期同步。确认后按以下选项加入队列。"}
+            {(target?.author?.protected || author?.protected) &&
+              "私密内容仍需单独授权，转帖还需在私密任务中开启。"}
+          </p>
+          {Object.entries(fields).map(([key, label]) => {
+            const enabled = draft[key] !== false;
+            return (
+              <button
+                key={key}
+                type="button"
+                role="switch"
+                aria-label={label}
+                aria-checked={enabled}
+                disabled={busy}
+                className="flex min-h-16 w-full items-center justify-between gap-4 py-3 text-left"
+                onClick={() => {
+                  setError("");
+                  setDraft({ ...draft, [key]: !enabled });
+                }}
+              >
+                <span>
+                  <b>{label}</b>
+                  <span className="mt-1 block text-[13px] text-secondary">
+                    {hints[key]}
+                  </span>
+                </span>
+                <span
+                  className={
+                    "flex h-5 w-[34px] shrink-0 items-center rounded-full p-0.5 " +
+                    (enabled ? "bg-accent" : "bg-secondary")
+                  }
+                >
+                  <span
+                    className={
+                      "size-4 rounded-full bg-white motion-safe:transition-transform " +
+                      (enabled ? "translate-x-[14px]" : "")
+                    }
+                  />
+                </span>
+              </button>
+            );
+          })}
+          {error && (
+            <p className="py-2 text-danger" role="alert">
+              {error}
+            </p>
+          )}
+          <div className="mt-2 flex items-center justify-end gap-5 border-t border-line pt-4">
+            <button
+              type="button"
+              className={textButton}
+              onClick={() => setDraft(null)}
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              className={primary}
+              disabled={busy}
+              onClick={save}
+            >
+              {busy ? "保存中…" : target ? "保存" : "加入同步"}
+            </button>
+          </div>
+        </ArchiveDialog>
+      )}
+    </>
+  );
+}

@@ -98,12 +98,15 @@ test("单条清理保持时间线位置，预览关闭无副作用，移除后�
     exact: true,
   });
   await del.click();
+  await expect(post(page,12)).toHaveAttribute("data-selected","true");
+  expect(requests).toEqual([]);
+  await page.getByRole("button",{name:"删除所选"}).click();
   await expect(modal(page)).toContainText("@writer12");
   await expect(modal(page)).toContainText("保留 2 份共享文件");
   await page.keyboard.press("Escape");
   await expect(modal(page)).toHaveCount(0);
   expect(requests.map((r) => r.path)).toEqual(["/cleanup/preview"]);
-  await del.click();
+  await page.getByRole("button",{name:"删除所选"}).click();
   const y = await post(page, 12).evaluate((e) => e.getBoundingClientRect().top);
   await accept(page, 1);
   await expect(post(page, 12)).toHaveCount(0);
@@ -170,6 +173,7 @@ test("在详情里就地清理回复或被引用的单帖不影响主帖", async
   await post(page, 2)
     .getByRole("button", { name: "删除这条帖子", exact: true })
     .click();
+  await page.getByRole("button",{name:"删除所选"}).click();
   await accept(page, 1);
   await expect(post(page, 2)).toHaveCount(0);
   await expect(post(page, 1)).toBeVisible();
@@ -188,6 +192,7 @@ test("引用操作只针对被引帖，多选取消后没有写入", async ({ pa
     .click();
   expect(calls).toEqual([]);
   await post(page, 1).getByRole("button", { name: "删除引用的帖子" }).click();
+  await page.getByRole("button",{name:"删除所选"}).click();
   await accept(page, 1);
   await expect(post(page, 1)).toContainText("引用的帖子不可用");
   await expect(post(page, 3)).toHaveCount(0);
@@ -200,7 +205,8 @@ test("从单条预览切到多选，再复核时重新取得新凭据", async ({
   await post(page, 1)
     .getByRole("button", { name: "删除这条帖子", exact: true })
     .click();
-  await modal(page).getByRole("button", { name: "改为多选" }).click();
+  await page.getByRole("button",{name:"删除所选"}).click();
+  await page.keyboard.press("Escape");
   await expect(modal(page)).toHaveCount(0);
   await post(page, 2).getByRole("button", { name: "选择帖子" }).click();
   await page
