@@ -78,6 +78,24 @@ class ReplyQueueTest(TestCase):
         self.assertEqual(job["job_type"], "status")
         return job
 
+    def test_dispatch_diversifies_authors_before_queueing_more_serial_work(self):
+        from worker.ingest import ingest_page
+
+        self.db.execute("UPDATE targets SET user_id='9' WHERE handle='reader'")
+        self.db.execute("INSERT INTO targets(handle,user_id,source) VALUES ('other','8','fxembed')")
+        ingest_page(self.db, {"posts": [
+            {"id": str(i), "author": {"id": "8" if i == 200 else "9"}} for i in (100, 101, 102, 200)
+        ]})
+        parent = self.db.execute("""INSERT INTO jobs(job_type,dedupe_key,payload)
+            VALUES ('timeline','dispatch','{}') RETURNING job_id""").fetchone()["job_id"]
+        self.db.execute("""INSERT INTO reply_candidates(post_id,author_uid,handle,parent_job_id,reported,observed_at)
+            SELECT post_id,author_user_id,CASE WHEN author_user_id='9' THEN 'reader' ELSE 'other' END,
+                   %s,2,now() FROM posts""", (parent,))
+        with patch.object(reply_queue, "limit", return_value=3):
+            for _ in range(5):
+                reply_queue.dispatch(self.db)
+        self.assertEqual([j["payload"]["id"] for j in self.children()], ["100", "200", "101"])
+
     def test_only_target_posts_with_positive_counts_can_schedule(self):
         exclude(self.db, "18")
         parent = self.publish(

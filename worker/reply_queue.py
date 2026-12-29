@@ -71,14 +71,14 @@ def dispatch(db):
     # Walk reply_candidates_pending in order. A join followed by a sort
     # evaluated the privacy checks for the whole backlog under the writer
     # lock. The correlated scalar subquery stops after the first match.
-    db.execute(
-        sql.SQL("""WITH next AS (
+    # Each author can have only one active lease. Prefer a new author before
+    # filling the bounded buffer with jobs that must all wait for each other.
+    # Keep the ordered index scan, and never check one candidate twice.
+    probe = sql.SQL("""
             SELECT c.post_id FROM reply_candidates c
             WHERE c.requested<c.reported
-              AND (SELECT count(*) FROM jobs
-                   WHERE payload ?| ARRAY['replyQueue','replyRechecks'] AND (state='ready' OR state='leased')) < %s
-              AND {} IS NULL
-              AND (SELECT true FROM public_reply_targets t
+              AND CASE WHEN (c.author_uid IN (SELECT uid FROM active WHERE uid IS NOT NULL)) = {}
+                  THEN (SELECT true FROM public_reply_targets t
                    WHERE t.post_id=c.post_id AND t.user_id=c.author_uid AND t.handle=c.handle
                      AND NOT EXISTS (SELECT FROM public_target_holds WHERE retry_at>now() AND target IN
                                      ('post:'||c.post_id,'uid:'||c.author_uid,'handle:'||c.handle))
@@ -94,8 +94,17 @@ def dispatch(db):
                      AND NOT EXISTS (SELECT FROM source_progress s WHERE s.target=c.post_id
                            AND s.mode='status' AND s.provider='fxembed'
                            AND (s.reply_state='visible_only' OR s.direct_reply_count>=c.reported))
-                   LIMIT 1)
+                   LIMIT 1) ELSE false END
             ORDER BY c.observed_at,c.post_id LIMIT 1 FOR UPDATE OF c SKIP LOCKED
+    """)
+    db.execute(
+        sql.SQL("""WITH active AS MATERIALIZED (
+            SELECT coalesce(payload->>'userId',payload->>'replyOwnerId',public_job_owner(payload)) AS uid
+            FROM jobs WHERE job_type='status' AND state IN ('ready','leased')
+              AND payload ?| ARRAY['replyQueue','replyRechecks']
+        ), next AS (
+            SELECT coalesce(({}), CASE WHEN EXISTS (SELECT FROM active) THEN ({}) END) AS post_id
+            WHERE (SELECT count(*) FROM active) < %s AND {} IS NULL
         ), chosen AS (
             UPDATE reply_candidates c SET requested=reported
             FROM next WHERE c.post_id=next.post_id
@@ -106,7 +115,7 @@ def dispatch(db):
             'source','fxembed','id',post_id,'scope',scope,'replyQueue',true,
             'replyHandle',handle,'userId',author_uid,'replyExpected',reported
         ),parent_job_id,150 FROM chosen ON CONFLICT(job_type,dedupe_key) DO NOTHING""").format(
-            public_recovery.conversation_wait()
+            probe.format(sql.SQL("false")), probe.format(sql.SQL("true")), public_recovery.conversation_wait()
         ),
         (maximum,),
     )
