@@ -30,10 +30,12 @@ def load_dev_ingest(root):
     with suppress(FileNotFoundError):
         for line in (root / ".env").read_text().splitlines():
             rate = re.fullmatch(
-                r"\s*(?:export\s+)?(ARCHIVE_(?:FXEMBED_RPM|POOL_RPM|SOURCE_WORKERS|POOL_WORKERS|POOL_ARTICLES))="
+                r"\s*(?:export\s+)?(ARCHIVE_(?:FXEMBED_RPM|POOL_RPM|SOURCE_WORKERS|POOL_WORKERS|POOL_ARTICLES|REPLY_QUEUE_LIMIT))="
                 r"""(['"]?)(0|[1-9][0-9]{0,5})\2\s*""", line
             )
             if rate:
+                if rate[1] == "ARCHIVE_REPLY_QUEUE_LIMIT" and os.getenv(rate[1]) == "0":
+                    continue  # Respect an explicit process-level opt-out.
                 os.environ[rate[1]] = rate[3]
                 continue
             match = re.fullmatch(

@@ -26,11 +26,15 @@ class DevTests(unittest.TestCase):
 
     def test_dev_refreshes_public_limits_together_without_touching_production(self):
         rates = {"ARCHIVE_SOURCE_WORKERS": "24", "ARCHIVE_POOL_WORKERS": "6", "ARCHIVE_POOL_ARTICLES": "1",
-                 "ARCHIVE_POOL_RPM": "500", "ARCHIVE_FXEMBED_RPM": "1000"}
+                 "ARCHIVE_POOL_RPM": "500", "ARCHIVE_FXEMBED_RPM": "1000",
+                 "ARCHIVE_REPLY_QUEUE_LIMIT": "48"}
         (self.root / ".env").write_text("".join(f"{k}={v}\n" for k, v in rates.items()))
         with patch.dict(os.environ, {"ARCHIVE_SOURCE_WORKERS": "2"}, clear=True):
             dev.load_dev_ingest(self.root)
             self.assertEqual(dict(os.environ), rates)
+        with patch.dict(os.environ, {"ARCHIVE_REPLY_QUEUE_LIMIT": "0"}, clear=True):
+            dev.load_dev_ingest(self.root)
+            self.assertEqual(os.environ["ARCHIVE_REPLY_QUEUE_LIMIT"], "0")
         with patch.dict(os.environ, {"ARCHIVE_PRODUCTION": "1"}, clear=True):
             dev.load_dev_ingest(self.root)
             self.assertNotIn("ARCHIVE_SOURCE_WORKERS", os.environ)
