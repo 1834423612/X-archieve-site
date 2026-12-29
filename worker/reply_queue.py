@@ -8,7 +8,7 @@ import os
 
 from psycopg import sql
 
-from . import public_recovery
+from . import pending, public_recovery
 from .evidence import is_recommendation
 
 
@@ -117,6 +117,11 @@ def allowed(db, payload, job_id):
         return bool(limit() and public_recovery.still_public(db, job_id))
     if not payload.get("replyQueue"):
         return True
+    if payload.get("verifyMissing"):
+        return bool(limit() and db.execute(
+            "SELECT 1 FROM jobs WHERE job_id=%s AND (" + pending.MISSING_REPLY + ")",
+            (job_id,),
+        ).fetchone())
     return bool(
         limit()
         and payload.get("source") == "fxembed"

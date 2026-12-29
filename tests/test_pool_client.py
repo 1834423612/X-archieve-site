@@ -698,6 +698,35 @@ class PoolClient(TestCase):
         self.assertTrue(self.http.call_args.args[1].startswith(sources.OFFICIAL))
         self.assertEqual(self.http.call_count, 2)
 
+    def test_missing_public_comment_rechecks_pool_once_only_on_explicit_review(self):
+        self.enabled.touch()
+        for manual, reply in ((False, {}), (True, {"reason": "protected"}), (True, {})):
+            with (
+                self.subTest(manual=manual, reply=reply),
+                patch.dict(os.environ, FXEMBED_SECONDARY_ORIGIN=""),
+            ):
+                self.http.reset_mock()
+                self.http.side_effect = lambda method, url, reply=reply, **kw: (
+                    response(data={"status": POST, "replies": []})
+                    if url.startswith(POOL)
+                    else response(404, reply)
+                )
+                conversation = sources.Conversation()
+                conversation.verify_missing = manual
+                if manual and not reply:
+                    rows, _ = sources.fetch_page(
+                        "fxembed", "status", "10", None, conversation=conversation
+                    )
+                    self.assertEqual([r["id"] for r in rows], ["10"])
+                else:
+                    with self.assertRaises((UpstreamError, sources.SourceError)):
+                        sources.fetch_page("fxembed", "status", "10", None, conversation=conversation)
+                self.assertEqual(
+                    sum(c.args[1].startswith(POOL) for c in self.http.call_args_list),
+                    int(manual and not reply),
+                )
+                self.assertLessEqual(self.http.call_count, 6)
+
     def test_mirror_and_official_misses_do_not_expand_post_budget_repeatedly(self):
         self.enabled.touch()
         self.http.side_effect = lambda method, url, **kw: (

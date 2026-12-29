@@ -93,7 +93,7 @@ test("归档作者可同时按名称和停用状态筛选，排除仅帖子不�
   await page.goto("/authors");
   const main = page.getByRole("main");
   const reported = main.getByRole("listitem").filter({ hasText: "青山" });
-  await expect(reported.getByText("X 显示账号已停用")).toBeVisible();
+  await expect(reported.getByText("来源报告账号已停用")).toBeVisible();
   await expect(reported).not.toContainText("本站未独立核实");
   await expect(main).not.toContainText("原账号已封禁");
   await expect(main.getByText("原账号已设为私密")).toHaveCount(0);
@@ -101,11 +101,11 @@ test("归档作者可同时按名称和停用状态筛选，排除仅帖子不�
   const unavailable = main.getByRole("listitem").filter({ hasText: "海岛" });
   await expect(unavailable).not.toContainText("暂时无法读取账号");
   await expect(unavailable).not.toContainText("不代表账号已停用");
-  await expect(unavailable).not.toContainText("X 显示账号已停用");
+  await expect(unavailable).not.toContainText("来源报告账号已停用");
   await expect(main.getByText("蓝天")).toBeVisible();
   const legacy = main.getByRole("listitem").filter({ hasText: "@legacy" });
   await expect(legacy).not.toContainText("账号状态待核实");
-  await expect(legacy).not.toContainText("X 显示账号已停用");
+  await expect(legacy).not.toContainText("来源报告账号已停用");
   await main.getByRole("link", { name: /原站已停用.*1/ }).click();
   await expect(page).toHaveURL(/\/authors\?remote=unavailable$/);
   await expect(main.getByText("蓝天")).toHaveCount(0);
@@ -157,7 +157,7 @@ test("个人页来源分区能排序、清除并返回，已删除和读取受�
   await page.setViewportSize({ width: 320, height: 640 });
   await page.goto("/authors/1001");
   const profile = page.getByRole("region", { name: "作者资料" });
-  await expect(profile.getByText("X 显示账号已停用")).toBeVisible();
+  await expect(profile.getByText("来源报告账号已停用")).toBeVisible();
   await expect(profile).not.toContainText("本站未独立核实");
   await profile
     .getByRole("link", { name: /3 条帖子在 X 不可见/ })

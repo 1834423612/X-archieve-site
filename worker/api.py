@@ -462,6 +462,8 @@ def capture_once(name):
         message = {
             "manual_busy": "此账号正在抓取，请等待本次抓取结束。",
             "profile_mismatch": "账号身份已变化，请刷新资料后重新确认。",
+            "profile_suspected": "账号疑似停用，尚未核实，已保留原有归档。",
+            "profile_suspended": "公开来源报告此账号已停用，已保留原有归档。",
             "profile_protected": "公开来源无权访问此账号，请从抓取管理核对个人会话授权。",
             "profile_login_required": "需要个人会话授权，请先在抓取管理中核对账号。",
             "timeline_owner_mismatch": "列表作者与所选账号不符，未保存。",

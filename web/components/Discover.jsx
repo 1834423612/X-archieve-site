@@ -321,7 +321,7 @@ function AuthorSource({ a, viewing = false }) {
           title="本站已保留现有归档。"
           className="inline-flex items-center gap-1 rounded-full bg-surface px-2.5 py-1 text-secondary"
         >
-          <Icon icon="lucide:user-round-minus" size={14} />X 显示账号已停用
+          <Icon icon="lucide:user-round-minus" size={14} />来源报告账号已停用
         </span>
       )}
       {a.id && (viewing || a.unavailablePosts > 0) && (
@@ -416,7 +416,7 @@ export function Authors({ accounts, actions, filters }) {
       </div>
       {filters.remote && (
         <p className="border-b border-line px-4 py-3 text-[13px] text-secondary">
-          只列出 X 明确标为停用的账号。你仍可阅读已保存的内容。
+          只列出公开来源两次核实为停用的账号。你仍可阅读已保存的内容。
         </p>
       )}
       {list.length ? (

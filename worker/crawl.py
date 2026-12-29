@@ -11,9 +11,11 @@ from psycopg.types.json import Jsonb
 
 from . import (
     media_queue,
+    pending,
     pool_client,
     private_targets,
     queue_metrics,
+    retry_scope,
     source_diagnostics,
 )
 from .ingest import guard, handle, queue
@@ -287,14 +289,17 @@ def pause_job(db, jid):
 def retry_job(db, jid):
     guard(db)
     row = db.execute(
-        """UPDATE jobs SET state='ready',attempts=0,updated_at=now(),
-             payload=payload-'checkpointOwner'-'publicReview'-'publicHandoff',
+        sql.SQL("""UPDATE jobs SET state='ready',attempts=0,updated_at=now(),
+             payload={payload}-'checkpointOwner'-'publicReview'-'publicHandoff',
              run_after=CASE WHEN last_error_code IN ('http_429','manual_pause') THEN greatest(run_after,now())
                            ELSE now() END,
              last_error_code=CASE WHEN last_error_code IN ('manual_pause','sources_forbidden','reply_scope_changed')
                                   THEN NULL ELSE last_error_code END
           WHERE job_id=%s AND state IN ('paused','dead_letter')
           AND last_error_code IS DISTINCT FROM 'merged_sweep'
+          AND (last_error_code IS NULL OR last_error_code NOT IN ('profile_suspended','profile_suspected')
+              OR NOT EXISTS (SELECT FROM targets WHERE handle=jobs.payload->>'handle'
+                    AND (state='disabled' OR user_id IS DISTINCT FROM public_job_owner(jobs.payload))))
           AND NOT (job_type='status' AND payload->>'source'='fxembed'
                    AND public_post_locked(payload->>'id',public_job_owner(payload)))
           AND (last_error_code IS DISTINCT FROM 'reply_scope_changed' OR NOT jobs.payload ? 'replyQueue'
@@ -322,7 +327,9 @@ def retry_job(db, jid):
                           WHERE s.scope IN (coalesce(active.payload->>'scope',active.job_id::text)||':fxembed',
                                             coalesce(jobs.payload->>'scope',jobs.job_id::text)||':fxembed')))))
           AND NOT (job_type='status' AND EXISTS (SELECT FROM exclusions e WHERE e.post_id=jobs.payload->>'id'))
-          RETURNING job_type,payload""",
+          RETURNING job_type,payload""").format(
+            payload=retry_scope.retry_payload(sql.SQL("jobs.payload"), job_id=sql.SQL("jobs.job_id"))
+        ),
         (jid,),
     ).fetchone()
     if row and row["job_type"] == "timeline" and not row["payload"].get("backlog"):
@@ -433,7 +440,7 @@ def _describe_job(job):
     retry = job.pop("pool_retry")
     job["poolProgress"] = {
         "pages": pages, "added": added, "hasMore": more,
-        "route": route if route in ("replies", "media", "statuses") else None,
+        "route": route if route in ("replies", "media", "statuses", "articles") else None,
         "preferred": preferred, "retryAt": retry.isoformat() if retry else None,
     } if more or pages is not None else None
     waiting = job.pop("waiting")
@@ -520,6 +527,7 @@ def dashboard(db, args, *, private=None):
             AND NOT EXISTS (SELECT FROM provider_cooldowns WHERE provider='fxembed_pool' AND retry_at>now())
             AND t.last_error_code IS DISTINCT FROM 'http_403',false) AS preferred) gate
         WHERE t.last_error_code IS DISTINCT FROM 'merged_sweep'
+          AND NOT (""" + pending.SUPERSEDED + """)
           AND NOT t.job_id=ANY(%s::bigint[])
           AND NOT (t.mode='timeline' AND lower(t.target)=ANY(%s::text[]))
           AND NOT (t.mode='status' AND EXISTS (SELECT FROM exclusions e WHERE e.post_id=t.target))

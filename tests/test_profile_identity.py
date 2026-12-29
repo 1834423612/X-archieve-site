@@ -54,6 +54,82 @@ class ProfileIdentity(TestCase):
         self.assertEqual(sources.public_profile("example")["statuses"], 53)
         self.assertEqual(self.wire.call_args.args[0], sources.OFFICIAL + "/2/profile/id:12345")
 
+    def test_bound_profile_requires_two_explicit_matching_ids_even_without_screen_names(self):
+        self.wire.side_effect = [SUSPENDED, SUSPENDED]
+        with self.assertRaises(sources.SourceError) as caught:
+            sources.check_bound_profile("Example", "12345")
+        error = caught.exception
+        self.assertEqual(
+            (error.code, error.verified_handle, error.remote_uid),
+            ("profile_suspended", "example", "12345"),
+        )
+        self.assertEqual(
+            [call.args[0] for call in self.wire.call_args_list],
+            [sources.OFFICIAL + "/2/profile/" + part for part in ("id:12345", "Example")],
+        )
+
+    def test_bound_profile_ambiguous_handle_never_confirms_suspension(self):
+        for reply in [UpstreamError(404), {"code": 404, "reason": "suspended"}]:
+            with self.subTest(reply=reply), self.assertRaises(sources.SourceError) as caught:
+                self.wire.side_effect = [SUSPENDED, reply]
+                sources.check_bound_profile("example", "12345")
+            self.assertEqual(caught.exception.code, "profile_suspected")
+            self.assertFalse(hasattr(caught.exception, "verified_handle"))
+
+    def test_bound_profile_rejects_conflicts_and_honors_access_and_rate_limits(self):
+        for replies, code in [
+            ([{**SUSPENDED, "screen_name": "another"}], "profile_mismatch"),
+            ([SUSPENDED, {**SUSPENDED, "id": "123"}], "profile_mismatch"),
+            ([SUSPENDED, {**SUSPENDED, "screen_name": "another"}], "profile_mismatch"),
+            ([SUSPENDED, {"user": {**PUBLIC["user"], "id": "123"}}], "profile_mismatch"),
+            ([SUSPENDED, {"user": {**PUBLIC["user"], "protected": True}}], "profile_protected"),
+            ([{"code": 404, "reason": "suspended"}], "profile_unconfirmed"),
+        ]:
+            with self.subTest(replies=replies), self.assertRaises(sources.SourceError) as caught:
+                self.wire.side_effect = replies
+                sources.check_bound_profile("example", "12345")
+            self.assertEqual(caught.exception.code, code)
+        for replies in (
+            [UpstreamError(404)],
+            [UpstreamError(403)],
+            [SUSPENDED, UpstreamError(429, 60)],
+            [SUSPENDED, UpstreamError(404, 90)],
+        ):
+            self.wire.side_effect = replies
+            with self.assertRaises(UpstreamError) as caught:
+                sources.check_bound_profile("example", "12345")
+            self.assertIs(caught.exception, replies[-1])
+
+    def test_bound_profile_recovery_and_healthy_path(self):
+        self.wire.side_effect = [PUBLIC, SUSPENDED, PUBLIC]
+        self.assertEqual(sources.check_bound_profile("example", "12345")["statuses"], 53)
+        self.assertEqual(self.wire.call_count, 1)
+        self.assertEqual(sources.check_bound_profile("example", "12345")["statuses"], 53)
+        self.assertEqual(self.wire.call_count, 3)
+
+    def test_bound_profile_http_errors_check_reported_identity_and_wait_before_next_request(self):
+        def request(path, *_):
+            if path.endswith("id:12345"):
+                sources.check_visibility(path, SUSPENDED)
+            sources.check_visibility(path, {**SUSPENDED, "id": "999"})
+
+        self.wire.side_effect = request
+        with self.assertRaises(sources.SourceError) as conflict:
+            sources.check_bound_profile("example", "12345")
+        self.assertEqual(conflict.exception.code, "profile_mismatch")
+        self.assertEqual(self.wire.call_count, 2)
+
+        def cooling(path, *_):
+            sources._attempt.get().delay = 30
+            sources.check_visibility(path, SUSPENDED)
+
+        self.wire.side_effect = cooling
+        with self.assertRaises(sources.SourceError) as wait:
+            sources.check_bound_profile("example", "12345")
+        self.assertEqual(wait.exception.retry_after, 30)
+        self.assertEqual(self.wire.call_count, 3)
+
+
     def test_bad_or_unverified_second_source_does_not_confirm_a_ban(self):
         for reply, error in [
             (UpstreamError(404), "profile_unconfirmed"),

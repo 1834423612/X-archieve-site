@@ -2,7 +2,7 @@
 
 from psycopg import sql
 
-from . import handoff, private_targets
+from . import handoff, private_targets, retry_scope
 from .ingest import guard
 
 # A failed foreground scan owns its target's paused state. Only that latest
@@ -84,7 +84,7 @@ _RETRY = sql.SQL("""
     ), resumed AS (
         UPDATE jobs j SET state='ready', attempts=0, last_error_code=NULL, updated_at=clock_timestamp(),
             run_after=greatest(j.run_after,now()),
-            payload=(j.payload-'publicReview'-'publicHandoff') #- '{{pool,holdUntil}}'
+            payload=({payload}-'publicReview'-'publicHandoff') #- '{{pool,holdUntil}}'
         FROM due WHERE j.job_id=due.job_id
         RETURNING j.job_type,j.payload
     ), syncing AS (
@@ -111,6 +111,6 @@ def retry_pending(db):
         [i["uid"] for i in private if i["kind"] == "timeline" and i["uid"]],
     )
     return sum(
-        db.execute(_RETRY.format(stage), hidden).fetchone()["queued"]
+        db.execute(_RETRY.format(stage, payload=retry_scope.retry_payload(sql.SQL("j.payload"))), hidden).fetchone()["queued"]
         for stage in (_FOREGROUND, _FOLLOWUPS)
     )

@@ -129,6 +129,66 @@ for (const width of [360, 1376]) {
   });
 }
 
+test("跨页无可重试任务时列出跳过原因，明确受限的任务保留说明并停止重试", async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 740 });
+  const { live } = await setup(page);
+  const errors = ["post_restricted", "post_deleted", "http_410"];
+  live.jobs = errors.map((error, i) => ({
+    ...sample(i + 1), mode: "status", state: "dead_letter", error,
+  }));
+  live.counts.paused = 6;
+  await page.route("**/api/jobs/force-run", (route) => route.fulfill({
+    status: 202,
+    json: { queued: 0, waiting: 0, skipped: 6, blocked: { restricted: 3, superseded: 2, other: 1 } },
+  }));
+  await page.getByRole("button", { name: "待处理", exact: true }).click();
+  for (const [i, reason] of ["限制", "删除", "不再提供"].entries()) {
+    const row = page.locator('[data-job-id="' + (i + 1) + '"]');
+    await expect(row).toContainText(reason);
+    await expect(row).not.toContainText("可手动重试");
+    await expect(row.getByRole("button", { name: /重试|重新查询/ })).toHaveCount(0);
+  }
+  await page.getByRole("button", { name: "一键重试" }).click();
+  const result = page.getByRole("status").filter({ hasText: "跳过 6 项" });
+  await expect(result).toContainText("受限 3 项");
+  await expect(result).toContainText("已有更新任务 2 项");
+  await expect(result).toContainText("其他 1 项");
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(320);
+});
+
+test("原帖暂缺和评论作者待核对时使用受限的公开重查，停用报告仍可逐项核验", async ({ page }) => {
+  const { live } = await setup(page);
+  live.jobs = ["status_unavailable", "post_unavailable", "timeline_owner_mismatch",
+    "profile_suspended", "profile_suspected", "timeline_owner_mismatch"].map((error, i) => ({
+    ...sample(i + 1), mode: i < 3 || i === 5 ? "status" : "timeline", state: "paused", error, replyQueue: i === 2,
+  }));
+  live.counts.paused = live.jobs.length;
+  const requests = [];
+  await page.route("**/api/jobs/force-run", (route) => {
+    requests.push(route.request().postDataJSON());
+    return route.fulfill({ status: 202, json: { queued: 1, waiting: 0, skipped: 0 } });
+  });
+  await page.route("**/api/jobs/4/retry", (route) => route.fulfill({
+    status: 409, json: { error: "核验期间任务已变化。" },
+  }));
+  await page.route("**/api/jobs/5/retry", (route) => route.fulfill({ json: { queued: "5" } }));
+  await page.getByRole("button", { name: "待处理", exact: true }).click();
+  for (const id of ["1", "2", "3"]) {
+    const row = page.locator('[data-job-id="' + id + '"]');
+    await row.getByRole("button", { name: "立即重试" }).click();
+    await expect.poll(() => requests.at(-1)).toEqual({ filter: "paused", id });
+  }
+  const queue = page.getByRole("region", { name: "抓取队列" });
+  await queue.locator('[data-job-id="4"]').getByRole("button", { name: "重新查询" }).click();
+  await expect(queue.getByRole("alert")).toContainText("核验期间任务已变化");
+  const suspected = queue.locator('[data-job-id="5"]');
+  await expect(suspected).toContainText("疑似停用");
+  await suspected.getByRole("button", { name: "重新查询" }).click();
+  await expect(queue.getByRole("status").filter({ hasText: "已重新排队" })).toBeVisible();
+  await expect(queue.locator('[data-job-id="6"]').getByRole("button", { name: /重试/ })).toHaveCount(0);
+  expect(requests).toHaveLength(3);
+});
+
 test("全页启动仅提交当前分类，单项保留暂停和限流反馈", async ({ page }) => {
   await page.setViewportSize({ width: 320, height: 810 });
   const { live } = await setup(page);

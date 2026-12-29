@@ -15,9 +15,7 @@ class ForceRunTests(TestCase):
         self.db = connect()
         self.addCleanup(self.db.close)
         self.addCleanup(self.db.rollback)
-        self.enterContext(
-            patch("worker.api.connect", return_value=nullcontext(self.db))
-        )
+        self.enterContext(patch("worker.api.connect", return_value=nullcontext(self.db)))
         self.client = app.test_client()
 
     def request(self, category, jid=None, status=202):
@@ -28,9 +26,7 @@ class ForceRunTests(TestCase):
         self.assertEqual(response.status_code, status, response.json)
         return response.json
 
-    def seed(
-        self, key, *, error=None, state="ready", progress=None, cursor=None, **extra
-    ):
+    def seed(self, key, *, error=None, state="ready", progress=None, cursor=None, **extra):
         kind = "timeline" if "handle" in extra else "status"
         if kind == "timeline":
             self.db.execute(
@@ -60,9 +56,7 @@ class ForceRunTests(TestCase):
     def test_queue_matches_filter_across_pages_and_one_manual_turn_precedes_batch(self):
         ids = [self.seed(str(i)) for i in range(1, 35)]
         retry = self.seed("50", error="http_500")
-        self.assertEqual(
-            self.request("queued"), {"queued": 34, "skipped": 0, "waiting": 0}
-        )
+        self.assertEqual(self.request("queued"), {"queued": 34, "skipped": 0, "waiting": 0})
         self.assertEqual(self.request("queued")["queued"], 0)
         self.request("queued", retry, 409)
         self.assertEqual(self.request("retry")["queued"], 1)
@@ -72,19 +66,13 @@ class ForceRunTests(TestCase):
         self.assertNotIn("forceNext", task["payload"])
         self.request("active", ids[-1], 409)
         jobs.fence(self.db, task)
-        self.assertEqual(
-            self.db.execute("SELECT count(*) AS n FROM jobs").fetchone()["n"], 35
-        )
+        self.assertEqual(self.db.execute("SELECT count(*) AS n FROM jobs").fetchone()["n"], 35)
 
     def test_limit_and_explicit_wait_survive_promotion(self):
         self.seed("11", error="http_429")
         self.seed("12", error="http_500")
-        self.db.execute(
-            "INSERT INTO provider_cooldowns VALUES ('fxembed',now()+interval '3 hours')"
-        )
-        self.assertEqual(
-            self.request("retry"), {"queued": 2, "waiting": 2, "skipped": 0}
-        )
+        self.db.execute("INSERT INTO provider_cooldowns VALUES ('fxembed',now()+interval '3 hours')")
+        self.assertEqual(self.request("retry"), {"queued": 2, "waiting": 2, "skipped": 0})
         self.assertIsNone(jobs.claim(self.db, lane="source"))
         self.db.execute("DELETE FROM provider_cooldowns")
         self.assertEqual(jobs.claim(self.db, lane="source")["payload"]["id"], "12")
@@ -107,15 +95,11 @@ class ForceRunTests(TestCase):
         self.assertEqual(task["payload"]["coverageCheck"], "media_only")
         self.assertNotIn("profileRoute", task["payload"])
         self.assertNotIn("pool", task["payload"])
-        with patch(
-            "worker.sources.request_json", return_value={"results": []}
-        ) as upstream:
+        with patch("worker.sources.request_json", return_value={"results": []}) as upstream:
             jobs.process(self.db, task)
         self.assertEqual(upstream.call_args_list[0].args[1]["with_replies"], "true")
         self.assertEqual(
-            self.db.execute(
-                "SELECT state FROM jobs WHERE job_id=%s", (old,)
-            ).fetchone()["state"],
+            self.db.execute("SELECT state FROM jobs WHERE job_id=%s", (old,)).fetchone()["state"],
             "succeeded",
         )
 
@@ -156,23 +140,15 @@ class ForceRunTests(TestCase):
                 profileRoute=route,
                 backlog=True,
             )
-        self.assertEqual(
-            self.client.get("/api/crawl?filter=partial").json["counts"]["partial"], 3
-        )
+        self.assertEqual(self.client.get("/api/crawl?filter=partial").json["counts"]["partial"], 3)
         self.assertEqual(self.request("partial")["queued"], 1)
+        self.assertEqual(self.client.get("/api/crawl?filter=partial").json["counts"]["partial"], 0)
         self.assertEqual(
-            self.client.get("/api/crawl?filter=partial").json["counts"]["partial"], 0
-        )
-        self.assertEqual(
-            self.db.execute(
-                "SELECT count(*) AS n FROM jobs WHERE state='ready'"
-            ).fetchone()["n"],
+            self.db.execute("SELECT count(*) AS n FROM jobs WHERE state='ready'").fetchone()["n"],
             1,
         )
         self.assertEqual(
-            self.db.execute("SELECT count(*) AS n FROM source_progress").fetchone()[
-                "n"
-            ],
+            self.db.execute("SELECT count(*) AS n FROM source_progress").fetchone()["n"],
             3,
         )
 
@@ -196,23 +172,14 @@ class ForceRunTests(TestCase):
         self.seed("92", state="paused", error="http_500", privateUid="18")
         self.seed("93", state="paused", error="http_500")
         exclude(self.db, "93")
-        self.seed(
-            "94", state="paused", error="http_500", handle="secret", anchorUserId="4"
-        )
+        self.seed("94", state="paused", error="http_500", handle="secret", anchorUserId="4")
         mark_protected(self.db, "4", "secret")
-        self.seed(
-            "95", state="paused", error="http_500", handle="former", anchorUserId="5"
-        )
+        self.seed("95", state="paused", error="http_500", handle="former", anchorUserId="5")
         self.db.execute("UPDATE targets SET user_id='17' WHERE handle='former'")
         self.assertEqual(self.request("paused")["queued"], 2)
         self.assertEqual(self.request("paused")["queued"], 0)
         self.assertEqual(
-            {
-                r["dedupe_key"]
-                for r in self.db.execute(
-                    "SELECT dedupe_key FROM jobs WHERE state='ready'"
-                )
-            },
+            {r["dedupe_key"] for r in self.db.execute("SELECT dedupe_key FROM jobs WHERE state='ready'")},
             {"71", "72"},
         )
 
@@ -278,3 +245,153 @@ class ForceRunTests(TestCase):
         self.request("paused", jid, 409)
         self.db.execute("UPDATE targets SET state='waiting'")
         self.assertEqual(self.request("paused", jid)["queued"], 1)
+
+    def missing_comment(self, pid, reason="unavailable", error="http_404"):
+        ingest_page(
+            self.db, {"posts": [{"id": pid, "text": "archived", "author": {"id": "18", "handle": "artist"}}]}
+        )
+        self.db.execute("""INSERT INTO targets(handle,user_id,state,source)
+                            VALUES ('artist','18','waiting','fxembed') ON CONFLICT DO NOTHING""")
+        if reason:
+            self.db.execute("INSERT INTO remote_posts(post_id,reason) VALUES (%s,%s)", (pid, reason))
+        return self.seed(pid, state="paused", error=error, replyQueue=True, replyHandle="artist", userId="18")
+
+    def test_manual_missing_reply_rechecks_at_dispatch_and_before_commit(self):
+        from worker import reply_queue
+
+        jid = self.missing_comment("54")
+        self.assertEqual(self.request("paused", jid)["queued"], 1)
+        job = jobs.claim(self.db, lane="source")
+        self.assertEqual(job["job_id"], jid)
+        self.assertTrue(reply_queue.allowed(self.db, job["payload"], jid))
+        self.db.execute("UPDATE remote_posts SET reason='restricted'")
+        self.assertFalse(reply_queue.allowed(self.db, job["payload"], jid))
+        with patch.object(jobs, "fetch_page") as read:
+            jobs.collect_page(self.db, job)
+            read.assert_not_called()
+        self.assertEqual(
+            self.db.execute("SELECT resolved_at FROM remote_posts").fetchone()["resolved_at"], None
+        )
+
+    def test_manual_missing_reply_matches_only_public_and_current_owner(self):
+        for pid in ["54", "55", "56"]:
+            self.missing_comment(pid)
+        self.missing_comment("57", "restricted")
+        self.missing_comment("58", "deleted")
+        self.missing_comment("59", None, "timeline_owner_mismatch")
+        self.db.execute("""UPDATE jobs SET payload=payload||'{"userId":"19"}' WHERE dedupe_key='56'""")
+        self.db.execute("""UPDATE jobs SET payload=payload||'{"forceNext":"batch"}' WHERE dedupe_key='55'""")
+        self.db.execute("""UPDATE targets SET capture_policy='{"comments":false}'""")
+        self.assertEqual(self.request("paused")["queued"], 0)
+        self.db.execute("""UPDATE targets SET capture_policy='{}'""")
+        result = self.request("paused")
+        self.assertEqual(result["queued"], 3)
+        self.assertEqual(sum(result["blocked"].values()), result["skipped"])
+        self.assertEqual(self.request("paused")["queued"], 0)
+        self.assertEqual(
+            {
+                r["dedupe_key"]
+                for r in self.db.execute(
+                    "SELECT dedupe_key FROM jobs WHERE state='ready' AND job_type='status'"
+                )
+            },
+            {"54", "55", "59"},
+        )
+
+    def test_stale_checkpoint_cannot_block_active_one_or_reappear_in_pending(self):
+        from worker import crawl
+
+        old = self.seed(
+            "old", handle="artist", anchorUserId="18", backlog=True, state="dead_letter", error="http_500"
+        )
+        self.seed("head", handle="artist", anchorUserId="18", error="http_500")
+        self.assertEqual(self.request("paused")["queued"], 0)
+        result = crawl.dashboard(self.db, {"filter": "paused"})
+        self.assertFalse(any(j["id"] == str(old) for j in result["jobs"]))
+
+    def test_missing_reply_not_eligible_if_protected_or_excluded(self):
+        self.missing_comment("54")
+        self.missing_comment("55")
+        exclude(self.db, "55")
+        mark_protected(self.db, "18", "artist")
+        self.assertEqual(self.request("paused")["queued"], 0)
+
+    def test_recheck_resolves_only_after_matching_public_root(self):
+        from test_reply_queue import row
+
+        jid = self.missing_comment("54")
+        self.assertEqual(self.request("paused", jid)["queued"], 1)
+        task = jobs.claim(self.db, lane="source")
+        with patch(
+            "worker.sources.request_json",
+            return_value={"status": row("54", count=0, author="18"), "replies": []},
+        ) as read:
+            jobs.collect_page(self.db, task)
+        self.assertTrue(read.called)
+        self.assertIsNotNone(
+            self.db.execute("SELECT resolved_at FROM remote_posts").fetchone()["resolved_at"]
+        )
+        self.assertNotIn(
+            "verifyMissing",
+            self.db.execute("SELECT payload FROM jobs WHERE job_id=%s", (jid,)).fetchone()["payload"],
+        )
+
+    def test_profile_check_park_and_recheck_without_overwriting_checkpoint(self):
+        from worker import crawl, sources
+
+        main = self.seed("head", handle="artist", userId="18", anchorUserId="18", error="http_500")
+        extra = self.seed(
+            "older",
+            handle="artist",
+            anchorUserId="18",
+            error="http_500",
+            backlog=True,
+            progress="partial_scan",
+            cursor="keep",
+        )
+        self.db.execute("UPDATE jobs SET attempts=3, run_after=now()")
+        task = jobs.claim(self.db, lane="source")
+        self.assertEqual(task["job_id"], main)
+        with (
+            patch.object(
+                sources,
+                "request_json",
+                side_effect=[{"reason": "suspended", "code": 404, "id": "18"}, UpstreamError(404)],
+            ) as wire,
+            patch.object(jobs, "anchored_page") as fetch,
+        ):
+            with self.assertRaises(sources.SourceError) as failure:
+                jobs.collect_page(self.db, task)
+            jobs.handle_failure(self.db, task, failure.exception)
+            self.assertEqual(wire.call_count, 2)
+            fetch.assert_not_called()
+        self.assertFalse(self.db.execute("SELECT FROM remote_accounts").fetchall())
+        self.assertEqual(
+            self.db.execute(
+                "SELECT count(*) AS n FROM jobs WHERE state='paused' AND last_error_code='profile_suspected'"
+            ).fetchone()["n"],
+            2,
+        )
+        pending = crawl.dashboard(self.db, {"filter": "paused"})
+        self.assertEqual([str(main)], [row["id"] for row in pending["jobs"]])
+        self.assertEqual(self.request("paused")["blocked"]["review"], 1)
+        self.assertTrue(crawl.retry_job(self.db, main))
+        with (
+            patch.object(
+                sources,
+                "request_json",
+                return_value={"user": {"screen_name": "artist", "id": "18", "protected": False}},
+            ) as wire,
+            patch.object(jobs, "anchored_page", return_value=([], None, "statuses")),
+        ):
+            jobs.collect_page(self.db, jobs.claim(self.db, lane="source"))
+            wire.assert_called_once()
+        self.assertEqual(
+            self.db.execute("SELECT cursor FROM source_progress WHERE scope='older:fxembed'").fetchone()[
+                "cursor"
+            ],
+            "keep",
+        )
+        self.assertEqual(
+            self.db.execute("SELECT state FROM jobs WHERE job_id=%s", (extra,)).fetchone()["state"], "ready"
+        )

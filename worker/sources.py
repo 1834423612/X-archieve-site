@@ -80,6 +80,7 @@ class Conversation:
     prefer_mirror: bool = False
     single_source: bool = False
     pool_supplement: bool = False
+    verify_missing: bool = False
 
 
 PARSE_ERRORS = (ValueError, TypeError, KeyError, AttributeError, OverflowError, OSError)
@@ -298,6 +299,7 @@ def check_visibility(endpoint, data):
             # fields actually provided by the response, including on HTTP 4xx.
             report = _access_error("profile", "unconfirmed", reported_uid)
             report.reported_handle = owner.get("screen_name")
+            report.envelope_handle = data.get("screen_name")
             report.retryable = path.endswith(("/statuses", "/media", "/articles")) and path.count("/") == 4
             raise report
         if any(
@@ -596,13 +598,13 @@ def _read_pool(path, params, *, page=None):
     return data
 
 
-def _pool_page(exc, path, params):
+def _pool_page(exc, path, params, *, verify_missing=False):
     """An optional public supplement can never replace the original failure."""
     if (
         _pool_mode.get() != "optional"
         or _pool_recorder.get() is _POOL_SPENT
         or getattr(exc, "provider", None) not in (provider_limit.OFFICIAL, provider_limit.MIRROR)
-        or not pool_client.available(exc)
+        or not pool_client.available(exc, verify_missing=verify_missing)
     ):
         return None
     try:
@@ -820,8 +822,8 @@ def convert(row, paid, depth=0, *, include_context=True):
     return [item, *children]
 
 
-def _read_profile(origin, name, expected=None):
-    path = "/2/profile/" + ("id:" + identifier(expected) if expected else name)
+def _read_profile(origin, name, expected=None, *, by_handle=False):
+    path = "/2/profile/" + ("id:" + identifier(expected) if expected and not by_handle else name)
     # FxEmbed returns the same optional object as /about in this response.
     body = request_json(origin + path, {"about_account": "1"}, {})
     return _parse_profile(body, path, name, expected)
@@ -831,6 +833,39 @@ def _read_profile(origin, name, expected=None):
 def refresh_profile(name, uid):
     """One official read. Only an unbound target may start with a handle lookup."""
     return _read_profile(OFFICIAL, handle(name), identifier(uid) if uid is not None else None)
+
+
+def check_bound_profile(name, uid):
+    """Recheck a known owner without treating a missing timeline as a suspension."""
+    handle(name)
+    identifier(uid)
+    # Both FxEmbed profile routes may omit screen_name when suspended. Only
+    # IDs supplied by the two responses count, never a requested or hinted ID.
+    for by_handle in (False, True):
+        try:
+            with _public_origin(OFFICIAL):
+                return _read_profile(OFFICIAL, name, uid, by_handle=by_handle)
+        except SourceError as exc:
+            if exc.code != "profile_unconfirmed" or getattr(exc, "retry_after", 0):
+                raise
+            reported = getattr(exc, "remote_uid", None)
+            if (reported and reported != uid) or any(
+                value is not None and str(value).lower() != name.lower()
+                for value in (getattr(exc, "reported_handle", None), getattr(exc, "envelope_handle", None))
+            ):
+                raise SourceError("Conflicting profile evidence", "profile_mismatch") from exc
+            if not reported:
+                if not by_handle:
+                    raise
+                raise SourceError("Unverified account suspension", "profile_suspected") from exc
+            if by_handle:
+                verified = _access_error("profile", "suspended", uid)
+                verified.verified_handle = name.lower()
+                raise verified from exc
+        except UpstreamError as exc:
+            if not by_handle or exc.status != 404 or exc.retry_after:
+                raise
+            raise SourceError("Unverified account suspension", "profile_suspected") from exc
 
 
 def _parse_profile(body, path, name, expected=None):
@@ -1048,8 +1083,8 @@ def _parse_status(data, origin, path, key, target, params):
     return data, items
 
 
-def _pool_status(exc, path, key, target, params):
-    data = _pool_page(exc, "/" + path + target, params)
+def _pool_status(exc, path, key, target, params, *, verify_missing=False):
+    data = _pool_page(exc, "/" + path + target, params, verify_missing=verify_missing)
     if data:
         try:
             return _parse_status(data, pool_client.ORIGIN, path, key, target, params)
@@ -1128,6 +1163,9 @@ def public_status(target, cursor, conversation):
         routes = routes[:1]
     transient = failure = None
     pool_candidate = None
+    # Only an administrator's explicit recheck of a known public comment
+    # parent can supplement a bare 404. Cursors and denials never transfer.
+    verify_missing = conversation.verify_missing and cursor is None and not conversation.single_source
     remaining = 6  # Preserve the former three endpoint / two host ceiling.
     for index, (name, path, key) in enumerate(routes):
         origins = (OFFICIAL, mirror) if mirror else (OFFICIAL,)
@@ -1185,7 +1223,8 @@ def public_status(target, cursor, conversation):
                 if getattr(exc, "pool_blocked", False):
                     pool_candidate = False
                 elif (
-                    pool_candidate is None and pool_client.available(exc)
+                    pool_candidate is None
+                    and pool_client.available(exc, verify_missing=verify_missing and origin == OFFICIAL)
                     and name in ("fxembed-v2-conversation", "fxembed-v2-status")
                 ):
                     pool_candidate = (exc, name, path, key, params)
@@ -1209,7 +1248,9 @@ def public_status(target, cursor, conversation):
             return data, items
     if pool_candidate:
         exc, name, path, key, params = pool_candidate
-        recovered = _pool_status(exc, path, key, target, params)
+        recovered = _pool_status(
+            exc, path, key, target, params, verify_missing=verify_missing and remaining > 0
+        )
         if recovered:
             data, items = recovered
             return _pool_status_page(data, items, conversation, name)

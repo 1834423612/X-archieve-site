@@ -78,7 +78,7 @@ def review_failure(db, job, exc, release):
     providers = {provider_limit.OFFICIAL}
     if sources.secondary_origin():
         providers.add(provider_limit.MIRROR)
-    if pool_client.enabled() and p.get("profileRoute") != "articles":
+    if pool_client.enabled() and pool_client.listing_allowed(p.get("profileRoute", "replies")):
         providers.add(provider_limit.POOL)
     if issuer not in providers:
         return False

@@ -16,6 +16,7 @@ from psycopg import OperationalError, Pipeline, sql
 from psycopg.types.json import Jsonb
 
 from . import (
+    account_review,
     capture_plan,
     edge_media,
     handoff,
@@ -143,6 +144,9 @@ def claim(db, *, lane="all", allow_recovery=True, promote_replies=False, prefer_
     due = sql.SQL("((jobs.state='ready' AND run_after<=now()) OR (jobs.state='leased' AND lease_until<now()))")
     if lane in ("pool", "mirror", "source", "archive", "all"):
         jobs += mirror_progress.AVAILABLE
+    if lane in ("pool", "mirror"):
+        jobs += sql.SQL(""" AND NOT jobs.payload ? 'reviewParked'
+            AND coalesce(jobs.last_error_code,'') NOT IN ('profile_suspected','profile_suspended')""")
     if lane in ("mirror", "source", "archive", "all") and pool_client.enabled():
         jobs += pool_transfer.available()
     if lane == "pool":
@@ -873,7 +877,28 @@ def collect_page(db, j, *, early_profile=False):
                 # Keep any cursor on the exact route that issued it.
                 verify_owner = True
                 p["byHandle"] = True
-        if (
+        if uid and account_review.due(j, progress):
+            reviewing = j.get("last_error_code") in account_review.CODES or p.get("reviewParked")
+            try:
+                profile = account_review.probe(db, target, uid)
+            except UpstreamError as exc:
+                # An ordinary missing numeric profile says nothing about the
+                # timeline. Never downgrade a suspension check after a pause.
+                if reviewing or exc.status != 404 or exc.retry_after:
+                    raise
+                profile = None
+            if reviewing and profile.get("protected") is not False:
+                raise SourceError("Inconclusive profile review", "profile_unconfirmed")
+            if profile:
+                guard(db)
+                fence(db, j)
+                if reviewing:
+                    account_review.recover(db, target, uid, j, p)
+                save_public_profile(db, target, profile)
+                p.pop("refreshProfile", None)
+                if early_profile:
+                    checkpoint_identity(db, j, p)
+        elif (
             p.pop("refreshProfile", False) and uid and uid == p.get("userId")
             and p["source"] == "fxembed" and not progress.get("pages") and not progress.get("cursor")
             and not p.get("backlog") and not p.get("recoveryRoute") and not j.get("_poolLease")
@@ -916,6 +941,7 @@ def collect_page(db, j, *, early_profile=False):
             mirror=bool(request_cursor and p.get("mirrorCursor")),
             prefer_mirror=bool((j.get("lease_owner") or "").startswith("mirror-") and not request_cursor),
             single_source=bool(source_review.current(j)),
+            verify_missing=bool(p.get("verifyMissing") and p.get("replyQueue")),
         )
         if mode == "status" and p["source"] == "fxembed" and policy.get("comments", True)
         else None
@@ -999,6 +1025,11 @@ def collect_page(db, j, *, early_profile=False):
         if len(matching) == 1:
             uid = p["userId"] = matching.pop()
             db.execute("UPDATE jobs SET payload=%s WHERE job_id=%s", (Jsonb(p), j["job_id"]))
+    if p.pop("verifyMissing", False):
+        if not any(item["id"] == target and not item.get("_context") and item.get("complete",True)
+                   and (item.get("text") or item.get("article") or item.get("media")) for item in items):
+            raise SourceError("Recheck missing original post","post_unavailable")
+        db.execute("UPDATE jobs SET payload=payload-'verifyMissing' WHERE job_id=%s", (j["job_id"],))
     profile_ids = {uid} if uid else set()
     if mode == "status" and (p.get("replyQueue") or p.get("replyRechecks")):
         profile_ids = set()
@@ -1766,6 +1797,11 @@ def handle_failure(db, j, exc):
         ):
             exc = SourceError("Unverified suspension", "profile_unconfirmed")
         record_failure(db, j, exc)
+        if j["job_type"] == "timeline" and getattr(exc,"reviewed_owner",None):
+            name, uid = exc.reviewed_owner
+            account_review.park(db, name, uid, exc.code)
+            db.execute("""UPDATE jobs SET payload=payload||'{"reviewParked":true}'::jsonb
+                       WHERE job_id=%s""",(j["job_id"],))
     status = exc.status if isinstance(exc, UpstreamError) else None
     error = (
         f"http_{status}" if status else exc.code if isinstance(exc, (SourceError, VideoValidationError, edge_media.EdgeError))

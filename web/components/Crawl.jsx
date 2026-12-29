@@ -261,12 +261,18 @@ const runLabels = {
   partial: "全部补抓",
 };
 
-function runSummary({ queued, waiting, skipped }) {
+function runSummary({ queued, waiting, skipped, blocked }) {
   const message = queued ? "已重新排队 " + queued + " 项" : "没有可重新排队的任务";
+  const reasons = [
+    blocked?.restricted && "受限 " + blocked.restricted + " 项",
+    blocked?.review && "疑似停用，需单独核实 " + blocked.review + " 项",
+    blocked?.superseded && "已有更新任务 " + blocked.superseded + " 项",
+    blocked?.other && "其他 " + blocked.other + " 项",
+  ].filter(Boolean).join("、");
   return [
     message,
     waiting && "其中 " + waiting + " 项需等待限流或冷却解除",
-    skipped && "跳过 " + skipped + " 项",
+    skipped && "跳过 " + skipped + " 项" + (reasons ? "（" + reasons + "）" : ""),
   ].filter(Boolean).join("，") + "。";
 }
 
@@ -388,6 +394,7 @@ export function Crawl({ onChange }) {
   async function act(path, message, body = {}, reportError) {
     if (busy) return false;
     const started = selection.current;
+    const queueAction = path.startsWith("/jobs/") || !!body.refresh;
     let latest = false;
     setBusy(true);
     setNotice(null);
@@ -411,13 +418,10 @@ export function Crawl({ onChange }) {
       } else if (stillHere && path === "/crawl" && !body.refresh) {
         switchTo(result.added && !result.queued ? "targets" : "all", true);
       }
-      if (path === "/jobs/force-run") {
-        setNotice({ run: true, text: runSummary(result) });
-      } else if (body.refresh) {
-        setNotice({ run: true, text: summary(result) });
-      } else {
-        setNotice({ text: message || summary(result) });
-      }
+      setNotice({
+        run: queueAction,
+        text: path === "/jobs/force-run" ? runSummary(result) : message || summary(result),
+      });
       latest = stillHere && path === "/crawl" && !body.refresh && !!(result.queued || result.added);
       onChange?.();
       return true;
@@ -425,7 +429,7 @@ export function Crawl({ onChange }) {
       const error = controller.signal.aborted || e instanceof TypeError
         ? "操作结果未确认，请先核对队列。系统不会自动重复提交。"
         : e.message;
-      if (path === "/jobs/force-run" || body.refresh)
+      if (queueAction)
         setNotice({ run: true, error });
       else if (reportError) reportError(error);
       else setNotice({ error });

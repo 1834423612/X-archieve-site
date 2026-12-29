@@ -59,6 +59,7 @@ const states = {
   SourceError: "旧任务未记录具体原因，重试后将重新核验来源与作者。",
   profile_mismatch: "资料中的账号和提交的账号不一致，请核对用户名。",
   profile_suspended: "来源报告账号停用。本站未独立核实，已保留现有归档。",
+  profile_suspected: "账号疑似停用，尚未核实。已保留现有归档，可单独重新查询。",
   profile_unconfirmed: "公开来源暂时无法确认账号状态，不代表账号已停用。",
   post_deleted: "来源显示原帖已删除，本站保留已存内容。",
   post_suspended: "来源报告原作者账号停用。本站未独立核实，已保留现有归档。",
@@ -436,7 +437,7 @@ function JobDetails({ job, status, providerUntil, tracking, children }) {
   );
 }
 
-function JobNotice({ job, status, earliest }) {
+function JobNotice({ job, status, earliest, canRetry }) {
   if (visibleOnly(job))
     return <p className="mt-1">原帖已保存，回复以本次可见范围为准。</p>;
   if (status === "checking") {
@@ -487,9 +488,13 @@ function JobNotice({ job, status, earliest }) {
     return (
       <div className="mt-1 space-y-0.5">
         {job.error && job.error !== "route_cooling" && (
-          <p className="text-content">{errorText(job.error)}</p>
+          <p className="text-content">
+            {job.error === "timeline_owner_mismatch" && job.mode === "status"
+              ? "原帖作者与记录不一致，已保留原有快照。"
+              : errorText(job.error)}
+          </p>
         )}
-        {status === "dead_letter" && <p>本轮自动重试已结束，可手动重试。</p>}
+        {status === "dead_letter" && canRetry && <p>本轮自动重试已结束，可手动重试。</p>}
       </div>
     );
   }
@@ -709,16 +714,29 @@ function JobProgress({ job }) {
 
 // Manual pauses and known access restrictions retain their own controls.
 // The server rechecks eligibility under the queue lock before promotion.
-function runCategory(job, filter, openPrivate) {
+function runCategory(job, filter, openPrivate, canRetry) {
   if (job.provider !== "fxembed" || openPrivate || job.author?.protected)
     return null;
   if (job.state === "ready")
     return ["queued", "retry"].includes(filter) ? filter : "active";
   if (job.state === "succeeded" && job.needsCoverage) return "partial";
-  if (!["paused", "dead_letter"].includes(job.state)) return null;
-  if (/^(manual_pause|sources_forbidden|pool_restricted|http_40[24]|http_410|post_|profile_)/.test(job.error))
+  if (!canRetry) return null;
+  if (job.error === "post_unavailable") return "paused";
+  if (/^(manual_pause|sources_forbidden|post_|profile_)/.test(job.error))
     return null;
   return "paused";
+}
+
+function canRetryJob(job) {
+  if (!["paused", "dead_letter"].includes(job.state)) return false;
+  if (job.provider !== "fxembed") return true;
+  if (job.replyScope === "inactive") return false;
+  if (job.error === "timeline_owner_mismatch")
+    return job.mode === "status" && !!job.replyQueue;
+  return ![
+    "http_402", "http_410", "post_deleted", "post_restricted", "profile_restricted",
+    "pool_restricted", "anchor_mismatch", "checkpoint_scope_changed",
+  ].includes(job.error);
 }
 
 export function JobRow({
@@ -747,10 +765,12 @@ export function JobRow({
   );
   const recheck = [
     "profile_suspended",
+    "profile_suspected",
     "profile_unconfirmed",
     "post_suspended",
   ].includes(job.error);
-  const forceFilter = runCategory(job, filter, openPrivate);
+  const canRetry = canRetryJob(job);
+  const forceFilter = runCategory(job, filter, openPrivate, canRetry);
   const refreshPost = forceFilter === "paused" && job.mode === "status" &&
     job.error === "reply_scope_changed" && job.replyScope === "unavailable";
   const forceLabel =
@@ -851,7 +871,7 @@ export function JobRow({
         {job.state === "succeeded" &&
           !job.replyState &&
           states[job.progress] && <p>{states[job.progress]}</p>}
-        <JobNotice job={job} status={status} earliest={earliest} />
+        <JobNotice job={job} status={status} earliest={earliest} canRetry={canRetry} />
         {canVerifyAuthor(job) && (
           <VerifyAuthor handle={job.target} busy={busy} act={act} />
         )}
@@ -884,8 +904,7 @@ export function JobRow({
               {refreshPost ? "更新公开快照" : forceLabel}
             </button>
           )}
-          {(active ||
-            (!forceFilter && ["paused", "dead_letter"].includes(job.state))) &&
+          {(active || (!forceFilter && canRetry)) &&
             !["unavailable", "inactive"].includes(job.replyScope) && (
               <button
                 type="button"

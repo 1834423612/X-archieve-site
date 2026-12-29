@@ -171,7 +171,8 @@ def execute(handle, section, *, expected_uid=None, authorize=None):
         profile, items, cursor = None, [], None
         try:
             if section == "profile" or not uid:
-                profile = sources.refresh_profile(name, uid)
+                profile = (sources.check_bound_profile(name, uid)
+                           if uid and section == "profile" else sources.refresh_profile(name, uid))
                 resolved = profile["id"]
                 if (uid and resolved != uid) or (expected_uid and resolved != expected_uid):
                     raise SourceError("Unexpected profile owner", "profile_mismatch")

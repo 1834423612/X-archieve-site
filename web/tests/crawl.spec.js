@@ -125,9 +125,10 @@ test("失败筛选与重试，提交错误时保留草稿", async ({ page }) => 
   await page.route("**/api/**", async (route) => {
     const req = route.request();
     const url = new URL(req.url());
-    if (url.pathname === "/api/jobs/42/retry") {
+    if (url.pathname === "/api/jobs/force-run") {
+      expect(req.postDataJSON()).toEqual({ filter: "paused", id: "42" });
       retried = true;
-      return route.fulfill({ json: { queued: "42" } });
+      return route.fulfill({ status: 202, json: { queued: 1, waiting: 0, skipped: 0 } });
     }
     if (url.pathname === "/api/crawl" && req.method() === "POST")
       return route.fulfill({ status: 400, json: { error: "第 2 行格式有误" } });

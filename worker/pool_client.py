@@ -113,11 +113,11 @@ def public_result(data):
     return True
 
 
-def available(exc):
+def available(exc, *, verify_missing=False):
     if getattr(exc, "retry_after", 0) or getattr(exc, "pool_blocked", False):
         return False
     if isinstance(exc, UpstreamError):
-        return exc.status == 408 or 500 <= exc.status < 600
+        return (verify_missing and exc.status == 404) or exc.status == 408 or 500 <= exc.status < 600
     return isinstance(exc, (OSError, urllib3.exceptions.HTTPError))
 
 
