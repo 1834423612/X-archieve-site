@@ -272,6 +272,44 @@ for (const width of [320, 390]) {
 
 test.describe("手机底栏误触保护", () => {
   test.use({ hasTouch: true, isMobile: true });
+  for (const [width, height, inset] of [[390, 844, 34], [568, 256, 20]]) {
+    test(`${width}px 菜单整条底栏均不可点击，滚到最后仍然留白`, async ({ page }) => {
+      await page.setViewportSize({ width, height });
+      const cdp = await page.context().newCDPSession(page);
+      await cdp.send("Emulation.setSafeAreaInsetsOverride", { insets: { bottom: inset } });
+      const state = await fixture(page);
+      const nav = page.getByRole("navigation", { name: "底部导航" });
+      const top = (await nav.boundingBox()).y;
+      expect(height - top).toBeGreaterThanOrEqual(64 + inset);
+      const avatar = await button(nav, "账号菜单").boundingBox();
+      const tap = () => page.touchscreen.tap(avatar.x + avatar.width / 2, avatar.y + avatar.height / 2);
+      await tap();
+      await tap();
+      const menu = page.getByRole("dialog", { name: "切换账号" });
+      await expect(button(menu, "切换到 @reader")).toBeVisible();
+      const exit = button(menu, "退出登录 @keeper");
+      await exit.focus();
+      await expect(exit).toBeInViewport({ ratio: 1 });
+      const rect = await exit.boundingBox();
+      expect(rect.y + rect.height).toBeLessThanOrEqual(top);
+      expect(await menu.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
+      for (const x of [24, width / 2, width - 24]) {
+        await page.touchscreen.tap(x, top + 4);
+        await page.touchscreen.tap(x, height - 4);
+      }
+      await expect(menu).toBeVisible();
+      await expect(page.getByRole("alertdialog")).toHaveCount(0);
+      expect(state.calls).not.toContain("/auth/switch");
+      expect(state.calls).not.toContain("/auth/logout");
+      await exit.press("Enter");
+      await expect(button(page.getByRole("alertdialog"), "取消")).toBeFocused();
+      await page.keyboard.press("Escape");
+      await expect(exit).toBeFocused();
+      await page.keyboard.press("Escape");
+      await expect(menu).toHaveCount(0);
+    });
+  }
+
   test("连续轻触头像原位置保持账号菜单，取消登出仍能切换账号", async ({ page }) => {
     await page.setViewportSize({ width: 390, height: 844 });
     const state = await fixture(page);

@@ -102,7 +102,7 @@ export function LogoutButton({ menu = false, disabled = false }) {
         className={
           "inline-flex shrink-0 items-center gap-2 rounded-full text-danger hover:bg-danger/5 active:bg-danger/10 " +
           (menu
-            ? "min-h-11 max-w-[80%] px-3 text-[15px] font-medium min-[680px]:max-w-full"
+            ? "min-h-11 max-w-full px-3 text-[15px] font-medium"
             : "min-h-10 border border-danger/30 px-3 text-sm font-bold")
         }
         onClick={(event) => {
@@ -187,7 +187,7 @@ function AccountList({ add, manage, close }) {
   const action =
     "flex min-h-11 w-full items-center px-4 py-2 text-left text-[15px] font-medium hover:bg-hover active:bg-content/10";
   return (
-    <div role="group" aria-label="当前账号" className="py-1.5">
+    <div role="group" aria-label="当前账号" className="min-h-0 overflow-y-auto overscroll-contain py-1.5">
       {[user, ...accounts].map((account) => {
         const current = account.id === user.id;
         return (
@@ -221,7 +221,6 @@ function AccountList({ add, manage, close }) {
       <button className={action} onClick={manage} disabled={busy}>
         管理账号
       </button>
-      {/* Keep the bottom-right avatar's tap target clear when the sheet opens. */}
       <div className="mx-3 mt-1 border-t border-line pt-1">
         <LogoutButton menu disabled={busy} />
       </div>
@@ -283,12 +282,14 @@ export function AccountSwitcher({ anchor, close, open }) {
           close();
       }}
       className={
-        "fixed overflow-y-auto overscroll-contain border border-content/10 bg-canvas text-content shadow-[0_10px_32px_rgba(0,0,0,.15)] " +
+        "fixed overscroll-contain border border-content/10 bg-canvas text-content shadow-[0_10px_32px_rgba(0,0,0,.15)] " +
         (adding
-          ? "!inset-0 m-auto !max-h-[92dvh] w-[min(94vw,408px)] max-w-none rounded-2xl p-6 backdrop:bg-black/25"
+          ? "!inset-0 m-auto !max-h-[92dvh] w-[min(94vw,408px)] max-w-none overflow-y-auto rounded-2xl p-6 backdrop:bg-black/25"
           : anchor
-            ? "inset-auto m-0 w-[288px] rounded-[18px] backdrop:bg-transparent"
-            : "inset-x-0 top-auto bottom-0 mx-auto mb-0 max-h-[90dvh] w-full max-w-none rounded-t-3xl px-1 pb-[max(8px,env(safe-area-inset-bottom))] backdrop:bg-black/30")
+            ? "inset-auto m-0 w-[288px] overflow-y-auto rounded-[18px] backdrop:bg-transparent"
+            // Keep the whole bottom bar (4rem + 4px), safe inset and 8px
+            // entrance motion outside the scrolling list, even on short screens.
+            : "inset-x-0 top-auto bottom-0 mx-auto mb-0 max-h-[calc(100dvh-12px)] w-full max-w-none flex-col overflow-hidden rounded-t-3xl px-1 pb-[calc(4rem+12px+env(safe-area-inset-bottom))] open:flex backdrop:bg-black/30")
       }
     >
       {adding ? (
@@ -308,7 +309,7 @@ export function AccountSwitcher({ anchor, close, open }) {
       ) : (
         <>
           {!anchor && (
-            <div className="flex min-h-12 items-center justify-between px-4 pt-2">
+            <div className="flex min-h-12 shrink-0 items-center justify-between px-4 pt-2">
               <h2 className="text-lg font-bold">切换账号</h2>
               <button
                 className={iconButton}
