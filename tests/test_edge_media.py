@@ -113,6 +113,18 @@ class EdgeQueue(TestCase):
             self.assertEqual((row["state"], row["last_error_code"]), (state, "edge_"+code.lower()))
             self.job = jobs.claim(self.conn, lane="download")
 
+    def test_1027_defers_all_edge_downloads_without_spending_attempts(self):
+        wait = edge_media.daily_wait(503, b"error code: 1027")
+        jobs.handle_failure(self.db, self.job, edge_media.EdgeError("DAILY_LIMIT", True, wait))
+        self.assertIsNone(jobs.claim(self.conn, lane="download"))
+        row = self.conn.execute(
+            "SELECT attempts,state,run_after FROM jobs WHERE job_id=%s", (self.job["job_id"],)
+        ).fetchone()
+        self.assertEqual((row["attempts"], row["state"]), (0, "ready"))
+        self.assertEqual((row["run_after"].hour, row["run_after"].minute), (0, 0))
+        self.conn.execute("UPDATE provider_cooldowns SET retry_at=now()-interval '1 second'")
+        self.assertIsNotNone(jobs.claim(self.conn, lane="download"))
+
     def test_direct_rescue_requires_repeated_1102_and_host_permission(self):
         from worker import media_fallback
         with tempfile.TemporaryDirectory() as tmp, patch.object(media_fallback, "STATE", Path(tmp)/"policy"), \
@@ -150,6 +162,57 @@ class EdgeQueue(TestCase):
 
 
 class EdgeTransport(TestCase):
+    @patch.dict(os.environ, CONFIG)
+    @patch("worker.cf_limits.time", return_value=86340)
+    def test_daily_limit_matches_cloudflare_errors_only(self, _clock):
+        with patch("worker.edge_media.urllib3.HTTPSConnectionPool") as pool, edge_media.Client() as client:
+            response = pool.return_value.urlopen.return_value
+            response.status = 503
+            for page in (b"error code: 1027", b'<span class="cf-error-code">1027</span>'):
+                response.read.return_value = page
+                with self.assertRaises(edge_media.EdgeError) as caught:
+                    client.call("stage", {})
+                self.assertEqual(caught.exception.code, "edge_daily_limit")
+                self.assertEqual(caught.exception.retry_after, 60)
+                self.assertFalse(client.cleanup)
+            response.read.return_value = b'{"error":{"code":"UPSTREAM","message":"error code: 1027"}}'
+            with self.assertRaises(edge_media.EdgeError) as caught:
+                client.call("stage", {})
+            self.assertEqual(caught.exception.code, "edge_upstream")
+
+
+    @patch.dict(os.environ, CONFIG)
+    def test_channel_reuses_upgrade_and_never_replays_an_uncertain_command(self):
+        with media.media_connections(), patch("worker.edge_media.open_channel") as open_ws, \
+             patch("worker.edge_media.urllib3.HTTPSConnectionPool") as pool:
+            socket = open_ws.return_value
+            socket.recv.side_effect = [
+                json.dumps({"id": i, "status": 200, "body": STAGE if i % 2 else {"ok": True}})
+                for i in range(1, 5)
+            ] + [TimeoutError()]
+            for _ in range(2):
+                with edge_media.Client() as client:
+                    client.stage({"source_url": "https://pbs.twimg.com/media/a.png", "media_kind": "image"}).discard()
+            with edge_media.Client() as client, self.assertRaises(edge_media.EdgeError):
+                client.stage({"source_url": "https://pbs.twimg.com/media/b.png", "media_kind": "image"})
+            self.assertEqual(socket.send.call_count, 5)
+            self.assertEqual(open_ws.call_count, 1)
+            pool.return_value.urlopen.assert_not_called()
+            socket.close.assert_called_once()
+
+    @patch.dict(os.environ, CONFIG)
+    def test_legacy_endpoint_does_not_repeat_upgrade_for_every_image(self):
+        with media.media_connections(), patch("worker.edge_media.open_channel", return_value=None) as upgrade, \
+             patch("worker.edge_media.urllib3.HTTPSConnectionPool") as pool:
+            response = pool.return_value.urlopen.return_value
+            response.status = 200
+            response.read.return_value = json.dumps(STAGE).encode()
+            for _ in range(3):
+                with edge_media.Client() as client:
+                    client.stage({"source_url": "https://pbs.twimg.com/media/a.png", "media_kind": "image"})
+            self.assertEqual(upgrade.call_count, 1)
+            self.assertEqual(pool.return_value.urlopen.call_count, 3)
+
     @patch.dict(os.environ, CONFIG)
     def test_control_traffic_only_and_no_redirects(self):
         with patch("worker.edge_media.urllib3.HTTPSConnectionPool") as pool, edge_media.Client() as client:

@@ -4,11 +4,14 @@ import json
 import math
 import os
 import re
+import socket
+from time import monotonic
 
 import urllib3
 from botocore.exceptions import ClientError
 
 from . import media
+from .cf_limits import daily_wait
 
 
 def configured():
@@ -23,6 +26,91 @@ class EdgeError(ValueError):
         super().__init__(self.code)
 
 
+def open_channel(host, token):
+    # A preconnected socket disables redirects even to another path on the
+    # same host. The wss client verifies the certificate against the URL.
+    try:
+        from websockets.exceptions import InvalidStatus, WebSocketException
+        from websockets.sync.client import connect
+    except ImportError:
+        return None  # A rolling upgrade can start before pip finishes.
+    try:
+        with socket.create_connection((host, 443), timeout=8) as tcp:
+            return connect(
+                "wss://" + host + "/v1/channel", sock=tcp, proxy=None, compression=None,
+                additional_headers={"Authorization": "Bearer " + token},
+                open_timeout=10, close_timeout=1, max_size=8192, max_queue=2,
+            )
+    except InvalidStatus as exc:
+        status = exc.response.status_code
+        if wait := daily_wait(status, bytes(exc.response.body or b"")):
+            raise EdgeError("DAILY_LIMIT", True, wait) from None
+        if status in (401, 403):
+            raise EdgeError("AUTH") from None
+        if status == 429:
+            delay = exc.response.headers.get("Retry-After", "")
+            raise EdgeError("BUSY", True, int(delay) if re.fullmatch("[0-9]{1,5}", delay) else 60) from None
+        return None
+    except (WebSocketException, OSError, ValueError):
+        # No command sent. The v1 HTTP endpoint may still be available.
+        return None
+
+
+class ImageChannel:
+    """One synchronous, bounded control connection per download lane."""
+
+    def __init__(self):
+        self.ws = None
+        self.retry_at = 0
+
+    def close(self):
+        if self.ws is not None:
+            with contextlib.suppress(Exception):
+                self.ws.close()
+            self.ws = None
+
+    def expire(self, now):
+        if self.ws is not None and (self.seq >= 11 or now >= self.expires):
+            self.close()
+
+    def ready(self, host, token):
+        now = monotonic()
+        if now < self.retry_at:
+            return False
+        self.expire(now)
+        if self.ws is None:
+            self.ws = open_channel(host, token)
+            if self.ws is None:
+                self.retry_at = now + 900
+                return False
+            self.seq = 0
+            self.expires = now + 90
+        return True
+
+    def exchange(self, action, body):
+        self.seq += 1
+        try:
+            self.ws.send(json.dumps({"id": self.seq, "action": action, "body": body}))
+            packet = json.loads(self.ws.recv(timeout=5 if action == "discard" else 510))
+            if (type(packet.get("id")) is not int or packet["id"] != self.seq
+                    or type(packet.get("status")) is not int or not 100 <= packet["status"] <= 599
+                    or not isinstance(packet.get("body"), dict)):
+                raise ValueError()
+            return packet["status"], packet["body"]
+        except Exception:
+            # The command may already have reached R2. Let the fenced job
+            # retry over HTTP, never resend inline or assume a 1102.
+            self.close()
+            self.retry_at = monotonic() + 300
+            raise EdgeError("CHANNEL", True) from None
+
+
+def expire_channel():
+    clients = media._connections.get()
+    if clients and "channel" in clients:
+        clients["channel"][1].expire(monotonic())
+
+
 class Client:
     def __init__(self):
         endpoint = os.getenv("ARCHIVE_MEDIA_WORKER_URL", "")
@@ -33,6 +121,10 @@ class Client:
                 or not re.fullmatch(r"[!-~]{32,512}", self.token)):
             raise EdgeError("CONFIG")
         host = endpoint.removeprefix("https://").rstrip("/")
+        self.host = host
+        self.channel = None
+        self.allow_channel = os.getenv("ARCHIVE_MEDIA_CHANNEL", "1") != "0"
+        self.cleanup = True
         clients = media._connections.get()
         self.owned = clients is None
         if clients is not None and "ingest" in clients:
@@ -56,6 +148,28 @@ class Client:
             self.pool.close()
 
     def call(self, action, body):
+        clients = media._connections.get()
+        if (clients is not None and action == "stage" and body.get("kind") == "image" and self.allow_channel):
+            identity = (self.host, self.bucket, self.token)
+            previous, channel = clients.get("channel", (None, None))
+            if previous != identity:
+                if channel:
+                    channel.close()
+                channel = ImageChannel()
+                clients["channel"] = (identity, channel)
+            if channel.ready(self.host, self.token):
+                self.channel = channel
+        try:
+            if self.channel:
+                status, result = self.channel.exchange(action, {**body, "bucket": self.bucket})
+                return self._result(status, result)
+            return self._http(action, body)
+        except EdgeError as exc:
+            if exc.code in ("edge_daily_limit", "edge_channel"):
+                self.cleanup = False
+            raise
+
+    def _http(self, action, body):
         # Use one connection for staging and publication. Never forward site
         # cookies or follow a redirect carrying the transfer credential.
         try:
@@ -74,6 +188,8 @@ class Client:
                 response.release_conn()
         except (urllib3.exceptions.HTTPError, OSError):
             raise EdgeError("UNREACHABLE", True) from None
+        if wait := daily_wait(status, raw):
+            raise EdgeError("DAILY_LIMIT", True, wait)
         if status in (401, 403):
             raise EdgeError("AUTH")
         if status == 429:
@@ -89,6 +205,10 @@ class Client:
             result = json.loads(raw)
         except (ValueError, RecursionError):
             raise EdgeError("PROTOCOL", status >= 500) from None
+        return self._result(status, result)
+
+    @staticmethod
+    def _result(status, result):
         if not isinstance(result, dict):
             raise EdgeError("PROTOCOL")
         if status != 200:
@@ -189,7 +309,7 @@ class Staged:
 
     def discard(self):
         # Backup expiry on __xmedia_tmp/ handles a process crash or a lost reply.
-        if not self.published:
+        if not self.published and self.client.cleanup:
             with contextlib.suppress(EdgeError):
                 self.client.call("discard", {"stage": self.stage})
 

@@ -240,6 +240,8 @@ class Request:
         if self.durable:
             self.probe = _reserve(self.provider)
         if self.official:
+            if self.probe:
+                official_gate.invalidate()
             delay = official_gate.enter()
             if delay > 0:
                 if self.durable:

@@ -4,7 +4,9 @@
 
 如果已经部署，日常更新见下方“更新已有 Worker”。首次使用可以直接粘贴发布包里的 `worker.js`，也可从源码部署。
 
-**流量路径**　X CDN → Cloudflare Worker → 私有 R2。服务器依旧抓取帖子和资料，给 Worker 发送媒体地址，接收小型 JSON 回执，并对新对象发 S3 HEAD 请求。浏览器预览、离线包、代理下载、导入和备份是其他路径。想让预览也绕开服务器，可另外部署仓库中的 `cloudflare/media.mjs` 签名读取服务。两者使用不同的子域和密钥。
+**流量路径**　X CDN → Cloudflare Worker → 私有 R2。服务器依旧抓取帖子和资料，给 Worker 发送媒体地址，接收小型 JSON 回执，并对新对象发 S3 HEAD 请求。浏览器预览、离线包、代理下载、导入和备份是其他路径。本站默认授权后通过预签名链接[直读私有 R2](../../README.md#私有媒体域名)。预览和采集可独立配置。
+
+**请求用量**　更新 Worker 和后端依赖后，每条下载队列会尝试用一条经过认证的 WebSocket 串行处理最多 6 张图片，最长复用 90 秒。每张图仍要暂存、按哈希去重并发布或清理，只传控制消息和回执。按 [Cloudflare 的请求计费规则](https://developers.cloudflare.com/workers/platform/pricing/)，建立连接计一次请求，连接内的消息不另计 Worker 请求。R2 操作仍单独计量。视频和重试走 HTTP。旧版 Worker 不支持升级时自动回退到 HTTP，15 分钟后再尝试建连。如需停用长连接，在后端配置 `ARCHIVE_MEDIA_CHANNEL=0` 并重启。
 
 ## 在 Cloudflare 面板部署
 
@@ -79,6 +81,8 @@ cd /www/wwwroot/xarchive
 | `edge_wrong_bucket` 或 `edge_object_mismatch` | 检查两个桶名、实际绑定、S3 访问权限和对象元数据，暂停接入直至探测通过 |
 | `edge_mp4_required`、`edge_invalid_media` | 确认来源提供完整的 MP4 或受支持的图像，只有 HLS 时可关闭采集 Worker 后用原下载器重试 |
 | `edge_upstream_429`、`edge_unavailable` 或 `edge_unreachable` | 查看上游限流、Worker 资源和连通性。队列按退避时间和尝试上限处理，可先降低并发 |
+| `edge_daily_limit` | Cloudflare 返回 1027，采集队列等待 UTC 零点重置，不消耗本次重试次数 |
+| `edge_channel` | 长连接中断或回执不完整。队列按退避策略重试，暂存对象由生命周期规则兜底 |
 | `edge_resource_limit` | Worker 返回 1102。查看 Cloudflare 的 CPU 和内存指标。单个文件反复超限时，提高并发无法增加该请求的资源额度 |
 
 ## 运行边界
@@ -87,6 +91,7 @@ cd /www/wwwroot/xarchive
 - 每次下载边读边计算 SHA-256，以 5 MiB 分片暂存，写入正式对象后再流式读回校验。图像检查文件标识、尺寸和支持的文件尾特征，保留 JPEG 结束标记后的空格填充。视频检查 MP4 容器、轨道、编码、尺寸和时长，索引区上限 8 MiB。这里没有逐帧解码或 HLS 拼接。需要原有本地媒体校验和 HLS 恢复能力时，保留原下载路径。
 - PostgreSQL 继续管理租约、重试、权限和去重。后端按哈希选择既有对象，或预留新的 `objects/前两位/完整哈希/上传代号`。Worker 对新键执行条件写入并读回校验哈希。后端核对对象元数据和任务归属后才发布。头像、头图、正文附件的角色保留在 `media_slots`，同一文件可有多个角色。不要手工改名或移动桶中的对象。
 - 数据落库确认和媒体可用是两个阶段。启用后会有额外的 R2 暂存、读回和删除操作。大视频需要核对 [Workers 运行限制](https://developers.cloudflare.com/workers/platform/limits/) 与自己的套餐，配置的文件上限不代表每次都能在 CPU 和请求时限内完成。
+- `GET /v1/channel` 用相同的 Bearer 令牌升级到 WebSocket。每条连接最多处理 12 条按序编号的 JSON 命令，每条最大 16 KiB，同时只处理一条。命令使用 `id`、`action`、`body` 字段，响应包含 `id`、`status`、`body`。图片的 `stage`、`publish`、`discard` 与 HTTP 共用校验流程。
 - v1.0 由本站调度。`GET /v1/health` 与 `POST /v1/probe`、`/v1/stage`、`/v1/publish`、`/v1/discard` 均需 `Authorization: Bearer <API_TOKEN>`。POST 仅接受 JSON，包含 `bucket`，最大 16 KiB。`stage` 另需 `url,kind,limit`，`publish` 另需 `stage,key,bytes,mime,sha256`，`discard` 只接收额外的 `stage`。发布响应丢失后，同一键可重复核验。错误只返回分类、是否可重试和可选等待时间。
 
 ## 更新已有 Worker

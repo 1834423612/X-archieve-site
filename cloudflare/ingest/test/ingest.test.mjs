@@ -198,6 +198,53 @@ test('stage, publish, verify a retry after a lost response and never delete a fi
   assert.equal(hash(Buffer.from(await (await r2.get(args.key)).arrayBuffer())), meta.sha256)
   assert.equal((await r2.list({ prefix: '__xmedia_tmp/' })).objects.length, 0)
 })
+test('one authenticated upgrade handles multiple images with the same publication checks', async () => {
+  const upgrade = (key) =>
+    mf.dispatchFetch('https://archive.invalid/v1/channel', {
+      headers: { Upgrade: 'websocket', Authorization: 'Bearer ' + key },
+    })
+  assert.equal((await upgrade('invalid')).status, 401)
+  const res = await upgrade(token)
+  assert.equal(res.status, 101)
+  const ws = res.webSocket
+  ws.accept()
+  let id = 0
+  function send(action, data, expected = 200) {
+    return new Promise((resolve, reject) => {
+      const tag = ++id
+      ws.addEventListener(
+        'message',
+        ({ data }) => {
+          try {
+            const { id, status, body } = JSON.parse(data)
+            assert.equal(id, tag)
+            assert.equal(status, expected)
+            resolve(body)
+          } catch (error) {
+            reject(error)
+          }
+        },
+        { once: true },
+      )
+      ws.send(JSON.stringify({ id: tag, action, body: { bucket, ...data } }))
+    })
+  }
+  try {
+    await send('stage', { ...png, bucket: 'another' }, 409)
+    await send('stage', mp4, 400)
+    await send('probe', {}, 400)
+    const args = publication(await send('stage', png), 'e')
+    await send('publish', { ...args, key: 'objects/other' }, 400)
+    const saved = await send('publish', args)
+    assert.equal(saved.sha256, hash(image))
+    assert.equal(saved.etag, (await r2.head(args.key)).etag)
+    const duplicate = await send('stage', png)
+    await send('discard', { stage: duplicate.stage })
+    assert.equal((await r2.list({ prefix: '__xmedia_tmp/' })).objects.length, 0)
+  } finally {
+    ws.close()
+  }
+})
 test('padded CDN avatar keeps exact bytes, digest and MIME through publication', async () => {
   const bytes = Buffer.concat(jpegChunks['padded.jpg'])
   const request = {

@@ -41,6 +41,19 @@ class MirrorTests(TestCase):
         self.assertIsNotNone(job)
         return job
 
+    def test_repeated_mirror_misses_prefer_primary_until_a_probe(self):
+        from worker import queue_metrics
+        with patch.object(queue_metrics, "_mirror_health", queue_metrics.MirrorHealth()), \
+             patch.object(queue_metrics.time, "monotonic", return_value=200) as clock:
+            queue(self.db, "status", "mirror-health", {"source": "fxembed", "id": "42"})
+            for _ in range(8):
+                queue_metrics._mirror_health.observe(False)
+            self.assertIsNone(jobs.claim(self.db, lane="mirror"))
+            self.assertIsNotNone(jobs.claim(self.db, lane="source"))
+            queue(self.db, "status", "mirror-probe", {"source": "fxembed", "id": "43"})
+            clock.return_value += 301
+            self.assertEqual(self.take()["payload"]["id"], "43")
+
     def test_two_accounts_can_start_together_but_only_a_single_lease_per_account(self):
         enqueue(self.db, [("handle", "folio"), ("handle", "another"), ("handle", "later")])
         jobs.schedule(self.db)

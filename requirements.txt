@@ -7,3 +7,4 @@ waitress==3.0.2
 pillow==13.0.0
 av==19.0.2
 m3u8==6.0.0
+websockets==17.4

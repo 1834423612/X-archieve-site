@@ -22,6 +22,7 @@ from . import (
     route_health,
     source_diagnostics,
 )
+from .cf_limits import daily_wait
 from .evidence import is_recommendation, sanitize
 from .ingest import digest, handle, identifier, normalize
 from .media import UpstreamError
@@ -456,7 +457,10 @@ def _request_json(endpoint, params, headers, attempt=None):
             if response.status != 200:
                 if attempt:
                     try:
-                        reason = json.loads(response.read(16384))
+                        raw_error = response.read(16384)
+                        if wait := daily_wait(response.status, raw_error):
+                            raise UpstreamError(429, wait)
+                        reason = json.loads(raw_error)
                     except (TypeError, ValueError, RecursionError):
                         reason = None
                     observe(reason)

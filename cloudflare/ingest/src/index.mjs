@@ -187,8 +187,16 @@ async function route(request, env) {
   if (search) throw new Fault('NO_QUERY')
   if (pathname === '/v1/health' && request.method === 'GET')
     return json({ version: '1.0', bucket: env.BUCKET_NAME, maxBytes: maxSize(env) })
+  if (
+    pathname === '/v1/channel' &&
+    request.method === 'GET' &&
+    request.headers.get('upgrade')?.toLowerCase() === 'websocket'
+  )
+    return channel(env)
   if (!Object.hasOwn(routes, pathname) || request.method !== 'POST') throw new Fault('NOT_FOUND', 404)
-  const body = await readJson(request)
+  return operation(pathname, await readJson(request), env)
+}
+async function operation(pathname, body, env) {
   if (Object.keys(body).some((k) => !routes[pathname].includes(k))) throw new Fault('INVALID_BODY')
   if (body.bucket !== env.BUCKET_NAME) throw new Fault('WRONG_BUCKET', 409)
   if (pathname === '/v1/probe') {
@@ -203,14 +211,76 @@ async function route(request, env) {
   await env.MEDIA.delete(tempKey(body.stage))
   return json({ ok: true })
 }
+function failure(e) {
+  if (e instanceof Fault) return json({ error: e.error }, e.status)
+  console.error({ event: 'transfer_unavailable' })
+  return json({ error: { code: 'UNAVAILABLE', retryable: true } }, 503)
+}
+
+// Keep only the control path open. One in-flight operation per authenticated
+// lane, at most six stage/publish pairs. No image bytes travel on this socket.
+function channel(env) {
+  const [client, server] = Object.values(new WebSocketPair())
+  server.accept()
+  let busy = false,
+    seq = 0
+  const deadline = Date.now() + 180000
+  server.addEventListener('message', async ({ data }) => {
+    if (
+      busy ||
+      Date.now() >= deadline ||
+      seq >= 12 ||
+      typeof data !== 'string' ||
+      data.length > 16384 ||
+      new TextEncoder().encode(data).length > 16384
+    ) {
+      server.close(1008, 'channel limit')
+      return
+    }
+    let packet
+    try {
+      packet = JSON.parse(data)
+    } catch {
+      /* reject malformed frames below */
+    }
+    if (packet?.id !== seq + 1) {
+      server.close(1008, 'invalid sequence')
+      return
+    }
+    busy = true
+    const { action, body } = packet
+    let result
+    try {
+      if (
+        !['stage', 'publish', 'discard'].includes(action) ||
+        !body ||
+        typeof body !== 'object' ||
+        Array.isArray(body) ||
+        (action === 'stage' && body.kind !== 'image')
+      )
+        throw new Fault('INVALID_BODY')
+      result = await operation('/v1/' + action, body, env)
+    } catch (e) {
+      result = failure(e)
+    }
+    try {
+      const body = await result.json()
+      server.send(JSON.stringify({ id: ++seq, status: result.status, body }))
+    } catch {
+      server.close(1011, 'channel interrupted')
+    } finally {
+      busy = false
+    }
+  })
+  return new Response(null, { status: 101, webSocket: client })
+}
+
 export default {
   async fetch(request, env) {
     try {
       return await route(request, env)
     } catch (e) {
-      if (e instanceof Fault) return json({ error: e.error }, e.status)
-      console.error({ event: 'transfer_unavailable' })
-      return json({ error: { code: 'UNAVAILABLE', retryable: true } }, 503)
+      return failure(e)
     }
   },
 }

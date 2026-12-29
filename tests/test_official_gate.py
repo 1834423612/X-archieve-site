@@ -37,6 +37,33 @@ class GateTests(TestCase):
         self.assertFalse(call.kwargs["redirect"])
         self.assertFalse(call.kwargs["retries"])
 
+    def test_only_healthy_admissions_share_a_short_bounded_window(self):
+        self.reply(wait=0, probe="")
+        with patch.object(gate, "monotonic", return_value=100) as clock:
+            for _ in range(4):
+                self.assertEqual(gate.enter(), 0)
+                gate.finish(0)
+            self.assertEqual(self.request.call_count, 1)
+            self.assertEqual(gate.enter(), 0)
+            self.assertEqual(self.request.call_count, 2)
+            gate.finish(0)
+            clock.return_value += 5
+            self.reply(wait=42, probe="")
+            self.assertEqual(gate.enter(), 42)
+            self.assertEqual(self.request.call_count, 3)
+
+    def test_failure_and_pause_invalidate_even_within_health_window(self):
+        self.reply(wait=0, probe="")
+        self.assertEqual(gate.enter(), 0)
+        gate.finish(-1)
+        self.assertEqual(gate.enter(), 0)
+        self.assertEqual(self.request.call_count, 2)
+        self.reply(ok=True)
+        gate.finish(90)
+        self.reply(wait=90, probe="")
+        self.assertEqual(gate.enter(), 90)
+        self.assertEqual(self.request.call_count, 4)
+
     def test_probe_is_consumed_once_and_an_unrelated_limit_is_always_forwarded(self):
         self.reply(wait=0, probe="7191cb17-19bc-4000-9000-ace5cdf8c456")
         self.assertEqual(gate.enter(), 0)

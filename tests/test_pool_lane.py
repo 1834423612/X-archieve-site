@@ -201,6 +201,25 @@ class PoolLane(TestCase):
             "SELECT cursor FROM source_progress WHERE scope='history:fxembed'"
         ).fetchone()["cursor"], "old-official")
 
+    def test_incremental_supplement_stops_after_two_known_pages_without_ending_main_scan(self):
+        from worker.ingest import ingest_page
+        ingest_page(self.db, {"posts": [{"id": str(i), "author": {"id": "9"}} for i in (10, 11)]})
+        self.db.execute("INSERT INTO targets(handle,user_id,source,state) VALUES ('folio','9','fxembed','syncing')")
+        queue(self.db, "timeline", "recent", {
+            "source": "fxembed", "handle": "folio", "anchorUserId": "9", "recent": True,
+            "profileRoute": "statuses", "anchors": ["10", "11"], "scope": "recent",
+            "coverageCheck": "media_only",
+        })
+        for i, token in [(10, "q"), (11, "n")]:
+            self.transport.return_value = {"results": [{**POST, "id": str(i)}], "poolPage": "p1." + token * 66}
+            self.run_lease(self.take())
+        self.assertIsNone(jobs.claim(self.db, lane="pool"))
+        primary = jobs.claim(self.db, lane="source")
+        self.assertEqual(primary["payload"]["anchors"], ["10", "11"])
+        self.assertTrue(primary["payload"]["pool"]["listing"])
+        self.assertNotIn("next", primary["payload"]["pool"])
+        self.assertEqual(self.transport.call_count, 2)
+
     def test_pool_failure_retains_only_its_own_ticket_and_hands_back_to_healthy_source(self):
         self.listing()
         continuation = self.take()

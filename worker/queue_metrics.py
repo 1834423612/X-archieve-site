@@ -39,6 +39,38 @@ def buffer():
 _pending = buffer()
 
 
+class MirrorHealth:
+    """Avoid leading with an unhealthy conversation endpoint. Never deny a fallback."""
+
+    def __init__(self):
+        self.misses = deque(maxlen=8)
+        self.until = 0
+        self.lock = threading.Lock()
+
+    def observe(self, ok):
+        with self.lock:
+            now = time.monotonic()
+            if ok:
+                self.misses.clear()
+                self.until = 0
+            else:
+                self.misses.append(now)
+                if len(self.misses) == self.misses.maxlen and now - self.misses[0] <= 180:
+                    self.until = now + 300
+                    self.misses.clear()
+
+    def defer_first_read(self):
+        with self.lock:
+            return time.monotonic() < self.until
+
+
+_mirror_health = MirrorHealth()
+
+
+def defer_mirror_first_read():
+    return _mirror_health.defer_first_read()
+
+
 @contextmanager
 def track(job):
     """Enter outside the page transaction so a rollback cannot count saved posts."""
@@ -99,6 +131,8 @@ def finished(attempt, ok):
         if type(attempt.status) is int and 100 <= attempt.status < 600
         else None
     )
+    if attempt.provider == "fxembed_mirror" and route == "conversation":
+        _mirror_health.observe(ok)
     samples.append(
         {
             "job_id": job_id,

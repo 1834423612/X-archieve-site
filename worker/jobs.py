@@ -153,6 +153,10 @@ def claim(db, *, lane="all", allow_recovery=True):
     elif lane == "mirror":
         health_join, health_rank = mirror_progress.JOINS, mirror_progress.RANK
         due = sql.SQL("TRUE") + mirror_progress.ELIGIBLE
+        if queue_metrics.defer_mirror_first_read():
+            # Allow pinned pages, explicit reviews and outage handoffs.
+            due += sql.SQL(""" AND (jobs.job_type<>'status' OR cp.cursor IS NOT NULL
+                OR avail.blocked OR jobs.last_error_code='source_check')""")
         provider = sql.SQL("'fxembed_mirror'")
     elif lane in ("source", "archive", "all"):
         provider = sql.SQL("CASE WHEN {} THEN 'fxembed_mirror' ELSE jobs.payload->>'source' END").format(
@@ -179,6 +183,9 @@ def claim(db, *, lane="all", allow_recovery=True):
                      THEN 1 ELSE 0 END
             END,""")
     due = handoff.eligible(lane, due)
+    if lane in ("download", "all", "archive") and edge_media.configured():
+        jobs += sql.SQL(""" AND (jobs.job_type<>'download' OR NOT EXISTS (
+            SELECT FROM provider_cooldowns WHERE provider='cf_ingest' AND retry_at>now()))""")
     if lane in ("source", "archive", "all", "mirror", "pool"):
         jobs += source_review.eligible(provider)
     # The download predicate and sort key match jobs_download_claim_idx.
@@ -1397,6 +1404,11 @@ def process_mirror(db, j, *, pool=False):
         if uid and state == "supplement":
             p["pool"] = pool_transfer.advance(
                 previous, uid, variant, items, next_token, added, max(1, int(os.getenv("ARCHIVE_PAGES_PER_RUN", "25"))),
+                known_page=bool(
+                    p.get("recent") and not p.get("backlog") and not p.get("recoveryRoute")
+                    and not p.get("publicReview")
+                    and not j["last_error_code"] and duplicates and not new_count
+                ),
             )
         else:
             p["pool"] = pool_transfer.interrupted(previous, j["_poolStage"], False, False)
@@ -1515,6 +1527,7 @@ def _edge_download(db, job, variant):
             )
 
     with heartbeat(job), edge_media.Client() as client:
+        client.allow_channel = client.allow_channel and job["attempts"] == 1
         try:
             staged = client.stage(variant)
             try:
@@ -1620,6 +1633,19 @@ def return_pool_lease(db, j, exc):
 def handle_failure(db, j, exc):
     guard(db)
     fence(db, j)
+    if j["job_type"] == "download" and isinstance(exc, edge_media.EdgeError) and exc.code == "edge_daily_limit":
+        # Share the reset across all processes without losing any retry budget.
+        db.execute(
+            """WITH pause AS (
+                   INSERT INTO provider_cooldowns VALUES ('cf_ingest',clock_timestamp()+make_interval(secs=>%s))
+                   ON CONFLICT(provider) DO UPDATE SET retry_at=greatest(provider_cooldowns.retry_at,excluded.retry_at)
+                   RETURNING retry_at)
+               UPDATE jobs SET state='ready',lease_owner=NULL,lease_until=NULL,attempts=greatest(0,attempts-1),
+                   run_after=pause.retry_at,last_error_code='edge_daily_limit',updated_at=clock_timestamp()
+               FROM pause WHERE job_id=%s""",
+            (exc.retry_after, j["job_id"]),
+        )
+        return
     if j.get("_poolTried"):
         j["payload"].setdefault("pool", {})[j["_poolTried"]] = True
         persist_pool_attempt(db, j)
@@ -2014,6 +2040,8 @@ def _run_queue(lane, stopped):
     try:
         while not stopped.is_set():
             supervisor.pulse()
+            if lane in ("download", "archive", "all"):
+                edge_media.expire_channel()
             try:
                 if pending:
                     recover_lease(*pending)

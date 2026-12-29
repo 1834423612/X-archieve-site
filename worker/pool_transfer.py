@@ -25,7 +25,7 @@ def page(saved):
     return PoolPage(saved["uid"], saved["route"], saved["next"])
 
 
-def advance(saved, uid, route, items, token, added, budget):
+def advance(saved, uid, route, items, token, added, budget, *, known_page=False):
     # Tickets are randomized. Repeated *content* is the reliable cycle signal.
     state = {"uid": uid, "route": route, "paged": True, "added": added}
     if saved.get("profile"):
@@ -35,8 +35,12 @@ def advance(saved, uid, route, items, token, added, budget):
     signature = digest(events)
     prior = saved.get("seen", [])
     repeated = signature in prior if events else saved.get("empty")
-    if not valid_ticket(token) or repeated or token == saved.get("next"):
+    # A pinned item or one empty/filtered page is not a stopping signal.
+    # Only an incremental supplement may end on consecutive known pages.
+    if not valid_ticket(token) or repeated or token == saved.get("next") or (known_page and saved.get("knownPage")):
         return {**state, "listing": True}
+    if known_page:
+        state["knownPage"] = True
     state.update(next=token, seen=[*prior[-63:], signature], empty=not events)
     now = int(time())
     if count % budget == 0:
