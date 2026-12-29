@@ -2,6 +2,7 @@
 
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { api } from "./client";
+import { useViewState } from "./useViewMemory";
 
 function inFilter(job, filter) {
   switch (filter) {
@@ -76,7 +77,11 @@ function nextPoll(data) {
   return delay;
 }
 
-export function useQueueData(filter, page, ready, pins) {
+export function useQueueData(filter, page, ready, pins, scope) {
+  // Share a bounded set of successful pages between visits to this section.
+  // No validator means useViewState never puts queue contents into storage.
+  const [initial] = useState(() => new Map());
+  const [pages] = useViewState("crawl-results." + scope, initial);
   const [snapshot, setSnapshot] = useState(null);
   const [revision, reload] = useState(0);
   const [refreshing, setRefreshing] = useState(false);
@@ -86,6 +91,14 @@ export function useQueueData(filter, page, ready, pins) {
   const jumpToLatest = useRef(false);
   const key = filter + "/" + page;
   const pinKey = filter === "tracked" ? pins.join(",") : "";
+  useLayoutEffect(() => {
+    if (!ready) return;
+    const previous = pages.get(key);
+    if (!previous) return;
+    current.current = previous;
+    opening.current ??= previous.opening;
+    setSnapshot(previous);
+  }, [key, pages, ready]);
   useLayoutEffect(() => {
     const position = restore.current;
     restore.current = null;
@@ -176,11 +189,21 @@ export function useQueueData(filter, page, ready, pins) {
           data,
           key,
           updated: new Date(),
+          refreshAt: Date.now() + delay,
           opening: opening.current,
         };
+        pages.delete(key);
+        pages.set(key, current.current);
+        if (pages.size > 8) pages.delete(pages.keys().next().value);
         setSnapshot(current.current);
       } catch (error) {
         if (pending !== controller) return;
+        if ([401, 403].includes(error.status) || error.code === "account_changed") {
+          pages.clear();
+          current.current = opening.current = null;
+          setSnapshot({ key, error: error.message });
+          return;
+        }
         const message = signal.aborted
           ? "抓取状态读取超时，稍后自动重试。"
           : error instanceof TypeError
@@ -217,7 +240,14 @@ export function useQueueData(filter, page, ready, pins) {
       pagehide: stop,
       focus: resume,
     };
-    load();
+    // On a quick return, keep the original polling deadline. Never delay
+    // explicit refreshes, mutations, watch-list changes or a stale page.
+    const cached = pages.get(key);
+    const remaining = cached && !revision && filter !== "tracked"
+      ? cached.refreshAt - Date.now()
+      : 0;
+    if (remaining > 0) timer = setTimeout(load, remaining);
+    else load();
     document.addEventListener("visibilitychange", resume);
     for (const [event, handler] of Object.entries(events))
       window.addEventListener(event, handler);
@@ -227,7 +257,7 @@ export function useQueueData(filter, page, ready, pins) {
       for (const [event, handler] of Object.entries(events))
         window.removeEventListener(event, handler);
     };
-  }, [key, revision, ready, page, filter, pinKey]);
+  }, [key, revision, ready, page, filter, pinKey, pages]);
   const refresh = (latest = false) => {
     if (latest === true) jumpToLatest.current = true;
     setRefreshing(true);

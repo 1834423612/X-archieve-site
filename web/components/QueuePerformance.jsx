@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useState, useRef } from "react";
+import { useViewState } from "./useViewMemory";
 import { createPortal } from "react-dom";
 import Icon from "./Icon";
 
@@ -137,7 +138,7 @@ const routeLabel = {
 function Report({ data, stale, children }) {
   const m = data.metrics;
   const { pool } = m.sources;
-  const [source, setSource] = useState(null);
+  const [source, setSource] = useViewState("crawl-source", null);
   const detail = m.sources[source];
   return (
     <section aria-label="来源表现" className="text-sm tabular-nums">
@@ -391,7 +392,7 @@ function Report({ data, stale, children }) {
 
 export function QueuePerformance({ data, stale, children }) {
   const [panel, setPanel] = useState(null);
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useViewState("crawl-performance", false);
   useEffect(() => {
     const media = window.matchMedia("(min-width: 1070px)");
     const align = () =>

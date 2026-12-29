@@ -79,7 +79,9 @@ export function enterView() {
   if (views.size > capacity) views.delete(views.keys().next().value);
   active = view;
   destination = null;
-  if (location.pathname === "/" || view.tabGroup === "navigation")
+  // A direct visit to the queue can also leave via a task's author or post
+  // link, without first calling switchSection to save its position.
+  if (location.pathname === "/" || location.pathname === "/crawl" || view.tabGroup === "navigation")
     rememberSection(sectionKey(location.pathname + location.search), view);
   return view;
 }

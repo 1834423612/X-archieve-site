@@ -2,12 +2,13 @@
 
 import Link from "next/link";
 import { CapturePlan, planFor } from "./CapturePlan";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Cooldowns, QueueActivity, TimelineRequests } from "./QueueActivity";
 import { useQueueData } from "./useQueueData";
 import { QueuePerformance } from "./QueuePerformance";
 import { api } from "./client";
 import { usePanelTabs, useViewState } from "./useViewMemory";
+import { useSession } from "./SessionGate";
 import { JobRow, TargetRow } from "./CrawlRows";
 import {
   matchPrivate,
@@ -278,15 +279,17 @@ function validQueueView(value) {
 }
 
 export function Crawl({ onChange }) {
+  const { user } = useSession();
+  const scope = [user.id, user.role, Number(!!user.canViewProtected)].join(".");
   const [view, setView, ready] = useViewState(
-    "crawl",
+    "crawl." + scope,
     defaultView,
     validQueueView,
   );
   const { filter, page } = view;
   const privateOnly = filter === "private";
   const [pins, setPins, pinsReady] = useViewState(
-    "crawl-pins",
+    "crawl-pins." + scope,
     emptyPins,
     validPins,
     { sessionOnly: true },
@@ -300,7 +303,7 @@ export function Crawl({ onChange }) {
     updated,
     refresh,
     refreshing,
-  } = useQueueData(filter, page, ready && pinsReady, pins);
+  } = useQueueData(filter, page, ready && pinsReady, pins, scope);
   function track(job) {
     const id = String(job.id);
     const pinned = pins.includes(id);
@@ -330,8 +333,7 @@ export function Crawl({ onChange }) {
     // The server clamps old page numbers when a live queue shrinks.
     if (data?.page > 0 && data.page < page)
       setView({ ...view, page: data.page });
-    if (privateOnly && data && !data.privateFx) setView(defaultView);
-  }, [data, page, view, privateOnly, setView]);
+  }, [data, page, view, setView]);
   const [privateId, setPrivateId] = useState(null);
   const session = data?.privateFx;
   const selected = session?.targets.find((item) => item.id === privateId);
@@ -347,6 +349,12 @@ export function Crawl({ onChange }) {
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState(null);
   const toolbar = useRef(null);
+  // A slow submission must not navigate away from a newer selection or
+  // rewrite the history of a different screen after leaving this one.
+  const selection = useRef(0);
+  useLayoutEffect(() => {
+    return () => { selection.current++; };
+  }, [filter, page]);
   const switchTo = usePanelTabs(filter, (next, reset = false) => {
     const first = reset || next === filter || ["private", "targets", "tracked"].includes(next);
     setView({
@@ -358,6 +366,7 @@ export function Crawl({ onChange }) {
   });
   async function act(path, message, body = {}, reportError) {
     if (busy) return false;
+    const started = selection.current;
     let latest = false;
     setBusy(true);
     setNotice(null);
@@ -371,13 +380,14 @@ export function Crawl({ onChange }) {
         body: JSON.stringify(body),
         signal: controller.signal,
       });
+      const stillHere = started === selection.current;
       if (body.anchorPostId) {
         if (result.excluded)
           throw new Error("该帖子已排除，请换一条公开帖子。");
         if (!result.queued && !result.added)
           throw new Error("账号已有任务或状态已变更，请刷新后查看。");
-        switchTo("all", true);
-      } else if (path === "/crawl" && !body.refresh) {
+        if (stillHere) switchTo("all", true);
+      } else if (stillHere && path === "/crawl" && !body.refresh) {
         switchTo(result.added && !result.queued ? "targets" : "all", true);
       }
       if (path === "/jobs/force-run") {
@@ -387,7 +397,7 @@ export function Crawl({ onChange }) {
       } else {
         setNotice({ text: message || summary(result) });
       }
-      latest = path === "/crawl" && !body.refresh && !!(result.queued || result.added);
+      latest = stillHere && path === "/crawl" && !body.refresh && !!(result.queued || result.added);
       onChange?.();
       return true;
     } catch (e) {
@@ -679,7 +689,12 @@ export function Crawl({ onChange }) {
               }
             />
           ) : (
-            <p className="p-4 text-secondary">个人会话暂不可用。</p>
+            <div className="flex items-center gap-3 p-4 text-sm text-secondary">
+              <p role="status">个人会话暂不可用，将自动刷新。</p>
+              <button className={textButton} disabled={refreshing} onClick={() => refresh()}>
+                重试
+              </button>
+            </div>
           )
         ) : rows.length ? (
           <ul>

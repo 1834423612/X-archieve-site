@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useState } from "react";
 import { dateLabel, mutate, useResource } from "./client";
 import { useSession } from "./SessionGate";
 import { AccountAvatar, AccountLabel } from "./AccountIdentity";
@@ -293,9 +293,15 @@ export function Users({ id }) {
 }
 
 export function MyCaptures({ revision, done }) {
-  const { capture } = useSession();
+  const { user, capture } = useSession();
   const [version, reload] = useState(0);
-  const { data, error } = useResource("/mine", revision + version, true);
+  const scope = [user.id, user.role, Number(!!user.canViewProtected)].join(".");
+  const [last, remember] = useViewState("my-captures." + scope, null);
+  const { data: fresh, error } = useResource("/mine", revision + version, true);
+  const data = fresh ?? (error ? null : last);
+  useLayoutEffect(() => {
+    if (fresh || error) remember(fresh ?? null);
+  }, [fresh, error, remember]);
   const refresh = () => reload((n) => n + 1);
   useEffect(() => {
     const resume = () => { if (!document.hidden) refresh(); };
