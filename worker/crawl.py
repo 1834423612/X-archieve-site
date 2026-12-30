@@ -536,7 +536,7 @@ def dashboard(db, args, *, private=None):
     ).fetchall()
     selected = args.get("filter", "all")
     watch = _watch_ids(args)
-    if selected not in ("all", "retry", "running", "queued") and selected not in STATES:
+    if selected not in ("all", "retry", "running", "queued", "first") and selected not in STATES:
         raise ValueError("未知的任务筛选条件。")
     page = args.get("page", "1")
     if not re.fullmatch(r"[1-9][0-9]{0,6}", page):
@@ -547,7 +547,7 @@ def dashboard(db, args, *, private=None):
     pool_enabled = pool_client.enabled()
     mirror_enabled = bool(sources.secondary_origin())
     breakdown = {
-        "fresh": 0, "continuing": 0, "queuedCooling": 0, "retryCooling": 0, "retryScheduled": 0,
+        "first": 0, "fresh": 0, "continuing": 0, "otherQueued": 0, "queuedCooling": 0, "retryCooling": 0, "retryScheduled": 0,
         "retryDue": 0, "queuedDue": 0, "history": 0, "replies": 0, "accounts": 0, "timelines": 0,
     }
     # Scan jobs directly. Joining collection_tasks (a view of jobs) back to
@@ -560,6 +560,7 @@ def dashboard(db, args, *, private=None):
         SELECT j.job_id,j.updated_at,j.state AS job_state,t.provider,t.mode,t.target,
             CASE WHEN j.state='ready' THEN t.scope END AS scope,
             gate.preferred,
+            (j.state IN ('ready','leased') AND j.priority=%s AND t.mode IN ('timeline','status')) AS first_capture,
             CASE WHEN gate.preferred OR (t.provider='fxembed' AND j.state='leased' AND starts_with(j.lease_owner,'pool-'))
                 THEN 'fxembed_pool'
             WHEN t.provider='fxembed' AND (
@@ -606,7 +607,7 @@ def dashboard(db, args, *, private=None):
       LEFT JOIN timeline_health h ON h.source='official' AND h.retry_at>now()
           AND h.route=j.payload->>'profileRoute' AND h.pagination=(p.cursor IS NOT NULL)
           AND r.active_provider='fxembed' AND r.mode='timeline' AND r.job_state='ready'"""
-    hidden = (mirror_enabled, pool_enabled, *hidden)
+    hidden = (FIRST_CAPTURE, mirror_enabled, pool_enabled, *hidden)
     # Only consult the claim predicates during an official cooldown. Share
     # the result across totals and rows, counting each eligible job just once.
     choices = "NULL::text[]"
@@ -633,11 +634,12 @@ def dashboard(db, args, *, private=None):
                count(*) FILTER (WHERE active_provider='fxembed') AS official,
                count(*) FILTER (WHERE active_provider='fxembed_mirror') AS mirror,
                count(*) FILTER (WHERE active_provider='fxembed_pool') AS pool,
-               0 AS advanced,0 AS cooling,0 AS due,0 AS history,0 AS replies,0 AS accounts,0 AS timelines
+               count(*) FILTER (WHERE first_capture) AS first_count,0 AS advanced,0 AS cooling,0 AS due,0 AS history,0 AS replies,0 AS accounts,0 AS timelines
         FROM visible WHERE job_state<>'ready' GROUP BY bucket
         UNION ALL
         SELECT r.job_state,r.retry,count(*) n,min({run_after}) AS next_at,0,0,0,
-               count(*) FILTER (WHERE {advanced}),
+               count(*) FILTER (WHERE r.first_capture),
+               count(*) FILTER (WHERE NOT r.first_capture AND {advanced}),
                count(*) FILTER (WHERE {waits}>now()),
                count(*) FILTER (WHERE {run_after}<=now()),
                count(*) FILTER (WHERE j.payload->>'backlog'='true'),
@@ -650,7 +652,7 @@ def dashboard(db, args, *, private=None):
       ), matching AS MATERIALIZED (
         SELECT job_id,updated_at FROM visible
         WHERE (%s OR bucket=ANY(%s) OR (%s AND retry) OR (%s AND job_state='leased')
-               OR (%s AND job_state='ready' AND NOT retry))
+               OR (%s AND job_state='ready' AND NOT retry) OR (%s AND first_capture))
       ), recent AS (
         SELECT job_id FROM matching ORDER BY updated_at DESC,job_id DESC LIMIT %s
         OFFSET (SELECT least(%s,greatest(count(*)-1,0)/%s*%s) FROM matching)
@@ -678,7 +680,8 @@ def dashboard(db, args, *, private=None):
              public_hold_until(j.payload) IS NOT NULL AS "targetLimited",
              (j.last_error_code='source_check' AND
                  (j.payload->'publicReview'->>'until')::bigint>extract(epoch FROM now())) AS checking,
-             r.on_page,r.preferred,{advanced} AS "hasProgress",
+             r.on_page,r.preferred,r.first_capture AS "firstCapture",{advanced} AS "hasProgress",
+             (j.state IN ('ready','leased') AND j.payload ? 'deferredRoute') AS "deferredHistory",
              {run_after}>now() AS waiting,coalesce({waits}>now(),false) AS blocked,
              j.payload->'pool'->>'route' AS pool_route,coalesce(j.payload->'pool' ? 'next',false) AS pool_more,
              (j.payload->'pool'->>'pages')::int AS pool_pages,coalesce((j.payload->'pool'->>'added')::int,0) AS pool_added,
@@ -733,6 +736,7 @@ def dashboard(db, args, *, private=None):
             selected == "retry",
             selected == "running",
             selected == "queued",
+            selected == "first",
             PAGE_SIZE,
             (int(page) - 1) * PAGE_SIZE,
             PAGE_SIZE,
@@ -746,6 +750,9 @@ def dashboard(db, args, *, private=None):
         if row["job_state"] is None:
             breakdown.update(accounts=row["accounts"], timelines=row["timelines"])
             continue
+        # Replenished comment reviews and timer-driven heads often have no
+        # page yet. Only the scheduler's actual first-capture cohort counts.
+        breakdown["first"] += row["first_count"]
         if row["job_state"] == "leased":
             activity["running"] = row["n"]
             running_sources = {key: row[key] for key in running_sources}
@@ -756,7 +763,8 @@ def dashboard(db, args, *, private=None):
                 breakdown.update(retryCooling=row["cooling"], retryDue=row["due"],
                                  retryScheduled=row["n"]-row["cooling"]-row["due"])
             else:
-                breakdown.update(continuing=row["advanced"], fresh=row["n"]-row["advanced"],
+                breakdown.update(continuing=row["advanced"], fresh=row["first_count"],
+                                 otherQueued=row["n"]-row["advanced"]-row["first_count"],
                                  queuedCooling=row["cooling"], queuedDue=row["due"])
             activity["retrying" if row["retry"] else "queued"] = row["n"]
             activity["nextRetryAt" if row["retry"] else "nextQueuedAt"] = datetime.fromisoformat(row["next_at"]).isoformat()
@@ -765,7 +773,10 @@ def dashboard(db, args, *, private=None):
                 counts[key] += row["n"]
     counts["all"] = sum(counts.values())
     partial_tabs = {"retry": "retrying", "running": "running", "queued": "queued"}
-    total = activity[partial_tabs[selected]] if selected in partial_tabs else counts[selected]
+    if selected == "first":
+        total = breakdown["first"]
+    else:
+        total = activity[partial_tabs[selected]] if selected in partial_tabs else counts[selected]
     pages = max(1, (total + PAGE_SIZE - 1) // PAGE_SIZE)
     page = min(int(page), pages)
     primary, watched = [], []

@@ -538,7 +538,7 @@ function LiveActivity({ data, filter, select, until, opening }) {
       "排队中",
       a.queued,
       <>
-        首次 {b.fresh} · 续抓 {b.continuing}
+        首次 {b.fresh} · {b.otherQueued ? "其余 " + (a.queued - b.fresh) : "续抓 " + b.continuing}
       </>,
     ],
     [
@@ -587,6 +587,22 @@ function LiveActivity({ data, filter, select, until, opening }) {
           </button>
         ))}
       </div>
+      {(b.first > 0 || filter === "first") && (
+        <button
+          type="button"
+          aria-pressed={filter === "first"}
+          onClick={() => select("first")}
+          className="flex min-h-11 w-full items-center gap-2 border-t border-line px-4 py-2 text-start text-[13px] hover:bg-hover aria-pressed:bg-accent/10 motion-safe:transition-colors"
+        >
+          <Icon icon="lucide:arrow-up-circle" size={17} className="shrink-0 text-link" />
+          <span className="font-bold">首次抓取</span>
+          <span className="text-secondary">{b.first ?? 0} 项</span>
+          <span className="ms-auto text-link">
+            {filter === "first" ? "显示全部" : "查看进度"}
+          </span>
+          <Icon icon={filter === "first" ? "lucide:x" : "lucide:chevron-right"} size={16} />
+        </button>
+      )}
       <details className="group/why text-[13px] leading-5 text-secondary">
         <summary className="flex min-h-9 list-none items-center gap-1 px-4 hover:bg-hover">
           <span className="flex flex-1 flex-wrap gap-x-1.5">
@@ -652,6 +668,12 @@ function LiveActivity({ data, filter, select, until, opening }) {
               </tr>
             </tbody>
           </table>
+          {b.first != null && (
+            <p>
+              排队中有首次 {b.fresh} 项、续抓 {b.continuing} 项、其他 {b.otherQueued} 项。
+              首次抓取包含正在抓取、排队和重试的新账号首屏或单帖，后续翻页与评论补抓另计。
+            </p>
+          )}
           <p>等待时间按原来源计算。其他来源可接手符合条件的任务，同一账号依次执行。</p>
           <p>
             排队和重试中，{b.accounts} 个账号有 {b.timelines} 项列表任务（含{" "}

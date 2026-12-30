@@ -641,6 +641,8 @@ function LoginFlag({ open }) {
 }
 
 function progressLabel(job) {
+  if (job.firstCapture) return job.mode === "status" ? "首次抓取单帖" : "首次抓取账号首屏";
+  if (job.deferredHistory) return "历史续抓 · 已保留断点";
   if (job.replyQueue) return "评论补抓";
   if (job.recoveryRoute === "articles") return "补抓文章";
   if (job.recoveryRoute === "media") return "补抓媒体";

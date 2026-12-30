@@ -6,6 +6,8 @@ import { useViewState } from "./useViewMemory";
 
 function inFilter(job, filter) {
   switch (filter) {
+    case "first":
+      return job.firstCapture;
     case "running":
       return job.state === "leased";
     case "active":

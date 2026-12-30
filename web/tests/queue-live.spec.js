@@ -100,6 +100,44 @@ async function setup(page) {
   await expect(page.locator('[data-job-id="1"]')).toBeVisible();
   return { live, queries };
 }
+for (const width of [340, 1366]) {
+  test("首次抓取单独核对正在运行和等待的首屏，完成后可以返回 " + width, async ({ page }) => {
+    await page.setViewportSize({ width, height: 855 });
+    const { live, queries } = await setup(page);
+    const progress = page.getByRole("group", { name: "公开抓取进度" });
+    Object.assign(live.breakdown, { first: 3, fresh: 1, continuing: 18, otherQueued: 11 });
+    live.jobs = [{ ...sample(3), deferredHistory: true }];
+    await progress.getByRole("button", { name: /查看排队中/ }).click();
+    await expect(page.locator('[data-job-id="3"]')).toContainText("历史续抓");
+    const first = progress.getByRole("button", { name: /首次抓取/ });
+    await expect(first).toContainText("3 项");
+    await expect(progress).toContainText("首次 1");
+    await progress.getByText("队列明细", { exact: true }).click();
+    await expect(progress).toContainText("其他 11");
+    await progress.getByText("队列明细", { exact: true }).click();
+    live.jobs = [
+      { ...sample(199), firstCapture: true, pages: 0, state: "leased" },
+      { ...sample(200), firstCapture: true, mode: "status", pages: 0 },
+      { ...sample(201), firstCapture: true, queueStage: "retry", autoRetry: true },
+    ];
+    await first.click();
+    await expect.poll(() => queries.at(-1).get("filter")).toBe("first");
+    await expect(first).toHaveAttribute("aria-pressed", "true");
+    await expect(page.locator('[data-job-id="199"]')).toContainText("账号首屏");
+    await expect(page.locator('[data-job-id="200"]')).toContainText("首次抓取单帖");
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
+    live.jobs = [];
+    live.pages = 1;
+    Object.assign(live.breakdown, { first: 0, fresh: 0 });
+    await page.evaluate(() => window.dispatchEvent(new Event("online")));
+    await expect(page.getByText("当前没有首次抓取任务")).toBeVisible();
+    live.jobs = [sample(1)];
+    await first.click();
+    await expect.poll(() => queries.at(-1).get("filter")).toBe("all");
+    await expect(first).toHaveCount(0);
+  });
+}
+
 for (const width of [360, 1376]) {
   test("跨页重试等待项，区分受限与来源核实 " + width, async ({ page }) => {
     await page.setViewportSize({ width, height: 820 });

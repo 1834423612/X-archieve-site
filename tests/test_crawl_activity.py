@@ -6,7 +6,7 @@ from unittest.mock import patch
 from worker.api import app
 from worker.crawl import PAGE_SIZE
 from worker.database import connect
-from worker.ingest import queue
+from worker.ingest import FIRST_CAPTURE, queue
 from worker.jobs import claim
 
 
@@ -37,9 +37,39 @@ class CrawlActivityTests(TestCase):
     def status(self, key):
         queue(self.db, "status", key, {"source": "fxembed", "id": key})
 
+    def test_first_filter_matches_claim_priority_including_a_resolved_profile(self):
+        from worker.crawl import enqueue
+        enqueue(self.db, [("handle", "folio"), ("status", "21"), ("status", "22")])
+        self.db.execute("""UPDATE jobs SET payload=payload||'{"pool":{"profile":true}}'::jsonb
+                           WHERE job_type='timeline'""")
+        self.db.execute("""UPDATE jobs SET attempts=1,last_error_code='http_500',run_after=now()+interval '1 hour'
+                           WHERE payload->>'id'='22'""")
+        self.db.execute("""UPDATE jobs SET state='leased',lease_owner='pool-worker',lease_until=now()+interval '1 min'
+                           WHERE payload->>'id'='21'""")
+        for n, options in enumerate(({"replyQueue": True}, {"replyRechecks": 1}, {"manualSnapshot": True}), 30):
+            queue(self.db, "status", str(n), {"source": "fxembed", "id": str(n), **options})
+        queue(self.db, "timeline", "timed", {"source": "fxembed", "handle": "scheduled", "recent": True})
+        queue(self.db, "timeline", "deep", {"source": "fxembed", "handle": "history", "backlog": True,
+                                                "pool": {"pages": 4}})
+        data = self.dashboard()
+        b = data["breakdown"]
+        self.assertEqual((b["fresh"], b["continuing"]), (1, 1))
+        self.assertEqual(b["otherQueued"], 4)
+        self.assertEqual(data["breakdown"]["first"], 3)
+        self.assertEqual(b["fresh"] + b["continuing"] + b["otherQueued"], data["activity"]["queued"])
+        page = self.dashboard(filter="first")
+        self.assertEqual({row["target"] for row in page["jobs"]}, {"folio", "21", "22"})
+        self.assertTrue(all(row["firstCapture"] for row in page["jobs"]))
+        self.assertTrue(next(row for row in page["jobs"] if row["target"] == "folio")["hasProgress"])
+        self.assertEqual(page["pages"], 1)
+        self.db.execute("UPDATE jobs SET state='succeeded',lease_owner=NULL,lease_until=NULL WHERE priority=%s", (FIRST_CAPTURE,))
+        page = self.dashboard(filter="first")
+        self.assertEqual((page["jobs"], page["breakdown"]["first"]), ([], 0))
+        self.assertEqual(page["breakdown"]["fresh"], 0)
+
     def test_live_subsets_and_off_page_tracking_only_include_visible_jobs(self):
         for i in range(1, PAGE_SIZE+4):
-            self.status(str(i))
+            queue(self.db, "status", str(i), {"source": "fxembed", "id": str(i)}, priority=FIRST_CAPTURE)
         leased = claim(self.db, lane="source")
         self.db.execute("INSERT INTO exclusions(post_id) VALUES ('2')")
         hidden = self.db.execute("SELECT job_id FROM jobs WHERE dedupe_key='2'").fetchone()["job_id"]

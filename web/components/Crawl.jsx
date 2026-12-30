@@ -33,6 +33,7 @@ const empty = {
   all: "还没有抓取任务",
   active: "没有排队或执行中的任务",
   queued: "没有排队中的任务",
+  first: "当前没有首次抓取任务",
   running: "目前没有正在抓取的任务",
   tracked: "当前没有跟踪中的任务",
   retry: "没有等待自动重试的任务",
@@ -292,7 +293,7 @@ function validQueueView(value) {
   return (
     typeof value?.filter === "string" &&
     (Object.hasOwn(filters, value.filter) ||
-      ["private", "retry", "queued", "running", "tracked"].includes(
+      ["private", "retry", "queued", "running", "first", "tracked"].includes(
         value.filter,
       )) &&
     Number.isInteger(value.page) &&
@@ -461,6 +462,7 @@ export function Crawl({ onChange }) {
       done: "已完成",
       partial: "待补齐",
       queued: "排队中",
+      first: "首次抓取",
       running: "抓取中",
       retry: "等待重试",
       tracked: "跟踪任务",
@@ -476,7 +478,9 @@ export function Crawl({ onChange }) {
         ? session?.targets.length
         : retrying
           ? dashboard?.retryCount
-          : (dashboard?.activity?.[filter] ?? dashboard?.counts?.[filter]);
+          : filter === "first"
+            ? dashboard?.breakdown?.first
+            : (dashboard?.activity?.[filter] ?? dashboard?.counts?.[filter]);
   const providerUntil =
     Date.parse(dashboard?.providerCoolingUntil) > Date.now()
       ? dashboard.providerCoolingUntil
@@ -653,7 +657,7 @@ export function Crawl({ onChange }) {
           </p>
         )}
         {dashboard &&
-          ["all", "active", "retry", "queued", "running"].includes(filter) && (
+          ["all", "active", "retry", "queued", "running", "first"].includes(filter) && (
             <QueueActivity
               data={dashboard}
               opening={opening}
