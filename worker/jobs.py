@@ -686,16 +686,22 @@ def _progress_exclusions(db, items):
     )
 
 
-def record_progress(db, scope, payload, mode, items, cursor, seen, state, pages, *, removed=None):
-    times = []
-    main = [item for item in items if not item.get("_context")]
-    if removed is None:
-        removed = _progress_exclusions(db, main)
-    excluded = {r["post_id"] for r in removed}
-    for item in main:
+def _observed_dates(items, excluded, previous=()):
+    times = [datetime.fromisoformat(value) for value in previous]
+    for item in items:
+        if item.get("_context") or item["id"] in excluded:
+            continue
         stamp = item.get("eventAt") or (item.get("createdAt") if item.get("kind") != "repost" else None)
-        if stamp and item["id"] not in excluded:
+        if stamp:
             times.append(datetime.fromisoformat(stamp))
+    return [min(times).isoformat(), max(times).isoformat()] if times else []
+
+
+def record_progress(db, scope, payload, mode, items, cursor, seen, state, pages, *, removed=None, observed=None):
+    if observed is None:
+        if removed is None:
+            removed = _progress_exclusions(db, items)
+        observed = _observed_dates(items, {r["post_id"] for r in removed})
     start, end = payload.get("window") or (None, None)
     db.execute(
         """INSERT INTO source_progress(scope,cursor,seen,state,pages,provider,target,mode,
@@ -717,8 +723,7 @@ def record_progress(db, scope, payload, mode, items, cursor, seen, state, pages,
             mode,
             start,
             end,
-            min(times, default=None),
-            max(times, default=None),
+            *(observed or (None, None)),
         ),
     )
 
@@ -865,7 +870,23 @@ def _terminal_check(db, j):
     )
 
 
-def _lock_page(db, j, *, conversation_scope=None, listing_ids=None, repost_ids=None, owner_id=None):
+def _listing_records(db, uid, items):
+    ids = list(dict.fromkeys(item["id"] for item in items))
+    if not ids:
+        return ()
+    reposts = [i["id"] for i in items if i.get("kind") == "repost" and not i.get("_context")]
+    return db.execute(
+        """SELECT post_id,false AS removed,CASE WHEN post_id=ANY(%s)
+                 AND NOT EXISTS(SELECT FROM timeline_events e WHERE e.displayed_post_id=p.post_id
+                     AND e.owner_user_id=%s AND e.event_kind='repost')
+                 THEN author_user_id END AS unlinked_author
+           FROM posts p WHERE post_id=ANY(%s) AND NOT is_stub
+           UNION ALL SELECT post_id,true,NULL FROM exclusions WHERE post_id=ANY(%s)""",
+        (reposts, uid, ids, ids),
+    )
+
+
+def _lock_page(db, j, *, conversation_scope=None, listing_items=None, target=None):
     # Issue these checks under the same writer fence, in lock order, before
     # awaiting any result. The service pipeline needs only one round trip.
     guard(db)
@@ -886,25 +907,23 @@ def _lock_page(db, j, *, conversation_scope=None, listing_ids=None, repost_ids=N
                WHERE t.handle=%s FOR UPDATE OF t""",
             (j["payload"].get("scope", str(j["job_id"])) + ":fxembed", j["payload"]["handle"]),
         )
-        if listing_ids:
-            # Check the bounded source page once before applying the latest
-            # policy. Only eligible IDs will be counted and persisted below.
-            listing = db.execute(
-                """SELECT post_id,false AS removed,CASE WHEN post_id=ANY(%s)
-                         AND NOT EXISTS(SELECT FROM timeline_events e WHERE e.displayed_post_id=p.post_id
-                             AND e.owner_user_id=%s AND e.event_kind='repost')
-                         THEN author_user_id END AS unlinked_author
-                   FROM posts p WHERE post_id=ANY(%s) AND NOT is_stub
-                   UNION ALL SELECT post_id,true,NULL FROM exclusions WHERE post_id=ANY(%s)""",
-                (repost_ids or [], owner_id, listing_ids, listing_ids),
-            )
+        if listing_items:
+            # Prefetch only requested groups in the same round trip as the lease
+            # check. Skipping an entire page still advances its source ticket.
+            eligible = capture_plan.selected(listing_items, target["capture_policy"])
+            listing = _listing_records(db, target["user_id"], eligible)
     if not lease.fetchone():
         raise LostLease()
     if checkpoint_stopped(db, j, terminal=terminal):
         return True, None, None
     row = current.fetchone() if current is not None else None
     if row and listing is not None:
-        row["existing"] = listing.fetchall()
+        if row["capture_policy"] != target["capture_policy"] or row["user_id"] != target["user_id"]:
+            # The fetch ran without a writer lock. Recheck against the locked
+            # target before deciding which events are new or excluded.
+            eligible = capture_plan.selected(listing_items, row["capture_policy"])
+            listing = _listing_records(db, row["user_id"], eligible)
+        row.update(eligible=eligible, existing=list(listing))
     return False, row, progress
 
 
@@ -1574,8 +1593,9 @@ def collect_page(db, j, *, early_profile=False):
 
 def _finish_pool_listing(db, job, payload, route, items, pages, *, state="endpoint_exhausted"):
     scope = payload["scope"] + ":fxembed"
+    dates = payload["pool"].pop("observed", [])
     db.execute("UPDATE jobs SET payload=%s WHERE job_id=%s", (Jsonb(payload), job["job_id"]))
-    record_progress(db, scope, payload, "timeline", items, None, [], state, pages)
+    record_progress(db, scope, payload, "timeline", items, None, [], state, pages, observed=dates)
     db.execute("UPDATE source_progress SET endpoint=%s WHERE scope=%s", ("fxembed-v2-profile-" + route, scope))
     release(db, job, "succeeded")
     return True
@@ -1632,7 +1652,7 @@ def _first_pool_listing(db, job, payload, uid, route, items, token, saved, previ
             return False
         remember_head(db, payload, route, head_ids)
         payload.update(profileRoute=route, listedStatuses=True, anchors=[])
-        payload["pool"] = {k: saved[k] for k in ("uid", "route", "paged", "pages", "added")}
+        payload["pool"] = {k: saved[k] for k in ("uid", "route", "paged", "pages", "added", "observed") if k in saved}
         payload["pool"]["listing"] = True
         return _finish_pool_listing(db, job, payload, route, items, saved["pages"], state="recent_scan")
     if (route not in ("replies", "statuses", "media")
@@ -1653,7 +1673,7 @@ def _first_pool_listing(db, job, payload, uid, route, items, token, saved, previ
     if route != "media":
         # Media is a separate listing. Both lanes may pick up this stage.
         payload.update(profileRoute="media", pool={"primary": True, "priorPages": saved["pages"],
-                                                   "added": saved["added"]})
+                                                   "added": saved["added"], "observed": saved.get("observed", [])})
         return False
     pages = previous.get("priorPages", 0) + saved["pages"]
     saved["pages"] = pages
@@ -1772,9 +1792,7 @@ def process_mirror(db, j, *, pool=False):
             raise
         retry = True
     articles = variant == "articles" and (pool or j.get("_poolTried") == "listing")
-    listing_ids = [item["id"] for item in items] if items and not articles else None
-    repost_ids = [i["id"] for i in items if i.get("kind") == "repost" and not i.get("_context")] if listing_ids else []
-    stopped, current, _ = _lock_page(db, j, listing_ids=listing_ids, repost_ids=repost_ids, owner_id=uid)
+    stopped, current, _ = _lock_page(db, j, listing_items=None if articles else items, target=target)
     if stopped:
         return
     if (current and current["source"] == "fxembed" and not current["protected"]
@@ -1788,15 +1806,16 @@ def process_mirror(db, j, *, pool=False):
                     p[key] = count
         elif uid:
             new_count = duplicates = excluded = 0
+            eligible, removed = [], set()
             if items:
                 # Advance on the entire source page, even if all of it is filtered.
-                eligible = capture_plan.selected(items, current["capture_policy"])
                 # An archived original need not be on this owner's timeline.
                 unlinked = {}
                 if articles:
+                    eligible = capture_plan.selected(items, current["capture_policy"])
                     eligible, known, removed = pool_transfer.filter_articles(db, uid, eligible)
                 else:
-                    known, removed = set(), set()
+                    eligible, known = current["eligible"], set()
                     for row in current["existing"]:
                         known.add(row["post_id"])
                         if row["removed"]:
@@ -1877,6 +1896,12 @@ def process_mirror(db, j, *, pool=False):
                     p["pool"].pop("holdUntil", None)
             if previous.get("priorPages"):
                 p["pool"]["priorPages"] = previous["priorPages"]
+            if not current["has_progress"] and listing_info.get("verified"):
+                # The pool writes a public checkpoint only at the verified end.
+                # Its last response may be empty. Keep two dates, never the page.
+                dates = _observed_dates(eligible, removed, previous.get("observed", []))
+                if dates:
+                    p["pool"]["observed"] = dates
             if not current["has_progress"] and _first_pool_listing(
                 db, j, p, uid, variant, items, next_token, p["pool"], previous, listing_info.get("verified"),
                 current["capture_policy"],

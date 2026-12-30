@@ -577,6 +577,59 @@ class PoolLane(TestCase):
             "profileRoute": route, "recoveryRoute": route, "backlog": True,
         }, priority=120)
 
+    def test_skipped_repost_page_advances_without_reading_post_or_exclusion_ids(self):
+        self.independent_listing("statuses")
+        self.db.execute("""UPDATE targets SET capture_policy='{"scheduled":false,"repost":false}'""")
+        self.transport.return_value = {"results": [
+            {**POST, "id": str(pid), "author": {"id": "88"}, "reposted_by": AUTHOR}
+            for pid in range(101, 121)
+        ], "poolPage": "p1." + "a"*64}
+        task = self.take()
+        with patch.object(self.db, "execute", wraps=self.db.execute) as calls:
+            self.run_lease(task)
+        self.assertEqual(task["payload"]["pool"]["pages"], 1)
+        self.assertIn("next", task["payload"]["pool"])
+        self.assertFalse(any("from exclusions where post_id=any" in str(c.args[0]).lower()
+                             for c in calls.call_args_list))
+
+    def test_recheck_selection_under_lock_if_the_policy_changes_during_a_read(self):
+        for before in (False, True):
+            with self.subTest(before=before), self.db.transaction(force_rollback=True):
+                self.independent_listing("statuses")
+                def configure(enabled):
+                    self.db.execute("UPDATE targets SET capture_policy=jsonb_build_object('repost', %s::boolean)",
+                                    (enabled,))
+
+                def response(*args, enabled=not before, **kwargs):
+                    configure(enabled)
+                    return {"results": [
+                        {**POST, "author": {"id": "88"}, "reposted_by": AUTHOR},
+                        {**POST, "id": "11"},
+                    ], "poolPage": "p1." + "x"*64}
+
+                configure(before)
+                self.transport.side_effect = response
+                ingest_page(self.db, {"posts": [{**POST, "author": {"id": "88"}}]})
+                self.run_lease(self.take())
+                events = self.db.execute("""SELECT count(*) n FROM timeline_events WHERE event_kind='repost'
+                                                AND owner_user_id='9' AND displayed_post_id='10'""").fetchone()
+                self.assertEqual(events["n"], int(not before))
+                self.assertEqual(self.db.execute("SELECT count(*) n FROM posts").fetchone()["n"], 2)
+
+    def test_pool_keeps_first_and_last_observed_dates_through_an_empty_final_page(self):
+        self.independent_listing("statuses")
+        self.transport.side_effect = [
+            {"results": [{**POST, "created_timestamp": 1714608000}], "poolPage": "p1." + "a"*64},
+            {"results": [{**POST, "id": "11", "created_timestamp": 1714521600}], "poolPage": "p1." + "b"*64},
+            {"results": []},
+        ]
+        for _ in range(3):
+            self.run_lease(self.take())
+        self.assertEqual(self.db.execute("""SELECT extract(epoch FROM observed_from)::bigint earliest,
+                        extract(epoch FROM observed_until)::bigint latest, pages
+                        FROM source_progress WHERE scope='side:fxembed'""").fetchone(),
+                         {"earliest": 1714521600, "latest": 1714608000, "pages": 3})
+
     def test_pool_unknown_list_failure_keeps_only_the_category(self):
         self.independent_listing("statuses")
         self.transport.return_value = {"results": [{**POST, "author": {"id": "88"}}]}
