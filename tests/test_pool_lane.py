@@ -102,6 +102,71 @@ class PoolLane(TestCase):
         self.db.execute("INSERT INTO provider_cooldowns VALUES ('fxembed',now()+interval '1 hour')")
         self.assertEqual(self.take()["dedupe_key"], "articles")
 
+    def overlapping_listing(self, route):
+        self.db.execute("INSERT INTO targets(handle,user_id,source,state) VALUES ('folio','9','fxembed','syncing')")
+        queue(self.db, "timeline", "active", {
+            "source": "fxembed", "handle": "folio", "anchorUserId": "9", "profileRoute": route, "scope": "active",
+        })
+        self.db.execute("""INSERT INTO source_progress(scope,state,cursor,pages)
+                           VALUES ('active:fxembed','in_progress','official-only',8)""")
+
+    def test_healthy_walk_is_not_replayed_but_each_cold_listing_can_be_taken_over(self):
+        for route in ("statuses", "media", "replies"):
+            with self.subTest(route=route), self.db.transaction(force_rollback=True):
+                self.overlapping_listing(route)
+                with self.db.transaction(force_rollback=True):
+                    self.db.execute("UPDATE jobs SET last_error_code='page_budget'")
+                    self.assertEqual(jobs.claim(self.db, lane="pool", pool_slots=6), [])
+                self.assertIsNone(jobs.claim(self.db, lane="pool"))
+                self.db.execute("""INSERT INTO timeline_health(source,route,pagination,retry_at)
+                    VALUES ('official',%s,false,now()+interval '1 hour')""", (route,))
+                self.assertIsNone(jobs.claim(self.db, lane="pool"))
+                self.db.execute("UPDATE timeline_health SET pagination=true")
+                self.assertIsNone(jobs.claim(self.db, lane="source"))
+                self.assertEqual(self.take()["dedupe_key"], "active")
+
+    def test_ownerless_lease_or_stale_due_walk_can_be_rescued_without_a_global_outage(self):
+        self.overlapping_listing("media")
+        with self.db.transaction(force_rollback=True):
+            self.db.execute("""UPDATE jobs SET state='leased',lease_until=now()-interval '5 seconds',
+                               lease_owner='former'""")
+            self.assertEqual(self.take()["dedupe_key"], "active")
+        self.db.execute("UPDATE source_progress SET updated_at=now()-interval '30 minutes'")
+        self.db.execute("UPDATE jobs SET run_after=now()+interval '1 hour'")
+        self.assertIsNone(jobs.claim(self.db, lane="pool"))
+        self.db.execute("UPDATE jobs SET run_after=now()-interval '20 minutes'")
+        self.assertEqual(self.take()["dedupe_key"], "active")
+
+    def test_overlap_yields_after_two_duplicate_pages_and_retains_both_checkpoints(self):
+        for recent in (False, True):
+            with self.subTest(recent=recent), self.db.transaction(force_rollback=True):
+                self.verify_overlap(recent)
+
+    def verify_overlap(self, recent):
+        self.overlapping_listing("media")
+        if recent:
+            self.db.execute("""UPDATE jobs SET payload=payload||'{"recent":true,"anchors":["10","11"]}'""")
+        ingest_page(self.db, {"posts": [{"id": str(i), "author": {"id": "9"}} for i in (10, 11)]})
+        self.db.execute("INSERT INTO provider_cooldowns VALUES ('fxembed',now()+interval '1 hour')")
+        for i, token in [(10, "q"), (11, "n")]:
+            self.transport.return_value = {"results": [{**POST, "id": str(i)}], "poolPage": "p1." + token * 66}
+            self.run_lease(self.take())
+        self.db.execute("DELETE FROM provider_cooldowns")
+        self.assertIsNone(jobs.claim(self.db, lane="pool"))
+        with self.db.transaction(force_rollback=True):
+            primary = jobs.claim(self.db, lane="source")
+            self.assertEqual(primary["payload"]["pool"]["next"], "p1." + "n" * 66)
+            self.assertNotIn("holdUntil", primary["payload"]["pool"])
+            self.assertEqual(self.db.execute("SELECT cursor FROM source_progress").fetchone()["cursor"], "official-only")
+        self.db.execute("INSERT INTO provider_cooldowns VALUES ('fxembed',now()+interval '1 hour')")
+        self.transport.return_value = {"results": [{**POST, "id": "12"}], "poolPage":"p1."+"m"*66}
+        self.run_lease(self.take())
+        self.assertEqual(self.transport.call_args.args[1]["pool_page"], "p1."+"n"*66)
+        saved = self.db.execute("SELECT payload->'pool' AS p FROM jobs WHERE dedupe_key='active'").fetchone()["p"]
+        self.assertIn("holdUntil", saved)
+        self.assertNotIn("standby", saved)
+        self.assertEqual(saved["added"], 1)
+
     def test_pool_does_not_restart_a_progressing_official_article_scan(self):
         self.article_sweep()
         for reason in (None, "page_budget"):

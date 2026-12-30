@@ -97,16 +97,19 @@ class LostLease(Exception):
     pass
 
 
+def _lease_check(db, j, *, lock=True):
+    if j["state"] != "leased":
+        raise LostLease()
+    return db.execute(
+        """SELECT 1 FROM jobs WHERE job_id=%s AND state='leased'
+           AND lease_token=%s AND lease_owner=%s AND lease_until>clock_timestamp()"""
+        + (" FOR UPDATE" if lock else ""),
+        (j["job_id"], j["lease_token"], j["lease_owner"]),
+    )
+
+
 def fence(db, j, *, lock=True):
-    if (
-        j["state"] != "leased"
-        or not db.execute(
-            """SELECT 1 FROM jobs WHERE job_id=%s AND state='leased'
-        AND lease_token=%s AND lease_owner=%s AND lease_until>clock_timestamp()"""
-            + (" FOR UPDATE" if lock else ""),
-            (j["job_id"], j["lease_token"], j["lease_owner"]),
-        ).fetchone()
-    ):
+    if not _lease_check(db, j, lock=lock).fetchone():
         raise LostLease()
 
 
@@ -327,13 +330,16 @@ def release(db, j, state, delay=0, error=None, reset=False, *, partial=False, up
         target_state = {"ready": "syncing", "succeeded": "waiting"}.get(state, state)
         db.execute(
             """UPDATE targets SET state=%s,last_success=CASE WHEN %s THEN now() ELSE last_success END,
-                      next_sync=CASE WHEN %s THEN now()+make_interval(secs=>%s) ELSE next_sync END WHERE handle=%s""",
+                      next_sync=CASE WHEN %s THEN now()+make_interval(secs=>%s) ELSE next_sync END
+               WHERE handle=%s AND (state IS DISTINCT FROM %s OR %s)""",
             (
                 target_state,
                 state == "succeeded" and not partial,
                 state == "succeeded",
                 max(60, int(os.getenv("ARCHIVE_SYNC_SECONDS", "3600"))),
                 handle,
+                target_state,
+                state == "succeeded",
             ),
         )
 
@@ -623,16 +629,19 @@ def defer_history(db, job, payload, error, *, retry, delay=300, reset=True):
         )
 
 
-def record_progress(db, scope, payload, mode, items, cursor, seen, state, pages):
+def _progress_exclusions(db, items):
+    return db.execute(
+        "SELECT post_id FROM exclusions WHERE post_id=ANY(%s)",
+        ([item["id"] for item in items if not item.get("_context")],),
+    )
+
+
+def record_progress(db, scope, payload, mode, items, cursor, seen, state, pages, *, removed=None):
     times = []
     main = [item for item in items if not item.get("_context")]
-    excluded = {
-        r["post_id"]
-        for r in db.execute(
-            "SELECT post_id FROM exclusions WHERE post_id=ANY(%s)",
-            ([item["id"] for item in main],),
-        )
-    }
+    if removed is None:
+        removed = _progress_exclusions(db, main)
+    excluded = {r["post_id"] for r in removed}
     for item in main:
         stamp = item.get("eventAt") or (item.get("createdAt") if item.get("kind") != "repost" else None)
         if stamp and item["id"] not in excluded:
@@ -799,12 +808,41 @@ def checkpoint_identity(db, j, payload):
     j["payload"] = payload.copy()
 
 
-def checkpoint_stopped(db, j):
-    # Recheck after a lease is granted and again before committing its result.
-    # A concurrent visibility change must beat a stale promotion or cursor.
-    if j["payload"].get("source") == "fxembed" and db.execute(
+def _terminal_check(db, j):
+    return db.execute(
         "SELECT 1 FROM jobs j WHERE j.job_id=%s AND (" + pending.TERMINAL + ")",
         (j["job_id"],),
+    )
+
+
+def _lock_page(db, j):
+    # Issue these checks under the same writer fence, in lock order, before
+    # awaiting any result. The service pipeline needs only one round trip.
+    guard(db)
+    lease = _lease_check(db, j)
+    terminal = _terminal_check(db, j) if j["payload"].get("source") == "fxembed" else None
+    current = None
+    if j["job_type"] == "timeline":
+        current = db.execute(
+            """SELECT user_id,state,capture_policy,source,
+               EXISTS (SELECT FROM source_progress WHERE scope=%s AND cursor IS NOT NULL) AS walking,
+               EXISTS (
+                   SELECT FROM protected_authors a WHERE a.user_id=t.user_id OR a.handle=t.handle
+               ) AS protected FROM targets t WHERE handle=%s FOR UPDATE OF t""",
+            (j["payload"].get("scope", str(j["job_id"])) + ":fxembed", j["payload"]["handle"]),
+        )
+    if not lease.fetchone():
+        raise LostLease()
+    if checkpoint_stopped(db, j, terminal=terminal):
+        return True, None
+    return False, current.fetchone() if current is not None else None
+
+
+def checkpoint_stopped(db, j, *, terminal=None):
+    # Recheck after a lease is granted and again before committing its result.
+    # A concurrent visibility change must beat a stale promotion or cursor.
+    if j["payload"].get("source") == "fxembed" and (
+        terminal if terminal is not None else _terminal_check(db, j)
     ).fetchone():
         guard(db)
         fence(db, j)
@@ -835,13 +873,24 @@ def remember_head(db, payload, route, events):
 
 
 def collect_page(db, j, *, early_profile=False):
-    if checkpoint_stopped(db, j):
-        return
     profile = None
     p = j["payload"].copy()
     scope = p.get("scope", str(j["job_id"])) + ":" + p.get("source", "fxembed")
-    progress = db.execute("SELECT * FROM source_progress WHERE scope=%s", (scope,)).fetchone() or {}
     mode = j["job_type"]
+    # Queue independent local reads before the final access check. No network
+    # request to an upstream is allowed until all eligibility checks pass.
+    progress_read = db.execute("SELECT * FROM source_progress WHERE scope=%s", (scope,))
+    if mode == "timeline":
+        tracked_read = db.execute(
+            """SELECT t.user_id,t.capture_policy, r.user_id AS prior_uid FROM targets t
+               LEFT JOIN remote_accounts r ON r.handle=t.handle
+                 AND r.reason='suspended' AND r.resolved_at IS NULL
+               WHERE t.handle=%s""",
+            (p["handle"],),
+        )
+    if checkpoint_stopped(db, j):
+        return
+    progress = progress_read.fetchone() or {}
     if mode == "status" and mirror_progress.private_post(db, p):
         release(db, j, "paused", error=mirror_progress.post_stop_reason(p))
         return
@@ -880,13 +929,7 @@ def collect_page(db, j, *, early_profile=False):
     route = None
     policy = p.get("capturePolicy", {})
     if mode == "timeline":
-        tracked = db.execute(
-            """SELECT t.user_id,t.capture_policy, r.user_id AS prior_uid FROM targets t
-               LEFT JOIN remote_accounts r ON r.handle=t.handle
-                 AND r.reason='suspended' AND r.resolved_at IS NULL
-               WHERE t.handle=%s""",
-            (target,),
-        ).fetchone()
+        tracked = tracked_read.fetchone()
         if tracked:
             policy = tracked["capture_policy"]
         if anchored:
@@ -1092,9 +1135,8 @@ def collect_page(db, j, *, early_profile=False):
             )
     except PartialPage as exc:
         items, cursor, failed, route = exc.items, exc.cursor, exc.failures, exc.profile
-    guard(db)
-    fence(db, j)
-    if checkpoint_stopped(db, j):
+    stopped, current_target = _lock_page(db, j)
+    if stopped:
         return
     if mode == "status" and mirror_progress.private_post(db, p):
         release(db, j, "paused", error=mirror_progress.post_stop_reason(p))
@@ -1120,11 +1162,8 @@ def collect_page(db, j, *, early_profile=False):
         return
     if mode == "timeline":
         # An operator may have changed the strategy while this page was in flight.
-        current_policy = db.execute(
-            "SELECT capture_policy FROM targets WHERE handle=%s", (p["handle"],)
-        ).fetchone()
-        if current_policy:
-            policy = current_policy["capture_policy"]
+        if current_target:
+            policy = current_target["capture_policy"]
         # Old checkpoint jobs can use a numeric ID without an anchor. Apply
         # the same identity check before both normal and partial-page writes.
         if not uid:
@@ -1173,10 +1212,7 @@ def collect_page(db, j, *, early_profile=False):
             and db.execute("SELECT 1 FROM exclusions WHERE post_id=%s", (p["anchorPostId"],)).fetchone()
         ):
             raise SourceError("Excluded account anchor", "anchor_mismatch")
-        subject = db.execute(
-            "SELECT user_id FROM targets WHERE handle=%s FOR UPDATE", (p["handle"],)
-        ).fetchone()
-        if not subject or subject["user_id"] not in (None, uid):
+        if not current_target or current_target["user_id"] not in (None, uid):
             raise SourceError("Account identity changed", "profile_mismatch")
     invalid_cursor = anchored and any(f[3] == "invalid_cursor" for f in failed)
     if failed:
@@ -1352,6 +1388,8 @@ def collect_page(db, j, *, early_profile=False):
     pages = progress.get("pages", 0) + 1
     cycle = bool(cursor and (cursor in seen or cursor == progress.get("cursor")))
     stalled = cycle or duplicate_page or invalid_cursor
+    # Share the pending-history round trip under the page lock.
+    removed = _progress_exclusions(db, items)
     joined = False
     if stalled:
         # Keep the input token, never rewind to a stale output token.
@@ -1415,7 +1453,7 @@ def collect_page(db, j, *, early_profile=False):
         # Resume this issuer's saved position on failure without replaying
         # its earlier requests. Pool tickets never enter source_progress.
         cursor, seen = progress.get("cursor"), progress.get("seen") or []
-    record_progress(db, scope, p, mode, items, cursor, seen, state, pages)
+    record_progress(db, scope, p, mode, items, cursor, seen, state, pages, removed=removed)
     if anchored:
         db.execute("UPDATE source_progress SET endpoint=%s WHERE scope=%s", (endpoint, scope))
     if anchored and stalled:
@@ -1504,14 +1542,15 @@ def _first_pool_listing(db, job, payload, uid, route, items, token, saved, previ
 
 def process_mirror(db, j, *, pool=False):
     """Prepare an independent account or fill gaps without changing its official cursor."""
-    if checkpoint_stopped(db, j):
-        return
     p = j["payload"]
     name = p["handle"]
-    target = db.execute(
+    target_read = db.execute(
         """SELECT user_id, EXISTS(SELECT FROM protected_authors a WHERE a.user_id=t.user_id OR a.handle=t.handle) AS protected
            FROM targets t WHERE handle=%s""", (name,)
-    ).fetchone()
+    )
+    if checkpoint_stopped(db, j):
+        return
+    target = target_read.fetchone()
     if not target:
         raise SourceError("Tracked account was removed", "profile_mismatch")
     uid = target["user_id"]
@@ -1605,16 +1644,11 @@ def process_mirror(db, j, *, pool=False):
         if pool or source_review.current(j):
             raise
         retry = True
-    guard(db)
-    fence(db, j)
-    if checkpoint_stopped(db, j):
+    stopped, current = _lock_page(db, j)
+    if stopped:
         return
-    current = db.execute(
-        """SELECT user_id,state,capture_policy FROM targets t WHERE handle=%s AND source='fxembed'
-           AND NOT EXISTS(SELECT FROM protected_authors a WHERE a.user_id=t.user_id OR a.handle=t.handle)
-           FOR UPDATE""", (name,)
-    ).fetchone()
-    if current and current["state"] in ("syncing", "waiting", "ready") and current["user_id"] == uid:
+    if (current and current["source"] == "fxembed" and not current["protected"]
+            and current["state"] in ("syncing", "waiting", "ready") and current["user_id"] == uid):
         if profile:
             save_public_profile(db, name, profile)
             state = "profile"
@@ -1688,11 +1722,21 @@ def process_mirror(db, j, *, pool=False):
             p["pool"] = pool_transfer.advance(
                 previous, uid, variant, items, next_token, added, max(1, int(os.getenv("ARCHIVE_PAGES_PER_RUN", "25"))),
                 known_page=not new_count if variant == "articles" else bool(
-                    p.get("recent") and not p.get("backlog") and not p.get("recoveryRoute")
+                    p.get("recent") and not current["walking"]
+                    and not p.get("backlog") and not p.get("recoveryRoute")
                     and not p.get("publicReview")
                     and not j["last_error_code"] and duplicates and not new_count
                 ),
             )
+            # An outage can end while two independent walks overlap. After
+            # two duplicate-only pages, yield to the recovered cursor. Retain
+            # the exact pool ticket for another outage, including its budget.
+            if (current["walking"] and p["pool"].get("next") and duplicates and not new_count
+                    and not previous.get("primary") and not p.get("publicReview")):
+                p["pool"]["overlap"] = True
+                if previous.get("overlap"):
+                    p["pool"]["standby"] = True
+                    p["pool"].pop("holdUntil", None)
             if previous.get("priorPages"):
                 p["pool"]["priorPages"] = previous["priorPages"]
             if _first_pool_listing(db, j, p, uid, variant, items, next_token, p["pool"], previous,

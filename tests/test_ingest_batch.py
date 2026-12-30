@@ -110,6 +110,34 @@ class IngestBatchTest(unittest.TestCase):
         )
         self.assertEqual(self.db.execute("SELECT count(*) n FROM jobs").fetchone()["n"], 5)
 
+    def test_duplicate_sightings_keep_evidence_without_rewriting_version_or_attachment(self):
+        page = {"posts": [photo_post("12001")]}
+
+        def snapshot():
+            return self.db.execute(
+                """SELECT v.ctid::text AS version, s.ctid::text AS slot, s.slot_id, v.version_id
+                   FROM posts p JOIN post_versions v ON p.selected_version_id=v.version_id
+                   JOIN media_slots s ON s.post_version_id=v.version_id AND s.role='attachment'
+                   WHERE p.post_id='12001'"""
+            ).fetchone()
+
+        ingest_page(self.db, page, "fxembed")
+        before = snapshot()
+        self.assertTrue(before)
+        ingest_page(self.db, page, "fxembed")
+        self.assertEqual(snapshot(), before)
+        self.assertEqual(self.db.execute("SELECT count(*) n FROM source_records").fetchone()["n"], 2)
+        # Re-observing the same body still repairs an incomplete media queue.
+        self.db.execute("DELETE FROM jobs WHERE media_variant_id IN (SELECT variant_id FROM media_variants WHERE slot_id=%s)",
+                        (before["slot_id"],))
+        self.db.execute("DELETE FROM media_variants WHERE slot_id=%s", (before["slot_id"],))
+        ingest_page(self.db, page, "fxembed")
+        self.assertEqual(snapshot(), before)
+        self.assertEqual(self.db.execute(
+            """SELECT count(*) n FROM jobs j JOIN media_variants v ON j.media_variant_id=v.variant_id
+               WHERE v.slot_id=%s AND j.job_type='download'""", (before["slot_id"],)
+        ).fetchone()["n"], 1)
+
     def test_sparse_repeat_across_batches_reuses_the_same_version_and_jobs(self):
         first = photo_post("12500")
         posts = [first, *({"id": str(12501 + i), "author": AUTHOR} for i in range(70))]

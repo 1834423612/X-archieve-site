@@ -348,24 +348,37 @@ def save_post(db, p, rid, authors, selected, profile_ids):
     poll = polls.merge((current or {}).get("poll"), p.get("poll"))
     if select:
         selected[pid] = dict(content, poll=poll)
-    # Feed generated IDs directly into dependent writes without a network
-    # round trip per version, slot and variant. Only new variants need jobs.
+    # Replay observations without manufacturing dead versions or attachment
+    # rows. The archive guard serializes writers. Existing slots still feed
+    # variant repair, and a different version can still become the selection.
     db.execute(
-        """WITH saved AS (
+        """WITH prior AS (
+               SELECT post_id,version_id,raw_post FROM post_versions
+               WHERE post_id=%s AND content_sha256=%s
+           ), written AS (
                INSERT INTO post_versions(post_id,response_id,observed_at,content_sha256,normalizer_version,
                                          full_text,is_text_complete,rich_text,raw_post)
-               VALUES (%s,%s,now(),%s,'1',%s,%s,%s,%s)
+               SELECT %s,%s,now(),%s,'1',%s,%s,%s,%s WHERE NOT EXISTS (SELECT FROM prior)
                ON CONFLICT(post_id,content_sha256) DO UPDATE SET post_id=excluded.post_id
                RETURNING post_id,version_id,raw_post
+           ), saved AS (
+               SELECT * FROM prior UNION ALL SELECT * FROM written
            ), chosen AS (
                UPDATE posts p SET selected_version_id=s.version_id
-               FROM saved s WHERE p.post_id=s.post_id AND %s
-           ), slots AS (
+               FROM saved s WHERE p.post_id=s.post_id AND %s AND p.selected_version_id IS DISTINCT FROM s.version_id
+           ), existing AS (
+               SELECT m.slot_id,m.slot_index FROM saved s
+               JOIN media_slots m ON m.post_version_id=s.version_id AND m.role='attachment'
+               WHERE m.slot_index<jsonb_array_length(s.raw_post->'media')
+           ), allocated AS (
                INSERT INTO media_slots(post_version_id,slot_index,role,media_kind,alt_text)
                SELECT version_id,idx-1,'attachment',item->>'kind',item->>'alt'
                FROM saved, jsonb_array_elements(raw_post->'media') WITH ORDINALITY AS m(item,idx)
+               WHERE NOT EXISTS (SELECT FROM existing WHERE slot_index=idx-1)
                ON CONFLICT(post_version_id,role,slot_index) WHERE post_version_id IS NOT NULL
                DO UPDATE SET slot_index=excluded.slot_index RETURNING slot_id,slot_index
+           ), slots AS (
+               SELECT * FROM existing UNION ALL SELECT * FROM allocated
            ), variants AS (
                INSERT INTO media_variants(slot_id,variant_key,response_id,source_url,source_url_observed_at,state)
                SELECT slot_id,'playback',%s,url,now(),
@@ -377,6 +390,8 @@ def save_post(db, p, rid, authors, selected, profile_ids):
            SELECT 'download',variant_id::text,%s,variant_id FROM variants WHERE state='queued'
            ON CONFLICT(job_type,dedupe_key) DO NOTHING""",
         (
+            pid,
+            content_hash,
             pid,
             rid,
             content_hash,
@@ -443,6 +458,10 @@ def save_event(db, p, rid, authors, profile_ids):
 
 
 def observation(db, source, endpoint, purpose):
+    return _start_observation(db, source, endpoint, purpose).fetchone()["response_id"]
+
+
+def _start_observation(db, source, endpoint, purpose):
     return db.execute(
         """WITH run AS (
                INSERT INTO fetch_runs(source_name,source_version,purpose,state,finished_at)
@@ -451,7 +470,7 @@ def observation(db, source, endpoint, purpose):
            INSERT INTO raw_responses(run_id,endpoint_name,body_sanitization_version,record_scoped,last_parse_state,last_parsed_at)
            SELECT run_id,%s,'normalized-record-v1',true,'parsed',now() FROM run RETURNING response_id""",
         (source, purpose, endpoint or source),
-    ).fetchone()["response_id"]
+    )
 
 
 def _reply_marker(item):
@@ -528,6 +547,15 @@ def _fill_reference(db, post, rid, authors, profile_ids, profiles):
         known.update({k: v for k, v in missing.items() if v})
 
 
+def _selected_versions(db, ids):
+    return db.execute(
+        """SELECT p.post_id,p.author_user_id,v.raw_post,v.rich_text->'poll' AS poll FROM posts p
+           JOIN post_versions v ON v.version_id=p.selected_version_id
+           WHERE p.post_id=ANY(%s)""",
+        (ids,),
+    )
+
+
 def ingest_page(
     db,
     page,
@@ -544,8 +572,6 @@ def ingest_page(
         or len(page["posts"]) > 5000
     ):
         raise ValueError("Expected an object with up to 5000 posts")
-    guard(db)
-    rid = observation(db, source, endpoint, "import")
     ids, items, markers = [], [], {}
     for item in page["posts"]:
         if not isinstance(item, dict):
@@ -557,23 +583,23 @@ def ingest_page(
             continue
         ids.append(identifier(item.get("id")))
         items.append(item)
-    excluded = {
-        row["post_id"]
-        for row in db.execute("SELECT post_id FROM exclusions WHERE post_id=ANY(%s)", (ids,))
-    }
+    # The page writer is already in a pipeline on remote collectors.
+    # Queue the three independent reads before consuming any result. Later
+    # batches must see previous writes when an ID occurs across a boundary.
+    batch_size = 64
+    guard(db)
+    receipt = _start_observation(db, source, endpoint, "import")
+    removed = db.execute("SELECT post_id FROM exclusions WHERE post_id=ANY(%s)", (ids,))
+    first = _selected_versions(db, ids[:batch_size]) if ids else None
+    rid = receipt.fetchone()["response_id"]
+    excluded = {row["post_id"] for row in removed}
     saved = 0
     authors = None if restore_profiles_separately else {}
     # The transaction guard remains held across all batches. Pipeline exits
     # surface any deferred SQL errors before the caller advances a checkpoint.
-    batch_size = 64
     for start in range(0, len(ids), batch_size):
         batch = ids[start : start + batch_size]
-        current = db.execute(
-            """SELECT p.post_id,p.author_user_id,v.raw_post,v.rich_text->'poll' AS poll FROM posts p
-                   JOIN post_versions v ON v.version_id=p.selected_version_id
-                   WHERE p.post_id=ANY(%s)""",
-            (batch,),
-        ).fetchall()
+        current = (first if not start else _selected_versions(db, batch)).fetchall()
         selected = {row["post_id"]: dict(row["raw_post"], poll=row["poll"]) for row in current}
         by_author = {row["post_id"]: row["author_user_id"] for row in current}
         existing = {

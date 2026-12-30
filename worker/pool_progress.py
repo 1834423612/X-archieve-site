@@ -50,8 +50,7 @@ CANDIDATES = sql.SQL("""jobs.job_type IN ('timeline','status') AND jobs.payload-
 # history scan per backlog job. A different tab is still an independent read.
 JOINS = sql.SQL(""" LEFT JOIN targets pt ON jobs.job_type='timeline' AND pt.handle=jobs.payload->>'handle'
     LEFT JOIN posts pp ON jobs.job_type='status' AND pp.post_id=jobs.payload->>'id'
-    LEFT JOIN source_progress pc ON jobs.job_type='status'
-        AND pc.scope=coalesce(jobs.payload->>'scope',jobs.job_id::text)||':fxembed'
+    LEFT JOIN source_progress pc ON pc.scope=coalesce(jobs.payload->>'scope',jobs.job_id::text)||':fxembed'
     CROSS JOIN LATERAL (SELECT
         -- The official reader can finish a tab while the pool is cold.
         -- Admit only a forward transition for the verified same owner.
@@ -115,6 +114,19 @@ ELIGIBLE = sql.SQL(""" AND (jobs.state='ready' OR jobs.lease_until<now())
         OR jobs.last_error_code IN ('route_cooling','http_408','ReadTimeoutError','TimeoutError','ConnectTimeoutError',
             'ConnectionResetError','ConnectionError','NewConnectionError','NameResolutionError',
             'ProtocolError','URLError'))
+    -- Do not start a second walk on a healthy listing. Continue a genuine
+    -- handoff, or wake its parked ticket if the owner can no longer advance.
+    -- Neither a first-page failure on another route nor an ordinary page
+    -- budget says anything about the health of the next page here.
+    AND (subject.stage<>'listing'
+         OR (subject.saved ? 'next' AND NOT subject.saved ? 'standby')
+         OR (pc.cursor IS NULL AND (subject.route<>'articles' OR coalesce(pc.pages,0)=0))
+         OR jobs.last_error_code IS NOT NULL AND jobs.last_error_code<>'page_budget'
+         OR jobs.state='leased'
+         OR EXISTS (SELECT FROM provider_cooldowns WHERE provider='fxembed' AND retry_at>now())
+         OR EXISTS (SELECT FROM timeline_health h WHERE h.source='official'
+                    AND h.route=subject.route AND h.pagination AND h.retry_at>now())
+         OR (jobs.run_after<now()-interval '15 minutes' AND pc.updated_at<now()-interval '15 minutes'))
     AND CASE
         WHEN subject.saved ? 'next' THEN
             ((subject.stage='listing' AND NOT subject.saved ? 'listing'
@@ -193,16 +205,8 @@ ELIGIBLE = sql.SQL(""" AND (jobs.state='ready' OR jobs.lease_until<now())
 def eligible():
     if not articles_enabled():
         return ELIGIBLE + sql.SQL(" AND subject.route<>'articles'")
-    # Never restart a healthy official traversal from the pool's first page.
-    # CANDIDATES already limits error codes to recoverable failures and budgets.
     return ELIGIBLE + sql.SQL(""" AND (subject.route<>'articles' OR
-        (subject.stage='listing' AND pt.capture_policy->'original' IS DISTINCT FROM 'false'::jsonb
-         AND (subject.saved ? 'next' OR jobs.last_error_code<>'page_budget'
-              OR EXISTS (SELECT FROM provider_cooldowns WHERE provider='fxembed' AND retry_at>now())
-              OR NOT EXISTS (
-             SELECT FROM source_progress ap
-             WHERE ap.scope=coalesce(jobs.payload->>'scope',jobs.job_id::text)||':fxembed'
-               AND (ap.pages>0 OR ap.cursor IS NOT NULL)))))""")
+        (subject.stage='listing' AND pt.capture_policy->'original' IS DISTINCT FROM 'false'::jsonb))""")
 
 
 # Continue an active pool lease first, rotating among leases by the last update.

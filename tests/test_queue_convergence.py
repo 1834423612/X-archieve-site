@@ -1,5 +1,8 @@
+import tempfile
 from unittest import TestCase
 from unittest.mock import patch
+
+import psycopg
 
 from worker import jobs
 from worker.database import connect
@@ -31,6 +34,24 @@ class TimelineConvergence(TestCase):
 
     def row(self, scope):
         return self.db.execute("SELECT * FROM jobs WHERE dedupe_key=%s", (scope,)).fetchone()
+
+    def test_public_page_uses_a_bounded_number_of_network_syncs(self):
+        if not psycopg.Pipeline.is_supported():
+            self.skipTest("libpq lacks pipelines")
+        self.timeline("sample", headRoute="replies", profileRoute="replies")
+        job = jobs.claim(self.db, lane="source")
+        items = [{"id": str(301+i), "text": "example", "author": {"id": "9"}} for i in range(20)]
+        with patch("worker.jobs.anchored_page", return_value=(items, "next", "replies")), tempfile.TemporaryFile() as log:
+            self.db.pgconn.trace(log.fileno())
+            try:
+                with self.db.pipeline():
+                    jobs.process(self.db, job)
+            finally:
+                self.db.pgconn.untrace()
+            log.seek(0)
+            barriers = sum(b"\tReadyForQuery" in line or b"\tFlush" in line for line in log)
+        self.assertEqual(self.db.execute("SELECT count(*) n FROM posts").fetchone()["n"], 20)
+        self.assertLessEqual(barriers, 10)
 
     def outage(self):
         self.timeline("held", headRoute="statuses", profileRoute="statuses", mediaSweepQueued=True)
