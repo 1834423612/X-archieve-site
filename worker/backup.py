@@ -28,7 +28,7 @@ from .journal import apply_exclusions, restore_decisions, retain_restored_decisi
 from .journal import apply_journal as apply_journal
 from .journal import recover_exclusions as recover_exclusions
 from .journal import remember as remember
-from .media import CHUNK, open_object, publish_file
+from .media import CHUNK, max_media_bytes, open_object, publish_file
 
 BASE_FILES = ("posts", "marks", "rules", "exclusions", "media")
 V2_FILES = ("profiles", "relations", "authors", "targets", "progress", "tasks")
@@ -445,9 +445,7 @@ def restore_bundle(db, path, latest_journal):
                 dest = Path(temp) / sha
                 if not dest.exists():
                     info = archive.getinfo("objects/" + sha)
-                    if info.file_size != manifest["objects"][sha] or info.file_size > int(
-                        os.getenv("ARCHIVE_MAX_MEDIA_BYTES", 512 * 1024 * 1024)
-                    ):
+                    if info.file_size != manifest["objects"][sha] or info.file_size > max_media_bytes():
                         raise ValueError("Invalid backup object size")
                     with archive.open(info) as src, dest.open("xb") as dst:
                         shutil.copyfileobj(src, dst, CHUNK)

@@ -49,6 +49,32 @@ class EdgeQueue(TestCase):
             return {"ok": True}
         return {**body, "etag": "abc"}
 
+    def test_video_limit_consistent_with_worker_and_paused_status(self):
+        from worker.reader import MEDIA_STATUS
+
+        os.environ.pop("ARCHIVE_MAX_MEDIA_BYTES", None)
+        receipt = dict(STAGE, bytes=553946095, mime="video/mp4", duration=1801, codec="h264")
+        item = {"media_kind": "video", "source_url": "https://video.twimg.com/ext_tw_video/1/vid/movie.mp4"}
+        self.request.side_effect = lambda *_: receipt
+        with edge_media.Client() as client:
+            self.assertEqual(client.stage(item).inspection[1], receipt["bytes"])
+            self.assertEqual(self.request.call_args.args[1]["limit"], 1024 ** 3)
+            self.assertEqual(media.max_media_bytes("image"), 512 * 1024 ** 2)
+            receipt["bytes"] = 1024 ** 3 + 1
+            with self.assertRaises(edge_media.EdgeError):
+                client.stage(item)
+            with patch.dict(os.environ, ARCHIVE_MAX_MEDIA_BYTES="1234"):
+                with self.assertRaises(edge_media.EdgeError):
+                    client.stage(item)
+                self.assertEqual(self.request.call_args.args[1]["limit"], 1234)
+        jobs.handle_failure(self.db, self.job, edge_media.EdgeError("TOO_LARGE"))
+        result = self.conn.execute(
+            f"SELECT {MEDIA_STATUS} item FROM media_variants mv WHERE variant_id=%s",
+            (self.job["media_variant_id"],),
+        ).fetchone()
+        self.assertEqual(result["item"]["status"], "too_large")
+        self.assertIsNone(result["item"]["url"])
+
     def test_profile_banner_and_post_share_verified_generation(self):
         for _ in range(3):
             jobs.process(self.db, self.job)

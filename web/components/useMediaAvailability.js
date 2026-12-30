@@ -9,6 +9,7 @@ const labels = {
   retrying: "等待重试",
   failed: "保存失败",
   paused: "保存已暂停",
+  too_large: "超过抓取大小上限，已暂停",
   unavailable: "来源未提供媒体",
   missing: "存档副本缺失",
 };

@@ -230,7 +230,7 @@ class Client:
                 raise EdgeError("MP4_REQUIRED")
         elif kind != "image" or parts.hostname == "video.twimg.com":
             raise EdgeError("INVALID_FORMAT")
-        limit = int(os.getenv("ARCHIVE_MAX_MEDIA_BYTES", "536870912"))
+        limit = media.max_media_bytes(kind)
         receipt = self.call("stage", {"url": url, "kind": kind, "limit": limit})
         return Staged(self, receipt, kind, limit)
 

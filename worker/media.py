@@ -142,8 +142,14 @@ def media_response(url, byte_range=None, *, expected_scope=None):
     raise ValueError("Too many media redirects")
 
 
+def max_media_bytes(kind=None):
+    """Use the video ceiling for backup preflight until the slot kind is known."""
+    default = (512 if kind == "image" else 1024) * 1024 ** 2
+    return int(os.getenv("ARCHIVE_MAX_MEDIA_BYTES", default))
+
+
 def download(url, path, *, expected_scope=None):
-    limit = int(os.environ.get("ARCHIVE_MAX_MEDIA_BYTES", "536870912"))
+    limit = max_media_bytes("video" if urlsplit(url).hostname == "video.twimg.com" else "image")
     direct_limit = min(limit, int(os.getenv("ARCHIVE_MAX_SPOOL_BYTES", str(2 * limit))))
     with tempfile.TemporaryDirectory(dir=path.parent, prefix=".capture-") as temp:
         root = Path(temp)
@@ -166,7 +172,7 @@ def download(url, path, *, expected_scope=None):
 
 def _inspect(path, kind):
     size = path.stat().st_size
-    if size <= 0 or size > int(os.getenv("ARCHIVE_MAX_MEDIA_BYTES", "536870912")):
+    if size <= 0 or size > max_media_bytes(kind):
         raise ValueError("Invalid attachment size")
     if kind == "image":
         with Image.open(path) as im:

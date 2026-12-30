@@ -26,6 +26,7 @@ const stateNames = {
   ready: "排队中",
   leased: "进行中",
   dead_letter: "重试已用尽",
+  edge_too_large: "文件超过抓取上限，请核对本站和媒体 Worker 的大小设置",
   endpoint_exhausted: "已读至来源末尾",
   page_budget: "已达本轮页数上限",
   repeated_cursor: "来源重复返回游标",

@@ -160,7 +160,7 @@ test('authenticate, enforce bucket, host, format and body allowlists before fetc
   assert.deepEqual(await call('health'), {
     bucket,
     version: '1.0',
-    maxBytes: 512 * 1024 * 1024,
+    maxBytes: 1024 * 1024 * 1024,
   })
   await call('stage', { ...png, bucket: 'other' }, 409)
   await call('stage', { ...png, headers: {} }, 400)

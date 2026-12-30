@@ -26,6 +26,7 @@ MEDIA_STATUS = """jsonb_build_object('id',mv.variant_id::text,
         CASE WHEN mv.state='unavailable' THEN 'unavailable'
         ELSE coalesce((
             SELECT CASE
+                WHEN j.state IN ('paused','dead_letter') AND j.last_error_code='edge_too_large' THEN 'too_large'
                 WHEN j.state='paused' THEN 'paused'
                 WHEN j.state='leased' AND j.lease_until>now() THEN 'downloading'
                 WHEN j.state IN ('ready','leased') THEN

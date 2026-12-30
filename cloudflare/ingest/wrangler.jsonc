@@ -20,7 +20,7 @@
     }
   },
   "vars": {
-    "MAX_MIB": "512",
+    "MAX_MIB": "1024",
     "BUCKET_NAME": "replace-with-private-bucket"
   },
   "r2_buckets": [
