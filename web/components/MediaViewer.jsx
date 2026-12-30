@@ -5,6 +5,8 @@ import { useRouter } from "next/navigation";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import ArchiveVideo from "./ArchiveVideo";
 import PostPoll from "./PostPoll";
+import ReplyPages from "./ReplyPages";
+import { threadReplyText } from "./post-text.mjs";
 import { AuthorLink } from "./AuthorCard";
 import { clipKey, postAuthor, postByline, postEventUrl, RepostHeader } from "./Repost";
 import { downloadUrl, localMedia, mutate, dateLabel, useResource } from "./client";
@@ -210,7 +212,7 @@ function ReplySkeleton() {
   );
 }
 
-function PanelReply({ reply, close }) {
+function PanelReply({ reply, close, root }) {
   const { author, createdAt } = postByline(reply);
   const name = (
     <>
@@ -263,7 +265,8 @@ function PanelReply({ reply, close }) {
           dir="auto"
           className="block whitespace-pre-wrap wrap-anywhere after:absolute after:inset-0"
         >
-          {reply.text}
+          {threadReplyText(reply.text,
+            reply.replyTo === root.id ? postAuthor(root)?.handle : reply.parentAuthor?.handle)}
           {!!reply.media?.length && (
             <span className="block text-link">
               查看 {reply.media.length} 项媒体
@@ -277,7 +280,11 @@ function PanelReply({ reply, close }) {
 }
 
 function PostPanelContent({ post, close, actions }) {
-  const { data, error } = useResource(postEventUrl(post));
+  const path = postEventUrl(post);
+  const [revision, setRevision] = useState(0);
+  const [denied, setDenied] = useState(null);
+  const { data, error } = useResource(path, revision);
+  if (denied) return <ErrorBox text={denied.message} />;
   const { createdAt } = postByline(post);
   const metrics = post.metrics || {};
   return (
@@ -340,27 +347,20 @@ function PostPanelContent({ post, close, actions }) {
         <ErrorBox text={error} />
       ) : !data ? (
         <ReplySkeleton />
-      ) : data.replies?.length ? (
-        data.replies.map((reply) => {
-          if (reply.unavailable)
-            return (
-              <UnavailableReply
-                key={reply.id}
-                reason={reply.unavailable}
-                panel
-              />
-            );
-          return <PanelReply key={reply.id} reply={reply} close={close} />;
-        })
       ) : (
-        <p className="px-4 py-6 text-center text-sm text-secondary">
-          暂无已归档回复
-        </p>
-      )}
-      {data?.repliesTruncated && (
-        <p className="p-4 text-sm text-secondary">
-          仅展示前 500 条已归档回复。
-        </p>
+        <ReplyPages
+          path={path}
+          head={data}
+          revoked={setDenied}
+          reload={() => setRevision((value) => value + 1)}
+          empty={<p className="px-4 py-6 text-center text-sm text-secondary">暂无已归档回复</p>}
+        >
+          {(rows) => rows.map((reply) => reply.unavailable ? (
+            <UnavailableReply key={reply.id} reason={reply.unavailable} panel />
+          ) : (
+            <PanelReply key={reply.id} reply={reply} close={close} root={post} />
+          ))}
+        </ReplyPages>
       )}
     </>
   );

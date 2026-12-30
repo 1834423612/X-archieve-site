@@ -17,6 +17,8 @@ function changes(current, next) {
   const before = rows(current);
   const after = rows(next);
   if (!before || !after) return;
+  if (before === current.replies && next.replyTotal > current.replyTotal)
+    return { label: "显示 " + (next.replyTotal - current.replyTotal) + " 条回复", authors: [] };
   const known = new Set(before.map(identity));
   const added = after.filter((item) => !known.has(identity(item)));
   if (
@@ -88,6 +90,17 @@ export function useReadingResource(path, revision, watch = false, deferTotal = f
         }
       }
     }
+    // Hold this callback stable across head checks. A refresh must not
+    // abort a continuation or start a second read of the same folded page.
+    function revoke(error) {
+      if (signal.aborted) return;
+      record.data = record.preview = record.replyPages = record.pending = record.notice = null;
+      record.error = error.message;
+      record.errorStatus = error.status;
+      record.generation++;
+      publish();
+      controller.abort();
+    }
     const publish = () => {
       if (signal.aborted) return;
       const { data: page, generation } = record;
@@ -101,8 +114,10 @@ export function useReadingResource(path, revision, watch = false, deferTotal = f
         path,
         view,
         restored: restored && !opened,
+        revoke,
         accept(top = 0) {
           if (!record.pending || signal.aborted) return;
+          record.replyPages = null;
           record.data = record.pending;
           record.pending = record.notice = null;
           record.generation++;
@@ -161,6 +176,15 @@ export function useReadingResource(path, revision, watch = false, deferTotal = f
           record.data = data;
         }
         const notice = !force && changes(record.data, data);
+        // A pending head is not the list the reader is looking at. Retire
+        // the old continuations only once they accept the update.
+        if (!notice && path.startsWith("/posts/") && (force ||
+            record.data?.replyCursor !== data.replyCursor ||
+            record.data?.foldedReplyCursor !== data.foldedReplyCursor ||
+            record.data?.foldedReplyCount !== data.foldedReplyCount)) {
+          record.replyPages = null;
+          record.generation++;
+        }
         record.error = null;
         record.errorStatus = null;
         if (notice) {
@@ -185,6 +209,7 @@ export function useReadingResource(path, revision, watch = false, deferTotal = f
             if (view.endpoint === path) view.extra = null;
             record.generation++;
             delete record.preview;
+            delete record.replyPages;
             record.data = record.pending = record.notice = null;
           }
           record.error = error.message;

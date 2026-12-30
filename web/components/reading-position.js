@@ -176,7 +176,7 @@ export function openPost(path, post, quote, hash = "") {
   history.pushState({ archivePost: true }, "", href);
   const view = enterView();
   view.resources.set(path, usable
-    ? { ...previous, opened: true }
+    ? { ...previous, replyPages: null, opened: true }
     : { generation: 0, preview: { post, quote } });
   publishActivity();
   return true;
@@ -342,6 +342,12 @@ export function rememberPostMarks(id, values) {
       view.extra = markedPages(view.extra, { [id]: values });
     const update = (post) => (post?.id === id ? { ...post, ...values } : post);
     for (const resource of view.resources.values()) {
+      if (resource.replyPages) {
+        for (const group of ["normal", "folded"]) {
+          const extra = resource.replyPages[group];
+          if (extra) resource.replyPages[group] = markedPages(extra, { [id]: values });
+        }
+      }
       for (const key of ["data", "pending"]) {
         const page = resource[key];
         if (page?.posts) resource[key] = markedPages(page, { [id]: values });

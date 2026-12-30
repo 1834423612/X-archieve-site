@@ -284,6 +284,137 @@ test("受限回复在详情和媒体预览中只显示不可点击的提示", as
   expect(requests).toEqual([]);
 });
 
+test("普通回复和可能的垃圾信息独立翻页，展开只读一次，收起不丢进度", async ({ page }) => {
+  const cursors = [];
+  const reply = (id, text, parent = "100") => ({
+    ...original, id, text, replyTo: parent, parentAuthor: author, kind: "reply",
+  });
+  await page.route("**/api/posts/100*", async (route) => {
+    const cursor = new URL(route.request().url()).searchParams.get("replyCursor");
+    if (cursor) cursors.push(cursor);
+    const data = {
+      next: { replies: [reply("202", "第二页正常回复")], replyCursor: null },
+      folded: {
+        replies: [
+          { ...reply("203", "@reader 第一条折叠回复"), replyVisibility: "probable_spam" },
+          reply("204", "保留跟帖", "203"),
+        ],
+        replyCursor: "more",
+      },
+      more: { replies: [reply("205", "另一页折叠回复")], replyCursor: null },
+    };
+    return route.fulfill({
+      json: cursor ? data[cursor] : {
+        post: original, versions: [], replies: [reply("201", "排第一的回复")],
+        replyCursor: "next", foldedReplyCount: 3, foldedReplyCursor: "folded",
+      },
+    });
+  });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto("/posts/100");
+  const replies = page.locator("#replies");
+  const toggle = replies.getByRole("button", { name: /可能的垃圾信息/ });
+  await expect(toggle).toHaveAttribute("aria-expanded", "false");
+  await expect(replies.getByText("排第一的回复")).toBeVisible();
+  await expect(replies.getByText("第一条折叠回复")).toHaveCount(0);
+  expect(cursors).toEqual([]);
+  await replies.getByRole("button", { name: "加载更多回复", exact: true }).click();
+  await expect(replies.getByText("第二页正常回复")).toBeVisible();
+  expect(cursors).toEqual(["next"]);
+  await toggle.click();
+  await expect(toggle).toHaveAttribute("aria-expanded", "true");
+  await expect(replies.getByText("第一条折叠回复", { exact: true })).toBeVisible();
+  await expect(replies.getByText("保留跟帖")).toBeVisible();
+  await replies.getByRole("button", { name: "加载更多折叠回复" }).click();
+  await expect(replies.getByText("另一页折叠回复")).toBeVisible();
+  await toggle.click();
+  await expect(replies.getByText("第一条折叠回复")).toHaveCount(0);
+  await toggle.click();
+  await expect(replies.getByText("另一页折叠回复")).toBeVisible();
+  expect(cursors).toEqual(["next", "folded", "more"]);
+  expect(await page.evaluate(() => document.body.scrollWidth)).toBeLessThanOrEqual(390);
+});
+
+test("预览侧栏只在用户展开时加载标记回复，失败可重试", async ({ page }) => {
+  let calls = 0;
+  await page.route("**/api/posts/100*", (route) => {
+    if (route.request().url().includes("replyCursor=")) {
+      if (++calls === 1) return route.fulfill({ status: 503, json: { error: "暂时不可用" } });
+      return route.fulfill({ json: {
+        replies: [{ ...original, id: "211", replyTo: "100", text: "@reader 仅展开后可见", replyVisibility: "probable_spam" }],
+        replyCursor: null,
+      } });
+    }
+    return route.fulfill({ json: {
+      post: { ...original, media: [{ id: "11", kind: "image", url: "/api/media/11" }] },
+      replies: [], foldedReplyCount: 1, foldedReplyCursor: "start", versions: [],
+    } });
+  });
+  await page.route("**/api/media/11?viewer=1", (route) =>
+    route.fulfill({ contentType: "image/svg+xml",
+      body: '<svg xmlns="http://www.w3.org/2000/svg" width="240" height="160"/>' }),
+  );
+  await page.goto("/posts/100");
+  await page.getByRole("button", { name: "查看图片 1" }).first().click();
+  const side = page.getByRole("complementary", { name: "帖子和回复" });
+  const toggle = side.getByRole("button", { name: /可能的垃圾信息/ });
+  await expect(toggle).toBeVisible();
+  await expect(side.getByText("暂无已归档回复")).toHaveCount(0);
+  expect(calls).toBe(0);
+  await toggle.click();
+  await side.getByRole("button", { name: "重试" }).click();
+  await expect(side.getByText("仅展开后可见", { exact: true })).toBeVisible();
+  await toggle.click();
+  await expect(side.getByText("仅展开后可见")).toHaveCount(0);
+  expect(calls).toBe(2);
+});
+
+test("从回复返回时有新回复，先保留已翻页的内容，接受提示后才换页", async ({ page }) => {
+  let reads = 0;
+  const reply = (id, text) => ({
+    ...original, id, text, replyTo: "100", parentAuthor: author, kind: "reply",
+  });
+  await page.route("**/api/posts/100*", async (route) => {
+    if (route.request().url().includes("replyCursor="))
+      return route.fulfill({ json: { replies: [reply("200", "原先翻到这里")], replyCursor: null } });
+    reads++;
+    return route.fulfill({ json: {
+      post: original, versions: [],
+      replies: reads === 1 ? [reply("201", "早先回复")] : [reply("202", "刚归档的新回复")],
+      replyCursor: reads === 1 ? "first" : "changed",
+    }});
+  });
+  await page.goto("/posts/100");
+  const list = page.locator("#replies");
+  await list.getByRole("button", { name: "加载更多回复" }).click();
+  await list.getByText("原先翻到这里").click();
+  await expect(page).toHaveURL(/posts\/200/);
+  await page.goBack();
+  const notice = page.getByRole("button", { name: /显示 1 条回复/ });
+  await expect(notice).toBeVisible();
+  await expect(list.getByText("原先翻到这里")).toBeVisible({ timeout: 1500 });
+  await expect(list.getByText("刚归档的新回复")).toHaveCount(0);
+  await notice.click();
+  await expect(list.getByText("刚归档的新回复")).toBeVisible();
+  await expect(list.getByText("原先翻到这里")).toHaveCount(0);
+});
+
+test("续页遇到权限撤回时清除整帖内容", async ({ page }) => {
+  await page.route("**/api/posts/100*", async (route) =>
+    route.request().url().includes("replyCursor=")
+      ? route.fulfill({ status: 403, json: { message: "当前账号无权访问" } })
+      : route.fulfill({ json: {
+          post: original, versions: [], replies: [], foldedReplyCount: 1, foldedReplyCursor: "first",
+        } }),
+  );
+  await page.goto("/posts/100");
+  const root = page.locator("#focused-post");
+  await expect(root).toContainText(original.text);
+  await page.getByRole("button", { name: /可能的垃圾信息/ }).click();
+  await expect(root).toHaveCount(0);
+  await expect(page.getByText(original.text)).toHaveCount(0);
+});
+
 test("多级回复保留父帖链接，历史版本展示文章与本地媒体", async ({ page }) => {
   const reply = {
     ...original,
@@ -306,7 +437,8 @@ test("多级回复保留父帖链接，历史版本展示文章与本地媒体",
         parent: null,
         quote: null,
         replies: [reply, nested],
-        repliesTruncated: true,
+        foldedReplyCursor: "first",
+        foldedReplyCount: 1,
         versions: [
           {
             id: "v1",
@@ -344,7 +476,7 @@ test("多级回复保留父帖链接，历史版本展示文章与本地媒体",
       .last()
       .getByRole("link", { name: /回复.*@reader/ }),
   ).toHaveAttribute("href", "/posts/201");
-  await expect(replies).toContainText("超过 500 条");
+  await expect(replies.getByRole("button", { name: /显示可能的垃圾信息/ })).toBeVisible();
   await expect(page.locator("#versions img, #versions video")).toHaveCount(0);
   await page.getByRole("link", { name: "查看帖子历史" }).first().click();
   const history = page.locator("#versions");

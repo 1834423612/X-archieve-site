@@ -52,6 +52,7 @@ import {
 } from "./Shared";
 import MediaGrid, { TimelineMedia } from "./MediaGrid";
 import PostPoll from "./PostPoll";
+import ReplyPages from "./ReplyPages";
 
 const related =
   "inline-flex items-center gap-1.5 py-1 text-[13px] text-link hover:underline";
@@ -1391,6 +1392,49 @@ export function FeedView({ section, id, filters, retry, path, endpoint, first, c
   );
 }
 
+function ReplyCards({ rows, root, marks }) {
+  const id = root.id;
+  const thread = new Map(rows.filter((p) => !p.unavailable).map((p) => [p.id, p]));
+  thread.set(id, root);
+  return rows.map((p, index) => {
+    if (p.unavailable)
+      return (
+        <UnavailableReply
+          key={"stub:" + p.id}
+          reason={p.unavailable}
+        />
+      );
+    const followingParent =
+      !!p.replyTo && rows[index - 1]?.id === p.replyTo;
+    const next = rows[index + 1];
+    const inThread = postAuthor(thread.get(p.replyTo));
+    return (
+      <div
+        key={p.eventId || p.id}
+        className={
+          followingParent
+            ? ""
+            : "border-line not-first-of-type:border-t"
+        }
+      >
+        <FeedCard
+          post={marks[p.id] ? { ...p, ...marks[p.id] } : p}
+          connected={
+            next?.replyTo === p.id &&
+            !next.unavailable &&
+            next.parentAuthor !== null
+          }
+          linkedAbove={followingParent}
+          replyHandle={inThread?.handle ?? p.parentAuthor?.handle}
+          directReply={p.replyTo === id}
+          parent={p.parentAuthor === undefined ? inThread : p.parentAuthor}
+          quote={p.quote !== undefined ? p.quote : thread.get(p.quoteId)}
+        />
+      </div>
+    );
+  });
+}
+
 export function PostDetail({ id, eventId, revision, retry }) {
   const { admin } = useSession();
   const cleanup = useInlineCleanup();
@@ -1433,10 +1477,6 @@ export function PostDetail({ id, eventId, revision, retry }) {
       .getElementById("focused-post")
       ?.scrollIntoView({ block: "start", behavior: "instant" });
   }, [parent, restored]);
-  const thread = new Map(
-    data?.replies.filter((p) => !p.unavailable).map((p) => [p.id, p]),
-  );
-  if (data) thread.set(id, data.post);
   const [confirm, setConfirm] = useState(false);
   const [historyOpen, setHistoryOpen] = useViewState("versions-open", false);
   const [busy, setBusy] = useState(false);
@@ -1482,7 +1522,7 @@ export function PostDetail({ id, eventId, revision, retry }) {
                 (data.parent === null || fallback.error ? null : undefined)
               }
               quote={data.quote}
-              replyCount={original && data.replies.length}
+              replyCount={original && (data.replyTotal ?? data.replies.length)}
             />
             <section id="replies" aria-busy={!original && !error} className="scroll-mt-16 border-b border-line">
               <h2 className="sr-only">已归档的回复</h2>
@@ -1496,52 +1536,17 @@ export function PostDetail({ id, eventId, revision, retry }) {
                     <div className="h-3 w-4/5 rounded-full bg-surface" />
                   </div>
                 </div>
-              ) : data.replies.length ? (
-                data.replies.map((p, index) => {
-                  if (p.unavailable)
-                    return (
-                      <UnavailableReply
-                        key={"stub:" + p.id}
-                        reason={p.unavailable}
-                      />
-                    );
-                  const followingParent =
-                    !!p.replyTo && data.replies[index - 1]?.id === p.replyTo;
-                  const next = data.replies[index + 1];
-                  const inThread = postAuthor(thread.get(p.replyTo));
-                  return (
-                    <div
-                      key={p.eventId || p.id}
-                      className={
-                        followingParent
-                          ? ""
-                          : "border-line not-first-of-type:border-t"
-                      }
-                    >
-                      <PostCard
-                        post={{ ...p, ...marks[p.id] }}
-                        connected={
-                          next?.replyTo === p.id &&
-                          !next.unavailable &&
-                          next.parentAuthor !== null
-                        }
-                        linkedAbove={followingParent}
-                        replyHandle={inThread?.handle ?? p.parentAuthor?.handle}
-                        directReply={p.replyTo === id}
-                        parent={p.parentAuthor === undefined ? inThread : p.parentAuthor}
-                        quote={thread.get(p.quoteId)}
-                      />
-                    </div>
-                  );
-                })
               ) : (
-                <p className={muted + " px-4 py-5"}>尚未归档回复。</p>
-              )}
-              {data.repliesTruncated && (
-                <p className={muted + " px-4 py-3"}>
-                  回复超过 500 条，当前仅显示前 500
-                  条。打开单条回复可查看后续对话。
-                </p>
+                <ReplyPages
+                  path={resource.path}
+                  head={data}
+                  resource={resource}
+                  revoked={resource.revoke}
+                  reload={retry}
+                  empty={<p className={muted + " px-4 py-5"}>尚未归档回复。</p>}
+                >
+                  {(rows) => <ReplyCards rows={rows} root={data.post} marks={marks} />}
+                </ReplyPages>
               )}
             </section>
             {original && <details
