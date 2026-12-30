@@ -255,7 +255,7 @@ set -a; source .env; set +a
 
 **大归档的翻页加速**　时间线按时间和事件 ID 翻页。网页先加载主页 16 条、资料页 12 条（文章 6 条、媒体 24 条），往下滚动再取 40 条。服务端多取一条判断是否还有下一页。主页未筛选时跳过总数，资料页的精确总数与首批帖子一起读取，滚动时不重复统计。
 
-大型站点可在低峰期打开目标 PostgreSQL 库的 SQL 窗口，开启自动提交，逐条执行 [scripts/feed-index.sql](scripts/feed-index.sql)，不要包在事务中。两条命令分别为全站和单个作者的“最新在前”建立索引，期间会增加磁盘和 I/O 使用。已有全站索引可只执行第二条。完成后在 `xarchive.timeline_events` 的索引列表确认 `timeline_events_latest_idx` 和 `timeline_events_owner_latest_idx` 有效，无需重启。关键词子串搜索、精确计数和其他排序仍可能扫描大量记录。
+大型站点可在低峰期打开目标 PostgreSQL 库的 SQL 窗口，开启自动提交，逐条执行 [scripts/feed-index.sql](scripts/feed-index.sql)，不要包在事务中。前两条为全站和单个作者的“最新在前”建立索引，第三条只索引暂无正文版本的帖子，用于加速资料页置顶和计数。建索引期间会增加磁盘和 I/O 使用，已有的索引可以跳过。完成后确认 `xarchive.timeline_events` 下的 `timeline_events_latest_idx`、`timeline_events_owner_latest_idx` 和 `xarchive.posts` 下的 `posts_unselected_id_idx` 有效，无需重启。关键词子串搜索、精确计数和其他排序仍可能扫描大量记录。
 
 **数据库连接**　Python 后端继续使用 `DATABASE_URL` 和进程内连接池。Cloudflare [Hyperdrive](https://developers.cloudflare.com/hyperdrive/concepts/how-hyperdrive-works/) 可以让 Worker 利用靠近数据库的连接池，但本项目的 Worker 不查询数据库。任务租约、会话锁、权限过滤和写后读取保留在后端。[查询缓存](https://developers.cloudflare.com/hyperdrive/concepts/query-caching/)对写操作没有加速作用，写入也不会立即使已缓存的读取失效。不要把 Worker 绑定名当成 PostgreSQL 地址填入配置。
 

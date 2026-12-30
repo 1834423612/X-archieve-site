@@ -42,6 +42,29 @@ class FeedOrderTest(unittest.TestCase):
                     feed(db, dict(args, limit=invalid))
             db.rollback()
 
+    def test_owner_key_page_excludes_events_without_a_selected_version_even_when_pinned(self):
+        with connect() as db:
+            author = {"id": "960", "handle": "Partial"}
+            ingest_page(db, {"posts": [
+                {"id": str(pid), "author": author, "text": str(pid)} for pid in range(981, 988)
+            ]})
+            db.execute("INSERT INTO profile_pins(user_id,post_id) VALUES ('960','987')")
+            db.execute("UPDATE posts SET selected_version_id=NULL WHERE post_id IN ('987','985','983')")
+            for owner in ("960", "@Partial"):
+                args = {"owner": owner, "kind": "original", "limit": "2"}
+                first = feed(db, args)
+                second = feed(db, dict(args, cursor=first["nextCursor"]))
+                self.assertEqual(first["total"], 4)
+                self.assertEqual(second["total"], 4)
+                self.assertEqual(feed(db, dict(args, countOnly="1")), {"total": 4})
+                self.assertIsNone(second["nextCursor"])
+                self.assertEqual([p["id"] for p in first["posts"] + second["posts"]],
+                                 ["986", "984", "982", "981"])
+                self.assertEqual(feed(db, dict(args, checkHead=",".join(
+                    p["eventId"] for p in first["posts"]
+                ))), {"unchanged": True})
+            db.rollback()
+
     def test_numeric_uid_does_not_mix_in_a_numeric_handle(self):
         from worker.reader import accounts
 
@@ -68,6 +91,9 @@ class FeedOrderTest(unittest.TestCase):
             self.assertEqual(page["total"], 7)
             self.assertEqual([post["id"] for post in page["posts"]], ["700", "706"])
             self.assertTrue(page["posts"][0]["pinned"])
+            head = ",".join(p["eventId"] for p in page["posts"])
+            self.assertEqual(feed(db, dict(query, checkHead=head)), {"unchanged": True})
+            self.assertEqual(feed(db, dict(query, owner="@river", checkHead=head)), {"unchanged": True})
             self.assertNotIn("pinned", page["posts"][1])
             rest = feed(db, dict(query, cursor=page["nextCursor"], limit="5"))
             self.assertEqual([post["id"] for post in rest["posts"]], ["705", "704", "703", "702", "701"])
@@ -80,6 +106,9 @@ class FeedOrderTest(unittest.TestCase):
             self.assertIsNone(after_pin["nextCursor"])
             # A newly pinned post below the cursor must still be reachable.
             db.execute("UPDATE profile_pins SET post_id='701' WHERE user_id='51'")
+            changed_head = feed(db, dict(query, checkHead=head))
+            self.assertEqual([p["id"] for p in changed_head["posts"]], ["701", "706"])
+            self.assertTrue(changed_head["posts"][0]["pinned"])
             changed = feed(db, dict(query, cursor=page["nextCursor"], limit="5", includeTotal="0"))
             self.assertEqual(changed["posts"], rest["posts"])
             with patch.object(db, "execute", wraps=db.execute) as execute:

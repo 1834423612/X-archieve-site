@@ -104,6 +104,40 @@ class MediaStatusTest(unittest.TestCase):
             self.db.execute("SELECT * FROM jobs ORDER BY job_id").fetchall(), before
         )
 
+    def test_sidebar_counts_slots_once_and_requires_all_mandatory_variants_on_active_replicas(self):
+        def counts():
+            data = self.client.get("/api/status?summary=sidebar").json
+            return data["discoveredMedia"], data["verifiedMedia"]
+
+        total, ready = counts()
+        first, second, _, optional = self.save(count=4)
+        digest = "8" * 64
+        self.db.execute("INSERT INTO objects(sha256,size_bytes,content_type) VALUES (%s,12,'image/jpeg')", (digest,))
+        self.db.execute(
+            """UPDATE media_variants SET state='verified',verified_at=now(),object_sha256=%s
+               WHERE variant_id IN (%s,%s,%s)""", (digest, first, second, optional),
+        )
+        self.db.execute("UPDATE media_variants SET required_for_slot=false WHERE variant_id=%s", (optional,))
+        self.db.execute(
+            """INSERT INTO media_variants(slot_id,variant_key,response_id,source_url_observed_at)
+               SELECT slot_id,'missing',response_id,now() FROM media_variants WHERE variant_id=%s""", (second,),
+        )
+        self.assertEqual(counts(), (total + 4, ready))
+        for name in ("disk-one", "disk-two"):
+            self.db.execute(
+                """INSERT INTO object_replicas(object_sha256,backend,storage_name,location_key,state,
+                   verification_method,stored_at,verified_at)
+                   VALUES (%s,'local',%s,'copy','verified','local_sha256',now(),now())""", (digest, name),
+            )
+            self.assertEqual(counts(), (total + 4, ready + 1))
+        self.db.execute(
+            """UPDATE media_variants SET required_for_slot=false WHERE variant_key='missing'
+               AND slot_id=(SELECT slot_id FROM media_variants WHERE variant_id=%s)""", (second,),
+        )
+        self.assertEqual(counts(), (total + 4, ready + 2))
+        self.db.execute("UPDATE object_replicas SET retired=true WHERE object_sha256=%s", (digest,))
+        self.assertEqual(counts(), (total + 4, ready))
+
     def test_verified_requires_a_live_replica_and_only_returns_a_local_url(self):
         (vid,) = self.save()
         digest = "9" * 64

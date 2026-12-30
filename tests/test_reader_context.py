@@ -51,6 +51,32 @@ class ContextTests(unittest.TestCase):
             profile_ids={"1"},
         )
 
+    def test_linked_pages_have_one_read_and_keep_exact_preview_boundaries(self):
+        self.save(
+            record("2001", "1", kind="reply", quoteId="4000", replyTo="5000"),
+            record("2002", "1", kind="reply", quoteId="4000", replyTo="4000"),
+            record("2003", "1", kind="reply", quoteId="5000", replyTo="4000"),
+            record("4000", "4", _context=True, text="Shared", createdAt="2025-01-02T03:04:05.126Z"),
+            record("5000", "5", _context=True, text="Second page"),
+        )
+        args = {"owner": "1", "kind": "reply", "sort": "oldest", "limit": "2"}
+        with patch.object(self.db, "execute", wraps=self.db.execute) as execute:
+            page = reader.feed(self.db, args)
+            self.assertEqual(execute.call_count, 1)
+            self.assertEqual(page["total"], 3)
+            self.assertEqual([p["id"] for p in page["posts"]], ["2001", "2002"])
+            self.assertNotIn("Second page", json.dumps(page))
+            self.assertEqual([p["parentAuthor"]["id"] for p in page["posts"]], ["5", "4"])
+            for p in page["posts"]:
+                self.assertEqual(p["quote"]["createdAt"], "2025-01-02T03:04:05.126000+00:00")
+                self.assertEqual(p["quote"]["text"], "Shared")
+                self.assertFalse(any(k.startswith("_") for k in p))
+            second = reader.feed(self.db, dict(args, cursor=page["nextCursor"], includeTotal="0"))
+            self.assertEqual(execute.call_count, 2)
+            self.assertIsNone(second["nextCursor"])
+            self.assertEqual(second["posts"][0]["quote"]["text"], "Second page")
+            self.assertEqual(second["posts"][0]["parentAuthor"]["id"], "4")
+
     def test_feed_hydrates_many_off_page_links_in_one_query_after_refresh(self):
         quoted = record(
             "500",
@@ -194,5 +220,6 @@ class ContextTests(unittest.TestCase):
     def test_no_context_means_no_extra_query(self):
         self.save(record("100", "1"))
         with patch.object(self.db, "execute", wraps=self.db.execute) as execute:
-            reader.feed(self.db, {})
-        self.assertEqual(execute.call_count, 2)
+            page = reader.feed(self.db, {})
+        self.assertEqual(page["total"], 1)
+        self.assertEqual(execute.call_count, 1)

@@ -256,7 +256,10 @@ def health():
 @app.get("/api/feed")
 def feed():
     with reader_connection(owner=request.args.get("owner")) as db:
-        return reader.feed(db, request.args, viewer=g.site_user["id"] if g.site_user else None)
+        return reader.feed(
+            db, request.args, viewer=g.site_user["id"] if g.site_user else None,
+            linked_only=bool(g.member),
+        )
 
 
 @app.get("/api/accounts")
@@ -646,9 +649,20 @@ def status():
         summary = request.args.get("summary")
         if summary == "target":
             return {"targets": crawl.targets(db, owner=identifier(request.args.get("owner")))}
+        # Count each slot once. Only mandatory variants need an active
+        # replica. Grouping keeps duplicate replicas harmless and avoids
+        # a separate replica existence probe for every media variant.
         totals = db.execute(reader.ARCHIVE_SUBJECTS + """
             SELECT (SELECT count(*) FROM posts WHERE NOT is_stub) posts,(SELECT count(*) FROM subjects) accounts,
-            count(*) AS "discoveredMedia",count(*) FILTER(WHERE is_complete) AS "verifiedMedia" FROM media_slot_completion""").fetchone()
+                   (SELECT count(*) FROM media_slots) AS "discoveredMedia",count(*) AS "verifiedMedia"
+            FROM (
+                SELECT v.slot_id FROM media_variants v
+                LEFT JOIN object_replicas r ON r.object_sha256=v.object_sha256
+                    AND r.state='verified' AND NOT r.retired
+                WHERE v.required_for_slot
+                GROUP BY v.slot_id
+                HAVING bool_and(v.state='verified' AND r.object_sha256 IS NOT NULL)
+            ) complete""").fetchone()
         sidebar = summary == "sidebar"
         targets = crawl.targets(db, preview=sidebar)
         if summary in ("1", "sidebar"):

@@ -223,6 +223,20 @@ class Membership(TestCase):
         self.use("alice")
         self.assertEqual(self.client.post("/api/targets/alpha/policy", json={"strategy": {}}).status_code, 403)
 
+    def test_home_grants_cannot_expose_other_accounts_or_an_unlinked_sibling(self):
+        self.use("alice", canCapturePost=True)
+        self.assertEqual(self.submit("https://x.com/alpha/status/7082").json["linked"], 1)
+        self.use("bob")
+        self.assertEqual(self.client.get("/api/feed?home=1").json["total"], 0)
+        self.use("alice")
+        page = self.client.get("/api/feed?home=1&limit=1").json
+        self.assertEqual(page["total"], 1)
+        self.assertEqual([p["id"] for p in page["posts"]], ["7082"])
+        self.assertIsNone(page["nextCursor"])
+        self.db.execute("DELETE FROM xarchive.site_links WHERE target='7082'")
+        self.assertEqual(self.client.get("/api/feed?home=1&countOnly=1").json, {"total": 0})
+        self.assertEqual(self.client.get("/api/feed?home=1&includeTotal=0").json["posts"], [])
+
     def test_owner_pages_keep_grant_scope_for_pin_and_handle_after_revocation(self):
         self.db.execute("INSERT INTO profile_pins(user_id,post_id) VALUES ('88','7081')")
         self.use("alice", canCapturePost=True)
@@ -232,6 +246,10 @@ class Membership(TestCase):
             page = self.client.get(f"/api/feed?owner={key}&kind=original&limit=1").json
             self.assertEqual((page["total"], page["posts"][0]["id"]), (1, "7082"))
             self.assertNotIn("pinned", page["posts"][0])
+            head = self.client.get("/api/feed", query_string={
+                "owner": key, "kind": "original", "limit": 1, "checkHead": page["posts"][0]["eventId"],
+            })
+            self.assertEqual(head.json, {"unchanged": True})
             self.assertIsNone(page["nextCursor"])
         self.use("bob", canCaptureAccount=True)
         self.assertEqual(self.submit("@alpha").json["linked"], 1)

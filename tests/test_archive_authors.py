@@ -168,6 +168,79 @@ class ArchiveAuthorsTest(unittest.TestCase):
         ingest.ingest_page(self.db, {"posts": [{**root, "quoteId": "803"}, quoted]})
         self.assertEqual({r["id"] for r in reader.accounts(self.db)}, {"81", "82"})
 
+    def test_home_does_not_promote_parents_comments_or_automatic_rechecks(self):
+        owner = {"id": "20", "handle": "asked"}
+        guest = {"id": "21", "handle": "guest"}
+        ingest.ingest_page(self.db, {"posts": [
+            {"id": "200", "author": owner, "text": "requested post"},
+            {"id": "201", "author": owner, "kind": "reply", "replyTo": "211", "text": "response"},
+            {"id": "211", "author": guest, "_context": True, "text": "context parent"},
+            {"id": "212", "author": guest, "text": "individually requested"},
+            {"id": "213", "author": guest, "kind": "reply", "replyTo": "200"},
+            {"id": "214", "author": guest, "text": "old context without a marker"},
+            {"id": "215", "author": guest, "owner": owner, "kind": "repost", "eventId": "205"},
+        ]}, "fxembed", endpoint="fxembed-v2-profile-replies", profile_ids={"20"})
+        self.db.execute("INSERT INTO targets(handle,user_id,source,state) VALUES ('asked','20','fxembed','waiting')")
+        ingest.queue(self.db, "status", "manual", {"id": "212", "source": "fxembed"})
+        ingest.queue(self.db, "status", "automatic", {"id": "211", "source": "fxembed", "replyQueue": True})
+        ingest.queue(self.db, "status", "enrich:214", {"id": "214", "source": "fxembed", "mark": "liked"})
+
+        def home(**filters):
+            return self.client.get("/api/feed", query_string={"home": "1", **filters}).json
+
+        self.assertEqual({p["id"] for p in home(kind="original")["posts"]}, {"200", "212"})
+        self.assertEqual(home(kind="reply", countOnly="1"), {"total": 1})
+        page = home(limit="2")
+        self.assertEqual(page["total"], 4)
+        rest = home(cursor=page["nextCursor"], includeTotal="0")
+        self.assertIsNone(rest["nextCursor"])
+        self.assertEqual({p["id"] for p in page["posts"] + rest["posts"]}, {"200", "201", "212", "215"})
+        head = ",".join(p["eventId"] for p in page["posts"])
+        self.assertEqual(home(limit="2", checkHead=head), {"unchanged": True})
+        self.assertEqual(reader.feed(self.db, {"owner": "20", "kind": "reply"})["posts"][0]["parentAuthor"]["id"], "21")
+        self.assertEqual(reader.detail(self.db, "211")["post"]["text"], "context parent")
+        self.assertEqual(reader.feed(self.db, {"q": "context parent"})["total"], 1)
+        # Adding the guest later must promote existing records, without refetching.
+        self.db.execute("INSERT INTO targets(handle,user_id,source) VALUES ('guest','21','fxembed')")
+        self.assertEqual(home(kind="original")["total"], 4)
+        self.assertNotIn("unchanged", home(limit="2", checkHead=head))
+        self.assertEqual(home()["total"], 7)
+
+    def test_home_totals_exclude_incomplete_events_and_keep_individual_status_grants(self):
+        user = {"id": "33", "handle": "contextauthor"}
+        ingest.ingest_page(self.db, {"posts": [
+            {"id": "300", "author": user, "text": "other context"},
+            {"id": "301", "author": user, "text": "saved parent"},
+            {"id": "302", "author": user, "text": "hidden"},
+            {"id": "301", "author": user, "text": "saved parent",
+             "owner": {"id": "35", "handle": "other"}, "kind": "repost", "eventId": "333"},
+        ]}, "fxembed", endpoint="fxembed-v2-profile-replies")
+        self.db.execute("""WITH u AS (INSERT INTO site_users(username,password_hash)
+              VALUES ('member','local') RETURNING id)
+            INSERT INTO site_links(owner_id,kind,target) SELECT id,'status','301' FROM u""")
+        self.db.execute("UPDATE posts SET selected_version_id=NULL WHERE post_id='302'")
+        ingest.queue(self.db, "status", "legacy", {"id": "302", "source": "fxembed"})
+        args = {"home": "1", "collection": "all"}
+        for order in ("latest", "oldest", "archived"):
+            page = reader.feed(self.db, dict(args, sort=order))
+            self.assertEqual([p["id"] for p in page["posts"]], ["301"])
+            self.assertEqual(page["total"], 1)
+        self.assertEqual(reader.feed(self.db, dict(args, countOnly="1")), {"total": 1})
+        self.assertEqual(reader.feed(self.db, dict(args, q="other"))["total"], 0)
+        self.assertEqual(reader.feed(self.db, dict(args, kind="media"))["total"], 0)
+        self.assertEqual(reader.feed(self.db, dict(args, author="contextauthor"))["total"], 1)
+        self.assertEqual(reader.feed(self.db, dict(args, since="2050-01-01"))["total"], 0)
+
+    def test_home_keeps_independent_import_but_not_its_quoted_author(self):
+        root = {"id": "900", "author": {"id": "90"}, "quoteId": "901"}
+        quote = {"id": "901", "author": {"id": "91"}, "text": "context"}
+        ingest.ingest_page(self.db, {"posts": [root, quote]})
+        page = reader.feed(self.db, {"home": "1"})
+        self.assertEqual([p["id"] for p in page["posts"]], ["900"])
+        self.assertEqual(page["posts"][0]["quote"]["text"], "context")
+        ingest.ingest_page(self.db, {"posts": [quote]})
+        self.assertEqual(reader.feed(self.db, {"home": "1"})["total"], 2)
+
     def test_historical_status_only_lists_its_root_and_exclusion_removes_it(self):
         ingest.queue(self.db, "status", "manual", {"id": "100", "source": "fxembed"})
         ingest.queue(
