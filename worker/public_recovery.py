@@ -276,7 +276,12 @@ def reconcile_failed_listings(db):
         WITH failed AS (
             SELECT j.job_id,j.xmin AS revision,j.state,j.payload,j.created_at,j.attempts,j.max_attempts,
                    j.payload->>'profileRoute' AS route,j.payload->'pool' AS saved,
-                   p.scope IS NULL AS untouched
+                   p.scope IS NULL AS untouched,
+                   -- A posts-only timer can fall back to the richer listing
+                   -- when statuses is unavailable. A complete independent
+                   -- statuses sweep can then cover precisely what was asked.
+                   CASE WHEN j.payload->>'profileRoute'='replies' AND t.capture_policy->'reply'='false'::jsonb
+                        THEN 'statuses' ELSE j.payload->>'profileRoute' END AS required_route
             FROM jobs j
             JOIN targets t ON t.handle=j.payload->>'handle' AND t.user_id=j.payload->>'anchorUserId'
             LEFT JOIN source_progress p ON p.scope=(j.payload->>'scope')||':fxembed'
@@ -295,7 +300,11 @@ def reconcile_failed_listings(db):
               AND coalesce(j.payload->>'userId',t.user_id)=t.user_id
               AND coalesce(j.payload->>'checkpointOwner',t.user_id)=t.user_id
               AND t.source='fxembed' AND t.state IN ('waiting','ready','syncing')
-              AND (j.payload->>'profileRoute'<>'replies' OR t.capture_policy->>'reply' IS DISTINCT FROM 'false')
+              AND (j.payload->>'profileRoute'<>'replies' OR t.capture_policy->>'reply' IS DISTINCT FROM 'false'
+                   OR (t.capture_policy->'repost'='false'::jsonb
+                       AND t.capture_policy->'original' IS DISTINCT FROM 'false'::jsonb
+                       AND j.payload->'backlog'='true'::jsonb AND j.payload->'recent'='false'::jsonb
+                       AND j.payload->'sweepsQueued'='true'::jsonb AND p.state='partial_scan'))
               AND NOT EXISTS (SELECT FROM protected_authors WHERE user_id=t.user_id OR handle=t.handle)
               AND NOT EXISTS (SELECT FROM remote_accounts WHERE resolved_at IS NULL
                                   AND (user_id=t.user_id OR handle=t.handle))
@@ -332,24 +341,27 @@ def reconcile_failed_listings(db):
                 -- supersedes a failed head. A recent scan or another tab cannot.
                 SELECT n.job_id AS keeper FROM jobs n
                 JOIN source_progress s ON s.scope=(n.payload->>'scope')||':fxembed'
-                WHERE f.untouched AND n.job_type='timeline' AND n.state='succeeded'
+                WHERE (f.untouched OR (f.route<>f.required_route
+                       AND n.dedupe_key=(f.payload->>'scope')||':sweep:statuses'))
+                  AND n.job_type='timeline' AND n.state='succeeded'
                   AND n.job_id>f.job_id AND n.created_at>=f.created_at AND n.parent_job_id IS NULL
                   AND n.payload->>'handle'=f.payload->>'handle' AND n.payload->>'source'='fxembed'
                   AND n.payload->>'anchorUserId'=f.payload->>'anchorUserId'
                   AND coalesce(n.payload->>'userId',n.payload->>'anchorUserId')=f.payload->>'anchorUserId'
                   AND n.payload->>'scope'=n.dedupe_key AND NOT starts_with(n.dedupe_key,'enrich:')
-                  AND n.payload->>'recoveryRoute'=f.route AND n.payload->>'profileRoute'=f.route
+                  AND n.payload->>'recoveryRoute'=f.required_route AND n.payload->>'profileRoute'=f.required_route
                   AND n.payload->'backlog'='true'::jsonb AND n.payload->>'recent' IS DISTINCT FROM 'true'
                   AND NOT n.payload ?| ARRAY['mark','privateUid','requiresLogin','loginRequired',
                                              'anchorPostId','byHandle','window','cursor','resumedCheckpoint']
                   AND s.mode='timeline' AND s.provider='fxembed' AND s.target=n.payload->>'handle'
-                  AND s.endpoint='fxembed-v2-profile-'||f.route AND s.state='endpoint_exhausted'
+                  AND s.endpoint='fxembed-v2-profile-'||f.required_route AND s.state='endpoint_exhausted'
                   AND s.cursor IS NULL AND s.pages>0 AND s.updated_at>=n.created_at
                 ORDER BY n.job_id DESC LIMIT 1
             ) proof ON true
             LEFT JOIN queue_job_sources q ON q.job_id=f.job_id AND q.source='pool' AND q.last_route=f.route
             WHERE proof.keeper IS NOT NULL OR (
-                {enabled} AND f.state='ready' AND f.attempts<f.max_attempts AND NOT f.payload ? 'recheckedPool'
+                {enabled} AND f.required_route=f.route
+                AND f.state='ready' AND f.attempts<f.max_attempts AND NOT f.payload ? 'recheckedPool'
                 AND f.saved->'listing'='true'::jsonb AND f.saved->'paged'='true'::jsonb
                 AND f.saved->>'pages' ~ '^[1-9][0-9]{{0,6}}$'
                 AND coalesce(f.saved->>'priorPages','0') ~ '^[0-9]{{1,8}}$'

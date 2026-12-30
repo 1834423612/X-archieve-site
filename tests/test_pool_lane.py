@@ -839,6 +839,44 @@ class PoolLane(TestCase):
                          {"state": "paused", "last_error_code": "merged_sweep", "attempts": 12, "m": other["job_id"]})
         self.assertIsNone(jobs.claim(self.db, lane="pool"))
 
+    def test_posts_only_timer_needs_its_own_completed_statuses_sweep_to_stop_reply_retries(self):
+        jid = self.failed_handoff(checkpoint=True)
+        self.db.execute("""UPDATE targets SET capture_policy='{"reply":false,"repost":false}' WHERE handle='folio'""")
+        self.db.execute("""UPDATE jobs SET payload=jsonb_set(payload,'{pool}',
+            '{"uid":"9","route":"replies","listing":true}') WHERE dedupe_key='side'""")
+        queue(self.db, "timeline", "side:sweep:statuses", {
+            "source": "fxembed", "handle": "folio", "anchorUserId": "9", "scope": "side:sweep:statuses",
+            "profileRoute": "statuses", "recoveryRoute": "statuses", "backlog": True,
+        })
+        other = self.db.execute("""UPDATE jobs SET state='succeeded'
+            WHERE dedupe_key='side:sweep:statuses' RETURNING job_id""").fetchone()
+        self.db.execute("""INSERT INTO source_progress(scope,state,pages,provider,mode,target,endpoint)
+            VALUES ('side:sweep:statuses:fxembed','endpoint_exhausted',8,'fxembed','timeline','folio',
+                    'fxembed-v2-profile-statuses')""")
+        for change in (
+            "UPDATE targets SET capture_policy='{}'",
+            """UPDATE targets SET capture_policy='{"reply":false,"repost":true}'""",
+            "UPDATE targets SET state='disabled'",
+            "UPDATE jobs SET state='ready' WHERE dedupe_key='side:sweep:statuses'",
+            "UPDATE source_progress SET state='recent_scan' WHERE scope='side:sweep:statuses:fxembed'",
+            "UPDATE source_progress SET cursor='more' WHERE scope='side:sweep:statuses:fxembed'",
+            """UPDATE jobs SET payload=payload||'{"userId":"12"}' WHERE dedupe_key='side:sweep:statuses'""",
+            """UPDATE jobs SET payload=payload||'{"anchorPostId":"30"}' WHERE dedupe_key='side'""",
+            """UPDATE jobs SET payload=payload||'{"recent":true}' WHERE dedupe_key='side'""",
+            """UPDATE jobs SET payload=payload||'{"scope":"other"}',dedupe_key='other'
+               WHERE dedupe_key='side:sweep:statuses'""",
+        ):
+            with self.subTest(change=change), self.db.transaction(force_rollback=True):
+                self.db.execute(change)
+                jobs.public_recovery.reconcile_failed_listings(self.db)
+                self.assertIsNone(self.db.execute("SELECT payload->'mergedInto' m FROM jobs WHERE job_id=%s",
+                                                  (jid,)).fetchone()["m"])
+        jobs.public_recovery.reconcile_failed_listings(self.db)
+        self.assertEqual(self.db.execute("""SELECT j.state,last_error_code,j.payload->'mergedInto' m,
+            p.state proof,p.cursor FROM jobs j JOIN source_progress p ON p.scope='side:fxembed' WHERE job_id=%s""",
+            (jid,)).fetchone(), {"state": "paused", "last_error_code": "merged_sweep", "m": other["job_id"],
+                                 "proof": "partial_scan", "cursor": "issuer-only"})
+
     def test_stalled_legacy_marker_is_checked_once_only_for_public_idle_same_tab(self):
         self.stalled_listing(legacy=True)
         for change in (
