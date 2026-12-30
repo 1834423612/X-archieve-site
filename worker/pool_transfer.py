@@ -99,6 +99,30 @@ def advance(saved, uid, route, items, token, added, budget, *, known_page=False)
     return state
 
 
+def recent_head(previous, current, items, token, anchors):
+    """Require an unbroken pool walk, all original events and a distinct second page."""
+    events = [r.get("eventId") or r["id"] for r in items if not r.get("_context")]
+    if not events or (token is not None and (not valid_ticket(token) or token == previous.get("next"))):
+        return None
+    if not previous.get("pages"):
+        head, remaining = events[:6], anchors
+    elif (previous.get("recentHead") and previous.get("next")
+          and previous.get("uid") == current["uid"] and previous.get("route") == current["route"]):
+        # Two known pages can stop advance() too. A replay or an interrupted
+        # page may never stand in for that second read, even on a new ticket.
+        if not current.get("next") and digest(sorted(set(events))) in previous.get("seen", []):
+            return None
+        head, remaining = previous["recentHead"], previous["remaining"]
+    else:
+        return None
+    missing = sorted(set(remaining) - set(events))
+    if not missing and current["pages"] >= 2:
+        return head
+    if current.get("next"):
+        current.update(recentHead=head, remaining=missing)
+    return None
+
+
 def verified_tail(previous, current, items, token):
     """Certify only one uninterrupted, unfiltered walk from a public listing's head."""
     if previous.get("pages") and ("walkData" not in previous or not previous.get("next")):

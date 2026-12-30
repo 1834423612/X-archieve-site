@@ -865,7 +865,7 @@ def _terminal_check(db, j):
     )
 
 
-def _lock_page(db, j, *, conversation_scope=None, listing_ids=None):
+def _lock_page(db, j, *, conversation_scope=None, listing_ids=None, repost_ids=None, owner_id=None):
     # Issue these checks under the same writer fence, in lock order, before
     # awaiting any result. The service pipeline needs only one round trip.
     guard(db)
@@ -890,9 +890,13 @@ def _lock_page(db, j, *, conversation_scope=None, listing_ids=None):
             # Check the bounded source page once before applying the latest
             # policy. Only eligible IDs will be counted and persisted below.
             listing = db.execute(
-                """SELECT post_id,false AS removed FROM posts WHERE post_id=ANY(%s) AND NOT is_stub
-                   UNION ALL SELECT post_id,true FROM exclusions WHERE post_id=ANY(%s)""",
-                (listing_ids, listing_ids),
+                """SELECT post_id,false AS removed,CASE WHEN post_id=ANY(%s)
+                         AND NOT EXISTS(SELECT FROM timeline_events e WHERE e.displayed_post_id=p.post_id
+                             AND e.owner_user_id=%s AND e.event_kind='repost')
+                         THEN author_user_id END AS unlinked_author
+                   FROM posts p WHERE post_id=ANY(%s) AND NOT is_stub
+                   UNION ALL SELECT post_id,true,NULL FROM exclusions WHERE post_id=ANY(%s)""",
+                (repost_ids or [], owner_id, listing_ids, listing_ids),
             )
     if not lease.fetchone():
         raise LostLease()
@@ -1568,17 +1572,17 @@ def collect_page(db, j, *, early_profile=False):
         )
 
 
-def _finish_pool_listing(db, job, payload, route, items, pages):
+def _finish_pool_listing(db, job, payload, route, items, pages, *, state="endpoint_exhausted"):
     scope = payload["scope"] + ":fxembed"
     db.execute("UPDATE jobs SET payload=%s WHERE job_id=%s", (Jsonb(payload), job["job_id"]))
-    record_progress(db, scope, payload, "timeline", items, None, [], "endpoint_exhausted", pages)
+    record_progress(db, scope, payload, "timeline", items, None, [], state, pages)
     db.execute("UPDATE source_progress SET endpoint=%s WHERE scope=%s", ("fxembed-v2-profile-" + route, scope))
     release(db, job, "succeeded")
     return True
 
 
 def _first_pool_listing(db, job, payload, uid, route, items, token, saved, previous, verified, policy):
-    """Finish a verified first walk or independent sweep. Never close another walk."""
+    """Finish a verified account walk or independent sweep. Never close another walk."""
     # A failed head without an official checkpoint may finish on a verified
     # pool walk. Admission still owns the target hold and the retry deadline.
     error = job["last_error_code"]
@@ -1608,6 +1612,29 @@ def _first_pool_listing(db, job, payload, uid, route, items, token, saved, previ
     head = payload.get("headRoute", "replies") if route == "media" else route
     if head == "statuses" and policy.get("reply", True):
         return False
+    if payload.get("recent") and not payload.get("backlog"):
+        anchors = payload.get("anchors")
+        if (route not in ("replies", "statuses") or route != payload.get("headRoute")
+                or payload.get("userId") != uid or payload.get("anchorUserId") != uid
+                or not anchors or payload.get("listingHeads", {}).get(route) != anchors
+                or any(payload.get(k) for k in ("recoveryRoute", "coverageCheck", "coverageReview",
+                                                 "coverageFollowup", "byHandle", "forceNext"))):
+            return False
+        head_ids = pool_transfer.recent_head(previous, saved, items, token, anchors)
+        # _lock_page already holds this target. A stale profile still needs
+        # the scheduled refresh, even when the listing itself is up to date.
+        if not head_ids or db.execute(
+            """SELECT FROM targets t JOIN users u USING(user_id)
+               WHERE t.handle=%s AND t.user_id=%s AND t.state='syncing' AND t.head_ids=%s
+                 AND (NOT %s OR u.fx_profile_checked_at>=now()-interval '1 day')""",
+            (payload["handle"], uid, anchors, bool(payload.get("refreshProfile"))),
+        ).fetchone() is None:
+            return False
+        remember_head(db, payload, route, head_ids)
+        payload.update(profileRoute=route, listedStatuses=True, anchors=[])
+        payload["pool"] = {k: saved[k] for k in ("uid", "route", "paged", "pages", "added")}
+        payload["pool"]["listing"] = True
+        return _finish_pool_listing(db, job, payload, route, items, saved["pages"], state="recent_scan")
     if (route not in ("replies", "statuses", "media")
             or payload.get("recent") or payload.get("backlog") or payload.get("recoveryRoute")
             or (job["priority"] != FIRST_CAPTURE and not previous.get("primary"))):
@@ -1746,7 +1773,8 @@ def process_mirror(db, j, *, pool=False):
         retry = True
     articles = variant == "articles" and (pool or j.get("_poolTried") == "listing")
     listing_ids = [item["id"] for item in items] if items and not articles else None
-    stopped, current, _ = _lock_page(db, j, listing_ids=listing_ids)
+    repost_ids = [i["id"] for i in items if i.get("kind") == "repost" and not i.get("_context")] if listing_ids else []
+    stopped, current, _ = _lock_page(db, j, listing_ids=listing_ids, repost_ids=repost_ids, owner_id=uid)
     if stopped:
         return
     if (current and current["source"] == "fxembed" and not current["protected"]
@@ -1763,7 +1791,8 @@ def process_mirror(db, j, *, pool=False):
             if items:
                 # Advance on the entire source page, even if all of it is filtered.
                 eligible = capture_plan.selected(items, current["capture_policy"])
-                # Don't overwrite a better snapshot or revive an exclusion.
+                # An archived original need not be on this owner's timeline.
+                unlinked = {}
                 if articles:
                     eligible, known, removed = pool_transfer.filter_articles(db, uid, eligible)
                 else:
@@ -1772,10 +1801,16 @@ def process_mirror(db, j, *, pool=False):
                         known.add(row["post_id"])
                         if row["removed"]:
                             removed.add(row["post_id"])
+                        elif row["unlinked_author"]:
+                            unlinked[row["post_id"]] = row["unlinked_author"]
                 # Classify unique list entries before saving context. A quote can
                 # appear earlier on this very page than its standalone post.
                 listed = {item["id"] for item in eligible if not item.get("_context")}
-                new_count = len(listed - known)
+                links = {
+                    i["id"] for i in eligible if i.get("kind") == "repost" and not i.get("_context")
+                    and i["id"] not in removed and unlinked.get(i["id"]) == i["author"]["id"]
+                }
+                new_count = len(listed - known) + len(links)
                 excluded = len(listed & removed)
                 duplicates = len(listed) - new_count - excluded
                 added += new_count
@@ -1784,6 +1819,11 @@ def process_mirror(db, j, *, pool=False):
                 for item in eligible:
                     if not item.get("_context"):
                         include = item["id"] not in known
+                        if item.get("kind") == "repost" and item["id"] in links:
+                            # ingest_page records the missing event against the shared
+                            # original. Do not re-import the existing quote tree.
+                            fresh.append(item)
+                            links.remove(item["id"])
                     if include and item["id"] not in known:
                         fresh.append(item)
                         known.add(item["id"])
@@ -2072,6 +2112,13 @@ def return_pool_lease(db, j, exc):
         p["pool"] = pool_transfer.interrupted(
             p.get("pool", {}), phase, transient, status == 429 or (status != 401 and delay > 0),
         )
+        if phase == "listing" and isinstance(exc, SourceError):
+            # A transport-level 200 can still fail local checks. Never store
+            # upstream text, identities, cursors or the rejected rows here.
+            reason = "partial_page" if isinstance(exc, PartialPage) else exc.code
+            p["pool"]["issue"] = reason if reason in (
+                "invalid_cursor", "invalid_response", "pool_mixed", "timeline_owner_mismatch", "partial_page"
+            ) else "listing_unavailable"
         if (phase == "status" and p.get("replyQueue") and status == 404 and not delay
                 and not getattr(exc, "pool_blocked", False)):
             p["pool"]["missing"] = True

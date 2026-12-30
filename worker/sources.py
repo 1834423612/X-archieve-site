@@ -1474,16 +1474,28 @@ class MirrorPage:
         return self.token
 
 
+def _pool_owned(row, target):
+    # The flat API keeps the original author on a repost. In the nested
+    # representation the outer author owns the event, as in convert().
+    if not isinstance(row, dict) or is_recommendation(row):
+        return False
+    owner = row.get("author")
+    if not isinstance(owner, dict) or is_recommendation(owner):
+        return False
+    nested = row.get("retweeted_tweet") or row.get("reposted_status")
+    if not isinstance(nested, dict) and row.get("reposted_by") is not None:
+        owner = row["reposted_by"]
+        if not isinstance(owner, dict) or not owner.get("id") or is_recommendation(owner):
+            return False
+    if target.startswith("id:"):
+        return owner.get("id") == target[3:]
+    return str(owner.get("screen_name", "")).lower() == target.lower()
+
+
 def _pool_rows(data, target):
     if not isinstance(data.get("results"), list):
         raise SourceError("Invalid pool timeline", "invalid_response", retryable=True)
-    rows = [
-        row for row in data["results"]
-        if isinstance(row, dict) and not is_recommendation(row)
-        and isinstance(row.get("author"), dict)
-        and (row["author"].get("id") == target[3:] if target.startswith("id:")
-             else str(row["author"].get("screen_name", "")).lower() == target.lower())
-    ]
+    rows = [row for row in data["results"] if _pool_owned(row, target)]
     if data["results"] and not rows:
         raise SourceError("Pool timeline owner mismatched", "timeline_owner_mismatch")
     return rows

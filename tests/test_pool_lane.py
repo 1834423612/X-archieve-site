@@ -453,6 +453,58 @@ class PoolLane(TestCase):
                                    ('official','statuses',false,3,now()+interval '3 minutes')""")
         return self.db.execute("SELECT job_id FROM jobs WHERE dedupe_key='prior'").fetchone()["job_id"]
 
+    def test_legacy_failed_posts_page_is_repaired_in_place_only_once(self):
+        from worker.database import ROOT
+
+        jid = self.stalled_unrequested_replies()
+        jobs.schedule(self.db)
+        self.db.execute("""UPDATE jobs SET payload=payload||'{
+            "pool":{"uid":"9","route":"statuses","paged":true,"listing":true,
+                    "priorPages":2,"pages":1,"added":1}
+        }', last_error_code='http_500',
+        run_after=now()-interval '1 minute' WHERE job_id=%s""", (jid,))
+        self.db.execute("""UPDATE jobs SET payload=payload||jsonb_build_object('publicHandoff',
+            jsonb_build_object('job',job_id,'lease',lease_token,'failed','fxembed','error','http_500'))
+            WHERE job_id=%s""", (jid,))
+        self.db.execute("""INSERT INTO queue_job_sources(job_id,source,requests,failed,limited,saved_pages,
+            added,last_at,last_route,last_status,last_ok)
+            VALUES (%s,'pool',6,2,0,3,1,now()-interval '12 minutes','statuses',200,false)""", (jid,))
+        repair = (ROOT / "db/089_repost_listing.sql").read_text()
+        for change in (
+            "UPDATE targets SET user_id='88'",
+            "UPDATE targets SET state='disabled'",
+            "UPDATE jobs SET state='paused',last_error_code='manual_pause'",
+            """UPDATE jobs SET payload=payload||'{"publicReview":{}}'::jsonb""",
+            """UPDATE jobs SET payload=jsonb_set(payload,'{pool,next}','"p1.live"')""",
+            "UPDATE queue_job_sources SET last_status=403",
+            "UPDATE queue_job_sources SET last_ok=true",
+            "UPDATE queue_job_sources SET last_route='replies'",
+            "INSERT INTO source_progress(scope,state) VALUES ('prior:posts:fxembed','in_progress')",
+        ):
+            with self.subTest(change=change), self.db.transaction(force_rollback=True):
+                self.db.execute(change)
+                self.assertEqual(self.db.execute(repair).rowcount, 0)
+        with self.db.transaction(force_rollback=True):
+            self.db.execute("UPDATE queue_job_sources SET last_at=now()")
+            self.assertEqual(self.db.execute(repair).rowcount, 1)
+            self.assertIsNone(jobs.claim(self.db, lane="pool"))
+        self.assertEqual(self.db.execute(repair).rowcount, 1)
+        self.assertEqual(self.db.execute(repair).rowcount, 0)
+        task = self.take()
+        self.assertEqual(task["job_id"], jid)
+        self.assertEqual(task["payload"]["pool"]["priorPages"], 3)
+        self.assertEqual(task["payload"]["pool"]["added"], 1)
+        self.transport.side_effect = [{"results": [POST], "poolPage": "p1." + "f"*65},
+                                      {"results": [{**POST, "id": "9"}]}]
+        self.run_lease(task)
+        self.assertNotIn("pool_page", self.transport.call_args.args[1])
+        self.run_lease(self.take())
+        jobs.schedule(self.db)
+        self.assertEqual(self.db.execute("SELECT job_id,state FROM jobs WHERE job_type='timeline'").fetchall(),
+                         [{"job_id": jid, "state": "succeeded"}])
+        self.assertEqual(self.db.execute("SELECT cursor FROM source_progress WHERE scope='prior:fxembed'")
+                         .fetchone()["cursor"], "never-export")
+
     def test_only_posts_can_leave_an_outage_once_without_consuming_the_replies_cursor(self):
         jid = self.stalled_unrequested_replies()
         jobs.schedule(self.db)
@@ -524,6 +576,70 @@ class PoolLane(TestCase):
             "source": "fxembed", "handle": "folio", "anchorUserId": "9", "scope": "side",
             "profileRoute": route, "recoveryRoute": route, "backlog": True,
         }, priority=120)
+
+    def test_pool_unknown_list_failure_keeps_only_the_category(self):
+        self.independent_listing("statuses")
+        self.transport.return_value = {"results": [{**POST, "author": {"id": "88"}}]}
+        task = self.take()
+        with self.assertRaises(sources.SourceError) as caught:
+            self.run_lease(task)
+        jobs.handle_failure(self.db, task, caught.exception)
+        saved = self.db.execute("""SELECT payload->'pool' saved FROM jobs WHERE dedupe_key='side'""").fetchone()["saved"]
+        self.assertEqual(saved["issue"], "timeline_owner_mismatch")
+        self.assertNotIn("88", str(saved))
+        self.assertIsNone(jobs.claim(self.db, lane="pool"))
+
+    def test_pool_nested_and_flat_reposts_keep_the_owner_and_do_not_mix_in_foreign_rows(self):
+        writer = {"id": "88", "screen_name": "writer"}
+        inner = {**POST, "author": writer}
+        flat = {**inner, "reposted_by": AUTHOR}
+        nested = {**POST, "id": "11", "retweeted_tweet": inner}
+        data = {"results": [flat, nested, inner, {**POST, "reposted_by": writer}]}
+        for target in ("id:9", "FOLIO"):
+            self.assertEqual(sources._pool_rows(data, target), [flat, nested])
+
+    def test_pool_flat_reposts_belong_to_the_reposter_and_keep_the_ticket_when_filtered(self):
+        original = {**POST, "author": {"id": "88", "screen_name": "writer"}, "reposted_by": AUTHOR}
+        for enabled in (False, True):
+            with self.subTest(enabled=enabled), self.db.transaction(force_rollback=True):
+                self.independent_listing("statuses")
+                if not enabled:
+                    self.db.execute("""UPDATE targets SET capture_policy='{"scheduled":false,"repost":false}'""")
+                self.transport.side_effect = [
+                    {"results": [original], "poolPage": "p1." + "y" * 64},
+                    {"results": [{**POST, "id": "11"}]},
+                ]
+                self.run_lease(self.take())
+                self.run_lease(self.take())
+                self.assertEqual(self.transport.call_args.args[1]["pool_page"], "p1." + "y" * 64)
+                events = self.db.execute("""SELECT e.event_kind, p.author_user_id
+                    FROM timeline_events e JOIN posts p ON p.post_id=e.displayed_post_id
+                    WHERE e.owner_user_id='9' ORDER BY p.post_id""").fetchall()
+                self.assertEqual([(e["event_kind"], e["author_user_id"]) for e in events],
+                                 ([("repost", "88")] if enabled else []) + [("original", "9")])
+                self.assertEqual(self.db.execute("SELECT count(*) n FROM posts").fetchone()["n"], 1 + enabled)
+
+    def test_pool_repost_of_a_known_original_only_adds_the_missing_event(self):
+        self.independent_listing("statuses")
+        author = {"id": "88", "screen_name": "writer"}
+        ingest_page(self.db, {"posts": [{**POST, "author": {"id": "88"}, "text": "preserve"}]})
+        self.transport.return_value = {"results": [
+            {**POST, "author": author, "reposted_by": AUTHOR},
+            {**POST, "id": "11", "reposted_by": author},
+            {**POST, "id": "12"},
+        ]}
+        self.run_lease(self.take())
+        self.assertEqual(self.db.execute("""SELECT count(*) n FROM timeline_events WHERE
+            owner_user_id='9' AND displayed_post_id='10' AND event_kind='repost'""").fetchone()["n"], 1)
+        self.assertEqual(self.db.execute("SELECT count(*) n FROM post_versions WHERE post_id='10'").fetchone()["n"], 1)
+        self.assertIsNone(self.db.execute("SELECT FROM posts WHERE post_id='11'").fetchone())
+
+    def test_pool_repost_rejects_foreign_or_incomplete_owners_even_when_the_author_matches(self):
+        for other in ({"id": "88"}, {"screen_name": "folio"}, "folio"):
+            with self.subTest(other=other):
+                with self.assertRaises(sources.SourceError) as caught:
+                    sources._pool_rows({"results": [{**POST, "reposted_by": other}]}, "id:9")
+                self.assertEqual(caught.exception.code, "timeline_owner_mismatch")
 
     def test_independent_verified_sweep_finishes_without_replaying_the_list(self):
         for route in ("media", "statuses"):
@@ -942,6 +1058,67 @@ class PoolLane(TestCase):
         self.assertEqual(self.db.execute(
             "SELECT cursor FROM source_progress WHERE scope='history:fxembed'"
         ).fetchone()["cursor"], "old-official")
+
+    def recent_head(self, route="replies", **extra):
+        ingest_page(self.db, {"posts": [{**POST, "id": str(i)} for i in (10, 11, 12)]})
+        self.db.execute("""INSERT INTO targets(handle,user_id,source,state,head_ids)
+                           VALUES ('folio','9','fxembed','syncing',ARRAY['10','11'])""")
+        self.db.execute("UPDATE users SET fx_profile_checked_at=now() WHERE user_id='9'")
+        queue(self.db, "timeline", "head", {
+            "source": "fxembed", "handle": "folio", "anchorUserId": "9", "userId": "9", "recent": True,
+            "headRoute": route, "scope": "head", "anchors": ["10", "11"],
+            "listingHeads": {route: ["10", "11"]}, "refreshProfile": True, **extra,
+        })
+
+    def recent_page(self, ids, token, **extra):
+        self.transport.return_value = {
+            "results": [{**POST, "id": str(i)} for i in ids],
+            "poolPage": "p1." + token * 66, **extra,
+        }
+        self.run_lease(self.take())
+
+    def test_verified_recent_walk_matches_only_its_own_head_once(self):
+        for route, first, second in (
+            ("replies", (15, 10, 11), (12,)), ("replies", (10,), (11,)), ("statuses", (14, 10), (11,)),
+        ):
+            with self.subTest(route=route, first=first), self.db.transaction(force_rollback=True):
+                self.recent_head(route)
+                if route == "statuses":
+                    self.db.execute("""UPDATE targets SET capture_policy='{"reply":false}'""")
+                self.recent_page(first, "x")
+                self.assertEqual(self.db.execute("SELECT head_ids FROM targets").fetchone()["head_ids"], ["10", "11"])
+                self.assertIsNone(self.db.execute("SELECT 1 FROM source_progress").fetchone())
+                self.recent_page(second, "y")
+                row = self.db.execute("""SELECT t.head_ids,t.last_success IS NOT NULL AS done,t.state AS target,
+                       j.state,j.payload->'pool' ? 'next' AS ticket,p.state AS coverage,p.pages,p.cursor,p.endpoint
+                       FROM targets t JOIN jobs j ON j.dedupe_key='head'
+                       LEFT JOIN source_progress p ON p.scope='head:fxembed'""").fetchone()
+                self.assertEqual(row, {"head_ids": list(map(str, first)), "done": True, "target": "waiting",
+                                       "state": "succeeded", "ticket": False, "coverage": "recent_scan",
+                                       "pages": 2, "cursor": None, "endpoint": "fxembed-v2-profile-" + route})
+
+    def test_incremental_proof_rejects_stale_or_replayed_data(self):
+        for case in ("same page", "same ticket", "unverified", "missed anchor", "stale profile", "checkpoint",
+                     "other listing", "orphan", "moved", "coverage"):
+            with self.subTest(case=case), self.db.transaction(force_rollback=True):
+                self.recent_head("media" if case == "other listing" else "replies",
+                                 **({"coverageCheck": "media_only"} if case == "coverage" else {}))
+                if case == "stale profile":
+                    self.db.execute("UPDATE users SET fx_profile_checked_at=NULL")
+                first = (10, 12) if case == "missed anchor" else (10, 11)
+                self.recent_page(first, "x", **({"cursor": "anonymous"} if case == "unverified" else {}))
+                if case == "moved":
+                    self.db.execute("UPDATE targets SET head_ids=ARRAY['16']")
+                elif case == "checkpoint":
+                    self.db.execute("""INSERT INTO source_progress(scope,state,cursor,pages)
+                                       VALUES ('head:fxembed','in_progress','prior',1)""")
+                elif case == "orphan":
+                    self.db.execute("UPDATE jobs SET payload=payload-'anchorUserId'")
+                self.recent_page(first if case == "same page" else (12,), "x" if case == "same ticket" else "y")
+                self.assertEqual(self.db.execute("SELECT state FROM jobs WHERE dedupe_key='head'").fetchone()["state"],
+                                 "ready")
+                self.assertIsNone(self.db.execute("SELECT last_success FROM targets").fetchone()["last_success"])
+                self.assertIsNone(self.db.execute("SELECT 1 FROM source_progress WHERE state='recent_scan'").fetchone())
 
     def test_incremental_supplement_stops_after_two_known_pages_without_ending_main_scan(self):
         from worker.ingest import ingest_page
