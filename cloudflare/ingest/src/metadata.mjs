@@ -42,11 +42,60 @@ export class JpegEnd {
   }
 }
 
+// Each PNG chunk is length + type + payload + CRC. Keep just the first
+// 12 bytes to recognize an empty IEND, then skip the remaining payload-size
+// bytes. Never search inside compressed data for a possible end marker.
+export class PngEnd {
+  prefix = new Uint8Array(12)
+  filled = 0
+  skip = 8 // signature, checked by picture()
+  header = false
+  data = false
+  complete = false
+
+  push(bytes) {
+    let pos = 0
+    while (pos < bytes.length) {
+      if (this.complete) {
+        // X can append several KiB of spaces, including across upload parts.
+        for (; pos < bytes.length; pos++) if (bytes[pos] !== 0x20) invalid()
+        return
+      }
+      if (this.skip) {
+        const n = Math.min(this.skip, bytes.length - pos)
+        this.skip -= n
+        pos += n
+        continue
+      }
+      const n = Math.min(this.prefix.length - this.filled, bytes.length - pos)
+      this.prefix.set(bytes.subarray(pos, pos + n), this.filled)
+      this.filled += n
+      pos += n
+      if (this.filled < this.prefix.length) return
+
+      this.filled = 0
+      const type = tag(this.prefix, 4)
+      const size = u32(this.prefix, 0)
+      if (!this.header) {
+        if (type !== 'IHDR' || size !== 13) invalid()
+        this.header = true
+      } else if (type === 'IHDR') invalid()
+      if (type === 'IDAT' && size) this.data = true
+      if (type === 'IEND') {
+        if (!this.data || size !== 0 || u32(this.prefix, 8) !== 0xae426082) invalid()
+        this.complete = true
+      }
+      this.skip = size
+    }
+  }
+  finish() {
+    if (!this.complete) invalid()
+  }
+}
+
 // A valid header alone does not prove that the last CDN chunk arrived.
-export function checkEnd(mime, tail, length, riffLength) {
-  if (mime === 'image/png' && (length < 45 || tag(tail, 4) !== 'IEND' || u32(tail, 8) !== 0xae426082))
-    invalid()
-  if (mime === 'image/gif' && tail[11] !== 59) invalid()
+export function checkEnd(mime, lastByte, length, riffLength) {
+  if (mime === 'image/gif' && lastByte !== 59) invalid()
   if (mime === 'image/webp' && length !== riffLength) invalid()
 }
 

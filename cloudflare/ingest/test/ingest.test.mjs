@@ -1,6 +1,7 @@
 import { after, before, test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
+import { crc32 } from 'node:zlib'
 import { runtime } from './runtime.mjs'
 
 const token = 'local-test-'.repeat(4)
@@ -16,6 +17,24 @@ const jpeg = Buffer.from(
   'base64',
 )
 const spaces = Buffer.alloc(12198, 0x20)
+const paddedPng = Buffer.concat([image, Buffer.alloc(27741, 0x20)])
+const end = image.subarray(-12)
+const pngBodies = {
+  'padded.png': paddedPng,
+  'short.png': Buffer.concat([image.subarray(0, -1), spaces]),
+  'junk.png': Buffer.concat([image, Buffer.from('<html>'), spaces]),
+  'null.png': Buffer.concat([image, Buffer.of(0)]),
+  'bad-crc.png': Buffer.concat([image.subarray(0, -1), Buffer.of(0)]),
+  'nonempty.png': Buffer.concat([image.subarray(0, -12), number(1), end.subarray(4)]),
+  'duplicate.png': Buffer.concat([image, end]),
+  'empty.png': Buffer.concat([image.subarray(0, 33), end]),
+  // Extend the IDAT length over the real end. A simple suffix check is unsafe.
+  'inside.png': Buffer.concat([
+    image.subarray(0, 33),
+    number(image.readUInt32BE(33) + 12),
+    image.subarray(37),
+  ]),
+}
 const jpegChunks = {
   'padded.jpg': [jpeg.subarray(0, -1), jpeg.subarray(-1), spaces, spaces],
   'short.jpg': [jpeg.subarray(0, -1), spaces],
@@ -58,6 +77,8 @@ const requests = []
 async function upstream(req) {
   requests.push(req)
   const name = new URL(req.url).pathname.split('/').at(-1)
+  if (Object.hasOwn(pngBodies, name))
+    return new Response(pngBodies[name], { headers: { 'Content-Type': 'image/png' } })
   if (Object.hasOwn(jpegChunks, name))
     return new Response(
       new ReadableStream({
@@ -243,6 +264,58 @@ test('one authenticated upgrade handles multiple images with the same publicatio
     assert.equal((await r2.list({ prefix: '__xmedia_tmp/' })).objects.length, 0)
   } finally {
     ws.close()
+  }
+})
+test('padded PNG avatar keeps its original bytes and SHA-256 through publication', async () => {
+  const request = { ...png, url: png.url.replace('avatar.png', 'padded.png'), limit: paddedPng.length }
+  const meta = await call('stage', request)
+  assert.deepEqual(
+    [meta.width, meta.height, meta.mime, meta.bytes, meta.sha256],
+    [1, 1, 'image/png', paddedPng.length, hash(paddedPng)],
+  )
+  const published = await call('publish', publication(meta))
+  const object = await r2.get(published.key)
+  assert.equal(object.httpMetadata.contentType, 'image/png')
+  assert.deepEqual(Buffer.from(await object.arrayBuffer()), paddedPng)
+  const over = await call('stage', { ...request, limit: paddedPng.length - 1 }, 422)
+  assert.equal(over.error.code, 'TOO_LARGE')
+  assert.equal((await r2.list({ prefix: '__xmedia_tmp/' })).objects.length, 0)
+})
+test('PNG requires a complete IEND at a chunk boundary and only ASCII spaces afterwards', async () => {
+  for (const name of ['short', 'junk', 'null', 'bad-crc', 'nonempty', 'duplicate', 'empty', 'inside']) {
+    const request = { ...png, url: png.url.replace('avatar.png', name + '.png'), limit: 65536 }
+    const fault = await call('stage', request, 422)
+    assert.equal(fault.error.code, 'INVALID_MEDIA', name)
+  }
+  assert.equal((await r2.list({ prefix: '__xmedia_tmp/' })).objects.length, 0)
+})
+test('PNG end split at an R2 multipart boundary preserves all padding and aborts on junk', async () => {
+  // Include a valid ancillary text chunk so IEND starts 6 bytes before the part ends.
+  const partSize = 5 * 1024 * 1024
+  const text = Buffer.alloc(partSize - 6 - (image.length - 12) - 12, 0x61)
+  text.write('note\0')
+  const payload = Buffer.concat([Buffer.from('tEXt'), text])
+  const data = Buffer.concat([
+    image.subarray(0, -12),
+    number(text.length),
+    payload,
+    number(crc32(payload)),
+    end,
+    spaces,
+  ])
+  const request = { ...png, url: png.url.replace('avatar.png', 'multipart.png'), limit: data.length }
+  pngBodies['multipart.png'] = data
+  try {
+    const meta = await call('stage', request)
+    assert.equal(meta.sha256, hash(data))
+    const published = await call('publish', publication(meta))
+    assert.deepEqual(Buffer.from(await (await r2.get(published.key)).arrayBuffer()), data)
+    data[data.length - 3] = 0x21
+    const fault = await call('stage', request, 422)
+    assert.equal(fault.error.code, 'INVALID_MEDIA')
+    assert.equal((await r2.list({ prefix: '__xmedia_tmp/' })).objects.length, 0)
+  } finally {
+    delete pngBodies['multipart.png']
   }
 })
 test('padded CDN avatar keeps exact bytes, digest and MIME through publication', async () => {
