@@ -64,6 +64,7 @@ async function setup(page) {
           succeeded: 57,
           failed: 3,
           limited: 1,
+          poolWaits: 1,
           savedPages: 41,
           added: 12,
           duplicates: 42,
@@ -534,10 +535,14 @@ for (const width of [320, 390, 1376]) {
     await expect(performance).toContainText("补位上限 12 项");
     await expect(performance).toContainText("已有 42 条次");
     await expect(performance).toContainText("空页 3");
+    await expect(performance).toContainText("3 次失败中有 1 次是号池繁忙");
     await performance.getByRole("button", { name: "小号池请求详情" }).click();
     await expect(
       performance.getByRole("region", { name: "小号池最近请求" }),
     ).toContainText("帖子列表 · 失败（500）");
+    await expect(
+      performance.getByRole("region", { name: "小号池最近请求" }),
+    ).toContainText("号池繁忙（503）1 次");
     await expect(
       main.getByRole("group", { name: "公开来源状态" }),
     ).toContainText("@aLongHandle1234");

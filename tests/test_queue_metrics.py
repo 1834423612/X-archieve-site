@@ -94,6 +94,32 @@ class QueueMetrics(TestCase):
             for field in ("requests", "succeeded", "failed"):
                 self.assertEqual(minute[field], sum(s[field] for s in minute["sources"].values()))
 
+    def test_busy_pool_is_a_subset_of_failed_requests_not_a_quota_or_success(self):
+        origin = sources.pool_client.ORIGIN
+        self.transport.side_effect = [
+            response(503, headers={"X-Fx-Pool-Wait-Ms": "3450"}),
+            response(503),
+            response(503, headers={"X-Fx-Pool-Wait-Ms": "invalid"}),
+            response(200, data={"code": 200}),
+            response(429, headers={"X-Fx-Pool-Wait-Ms": "5000", "Retry-After": "60"}),
+        ]
+        for error in (provider_limit.Waiting, UpstreamError, UpstreamError, None, UpstreamError):
+            with (
+                self.assertRaises(error) if error else nullcontext(),
+                queue_metrics.track(self.job),
+                sources._public_origin(origin),
+            ):
+                sources.request_json(origin + "/2/conversation/10", {}, {})
+            queue_metrics.flush(force=True)
+        data = self.read()
+        for stats in (data, self.rows[0]["requestStats"]):
+            for counts in (stats, stats["sources"]["pool"]):
+                self.assertEqual(
+                    tuple(counts[k] for k in ("requests", "succeeded", "failed", "limited", "poolWaits")),
+                    (5, 1, 4, 1, 1),
+                )
+        self.assertEqual(sum(t["poolWaits"] for t in data["trend"]), 1)
+
     def test_pool_article_pages_count_empty_and_new_separately(self):
         with queue_metrics.track(self.job):
             for added in (0, 2):

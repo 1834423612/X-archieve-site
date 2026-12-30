@@ -500,14 +500,17 @@ def _request_json(endpoint, params, headers, attempt=None):
                     attempt.provider == provider_limit.POOL and response.status == 503
                     and not (attempt.delay or attempt.exhausted or attempt.pool_blocked)
                 ):
+                    wait = response.headers.get("X-Fx-Pool-Wait-Ms", "")
+                    slot_busy = bool(re.fullmatch(r"[1-9][0-9]{0,5}", wait))
+                    attempt.pool_wait = slot_busy or attempt.paced_until is not None
+                    if slot_busy:
+                        # A continuation must use its issuer. It can stay busy
+                        # after the other slot has reopened for independent reads.
+                        until = datetime.now(UTC) + timedelta(milliseconds=min(60000, max(1000, int(wait))))
+                        if not attempt.paced_until or (params.get("pool_page") and until > attempt.paced_until):
+                            raise provider_limit.Waiting(until, provider_limit.POOL)
                     if attempt.paced_until:
                         raise provider_limit.Waiting(attempt.paced_until, provider_limit.POOL, shared=True)
-                    wait = response.headers.get("X-Fx-Pool-Wait-Ms", "")
-                    if re.fullmatch(r"[1-9][0-9]{0,5}", wait):
-                        # A local pool slot is busy. This is not an upstream
-                        # limit and should not consume this page's retries.
-                        until = datetime.now(UTC) + timedelta(milliseconds=min(60000, max(1000, int(wait))))
-                        raise provider_limit.Waiting(until, provider_limit.POOL)
                 if not attempt.delay:
                     _observe_budget(endpoint, response.headers)
             if response.status == 204:

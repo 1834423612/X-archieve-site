@@ -319,6 +319,9 @@ function Report({ data, stale, children }) {
               <b className="text-content">{names[source]}</b>　失败{" "}
               {number(detail.failed)} 次，其中限流或要求等待{" "}
               {number(detail.limited)} 次。
+              {detail.poolWaits > 0 && (
+                <>另有号池繁忙（503）{number(detail.poolWaits)} 次，任务会稍后重试或由其他来源接手。</>
+              )}
             </p>
             {detail.lastAt ? (
               <p>
@@ -354,6 +357,11 @@ function Report({ data, stale, children }) {
                 <Value>{number(pool.added)}</Value> 条帖子
               </b>
             </p>
+            {pool.poolWaits > 0 && (
+              <p className="mt-1 text-[13px] leading-5 text-secondary">
+                {number(pool.failed)} 次失败中有 {number(pool.poolWaits)} 次是号池繁忙，已计入请求失败率。
+              </p>
+            )}
             {poolMinutes != null && (
               <p className="mt-1 text-[13px] leading-5 text-secondary">
                 {m.windowMinutes} 分钟里有 {poolMinutes} 分钟收到小号池的请求结果。成功率只统计已返回的请求。
@@ -515,6 +523,7 @@ export function QueuePerformance({ data, stale, children }) {
               <span>成功 {percent(pool)}</span>
               <span>· {number(pool.savedPages)} 页</span>
               <span>· 新增 {number(pool.added)} 条</span>
+              {pool.poolWaits > 0 && <span>· 繁忙 {number(pool.poolWaits)} 次</span>}
             </span>
           ) : (
             <span>

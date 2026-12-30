@@ -225,6 +225,27 @@ class ProviderLimit(TestCase):
                 self.assertGreater(self.remaining(name), 83)
                 self.assertEqual(self.remaining(name+":"+scope), 0)
 
+    def test_pinned_ticket_obeys_its_own_longer_wait_without_holding_other_readers(self):
+        from datetime import UTC, datetime
+
+        url = sources.pool_client.ORIGIN + "/2/conversation/123"
+        for pinned in (True, False):
+            with self.subTest(pinned=pinned), self.db.transaction(force_rollback=True):
+                self.respond(503, headers={
+                    "X-Fx-Pool-Scope": "conversation", "X-Fx-Pool-Pace-Ms": "2500",
+                    "X-Fx-Pool-Wait-Ms": "29000",
+                })
+                params = {"pool_page": "opaque"} if pinned else {}
+                with self.assertRaises(provider_limit.Waiting) as caught:
+                    sources.request_json(url, params, {})
+                wait = caught.exception
+                self.assertEqual(wait.shared, not pinned)
+                self.assertAlmostEqual(
+                    (wait.until - datetime.now(UTC)).total_seconds(), 29 if pinned else 2.5, delta=1
+                )
+                self.assertAlmostEqual(self.remaining("fxembed_pool:pace:conversation"), 2.5, delta=1)
+                self.assertEqual(self.remaining("fxembed_pool"), 0)
+
     def test_busy_local_slot_releases_an_expired_probe_without_pausing_the_pool(self):
         origin = sources.pool_client.ORIGIN
         for headers in (

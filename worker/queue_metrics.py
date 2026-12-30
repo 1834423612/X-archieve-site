@@ -129,6 +129,10 @@ def finished(attempt, ok):
             "status": status,
             "ok": ok,
             "limited": not ok and (status == 429 or bool(attempt.delay)),
+            "pool_wait": (
+                not ok and attempt.provider == "fxembed_pool" and status == 503
+                and getattr(attempt, "pool_wait", False) is True
+            ),
             **_NO_LISTING,
         }
     )
@@ -167,15 +171,16 @@ def _merge(table, key):
     return sql.SQL("""
         INSERT INTO {table} AS dst (
             {key},source,requests,failed,limited,saved_pages,added,last_at,last_route,last_status,last_ok,
-            measured_pages,empty_pages,duplicate_posts,excluded_posts
+            measured_pages,empty_pages,duplicate_posts,excluded_posts,pool_waits
         )
         SELECT {key},source,requests,failed,limited,saved_pages,added,last_at,last_route,last_status,last_ok,
-            measured_pages,empty_pages,duplicate_posts,excluded_posts
+            measured_pages,empty_pages,duplicate_posts,excluded_posts,pool_waits
         FROM totals WHERE {key} IS NOT NULL ORDER BY {key},source
         ON CONFLICT ({key},source) DO UPDATE SET
             requests=dst.requests+excluded.requests,
             failed=dst.failed+excluded.failed,
             limited=dst.limited+excluded.limited,
+            pool_waits=dst.pool_waits+excluded.pool_waits,
             saved_pages=dst.saved_pages+excluded.saved_pages,
             added=dst.added+excluded.added,
             measured_pages=dst.measured_pages+excluded.measured_pages,
@@ -193,11 +198,12 @@ _WRITE = sql.SQL("""
     WITH samples AS (
         SELECT * FROM jsonb_to_recordset(%s) AS s(
             job_id bigint,at timestamptz,source text,route text,status smallint,ok boolean,
-            limited boolean,saved_pages int,added int,measured_pages int,empty_pages int,
+            limited boolean,pool_wait boolean,saved_pages int,added int,measured_pages int,empty_pages int,
             duplicate_posts int,excluded_posts int)
     ), totals AS (
         SELECT date_trunc('minute',at) AS minute,job_id,source,
             count(*) requests,count(*) FILTER (WHERE NOT ok) failed,count(*) FILTER (WHERE limited) limited,
+            count(*) FILTER (WHERE pool_wait) pool_waits,
             sum(saved_pages) saved_pages,sum(added) added,max(at) last_at,
             sum(measured_pages) measured_pages,sum(empty_pages) empty_pages,
             sum(duplicate_posts) duplicate_posts,sum(excluded_posts) excluded_posts,
@@ -306,6 +312,7 @@ def _counts():
         "succeeded": 0,
         "failed": 0,
         "limited": 0,
+        "poolWaits": 0,
         **dict.fromkeys(_LISTING.values(), 0),
     }
 
@@ -338,6 +345,7 @@ def _accumulate(total, row, minute=None):
         counts["succeeded"] += succeeded
         counts["failed"] += row["failed"]
         counts["limited"] += row["limited"]
+        counts["poolWaits"] += row.get("pool_waits", 0)
         for column, field in _LISTING.items():
             counts[field] += row.get(column, 0)
     for stats in (total, source):
