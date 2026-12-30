@@ -89,3 +89,45 @@ test("主页只在底栏展示浏览量，缺少浏览量时保留五项，详�
   await expect(detail.getByTitle("抓取时的浏览量")).toContainText("次查看");
   await expect(detail.locator("footer svg:visible")).toHaveCount(5);
 });
+
+test("列表操作栏与正文、下一帖分开，五项和六项都留足点击区域", async ({ page }) => {
+  await archive(page, "user");
+  await page.goto("/");
+  for (const width of [320, 360, 375, 390, 430, 1280]) {
+    await page.setViewportSize({ width, height: 850 });
+    for (const id of ["124", "125"]) {
+      const card = page.locator('article[data-post-id="' + id + '"]');
+      await expect(card.locator("footer")).toBeVisible();
+      const { gap, above, controls, icons } = await card.evaluate((post) => {
+        const footer = post.querySelector("footer");
+        const buttons = [...footer.children].filter(el => el.matches("button, a, span"));
+        const controls = buttons.map(el => el.getBoundingClientRect().toJSON());
+        const icons = buttons.map(el => el.querySelector("svg").getBoundingClientRect().toJSON());
+        return {
+          gap: post.getBoundingClientRect().bottom - icons[0].bottom,
+          above: icons[0].top - footer.previousElementSibling.getBoundingClientRect().bottom,
+          controls, icons,
+        };
+      });
+      expect(gap).toBeGreaterThanOrEqual(14);
+      expect(gap).toBeLessThanOrEqual(22);
+      expect(above).toBeGreaterThanOrEqual(10);
+      expect(Math.abs(above - gap)).toBeLessThanOrEqual(5);
+      expect(controls).toHaveLength(id === "124" ? 5 : 6);
+      const step = icons[1].x - icons[0].x;
+      for (const [i, box] of controls.entries()) {
+        const target = width <= 360 && id === "125" ? 40 : 44;
+        expect(box.width).toBeGreaterThanOrEqual(target);
+        expect(box.height).toBeGreaterThanOrEqual(44);
+        expect(box.x).toBeGreaterThanOrEqual(0);
+        expect(box.right).toBeLessThanOrEqual(width);
+        if (i) {
+          expect(box.left + 0.1).toBeGreaterThanOrEqual(controls[i - 1].right);
+          const distance = icons[i].x - icons[i - 1].x;
+          if (id === "125" && i === 5) expect(Math.abs(distance - target)).toBeLessThan(1);
+          else expect(Math.abs(distance - step)).toBeLessThan(1);
+        }
+      }
+    }
+  }
+});

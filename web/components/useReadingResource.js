@@ -46,7 +46,7 @@ function changes(current, next) {
 
 // Bind after Next has installed the history entry. Never put archive contents,
 // API cursors or drafts in history.state, storage, or the server render.
-export function useReadingResource(path, revision, watch = false) {
+export function useReadingResource(path, revision, watch = false, deferTotal = false) {
   const binding = useRef(null);
   const [result, setResult] = useState(null);
   useLayoutEffect(() => {
@@ -66,10 +66,38 @@ export function useReadingResource(path, revision, watch = false) {
     let busy = false;
     let recheck = false;
     let timer;
+    // Large filtered timelines can paint before their exact count. Keep the
+    // count on the accepted page, not a newer page behind an update notice.
+    // Likes and bookmarks replace a page object without changing its
+    // generation. They must neither restart the count nor be overwritten.
+    let requested = -1;
+    let counting = -1;
+    async function countPage(generation) {
+      if (signal.aborted || generation !== record.generation) return;
+      try {
+        const url = path + (path.includes("?") ? "&" : "?") + "countOnly=1";
+        const { total } = await api(url, { signal });
+        if (!signal.aborted && generation === record.generation && Number.isInteger(total))
+          record.data = { ...record.data, total };
+      } catch {
+        // A failed aggregate must never hide the posts.
+      } finally {
+        if (!signal.aborted && counting === generation) {
+          counting = -1;
+          publish();
+        }
+      }
+    }
     const publish = () => {
       if (signal.aborted) return;
+      const { data: page, generation } = record;
+      if (deferTotal && page?.nextCursor && page.total == null && requested !== generation) {
+        requested = counting = generation;
+        queueMicrotask(() => countPage(generation));
+      }
       setResult({
         ...record,
+        counting: counting === generation,
         path,
         view,
         restored: restored && !opened,
@@ -212,6 +240,6 @@ export function useReadingResource(path, revision, watch = false) {
       window.removeEventListener("focus", resume);
       document.removeEventListener("visibilitychange", resume);
     };
-  }, [path, revision, watch]);
+  }, [path, revision, watch, deferTotal]);
   return path && result?.path === path ? result : {};
 }

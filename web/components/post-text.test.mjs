@@ -1,6 +1,17 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { previewText, textParts } from "./post-text.mjs";
+import { previewText, textParts, threadReplyText } from "./post-text.mjs";
+
+test("对话正文只隐藏实际父帖作者的首个账号，保留后续提及、换行和其他账号", () => {
+  assert.equal(threadReplyText(" \n@LiN_3  @朋友\n再问 @lin_3", "Lin_3"), "@朋友\n再问 @lin_3");
+  assert.equal(threadReplyText("@lin，天气怎么样", "lin"), "天气怎么样");
+  assert.equal(threadReplyText("@lin\n你好", "lin"), "你好");
+  assert.equal(threadReplyText("@lin", "lin"), "");
+  for (const body of ["@lin_3 你好", "@ling 嗨", "@lin.com", "hello @lin", "@朋友 @lin", "@other @lin"]) {
+    assert.equal(threadReplyText(body, "lin"), body);
+  }
+  assert.equal(threadReplyText("@lin 你好", undefined), "@lin 你好");
+});
 
 test("长帖摘要保留完整的组合字符", () => {
   const prefix = "a".repeat(279) + "👩🏽‍💻";

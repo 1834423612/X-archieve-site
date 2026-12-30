@@ -12,7 +12,7 @@ import {
   useState,
 } from "react";
 import Icon from "./Icon";
-import { previewText, textParts } from "./post-text.mjs";
+import { previewText, textParts, threadReplyText } from "./post-text.mjs";
 import Share from "./Share";
 import { actionIcon, PostMenu } from "./PostMenus";
 import { AuthorCard, AuthorHover, AuthorLink } from "./AuthorCard";
@@ -758,6 +758,7 @@ function PostCard({
   connected,
   linkedAbove,
   directReply,
+  replyHandle,
   parent = post.parentAuthor,
   replyCount,
 }) {
@@ -844,6 +845,9 @@ function PostCard({
     </header>
   );
   const actions = renderActions("feed");
+  const text = threadReplyText(post.text, replyHandle);
+  const mentionOnly = post.text && !text && !post.media?.length &&
+    !post.article && !post.poll && !post.quoteId;
   const body = (
     <>
       {byline}
@@ -874,10 +878,13 @@ function PostCard({
           )}
         </Link>
       )}
-      {post.text && (
+      {mentionOnly && (
+        <span className="text-[15px] leading-5 text-secondary">回复了此帖</span>
+      )}
+      {text && (
         <div className="pt-0.5">
           <PostText
-            text={post.text}
+            text={text}
             detail={detail}
             itemId={post.eventId || post.id}
           />
@@ -935,12 +942,12 @@ function PostCard({
         </Link>
       )}
       <footer
+        data-views={feedViews || undefined}
         className={
-          "post-actions grid items-center text-secondary " +
-          (feedViews
-            ? "@container/metrics -mx-2 grid-cols-[repeat(5,minmax(0,1fr))_36px] max-[360px]:-mx-4 max-[360px]:grid-cols-[repeat(4,minmax(0,1fr))_36px_36px] "
-            : "-mx-2 grid-cols-[repeat(4,minmax(0,1fr))_36px] ") +
-          (detail ? "mt-4 h-12 border-t border-line px-1" : "mt-3 h-5")
+          "post-actions @container/metrics relative grid items-center text-secondary " +
+          (detail
+            ? "-mx-2 mt-4 min-h-14 border-t border-line"
+            : "-mx-3 mt-1 min-h-11 data-[views=true]:max-[360px]:-mx-4")
         }
       >
         {actions}
@@ -960,7 +967,7 @@ function PostCard({
           : "relative min-w-0 bg-canvas px-4 pt-3 data-[selected=true]:bg-accent/[.07] data-[selected=true]:shadow-[inset_3px_0_var(--color-accent)] " +
             (detail
               ? "scroll-mt-[53px] border-b border-line"
-              : "cursor-pointer pb-3 transition-colors duration-200 hover:bg-hover")
+              : "cursor-pointer pb-1 transition-colors duration-200 hover:bg-hover")
       }
       onClickCapture={(e) => {
         if (detail || cleanup?.active || e.defaultPrevented || e.button !== 0 ||
@@ -1052,12 +1059,12 @@ function PostCard({
                     prefetch={false}
                     tabIndex={-1}
                     aria-label="查看帖子详情"
-                    className="absolute -top-1 -bottom-3 -left-4 w-16"
+                    className="absolute -top-1 -bottom-1 -left-4 w-16"
                   />
                 )}
                 {avatar}
                 {connected && (
-                  <div className="mt-1 -mb-3 w-0.5 grow bg-outline" />
+                  <div className="mt-1 -mb-1 w-0.5 grow bg-outline" />
                 )}
               </div>
               <div data-post-body="" className="min-w-0">{body}</div>
@@ -1291,6 +1298,7 @@ export function useFeedResource({ section, id, filters, revision }) {
   const endpoint = queryPath("/feed", {
     ...filters,
     owner: section === "authors" ? id : undefined,
+    home: !section ? "1" : undefined,
     author: filters.author?.replace(/^@(?![0-9]+$)/, ""),
     kind:
       section === "media"
@@ -1304,12 +1312,14 @@ export function useFeedResource({ section, id, filters, revision }) {
     limit: section === "authors"
       ? (filters.kind === "article" ? 6 : filters.kind === "media" ? 24 : 12)
       : !section ? 16 : undefined,
-    includeTotal: !section && !hasFilters(section, filters) ? "0" : undefined,
+    includeTotal: !section ? "0" : undefined,
   });
   const cleanup = useInlineCleanup();
   const currentRevision = revision + (cleanup?.deleted.size ?? 0);
   const enabled = section !== "authors" || Boolean(id);
-  const first = useReadingResource(enabled ? endpoint : null, currentRevision, true);
+  const first = useReadingResource(
+    enabled ? endpoint : null, currentRevision, true, !section && hasFilters(section, filters),
+  );
   return { path, endpoint, first, currentRevision };
 }
 
@@ -1368,6 +1378,7 @@ export function FeedView({ section, id, filters, retry, path, endpoint, first, c
             ? count.total
             : null) ??
           first.data?.total ??
+          (first.counting ? "统计中…" : null) ??
           (first.data && !first.data.nextCursor
             ? first.data.posts.length
             : null)
@@ -1497,6 +1508,7 @@ export function PostDetail({ id, eventId, revision, retry }) {
                   const followingParent =
                     !!p.replyTo && data.replies[index - 1]?.id === p.replyTo;
                   const next = data.replies[index + 1];
+                  const inThread = postAuthor(thread.get(p.replyTo));
                   return (
                     <div
                       key={p.eventId || p.id}
@@ -1514,12 +1526,9 @@ export function PostDetail({ id, eventId, revision, retry }) {
                           next.parentAuthor !== null
                         }
                         linkedAbove={followingParent}
+                        replyHandle={inThread?.handle ?? p.parentAuthor?.handle}
                         directReply={p.replyTo === id}
-                        parent={
-                          p.parentAuthor === undefined
-                            ? postAuthor(thread.get(p.replyTo))
-                            : p.parentAuthor
-                        }
+                        parent={p.parentAuthor === undefined ? inThread : p.parentAuthor}
                         quote={thread.get(p.quoteId)}
                       />
                     </div>

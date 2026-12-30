@@ -164,6 +164,44 @@ test("作者悬停、操作菜单和 Escape 都留在原帖，标记写入失败
   await expect(page).toHaveURL(/\/$/);
 });
 
+test("首页分页、更新检查和延后统计都只查主动归档的范围，返回时复用总数", async ({ page }) => {
+  let release;
+  const blocked = new Promise((resolve) => (release = resolve));
+  const calls = [];
+  await page.route("**/api/feed*", async (route) => {
+    const { searchParams: q } = new URL(route.request().url());
+    calls.push(Object.fromEntries(q));
+    if (q.has("countOnly")) {
+      await blocked;
+      return route.fulfill({ json: { total: 42 } });
+    }
+    if (q.has("checkHead")) return route.fulfill({ json: { unchanged: true } });
+    if (q.has("cursor")) return route.fulfill({ json: { posts: [note] } });
+    return route.fulfill({ json: { posts: [original], nextCursor: "more", total: null } });
+  });
+  await page.route("**/api/posts/100/marks", (route) => route.fulfill({ json: { ok: true } }));
+  await page.goto("/?kind=reply");
+  await expect(page.getByText(original.text, { exact: true })).toBeVisible();
+  await expect.poll(() => calls.filter((q) => q.countOnly).length).toBe(1);
+  // Saving a like updates the cached page object, not its membership.
+  const saved = page.waitForResponse("**/api/posts/100/marks");
+  await page.getByRole("button", { name: "喜欢这条帖子" }).click();
+  await saved;
+  await expect(page.getByRole("button", { name: "取消喜欢" })).toBeVisible();
+  release();
+  await expect(page.getByRole("status").filter({ hasText: "42 条结果" })).toBeVisible();
+  await page.getByRole("button", { name: "加载更多" }).click();
+  await expect(page.locator('[data-post-id="200"]')).toBeVisible();
+  await page.getByText(original.text, { exact: true }).first().click();
+  await expect(page.locator("#focused-post")).toBeVisible();
+  await page.goBack();
+  await expect(page.getByRole("status").filter({ hasText: "42 条结果" })).toBeVisible();
+  await expect.poll(() => calls.some((q) => q.checkHead)).toBe(true);
+  expect(calls.every((q) => q.home === "1" && q.includeTotal === "0")).toBe(true);
+  expect(calls.filter((q) => q.countOnly)).toHaveLength(1);
+  expect(calls.some((q) => q.cursor === "more")).toBe(true);
+});
+
 test("首页原帖筛选可清除，最近归档排序保留全部内容", async ({ page }) => {
   await page.goto("/?kind=original");
   await page.getByRole("button", { name: "筛选条件" }).click();
@@ -185,7 +223,10 @@ test("首页原帖筛选可清除，最近归档排序保留全部内容", async
     .getByRole("combobox", { name: "排列顺序" })
     .selectOption("archived");
   await dialog.getByRole("button", { name: "应用筛选" }).click();
-  expect(new URL((await archived).url()).searchParams.get("kind")).toBeNull();
+  const query = new URL((await archived).url()).searchParams;
+  expect(query.get("kind")).toBeNull();
+  expect(query.get("home")).toBe("1");
+  expect(query.get("includeTotal")).toBe("0");
   await expect(page).toHaveURL(/[?&]kind=all(&|$)/);
 });
 test("受限回复在详情和媒体预览中只显示不可点击的提示", async ({ page }) => {

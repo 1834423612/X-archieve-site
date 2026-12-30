@@ -10,6 +10,31 @@ let nextTab;
 let destination;
 const sections = new Map();
 
+// Next reflects native history updates in a transition. On a slow phone a
+// quick Back can collapse two transitions into the original URL. Notify the
+// reader as soon as the view and its in-memory preview are both ready.
+const navigationListeners = new Set();
+
+export function observeActivity(listener) {
+  navigationListeners.add(listener);
+  window.addEventListener("popstate", listener);
+  return () => {
+    navigationListeners.delete(listener);
+    window.removeEventListener("popstate", listener);
+  };
+}
+
+export function localActivity() {
+  const entry = history.state;
+  return entry?.archivePost || entry?.archiveProfile || entry?.archiveSection
+    ? location.pathname + location.search
+    : "";
+}
+
+function publishActivity() {
+  for (const listener of navigationListeners) listener();
+}
+
 export function clearReadingHistory() {
   views.clear();
   sections.clear();
@@ -132,6 +157,7 @@ export function openProfile(event, href) {
   event.preventDefault();
   history.pushState({ archiveProfile: true }, "", href);
   enterView();
+  publishActivity();
 }
 
 // A card has already been authorized and rendered in this reader session.
@@ -152,6 +178,7 @@ export function openPost(path, post, quote, hash = "") {
   view.resources.set(path, usable
     ? { ...previous, opened: true }
     : { generation: 0, preview: { post, quote } });
+  publishActivity();
   return true;
 }
 
@@ -217,6 +244,7 @@ export function switchProfileTab(router, href, primary, fromPrimary) {
     href,
   );
   enterView();
+  publishActivity();
 }
 
 // One depth per tab group. A detail link still pushes its own activity.
@@ -286,6 +314,7 @@ export function switchSection(router, href) {
   // panel key or the old route's Next history state into a new entry.
   history[sibling ? "replaceState" : "pushState"]({ archiveSection: true }, "", href);
   enterView();
+  publishActivity();
 }
 
 export function readFeed(endpoint, view = current()) {

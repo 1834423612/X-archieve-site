@@ -177,6 +177,67 @@ test("等待回复时可先打开历史，离开作者页后只更新已改动�
   expect(exceptions).toEqual([]);
 });
 
+test("详情回复只省略开头的对应作者，打开该回复时仍显示归档原文", async ({ page }) => {
+  const child = {
+    ...posts[9], replyTo: "108", kind: "reply", parentAuthor: author,
+    author: { id: "8", name: "小满", handle: "X_man" },
+    text: "@LiN @guest 周末去哪里？ 再问 @lin",
+  };
+  const replies = [
+    child,
+    { ...posts[10], replyTo: "109", text: "@x_MAN：去海边" },
+    { ...posts[11], replyTo: "108", text: "@lin_2 这位也来吗？" },
+    { ...posts[14], replyTo: "108", parentAuthor: null, text: "@lin 还能看到这条吗？" },
+    { ...posts[12], replyTo: "108", text: "@lin" },
+    { ...posts[13], replyTo: "108", text: "@lin", media: [
+      { id: "501", kind: "photo", url: "/img/test.jpg" },
+    ] },
+  ];
+  await page.route("**/api/posts/108", (route) =>
+    route.fulfill({ json: { post: posts[8], replies, versions: [] } }),
+  );
+  await page.route("**/api/posts/109", (route) =>
+    route.fulfill({ json: { post: child, parent: posts[8], replies: [], versions: [] } }),
+  );
+  await page.locator('[data-post-id="108"] [data-post-body] p').first().click();
+  const body = (id) => page.locator(`#replies [data-post-id="${id}"] [data-post-body]`);
+  await expect(body(109).locator("p")).toHaveText("@guest 周末去哪里？ 再问 @lin");
+  await expect(body(109).locator("p a")).toHaveText(["@guest", "@lin"]);
+  await expect(body(110).locator("p")).toHaveText("去海边");
+  await expect(body(111).locator("p")).toHaveText("@lin_2 这位也来吗？");
+  await expect(body(114).locator("p")).toHaveText("还能看到这条吗？");
+  await expect(body(112)).toContainText("回复了此帖");
+  await expect(body(113).locator("p")).toHaveCount(0);
+  await body(109).locator("p").click({ position: { x: 110, y: 10 } });
+  await expect(page.locator("#focused-post")).toContainText(child.text);
+  await page.goBack();
+  await expect(body(109).locator("p")).toHaveText("@guest 周末去哪里？ 再问 @lin");
+});
+
+test("打开作者后立即返回也会重新核对当前详情", async ({ page }) => {
+  let reads = 0;
+  await page.route("**/api/posts/108", (route) => {
+    reads++;
+    return route.fulfill({ json: {
+      post: { ...posts[8], text: "正文版本 " + reads }, replies: [], versions: [],
+    } });
+  });
+  await page.locator('[data-post-id="108"] [data-post-body] p').first().click();
+  const detail = page.locator("#focused-post");
+  await expect(detail).toContainText("正文版本 1");
+  const client = await page.context().newCDPSession(page);
+  await client.send("Emulation.setCPUThrottlingRate", { rate: 8 });
+  await detail.getByRole("link", { name: "查看作者主页" }).evaluate((el) => {
+    el.click();
+    if (location.pathname !== "/authors/7") throw new Error("wrong profile URL");
+    history.back();
+  });
+  await expect(page).toHaveURL(/posts\/108$/);
+  await expect(detail).toContainText("正文版本 2", { timeout: 4000 });
+  await client.detach();
+  expect(reads).toBe(2);
+});
+
 test("资料流的浏览量排在喜欢和书签之间，六个图标同排且计数可见", async ({ page }) => {
   const post = page.locator('article[data-post-id="108"]');
   const footer = post.locator("footer");
@@ -196,10 +257,12 @@ test("资料流的浏览量排在喜欢和书签之间，六个图标同排且�
     expect(chart.x + chart.width / 2).toBeCloseTo(icons[3].x);
     for (const icon of icons) expect(icon.y).toBeCloseTo(icons[0].y);
     const gaps = icons.slice(1).map(({ x }, i) => x - icons[i].x);
-    // On very narrow phones the two uncounted actions can sit closer.
-    const equal = width === 320 ? gaps.slice(0, 4) : gaps;
+    // Keep the four metrics on one rhythm. The two uncounted actions
+    // at the right edge are one touch target apart, also on desktop.
+    const equal = gaps.slice(0, 4);
     expect(Math.max(...equal) - Math.min(...equal)).toBeLessThan(1);
-    expect(Math.min(...gaps)).toBeGreaterThanOrEqual(36);
+    expect(Math.min(...equal)).toBeGreaterThanOrEqual(44);
+    expect(gaps[4]).toBeCloseTo(width === 320 ? 40 : 44, 0);
     const count = views.getByTitle("抓取时的浏览数 1,912");
     await expect(count).toBeVisible();
     expect(await count.evaluate((el) => el.scrollWidth <= el.clientWidth + 1)).toBe(true);

@@ -1,9 +1,11 @@
 "use client";
-import { createContext, useContext, useLayoutEffect, useState } from "react";
+import { createContext, useContext, useLayoutEffect, useState, useSyncExternalStore } from "react";
 import { usePathname, useSearchParams } from "next/navigation";
 import Reader from "./Reader";
 import { menuSection, timelineKind, titles } from "./reader-routes";
+import { localActivity, observeActivity } from "./reading-position";
 
+const serverActivity = () => "";
 const Route = createContext(null);
 const profileKinds = ["original", "reply", "repost", "article", "media"];
 
@@ -21,12 +23,16 @@ export default function ReaderFrame({ children }) {
 
 export function ReaderRoute(props) {
   const publish = useContext(Route);
-  const pathname = usePathname();
-  const search = useSearchParams();
-  const eventId = search.get("eventId");
-  const query = search.toString();
-  const kind = props.section === "authors" && props.id && search.get("kind");
+  const activity = useSyncExternalStore(observeActivity, localActivity, serverActivity);
+  const nextPath = usePathname();
+  const nextQuery = useSearchParams();
+  const [pathname, query = ""] = activity
+    ? activity.split("?")
+    : [nextPath, nextQuery.toString()];
   useLayoutEffect(() => {
+    const search = new URLSearchParams(query);
+    const eventId = search.get("eventId");
+    const kind = props.section === "authors" && props.id && search.get("kind");
     // A card can open another activity without refetching the Next page.
     // Direct links and reloads continue to use the server-validated props.
     const post = history.state?.archivePost && /^\/posts\/([1-9]\d{0,31})$/.exec(pathname);
@@ -69,6 +75,6 @@ export function ReaderRoute(props) {
       : props;
     publish(route);
     return () => publish((current) => (current === route ? null : current));
-  }, [props, publish, kind, pathname, eventId, query]);
+  }, [props, publish, pathname, query]);
   return null;
 }

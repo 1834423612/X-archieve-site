@@ -11,6 +11,16 @@ export function previewText(text) {
   return text;
 }
 
+// Only the thread renderer knows the parent. Keep the stored text and
+// the post object used for navigation, sharing and quotes untouched.
+export function threadReplyText(text, handle) {
+  if (!handle || !text) return text;
+  const prefix = /^\s*@(\w{1,15})(?![\w./@])[,，:：]?\s*/u.exec(text);
+  return prefix && prefix[1].toLowerCase() === handle.toLowerCase()
+    ? text.slice(prefix[0].length)
+    : text;
+}
+
 // Keep URLs and email addresses inert. These links never leave the archive.
 const token =
   /https?:\/\/\S+|(?<![\p{L}\p{N}_./@#])(?:@[a-zA-Z0-9_]{1,15}(?![a-zA-Z0-9_])|#[\p{L}\p{N}\p{M}_]+)/gu;

@@ -784,6 +784,7 @@ test("桌面与手机时间线在有内容时维持正文对齐", async ({ page 
           css.fontSize,
           css.lineHeight,
           card.querySelector("footer").offsetHeight,
+          rect.bottom - card.querySelector("footer svg").getBoundingClientRect().bottom >= 16,
         ];
       }),
     );
@@ -796,7 +797,8 @@ test("桌面与手机时间线在有内容时维持正文对齐", async ({ page 
         width - 80,
         "15px",
         "20px",
-        20,
+        44,
+        true,
       ]);
   };
   await assertAlignment(598);
