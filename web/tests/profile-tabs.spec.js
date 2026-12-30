@@ -8,6 +8,141 @@ const tab = (page, name) =>
   timeline(page).getByRole("link", { name, exact: true });
 const row = (page, id) => page.locator('article[data-post-id="' + id + '"]');
 
+
+test("资料与首屏并行，按需续页，不额外预取作者排行", async ({ page }) => {
+  const gate = Promise.withResolvers();
+  const reads = [];
+  const posts = Array.from({ length: 58 }, (_, n) => ({
+    id: String(n + 1), eventId: String(500 + n), author, kind: "original",
+    text: "时间线 " + n, createdAt: "2026-01-01T12:00:00Z", media: [],
+  }));
+  await page.route("**/api/**", async (route) => {
+    const { pathname, searchParams: params } = new URL(route.request().url());
+    const ok = (json) => route.fulfill({ json });
+    if (pathname === "/api/accounts/31") {
+      reads.push("profile");
+      await gate.promise;
+      return ok({ account: author });
+    }
+    if (pathname === "/api/accounts") reads.push("directory");
+    if (pathname === "/api/feed") {
+      const start = Number(params.get("cursor") || 0);
+      const limit = Number(params.get("limit") || 40);
+      reads.push([params.get("owner"), start, limit, params.get("includeTotal")]);
+      return ok({
+        posts: posts.slice(start, start + limit),
+        nextCursor: start + limit < posts.length ? String(start + limit) : null,
+        total: start ? null : posts.length,
+      });
+    }
+    return ok({ accounts: [], posts: 0, targets: [], jobs: [] });
+  });
+  await page.goto("/authors/31");
+  try {
+    await expect.poll(() => reads).toContainEqual(["31", 0, 12, null]);
+    expect(reads).toContain("profile");
+    expect(reads).not.toContain("directory");
+    await expect(row(page, 1)).toHaveCount(0);
+  } finally {
+    gate.resolve();
+  }
+  const main = page.getByRole("main");
+  const more = main.getByRole("button", { name: "加载更多" });
+  await expect(row(page, 12)).toBeVisible();
+  await expect(row(page, 13)).toHaveCount(0);
+  await expect(main.locator("#profile-filters").getByText("58 条结果")).toBeVisible();
+  await more.click();
+  await expect(row(page, 52)).toBeVisible();
+  await more.click();
+  await expect(row(page, 58)).toBeVisible();
+  await expect(more).toHaveCount(0);
+  await expect(main.locator("#profile-filters").getByText("58 条结果")).toBeVisible();
+  expect(reads.filter(Array.isArray)).toEqual([
+    ["31", 0, 12, null], ["31", 12, 40, "0"], ["31", 52, 40, "0"],
+  ]);
+  expect(reads).toHaveLength(4);
+  expect(await main.locator("article[data-post-id]").evaluateAll(
+    (items) => items.map((item) => item.dataset.postId),
+  )).toEqual(posts.map((post) => post.id));
+});
+
+test("时间线头像打开资料和回复不依赖服务端路由，返回仍然是首页", async ({ page }) => {
+  await archive(page);
+  await page.goto("/?collection=all");
+  await expect(row(page, 100)).toBeVisible();
+  const gate = Promise.withResolvers();
+  await page.route(/\/authors\/31\?.*_rsc=/, async (route) => {
+    await gate.promise;
+    return route.continue();
+  });
+  try {
+    await row(page, 100).getByRole("link", { name: "查看作者主页" }).click();
+    await expect(timeline(page)).toBeVisible({ timeout: 2500 });
+    await tab(page, "回复").click();
+    await expect(row(page, 200)).toBeVisible();
+    await tab(page, "转帖").click();
+    await expect(row(page, 300)).toBeVisible();
+    await page.goBack();
+    await expect(timeline(page)).toBeVisible();
+    await expect(row(page, 100)).toBeVisible();
+    await page.goBack();
+    await expect(page).toHaveURL(/\/\?collection=all$/);
+    await expect(timeline(page)).toHaveCount(0);
+    await expect(row(page, 100)).toBeVisible();
+  } finally {
+    gate.resolve();
+  }
+});
+
+test("手机隐藏统计侧栏，前后台切换时只刷新当前作者的抓取设置", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 780 });
+  const checks = [];
+  await page.route("**/api/**", (route) => {
+    const { pathname, searchParams } = new URL(route.request().url());
+    if (pathname === "/api/status") checks.push([searchParams.get("summary"), searchParams.get("owner")]);
+    return route.fulfill({ json: {
+      account: author, accounts: [author], posts: [],
+      targets: [{ handle: author.handle, author, state: "waiting" }],
+    } });
+  });
+  await page.goto("/?collection=all");
+  const nav = page.getByRole("navigation", { name: "底部导航" });
+  await nav.getByRole("link", { name: "归档作者", exact: true }).click();
+  await page.locator('[data-reading-item="author-31"] a[href="/authors/31"]').click();
+  await expect(page.getByRole("button", { name: "暂停同步" }).first()).toBeVisible();
+  expect(checks).toEqual([["target", "31"]]);
+  await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+  await expect.poll(() => checks).toEqual([["target", "31"], ["target", "31"]]);
+  await nav.getByRole("link", { name: "主页", exact: true }).click();
+  await expect(nav.getByRole("link", { name: "主页", exact: true })).toHaveAttribute("aria-current", "page");
+  await page.setViewportSize({ width: 1360, height: 780 });
+  await expect.poll(() => checks.at(-1)).toEqual(["sidebar", null]);
+  expect(checks).toHaveLength(3);
+});
+
+test("已展开第二页后，重新核对资料被拒绝时清掉已缓存的作者和续页", async ({ page }) => {
+  const state = await archive(page);
+  await page.getByRole("button", { name: "加载更多", exact: true }).first().click();
+  await expect(row(page, 125)).toBeVisible();
+  await tab(page, "回复").click();
+  await expect(row(page, 200)).toBeVisible();
+  let rejected = 0;
+  await page.route("**/api/accounts/31", async (route) => {
+    rejected++;
+    await route.fulfill({ status: 404, json: { error: "无可见资料" } });
+  });
+  await page.evaluate(() => window.dispatchEvent(new CustomEvent("archive-captured", {
+    detail: { section: "profile", authorId: "31" },
+  })));
+  await expect.poll(() => rejected).toBeGreaterThan(0);
+  await expect(page.getByText("暂无可查看的资料")).toBeVisible({ timeout: 2000 });
+  await expect(row(page, 200)).toHaveCount(0);
+  await page.goBack();
+  await expect(page.getByText("暂无可查看的资料")).toBeVisible();
+  await expect(row(page, 125)).toHaveCount(0);
+  expect(state.pages).toBe(1);
+});
+
 async function archive(page) {
   const state = {
     latest: false,

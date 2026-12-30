@@ -8,6 +8,7 @@ import {
   useLayoutEffect,
   useRef,
   useState,
+  useSyncExternalStore,
 } from "react";
 import Icon from "./Icon";
 import { AuthorName } from "./Shared";
@@ -258,6 +259,15 @@ function BookmarkNotice() {
   );
 }
 
+const sidebarQuery = "(min-width: 1070px)";
+const hasSidebar = () => window.matchMedia(sidebarQuery).matches;
+const noSidebar = () => false;
+function observeSidebar(listener) {
+  const query = window.matchMedia(sidebarQuery);
+  query.addEventListener("change", listener);
+  return () => query.removeEventListener("change", listener);
+}
+
 export default function Reader({ section, id, filters }) {
   const { user, admin, capture } = useSession();
   const directory = admin && section === "users";
@@ -299,17 +309,15 @@ export default function Reader({ section, id, filters }) {
   );
   const [message, notify] = useState("");
   const refresh = useCallback(() => setRevision((x) => x + 1), []);
-  const status = useResource(
-    admin && (!directory || dialog?.name === "stats")
-      ? section === "manage"
-        ? "/status"
-        : "/status?summary=1"
-      : null,
-    revision + statusRevision + cleanupRevision,
-    true,
-  );
+  const sidebar = useSyncExternalStore(observeSidebar, hasSidebar, noSidebar);
+  const statusPath = !admin ? null
+    : section === "manage" ? "/status"
+    : dialog?.name === "stats" || (sidebar && !directory && section !== "crawl")
+      ? "/status?summary=sidebar" : null;
+  const status = useResource(statusPath, revision + statusRevision + cleanupRevision, true);
+  const profileAdmin = admin && section === "authors" && Boolean(id);
   useEffect(() => {
-    if (!admin || (directory && dialog?.name !== "stats")) return;
+    if (!statusPath && !profileAdmin) return;
     let timer;
     function schedule() {
       clearTimeout(timer);
@@ -328,19 +336,23 @@ export default function Reader({ section, id, filters }) {
       document.removeEventListener("visibilitychange", update);
       window.removeEventListener("archive-updated", update);
     };
-  }, [admin, directory, dialog?.name]);
+  }, [statusPath, profileAdmin, dialog?.name]);
+  const listingAuthors = section === "authors" && !id;
   const accounts = useReadingResource(
-    directory
-      ? null
-      : section === "authors" && !id
-        ? "/accounts"
-        : "/accounts?limit=5",
+    listingAuthors ? "/accounts" : null,
     revision + cleanupRevision,
-    section === "authors" && !id,
+    listingAuthors,
   );
   const profile = useReadingResource(
     section === "authors" && id ? "/accounts/" + encodeURIComponent(id) : null,
     revision + cleanupRevision,
+  );
+  const owner = profile.data?.account?.id ?? (/^[0-9]+$/.test(id) ? id : null);
+  const control = useResource(
+    profileAdmin && owner && !profile.error
+      ? "/status?summary=target&owner=" + encodeURIComponent(owner) : null,
+    revision + statusRevision + cleanupRevision,
+    true,
   );
   const actions = { refresh, status, notify };
   const gesture = useRef(null);
@@ -516,7 +528,7 @@ export default function Reader({ section, id, filters }) {
               <Manage status={status} refresh={refresh} />
             ) : section === "authors" ? (
               id ? (
-                <Profile {...{ id, profile, filters, revision, actions }} />
+                <Profile {...{ id, profile, filters, revision }} actions={{ ...actions, status: control }} />
               ) : (
                 <Authors {...{ accounts, actions, filters }} />
               )

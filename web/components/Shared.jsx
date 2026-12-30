@@ -6,6 +6,7 @@ import Icon from "./Icon";
 import { useAuthorAliases, useSession } from "./SessionGate";
 import { button, primary, textButton } from "./styles";
 import { localMedia } from "./client";
+import { openProfile } from "./reading-position";
 
 export function UnavailableReply({ reason, panel = false }) {
   const label =
@@ -214,6 +215,7 @@ export function AuthorIdentity({
             <Link
               href={href}
               prefetch={false}
+              onNavigate={(event) => openProfile(event, href)}
               className={"block min-w-0 hover:[&_b]:underline " + linkClassName}
             >
               <span className="absolute left-0 top-0 rounded-full hover:brightness-90">

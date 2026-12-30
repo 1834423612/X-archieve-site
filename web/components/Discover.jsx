@@ -30,7 +30,8 @@ import ReadingUpdates from "./ReadingUpdates";
 import { useAuthorAliases, useSession } from "./SessionGate";
 import { AnnotationActions, AnnotationPanel } from "./AuthorAnnotations";
 import AuthorCleanupButton from "./AuthorCleanupButton";
-import { Feed } from "./Timeline";
+import { FeedView, useFeedResource } from "./Timeline";
+import { useReadingResource } from "./useReadingResource";
 import { useViewState, usePanelTabs } from "./useViewMemory";
 import { switchProfileTab, switchTab } from "./reading-position";
 
@@ -43,9 +44,13 @@ export function SearchBox({ filters, accounts, scoped = false }) {
   const [open, setOpen] = useState(false);
   const input = useRef(null);
   const query = value.trim();
+  const suggestions = useReadingResource(
+    open && query && query !== "@" && !accounts.data ? "/accounts?limit=5" : null,
+    0,
+  );
   const matches =
     query && query !== "@"
-      ? (accounts.data?.accounts || [])
+      ? (accounts.data?.accounts ?? suggestions.data?.accounts ?? [])
           .filter((a) => matchesAuthor(a, query, aliases))
           .slice(0, 3)
       : [];
@@ -654,6 +659,12 @@ export function Profile({ id, profile, filters, revision, actions }) {
   const [panel, setPanel] = useState("all");
   const switchPanel = usePanelTabs(panel, setPanel, id + "/" + filters.kind);
   const { profile: region, dock } = useProfileDock(profile.data?.account?.id);
+  // A stable UID can load in parallel with the header. Wait for the scoped
+  // profile before rendering posts, or resolving a reused handle to its UID.
+  const owner = profile.data?.account?.id ?? (/^[0-9]+$/.test(id) ? id : null);
+  const feed = useFeedResource({
+    section: "authors", filters, revision, id: profile.error ? null : owner,
+  });
   if (profile.errorStatus === 404) {
     const external = /^\d+$/.test(id) ? null : publicProfile({ handle: id });
     return (
@@ -833,11 +844,11 @@ export function Profile({ id, profile, filters, revision, actions }) {
         </h2>
       )}
       <div className="min-h-[calc(100dvh-107px)]">
-        <Feed
+        <FeedView
+          {...feed}
           section="authors"
           id={a.id}
           filters={filters}
-          revision={revision}
           retry={actions.refresh}
         />
       </div>
@@ -858,7 +869,8 @@ export function Sidebar({ section, filters, actions, accounts, open }) {
   const { admin, user } = useSession();
   const data = admin ? actions.status.data : null;
   const targets = data?.targets;
-  const latest = targets
+  const targetCount = data?.targetCount ?? targets?.length;
+  const latest = data?.latest ?? targets
     ?.map((t) => t.lastSuccess)
     .filter(Boolean)
     .sort()
@@ -933,7 +945,7 @@ export function Sidebar({ section, filters, actions, accounts, open }) {
             prefetch={false}
             className="block p-4 text-link hover:bg-hover"
           >
-            管理同步账号{targets.length > 3 && "（" + targets.length + "）"}
+            管理同步账号{targetCount > 3 && "（" + targetCount + "）"}
           </Link>
         </section>
       )}

@@ -10,6 +10,7 @@ import { PostPopover } from "./PostMenus";
 import { AuthorName, Avatar, organizationAvatar } from "./Shared";
 import { localMedia, useResource } from "./client";
 import { button } from "./styles";
+import { openProfile } from "./reading-position";
 
 function ProfilePreview({ author, close }) {
   // Fetch only for an open card. Responses never outlive the card or the viewer.
@@ -37,6 +38,7 @@ function ProfilePreview({ author, close }) {
         <div className="flex h-12 items-end justify-between gap-2">
           <Link
             href={"/authors/" + id}
+            onNavigate={(event) => openProfile(event, "/authors/" + id)}
             prefetch={false}
             onClick={close}
             aria-label="查看作者头像和资料"
@@ -52,6 +54,7 @@ function ProfilePreview({ author, close }) {
             <Link
               data-profile-action
               href={"/authors/" + id}
+              onNavigate={(event) => openProfile(event, "/authors/" + id)}
               prefetch={false}
               onClick={close}
               className="inline-flex min-h-8 items-center rounded-full bg-content px-4 text-sm font-bold text-canvas transition-opacity hover:opacity-90"
@@ -62,6 +65,7 @@ function ProfilePreview({ author, close }) {
         </div>
         <Link
           href={"/authors/" + id}
+          onNavigate={(event) => openProfile(event, "/authors/" + id)}
           onClick={close}
           prefetch={false}
           className="block hover:[&_h3]:underline"
@@ -141,11 +145,13 @@ export function AuthorCard({ author, children }) {
 }
 
 export function AuthorLink({ author, children, ...props }) {
+  const href = props.href ?? "/authors/" + encodeURIComponent(author.id);
   return (
     <AuthorCard author={author}>
       {(anchor) => (
         <Link
-          href={"/authors/" + encodeURIComponent(author.id)}
+          href={href}
+          onNavigate={(event) => openProfile(event, href)}
           prefetch={false}
           aria-keyshortcuts="ArrowDown"
           {...props}

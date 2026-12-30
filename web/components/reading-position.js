@@ -1,5 +1,7 @@
 // Keep contents and opaque cursors in memory. Browser history only gets an
 // opaque key. Revalidating page one never replaces a reader's active list.
+import { menuSection } from "./reader-routes.js";
+
 const views = new Map();
 const capacity = 16;
 let active = null;
@@ -23,6 +25,22 @@ export function invalidateProfile(uid) {
     if (record) record.checked = 0;
     const directory = view.resources.get("/accounts");
     if (directory) directory.checked = 0;
+  }
+}
+
+// A denied profile must not be recoverable by switching to a cached tab.
+// Drop that profile's list pages too, without touching unrelated positions.
+export function forgetProfile(path, uid) {
+  for (const view of new Set([...views.values(), ...sections.values()])) {
+    for (const [key, resource] of view.resources) {
+      if (key === path || (uid && resource.data?.account?.id === uid)) {
+        view.resources.delete(key);
+      } else if (uid && key.startsWith("/feed?") &&
+                 new URLSearchParams(key.slice(6)).get("owner") === String(uid)) {
+        view.resources.delete(key);
+        if (view.endpoint === key) view.extra = null;
+      }
+    }
   }
 }
 
@@ -67,6 +85,7 @@ export function enterView() {
       key,
       previous: tab?.parent ?? active?.key,
       tabGroup: tab?.group,
+      homeDepth: tab?.homeDepth,
       route: window.location?.pathname,
       fields: new Map(),
       resources: new Map(),
@@ -83,7 +102,7 @@ export function enterView() {
     };
     // A replaced sibling has no entry left to return to. Do not let repeated
     // tab switches evict the primary page from the bounded memory cache.
-    if (tab && tab.from !== tab.parent) views.delete(tab.from);
+    if (tab && !tab.keepBase && tab.from !== tab.parent) views.delete(tab.from);
     history.replaceState({ ...history.state, archiveView: key }, "");
   }
   views.delete(view.key);
@@ -103,6 +122,16 @@ export function hasPreviousView() {
     views.has(current()?.previous) ||
     Boolean(current() && history.state?.archivePanel)
   );
+}
+
+export function openProfile(event, href) {
+  // Fixed numeric profile links need no server-rendered props. Only the
+  // URL goes into history; the header and timeline still check the viewer.
+  if (!current() || !/^\/authors\/[1-9]\d{0,31}$/.test(href) ||
+      location.pathname + location.search === href || location.hash.startsWith("#media-")) return;
+  event.preventDefault();
+  history.pushState({ archiveProfile: true }, "", href);
+  enterView();
 }
 
 // A card has already been authorized and rendered in this reader session.
@@ -183,7 +212,7 @@ export function switchProfileTab(router, href, primary, fromPrimary) {
   // Next.js reflects native history changes in useSearchParams without a
   // server-component request or its default page-level scroll behavior.
   history[push ? "pushState" : "replaceState"](
-    { archiveView: target.key },
+    { archiveView: target.key, ...(history.state?.archiveProfile && { archiveProfile: true }) },
     "",
     href,
   );
@@ -225,17 +254,38 @@ export function switchTab(
 
 export function switchSection(router, href) {
   const here = sectionKey(location.pathname + location.search);
+  const view = current();
   if (location.pathname.split("/").filter(Boolean).length <= 1)
-    rememberSection(here, current());
+    rememberSection(here, view);
   destination = sectionKey(href);
-  if (location.pathname !== "/" && current()?.tabGroup !== "navigation")
+  if (menuSection(href) === null || !view || !history.pushState)
     return router.push(href);
-  return switchTab(
-    router,
+
+  // A panel pushes one extra entry without changing the URL. Replacing
+  // that entry with another section leaves its base in the stack. Keep the
+  // distance to the *known* home view across sibling switches, never guess
+  // that a single Back from a filter, deep link or restored tab means Home.
+  const sibling = view.tabGroup === "navigation";
+  const depth = (view.homeDepth ?? 1) + (history.state?.archivePanel ? 1 : 0);
+  const home = href === "/?collection=all";
+  if (sibling && home && views.get(view.previous)?.route === "/" && depth < history.length)
+    return history.go(-depth);
+
+  const group = !home && (location.pathname === "/" || sibling);
+  if (location.pathname + location.search === "/")
+    history.replaceState({ ...history.state }, "", "/?collection=all");
+  nextTab = group ? {
+    group: "navigation",
     href,
-    href.startsWith("/?collection=all"),
-    "navigation",
-  );
+    from: view.key,
+    parent: sibling ? view.previous : view.key,
+    homeDepth: sibling ? depth : 1,
+    keepBase: Boolean(history.state?.archivePanel),
+  } : null;
+  // Next updates its URL hooks via native history. Never copy the queue
+  // panel key or the old route's Next history state into a new entry.
+  history[sibling ? "replaceState" : "pushState"]({ archiveSection: true }, "", href);
+  enterView();
 }
 
 export function readFeed(endpoint, view = current()) {

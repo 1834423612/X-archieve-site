@@ -1,7 +1,9 @@
 "use client";
 
 import {
+  createContext,
   createRef,
+  useContext,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -363,6 +365,15 @@ function Carousel({ items, open, inset, playback, suspended, rail }) {
   );
 }
 
+// Only an open viewer needs the full list. Appending a page or changing
+// its loading state must not re-render every existing timeline card.
+export const TimelineMedia = createContext(null);
+
+function GridViewer({ inFeed, ...view }) {
+  const feed = useContext(TimelineMedia);
+  return <MediaViewer {...view} videoFeed={inFeed ? feed : undefined} />;
+}
+
 export default function MediaGrid({
   items: originals,
   canBlock = false,
@@ -371,7 +382,7 @@ export default function MediaGrid({
   actions,
   sideActions,
   inset,
-  videoFeed,
+  inFeed,
 }) {
   const cleanup = useInlineCleanup();
   const [viewer, setViewer] = useState(null);
@@ -427,8 +438,8 @@ export default function MediaGrid({
   const checked = selecting && cleanup.has(post.id);
   return (
     <div
-      ref={videoFeed && managed ? resume : undefined}
-      data-media-post={videoFeed && managed ? clipKey(post) : undefined}
+      ref={inFeed && managed ? resume : undefined}
+      data-media-post={inFeed && managed ? clipKey(post) : undefined}
       className={tile
         ? "relative size-full"
         : inset === "feed" ? "mt-3 min-w-0" : "mt-3 min-w-0 cursor-default"}
@@ -507,7 +518,7 @@ export default function MediaGrid({
           <MediaPostActions post={post} tile />
         ))}
       {index !== null && items[index] && (
-        <MediaViewer
+        <GridViewer
           key={viewer.session}
           {...{
             items,
@@ -516,7 +527,7 @@ export default function MediaGrid({
             actions,
             sideActions,
             playback,
-            videoFeed,
+            inFeed,
             onIndexChange,
           }}
           initial={index}

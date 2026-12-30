@@ -11,7 +11,7 @@ const nav = (page, name) =>
   page.getByRole("navigation", { name: "主导航" }).getByRole("link", { name });
 const row = (page, id) => page.locator('[data-job-id="' + id + '"]');
 
-async function visit(page, user = admin) {
+async function visit(page, user = admin, start = "/crawl") {
   const state = { user, queries: [], title: "测试作者", denied: false };
   await page.route("**/api/**", async (route) => {
     const request = route.request();
@@ -85,10 +85,96 @@ async function visit(page, user = admin) {
     }
     return ok({ posts: 0, accounts: 0, targets: [], jobs: [] });
   });
-  await page.goto("/crawl");
-  if (user === admin) await expect(row(page, 100)).toBeVisible();
+  await page.goto(start);
+  if (start === "/crawl" && user === admin) await expect(row(page, 100)).toBeVisible();
   return state;
 }
+
+test.describe("手机从后台恢复后切换底栏", () => {
+  test.use({ hasTouch: true, isMobile: true, viewport: { width: 390, height: 780 } });
+  test("直达抓取管理，再经底栏进入资料和标签时不等待路由请求", async ({ page }) => {
+    await visit(page);
+    const nav = page.getByRole("navigation", { name: "底部导航" });
+    const link = (name) => nav.getByRole("link", { name, exact: true });
+    const gate = Promise.withResolvers();
+    await page.route(/\/authors(?:\/501)?\?.*_rsc=/, async (route) => {
+      await gate.promise;
+      return route.continue();
+    });
+    try {
+      await link("归档作者").tap();
+      await page.locator('[data-reading-item="author-501"] a[href="/authors/501"]').tap();
+      const tabs = page.getByRole("navigation", { name: "作者时间线" });
+      await expect(tabs).toBeVisible({ timeout: 2500 });
+      await tabs.getByRole("link", { name: "回复", exact: true }).tap();
+      await expect(page).toHaveURL(/\/authors\/501\?kind=reply/);
+      await expect(tabs).toBeVisible();
+      await page.goBack();
+      await expect(page).toHaveURL(/\/authors\/501$/);
+      await expect(tabs).toBeVisible();
+      await page.goBack();
+      await expect(page.locator('[data-reading-item="author-501"]')).toBeVisible();
+      await link("主页").tap();
+      await expect(link("主页")).toHaveAttribute("aria-current", "page");
+      await link("抓取管理").tap();
+      await expect(row(page, 100)).toBeVisible();
+    } finally {
+      gate.resolve();
+    }
+  });
+
+  for (const target of ["主页", "归档作者"]) {
+    test("抓取管理内选过分类后，一次轻触进入" + target, async ({ page, context }) => {
+      const state = await visit(page, admin, "/");
+      const nav = page.getByRole("navigation", { name: "底部导航" });
+      const link = (name) => nav.getByRole("link", { name, exact: true });
+      await link("抓取管理").tap();
+      await expect(row(page, 100)).toBeVisible();
+      await tab(page, "已完成").tap();
+      await expect(row(page, 1100)).toBeVisible();
+      state.read = Promise.withResolvers();
+      // Chromium headless can keep both pages visible. Drive the same
+      // events explicitly when tab occlusion isn't emulated by the host.
+      const other = await context.newPage();
+      await other.bringToFront();
+      await page.evaluate(() => {
+        if (!document.hidden) {
+          Object.defineProperty(document, "hidden", { configurable: true, value: true });
+          document.dispatchEvent(new Event("visibilitychange"));
+        }
+      });
+      await page.bringToFront();
+      await page.evaluate(() => {
+        if (Object.hasOwn(document, "hidden")) {
+          delete document.hidden;
+          document.dispatchEvent(new Event("visibilitychange"));
+        }
+      });
+      await other.close();
+      // Cached Next routes and the queue poll may still be reconnecting.
+      // A fixed bottom destination never needs server-rendered content.
+      const routeGate = Promise.withResolvers();
+      await page.route(/\/(?:authors|crawl|)\?.*_rsc=/, async (route) => {
+        await routeGate.promise;
+        await route.continue();
+      });
+      try {
+        await link(target).tap();
+        await expect(link(target)).toHaveAttribute("aria-current", "page");
+      } finally {
+        routeGate.resolve();
+        state.read.resolve();
+      }
+      await expect(page).toHaveURL(target === "主页" ? /\/\?collection=all$/ : /\/authors$/);
+      await expect(row(page, 1100)).toHaveCount(0);
+      await link("抓取管理").tap();
+      await expect(row(page, 1100)).toBeVisible();
+      await link("主页").tap();
+      await expect(link("主页")).toHaveAttribute("aria-current", "page");
+    });
+  }
+});
+
 
 test("查看作者再返回和切换主导航时，即使队列请求被阻塞也保留分类、页码、行和位置", async ({
   page,

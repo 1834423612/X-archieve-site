@@ -50,7 +50,7 @@ import {
   Loading,
   UnavailableReply,
 } from "./Shared";
-import MediaGrid from "./MediaGrid";
+import MediaGrid, { TimelineMedia } from "./MediaGrid";
 import PostPoll from "./PostPoll";
 
 const related =
@@ -754,7 +754,7 @@ function PostCard({
   detail = false,
   quote,
   tile,
-  videoFeed,
+  inFeed,
   connected,
   linkedAbove,
   directReply,
@@ -777,12 +777,6 @@ function PostCard({
     detail,
     replyCount,
   });
-  const clips = videoFeed && {
-    ...videoFeed,
-    actionsFor: (other, mode) => (
-      <ClipActions key={other.id} post={other} mode={mode} />
-    ),
-  };
   const avatar = author.id ? (
     <AuthorLink
       author={author}
@@ -912,7 +906,7 @@ function PostCard({
         post={post}
         actions={renderActions("stage")}
         sideActions={renderActions("panel")}
-        videoFeed={clips}
+        inFeed={inFeed}
         canBlock={Boolean(author.id)}
         inset={detail ? "detail" : "feed"}
       />
@@ -1011,7 +1005,7 @@ function PostCard({
             post={post}
             actions={renderActions("stage")}
             sideActions={renderActions("panel")}
-            videoFeed={clips}
+            inFeed={inFeed}
             canBlock={Boolean(author.id)}
             tile
           />
@@ -1183,30 +1177,39 @@ function FeedResults({
     return { posts, byId: new Map(posts.map((post) => [post.id, post])) };
   }, [first.data?.posts, extra, marks, removed, section]);
   const cursor = extra ? extra.nextCursor : first.data?.nextCursor;
+  const pending = useRef(null);
+  useEffect(() => () => pending.current?.abort(), []);
   const loadMore = useCallback(async () => {
-    if (!cursor || busy) return;
+    if (!cursor || busy || pending.current) return;
+    const controller = new AbortController();
+    pending.current = controller;
     setBusy(true);
     setMoreError("");
     try {
-      const response = await api(
-        endpoint +
-          (endpoint.includes("?") ? "&" : "?") +
-          "cursor=" +
-          encodeURIComponent(cursor) +
-          "&includeTotal=0",
-      );
+      const url = new URL(endpoint, location.origin);
+      url.searchParams.delete("limit");
+      url.searchParams.set("cursor", cursor);
+      url.searchParams.set("includeTotal", "0");
+      const response = await api(url.pathname + url.search, { signal: controller.signal });
+      if (controller.signal.aborted) return;
       setExtra((previous) => ({
         posts: [...(previous?.posts || []), ...response.posts],
         nextCursor: response.nextCursor,
       }));
     } catch (e) {
-      setMoreError(e.message);
+      if (!controller.signal.aborted) setMoreError(e.message);
     } finally {
-      setBusy(false);
+      pending.current = null;
+      if (!controller.signal.aborted) setBusy(false);
     }
   }, [endpoint, cursor, busy]);
   const videoFeed = useMemo(
-    () => ({ posts, hasMore: !!cursor, loadMore, busy, moreError }),
+    () => ({
+      posts, hasMore: !!cursor, loadMore, busy, moreError,
+      actionsFor: (other, mode) => (
+        <ClipActions key={other.id} post={other} mode={mode} />
+      ),
+    }),
     [posts, cursor, loadMore, busy, moreError],
   );
   if (first.error) return <ErrorBox text={first.error} retry={retry} />;
@@ -1262,15 +1265,17 @@ function FeedResults({
             : "divide-y divide-line border-b border-line bg-canvas empty:hidden"
         }
       >
-        {posts.map((p) => (
-          <FeedCard
-            tile={grid}
-            videoFeed={videoFeed}
-            quote={byId.get(p.quoteId)}
-            key={p.eventId || p.id}
-            post={p}
-          />
-        ))}
+        <TimelineMedia.Provider value={videoFeed}>
+          {posts.map((p) => (
+            <FeedCard
+              tile={grid}
+              inFeed
+              quote={byId.get(p.quoteId)}
+              key={p.eventId || p.id}
+              post={p}
+            />
+          ))}
+        </TimelineMedia.Provider>
       </div>
       {cursor && (
         <MorePosts key={cursor} load={loadMore} busy={busy} error={moreError} />
@@ -1281,12 +1286,12 @@ function FeedResults({
 
 const isGridMode = (value) => typeof value === "boolean";
 
-export function Feed({ section, id, filters, revision, retry }) {
+export function useFeedResource({ section, id, filters, revision }) {
   const path = section === "authors" ? authorUrl(id) : "/" + section;
   const endpoint = queryPath("/feed", {
     ...filters,
     owner: section === "authors" ? id : undefined,
-    author: filters.author?.replace(/^@/, ""),
+    author: filters.author?.replace(/^@(?![0-9]+$)/, ""),
     kind:
       section === "media"
         ? "media"
@@ -1294,10 +1299,26 @@ export function Feed({ section, id, filters, revision, retry }) {
           ? undefined
           : filters.kind,
     collection: { likes: "liked", bookmarks: "bookmarked" }[section],
+    // Keep the first paint small. Once there is real scroll intent, fetch
+    // deeper pages in the server's full batches without recounting.
+    limit: section === "authors"
+      ? (filters.kind === "article" ? 6 : filters.kind === "media" ? 24 : 12)
+      : !section ? 16 : undefined,
+    includeTotal: !section && !hasFilters(section, filters) ? "0" : undefined,
   });
   const cleanup = useInlineCleanup();
   const currentRevision = revision + (cleanup?.deleted.size ?? 0);
-  const first = useReadingResource(endpoint, currentRevision, true);
+  const enabled = section !== "authors" || Boolean(id);
+  const first = useReadingResource(enabled ? endpoint : null, currentRevision, true);
+  return { path, endpoint, first, currentRevision };
+}
+
+export function Feed(props) {
+  const resource = useFeedResource(props);
+  return <FeedView {...props} {...resource} />;
+}
+
+export function FeedView({ section, id, filters, retry, path, endpoint, first, currentRevision }) {
   const [count, setCount] = useState(null);
   const media =
     section === "media" || (section === "authors" && filters.kind === "media");

@@ -2,7 +2,7 @@
 
 import { useLayoutEffect, useRef, useState } from "react";
 import { api } from "./client";
-import { enterView, forgetThread, threadFreshMs } from "./reading-position";
+import { enterView, forgetProfile, forgetThread, threadFreshMs } from "./reading-position";
 
 // The archive sorts events, so a repost and its original are distinct rows.
 function rows(data) {
@@ -125,6 +125,13 @@ export function useReadingResource(path, revision, watch = false) {
             ),
           };
         }
+        // An empty, authorized result can also mean a grant was revoked.
+        // Old pages must not survive the refresh behind a "new posts" notice.
+        if (record.data?.posts?.length && data.posts?.length === 0 && !data.nextCursor) {
+          record.generation++;
+          if (view.endpoint === path) view.extra = null;
+          record.data = data;
+        }
         const notice = !force && changes(record.data, data);
         record.error = null;
         record.errorStatus = null;
@@ -142,10 +149,13 @@ export function useReadingResource(path, revision, watch = false) {
         }
         publish();
       } catch (error) {
-        const revoked = path.startsWith("/posts/") && [401, 403, 404, 410].includes(error.status);
+        const revoked = [401, 403, 404, 410].includes(error.status);
         if (!signal.aborted && (!record.data || revoked)) {
           if (revoked) {
-            forgetThread(path);
+            if (path.startsWith("/posts/")) forgetThread(path);
+            if (path.startsWith("/accounts/")) forgetProfile(path, record.data?.account?.id);
+            if (view.endpoint === path) view.extra = null;
+            record.generation++;
             delete record.preview;
             record.data = record.pending = record.notice = null;
           }
@@ -164,7 +174,7 @@ export function useReadingResource(path, revision, watch = false) {
     }
     function resume() {
       if (document.hidden) clearTimeout(timer);
-      else refresh();
+      else if (watch || !record.checked || Date.now() - record.checked >= 20000) refresh();
     }
     function captured({ detail }) {
       // Revalidate only the active surface. A list keeps its current cursor
@@ -189,9 +199,9 @@ export function useReadingResource(path, revision, watch = false) {
       });
     } else if (restored && path.startsWith("/accounts") && Date.now() - record.checked < 20000) {
       if (watch) timer = setTimeout(refresh, 45000);
-    } else refresh();
+    } else queueMicrotask(refresh);
     window.addEventListener("archive-captured", captured);
-    if (watch) {
+    if (watch || path.startsWith("/accounts/")) {
       window.addEventListener("focus", resume);
       document.addEventListener("visibilitychange", resume);
     }
