@@ -213,6 +213,35 @@ test("待补齐单列，接口记录区分空 500 和限流，窄屏保持可用
   ).toBeLessThanOrEqual(320);
 });
 
+test("号池显示本地同步数量，区分自动、手动和容量回退", async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 740 });
+  const settings = {
+    poolEnabled: true, poolWorkers: 30, poolRpm: 3750,
+    poolCapacity: { accounts: 5, workersAuto: true, rpmAuto: true, capped: false },
+  };
+  const main = await openCrawl(page, false, [], settings);
+  const refresh = main.getByRole("button", { name: "刷新抓取状态" });
+  await main.locator("summary").filter({ hasText: "双源" }).click();
+  await expect(main.getByText(/小号池已同步 5 个账号/)).toBeVisible();
+  await expect(main).toContainText("并发和每分钟请求上限自动调整");
+  await expect(main).toContainText("小号池并发上限 30 路");
+  settings.poolCapacity = { ...settings.poolCapacity, accounts: 7, capped: true };
+  settings.poolWorkers = 32;
+  settings.poolRpm = 5250;
+  await refresh.click();
+  await expect(main).toContainText("已达本机并发上限");
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(320);
+  settings.poolCapacity = { ...settings.poolCapacity, accounts: null, capped: false, workersAuto: false };
+  settings.poolRpm = 200;
+  await refresh.click();
+  await expect(main).toContainText("容量未同步");
+  await expect(main).toContainText("每分钟请求上限暂用保守值");
+  await expect(main).not.toContainText("已达本机并发上限");
+  settings.poolCapacity = null;
+  await refresh.click();
+  await expect(main).not.toContainText(/小号池已同步|容量未同步|自动调整/);
+});
+
 test("小号池只分担公开查询，独立显示运行、冷却和未启用", async ({ page }) => {
   await page.setViewportSize({ width: 320, height: 740 });
   const pool = "2099-06-12T15:10:00Z";

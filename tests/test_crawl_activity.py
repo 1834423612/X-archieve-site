@@ -266,6 +266,40 @@ class CrawlActivityTests(TestCase):
         self.assertEqual(data["mirrorCoolingUntil"], mirror)
         self.assertEqual(data["activity"]["nextQueuedAt"], self.now.isoformat())
 
+    def test_automatic_pool_limits_show_only_the_verified_local_totals(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        from worker import media_queue
+
+        marker = Path(self.enterContext(TemporaryDirectory())) / "capacity.json"
+        self.enterContext(patch.object(media_queue, "CAPACITY", marker))
+        self.enterContext(patch("worker.crawl.pool_client.enabled", return_value=True))
+        env = self.enterContext(patch.dict("os.environ", ARCHIVE_POOL_WORKERS="auto", ARCHIVE_POOL_RPM="auto"))
+        self.addCleanup(media_queue.pool_ceiling.cache_clear)
+
+        def inspect_marker(content):
+            marker.write_text(content)
+            media_queue.pool_ceiling.cache_clear()
+            info = self.dashboard()
+            return info["poolWorkers"], info["poolRpm"], info["poolCapacity"]
+
+        auto = {"accounts": 5, "workersAuto": True, "rpmAuto": True, "capped": False}
+        self.assertEqual(inspect_marker('{"accounts":5,"maxInFlight":30,"totalLimit":3750}'), (30, 3750, auto))
+        marker.unlink()
+        self.assertEqual(self.dashboard()["poolCapacity"], auto)
+        self.assertEqual(inspect_marker('{"accounts":7,"maxInFlight":42,"totalLimit":5250}'),
+                         (32, 5250, dict(auto, accounts=7, capped=True)))
+        self.assertEqual(inspect_marker('{"accounts":7,"maxInFlight":42,"totalLimit":5250,"token":"SECRET"}'),
+                         (2, 200, dict(auto, accounts=None)))
+        env["ARCHIVE_POOL_WORKERS"] = "9"
+        self.assertEqual(inspect_marker('{"accounts":5,"maxInFlight":30,"totalLimit":3750}'),
+                         (9, 3750, dict(auto, workersAuto=False)))
+        with patch("worker.crawl.pool_client.enabled", return_value=False):
+            self.assertIsNone(self.dashboard()["poolCapacity"])
+        env["ARCHIVE_POOL_RPM"] = "450"
+        self.assertIsNone(self.dashboard()["poolCapacity"])
+
     @patch("worker.crawl.pool_client.enabled", return_value=True)
     def test_pool_is_a_public_lease_not_a_permanent_source(self, enabled):
         self.status("26")

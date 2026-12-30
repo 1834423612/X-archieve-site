@@ -38,7 +38,7 @@ def request_rpm():
     # The Worker additionally charges every internal upstream lookup.
     rpm = os.getenv("ARCHIVE_POOL_RPM", "200")
     if rpm == "auto":
-        return pool_ceiling()[1]
+        return pool_ceiling().rpm
     return int(rpm) if re.fullmatch(r"[1-9][0-9]{0,5}", rpm) else 200
 
 

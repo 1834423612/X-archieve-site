@@ -8,6 +8,7 @@ from functools import cache
 from pathlib import Path
 from threading import BoundedSemaphore, Lock
 from time import monotonic
+from typing import NamedTuple
 
 # Stage requests don't need a database connection. Only allow this many
 # simultaneous claims/publications, even when the Worker window is larger.
@@ -16,10 +17,16 @@ MAX_POOL_WORKERS = 32
 CAPACITY = Path(__file__).resolve().parents[1] / ".state" / "fx-pool" / "capacity.json"
 
 
+class PoolCeiling(NamedTuple):
+    workers: int
+    rpm: int
+    accounts: int | None
+
+
 @cache
 def pool_ceiling():
     """Load only the local CLI's verified counts, once per process. Never contact the Worker here."""
-    fallback = 2, 200
+    fallback = PoolCeiling(2, 200, None)
     try:
         if CAPACITY.parent.is_symlink() or CAPACITY.parent.parent.is_symlink():
             return fallback
@@ -36,10 +43,25 @@ def pool_ceiling():
         count = data["accounts"]
         limits = data["maxInFlight"], data["totalLimit"]
         if limits in ((count*6, count*750), (count*3, count*250)):
-            return limits
+            return PoolCeiling(*limits, count)
     except (OSError, ValueError, RecursionError):
         pass
     return fallback
+
+
+def pool_capacity():
+    """Report the same local snapshot as admission. Never read remote status on page views."""
+    workers = os.getenv("ARCHIVE_POOL_WORKERS") == "auto"
+    rpm = os.getenv("ARCHIVE_POOL_RPM") == "auto"
+    if not (workers or rpm):
+        return None
+    ceiling = pool_ceiling()
+    return {
+        "accounts": ceiling.accounts,
+        "workersAuto": workers,
+        "rpmAuto": rpm,
+        "capped": workers and ceiling.workers > MAX_POOL_WORKERS,
+    }
 
 
 def media_session_limit():
@@ -60,7 +82,7 @@ def source_workers():
 
 def pool_workers():
     raw = os.getenv("ARCHIVE_POOL_WORKERS", "2")
-    workers = pool_ceiling()[0] if raw == "auto" else int(raw)
+    workers = pool_ceiling().workers if raw == "auto" else int(raw)
     return max(1, min(MAX_POOL_WORKERS, workers))
 
 

@@ -28,6 +28,25 @@ class PoolClaimTests(TestCase):
     def take(self):
         return jobs.claim(self.db, lane="pool")
 
+    def test_internal_error_reports_only_worker_locations_and_keeps_the_real_retry(self):
+        from contextlib import nullcontext
+
+        self.status("428545177")
+        job = self.take()
+        self.enterContext(patch("worker.jobs._take_job", return_value=(job, None)))
+        self.enterContext(patch("worker.jobs.connect", return_value=nullcontext(self.db)))
+        self.enterContext(patch("worker.jobs._page_pipeline", return_value=nullcontext()))
+        self.enterContext(patch("worker.jobs.process", side_effect=TypeError("secret-token\\nBearer SECRET")))
+        with self.assertLogs("worker.jobs", level="WARNING") as logs:
+            self.assertTrue(jobs.tick(lane="pool"))
+        self.assertEqual(len(logs.records), 1)
+        record = logs.records[0]
+        self.assertIsNone(record.exc_info)
+        self.assertRegex(record.getMessage(), r"^Job [0-9]+ TypeError at worker\.jobs:[0-9]+$")
+        result = self.db.execute("SELECT state,last_error_code,attempts FROM jobs WHERE job_id=%s",
+                                 (job["job_id"],)).fetchone()
+        self.assertEqual(result, {"state": "ready", "last_error_code": "TypeError", "attempts": 1})
+
     def test_pool_history_is_materialized_once_per_claim(self):
         class Trace:
             def execute(inner, stmt, args=()):
@@ -90,6 +109,26 @@ class PoolClaimTests(TestCase):
         self.assertEqual(len(jobs.claim(self.db, lane="pool", pool_slots=12)), 1)
         self.db.execute("UPDATE provider_cooldowns SET retry_at=now()-interval '1 minute'")
         self.assertEqual(len(jobs.claim(self.db, lane="pool", pool_slots=12)), 12)
+
+    def test_busy_route_reopens_in_steps_without_bursting_or_holding_other_routes(self):
+        for pid in range(1000, 1047):
+            self.status(str(pid))
+        for pid in range(1050, 1055):
+            self.status(str(pid), capturePolicy={"comments": False})
+        self.db.execute("""INSERT INTO provider_cooldowns VALUES
+            ('fxembed_pool:pace:conversation',now()-interval '16 seconds'),
+            ('fxembed_pool:conversation',now()-interval '26 seconds')""")
+        batch = jobs.claim(self.db, lane="pool", pool_slots=32)
+        self.assertEqual(sum("capturePolicy" in j["payload"] for j in batch), 5)
+        self.assertEqual(len(batch), 7)
+        self.assertIsNone(self.take())
+        self.assertEqual(jobs.claim(self.db, lane="pool", pool_slots=32), [])
+        self.db.execute("UPDATE provider_cooldowns SET retry_at=now()-interval '32 seconds'")
+        self.assertEqual(len(jobs.claim(self.db, lane="pool", pool_slots=32)), 2)
+        self.assertIsNone(self.take())
+        self.assertIsNotNone(jobs.claim(self.db, lane="source"))
+        self.db.execute("UPDATE provider_cooldowns SET retry_at=now()-interval '46 seconds'")
+        self.assertEqual(len(jobs.claim(self.db, lane="pool", pool_slots=32)), 32)
 
     def test_expired_route_limits_recover_independently_in_the_same_batch(self):
         for uid in range(81, 86):

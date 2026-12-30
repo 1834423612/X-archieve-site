@@ -40,7 +40,7 @@ OPERATION = """CASE WHEN subject.stage='profile' THEN 'profile'
         WHEN jobs.payload->'capturePolicy'->'comments'='false'::jsonb THEN 'status'
         ELSE 'conversation' END
     ELSE subject.route END"""
-CLAIM = admitted(OPERATION) + f" AND ({OPERATION}) NOT IN (SELECT route FROM recovering_busy)"
+CLAIM = admitted(OPERATION) + f" AND ({OPERATION}) NOT IN (SELECT route FROM recovery_slots WHERE slots<=0)"
 
 
 def ticket(alias, *, wall=False):

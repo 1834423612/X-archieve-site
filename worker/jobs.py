@@ -2733,6 +2733,22 @@ def _page_pipeline(db):
         db.commit()
 
 
+def _report_internal_error(job_id, exc):
+    # Log code locations, never exception messages, request arguments,
+    # filenames, credentials or locals. Upstream failures have their own metrics.
+    if type(exc) not in (TypeError, KeyError, IndexError, AttributeError, AssertionError, UnboundLocalError):
+        return
+    sites = []
+    tb = exc.__traceback__
+    while tb is not None:
+        module = tb.tb_frame.f_globals.get("__name__")
+        if isinstance(module, str) and module.startswith("worker.") and module[7:].isidentifier():
+            sites.append(f"{module}:{tb.tb_lineno}")
+        tb = tb.tb_next
+    if sites and type(job_id) is int:
+        logging.getLogger(__name__).warning("Job %d %s at %s", job_id, type(exc).__name__, " > ".join(sites[-6:]))
+
+
 def tick(*, lane="all", stopped=None, window=None, allow_recovery=True):
     job = failure = None
     edge = lane == "download" and edge_media.configured()
@@ -2769,6 +2785,7 @@ def tick(*, lane="all", stopped=None, window=None, allow_recovery=True):
         except (LostLease, OperationalError):
             raise
         except Exception as exc:
+            _report_internal_error(job.get("job_id"), exc)
             if window and isinstance(exc, edge_media.EdgeError) and exc.retryable:
                 if exc.code == "edge_resource_limit" and not exc.retry_after:
                     window.resource_limit()

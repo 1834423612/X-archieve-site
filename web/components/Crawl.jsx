@@ -43,6 +43,23 @@ const empty = {
   targets: "还没有同步账号",
 };
 
+function PoolCapacity({ capacity }) {
+  if (!capacity) return null;
+  const { accounts, workersAuto, rpmAuto, capped } = capacity;
+  const setting = workersAuto && rpmAuto
+    ? "并发和每分钟请求上限"
+    : workersAuto ? "并发上限" : "每分钟请求上限";
+  if (!accounts) {
+    return <p>小号池容量未同步，{setting}暂用保守值。</p>;
+  }
+  return (
+    <p>
+      小号池已同步 <strong className="font-semibold">{accounts}</strong> 个账号，
+      {setting}自动调整{capped && "，已达本机并发上限"}。
+    </p>
+  );
+}
+
 function SourceLimits({ data }) {
   const { sourceWorkers, poolEnabled, poolWorkers, poolRpm, officialInterval } = data;
   const limits = [
@@ -58,6 +75,7 @@ function SourceLimits({ data }) {
   ].filter(Boolean);
   return (
     <>
+      {poolEnabled && <PoolCapacity capacity={data.poolCapacity} />}
       {limits.length > 0 && <p>{limits.join("，")}。</p>}
       {intervals.length > 0 ? (
         <p>FxEmbed {intervals.join("，")}。剩余额度偏低时自动放慢。</p>

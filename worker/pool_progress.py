@@ -14,20 +14,24 @@ def batch_candidates(eligible, order, slots):
     return sql.SQL("""ranked AS (
         SELECT jobs.job_id, jobs.xmin AS revision, subject.uid, subject.handle,
                jobs.payload->>'id' AS pid, jobs.payload->>'scope' AS scope,
-               CASE WHEN ({op}) IN (SELECT route FROM recovering) THEN ({op}) END AS probe,
+               ({op}) AS operation,
                row_number() OVER (ORDER BY {}) AS pos {}
     ), firsts AS (
         SELECT *, min(pos) OVER (PARTITION BY uid) AS by_uid,
                   min(pos) OVER (PARTITION BY handle) AS by_handle,
                   min(pos) OVER (PARTITION BY pid) AS by_post,
-                  min(pos) OVER (PARTITION BY scope) AS by_scope,
-                  min(pos) OVER (PARTITION BY probe) AS by_probe
+                  min(pos) OVER (PARTITION BY scope) AS by_scope
         FROM ranked
+    ), independent AS (
+        SELECT job_id,revision,pos,operation,
+               row_number() OVER (PARTITION BY operation ORDER BY pos) AS position
+        FROM firsts
+        WHERE (uid IS NULL OR pos=by_uid) AND (handle IS NULL OR pos=by_handle)
+          AND (pid IS NULL OR pos=by_post) AND (scope IS NULL OR pos=by_scope)
     ), candidate AS (
-        SELECT jobs.job_id FROM firsts f JOIN jobs ON jobs.job_id=f.job_id AND jobs.xmin=f.revision
-        WHERE (f.probe IS NULL OR f.pos=f.by_probe)
-          AND (f.uid IS NULL OR f.pos=f.by_uid) AND (f.handle IS NULL OR f.pos=f.by_handle)
-          AND (f.pid IS NULL OR f.pos=f.by_post) AND (f.scope IS NULL OR f.pos=f.by_scope)
+        SELECT jobs.job_id FROM independent f JOIN jobs ON jobs.job_id=f.job_id AND jobs.xmin=f.revision
+        LEFT JOIN recovery_slots r ON r.route=f.operation
+        WHERE r.slots IS NULL OR f.position<=r.slots
         ORDER BY f.pos FOR UPDATE OF jobs SKIP LOCKED LIMIT {})""").format(order, eligible, sql.Literal(slots), op=sql.SQL(pool_limits.OPERATION))
 
 
@@ -108,17 +112,26 @@ RECENT = sql.SQL("""recent AS MATERIALIZED (
 # As the clock crosses a quota deadline, all free readers otherwise wake
 # together and reserve the same operation. A real lease under the existing
 # ownership lock is the probe. It expires or finishes like any other lease.
-# Keep a short ramp while the two slots may become ready at different times.
+# Don't wake every reader at once when the first probe window ends.
+# Charge existing live leases and new picks against the same route budget.
 RECENT += sql.SQL("""recovering AS MATERIALIZED (
-    SELECT DISTINCT split_part(provider, ':', -1) AS route
+    SELECT split_part(provider, ':', -1) AS route,
+           CASE WHEN max(retry_at)>=now()-interval '15 seconds' THEN 1
+                WHEN max(retry_at)>=now()-interval '30 seconds' THEN 2
+                ELSE 4 END AS capacity
     FROM provider_cooldowns WHERE starts_with(provider, 'fxembed_pool:')
-      AND retry_at BETWEEN now()-interval '15 seconds' AND now()
+      AND retry_at BETWEEN now()-interval '45 seconds' AND now()
+    GROUP BY 1
 ), recovering_busy AS MATERIALIZED (
-    SELECT DISTINCT ({op}) AS route FROM jobs {subject}
+    SELECT ({op}) AS route, count(*) AS active FROM jobs {subject}
     WHERE jobs.state='leased' AND jobs.lease_until>clock_timestamp()
       AND starts_with(jobs.lease_owner,'pool-')
       AND jobs.job_type IN ('timeline','status')
       AND ({op}) IN (SELECT route FROM recovering)
+    GROUP BY 1
+), recovery_slots AS MATERIALIZED (
+    SELECT route, capacity-coalesce(active,0) AS slots
+    FROM recovering LEFT JOIN recovering_busy USING (route)
 ), """).format(op=sql.SQL(pool_limits.OPERATION), subject=_SUBJECT)
 
 # A local transport backoff can use another endpoint. Explicit provider waits

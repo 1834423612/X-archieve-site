@@ -872,6 +872,7 @@ def dashboard(db, args, *, private=None):
         "timelineRequests": source_diagnostics.recent()[:16],
         "officialInterval": sources.public_interval(True),
         "sourceWorkers": media_queue.source_workers(),
+        "poolCapacity": media_queue.pool_capacity() if pool_enabled else None,
         "poolWorkers": media_queue.pool_workers() if pool_enabled else 0,
         "poolRpm": pool_client.request_rpm() if pool_enabled else 0,
         "mirrorInterval": sources.public_interval(False) if mirror_enabled else None,
