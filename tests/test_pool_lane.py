@@ -1090,6 +1090,39 @@ class PoolLane(TestCase):
         ).fetchone()
         self.assertEqual(final, {"reply_count": 2, "reply_state": "endpoint_exhausted"})
 
+    def test_pool_rejected_replies_keep_only_category_before_handoff(self):
+        task = self.status()
+        self.transport.return_value = {"status": POST, "replies": ["rejected-extra-content"]}
+        with self.assertRaises(sources.SourceError) as caught:
+            self.run_lease(task)
+        self.assertEqual(caught.exception.code, "invalid_response")
+        jobs.handle_failure(self.db, task, caught.exception)
+        self.assertIsNone(jobs.claim(self.db, lane="pool"))
+        normal = jobs.claim(self.db, lane="source")
+        self.assertEqual(normal["job_id"], task["job_id"])
+        self.assertEqual(normal["attempts"], 1)
+        self.assertEqual(normal["payload"]["pool"], {"status": True, "paged": True, "issue": "invalid_replies"})
+        self.assertNotIn("rejected-extra-content", str(normal["payload"]))
+        self.assertFalse(self.db.execute("SELECT 1 FROM posts").fetchone())
+
+    def test_pool_missing_root_is_distinct_from_transport_wait(self):
+        task = self.status()
+        self.transport.return_value = {"status": {**POST, "id": "31"}, "replies": []}
+        with self.assertRaises(sources.SourceError) as caught:
+            self.run_lease(task)
+        jobs.handle_failure(self.db, task, caught.exception)
+        saved = jobs.claim(self.db, lane="source")["payload"]["pool"]
+        self.assertEqual(saved["issue"], "status_unavailable")
+        self.assertNotIn("missing", saved)
+        self.assertNotIn("31", str(saved))
+
+    def test_pool_unknown_conversation_issue_is_never_stored_verbatim(self):
+        task = self.status()
+        error = sources.SourceError("rejected-extra-content", "untrusted-category")
+        jobs.handle_failure(self.db, task, error)
+        saved = jobs.claim(self.db, lane="source")["payload"]["pool"]
+        self.assertEqual(saved, {"status": True, "paged": True, "issue": "conversation_unavailable"})
+
     def test_transient_failure_gives_job_back_without_any_charge_or_second_pool_call(self):
         task = self.status()
         jobs.handle_failure(self.db, task, UpstreamError(502))

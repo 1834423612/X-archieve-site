@@ -2199,6 +2199,14 @@ def return_pool_lease(db, j, exc):
             p["pool"]["issue"] = reason if reason in (
                 "invalid_cursor", "invalid_response", "pool_mixed", "timeline_owner_mismatch", "partial_page"
             ) else "listing_unavailable"
+        if phase == "status" and isinstance(exc, SourceError):
+            # Retain only a fixed category in the existing handoff write. An
+            # unusable payload is not evidence that the original post is gone.
+            reason = exc.issue or exc.code
+            p["pool"]["issue"] = reason if reason in (
+                "invalid_cursor", "invalid_response", "invalid_root", "invalid_replies",
+                "pool_mixed", "status_unavailable",
+            ) else "conversation_unavailable"
         if (phase == "status" and p.get("replyQueue") and status == 404 and not delay
                 and not getattr(exc, "pool_blocked", False)):
             p["pool"]["missing"] = True

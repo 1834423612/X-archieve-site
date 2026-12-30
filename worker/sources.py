@@ -35,10 +35,12 @@ from .source_policy import access_refused, can_switch, status_routes, timeline_r
 
 
 class SourceError(ValueError):
-    def __init__(self, message, code="source_unavailable", *, retryable=False):
+    def __init__(self, message, code="source_unavailable", *, retryable=False, issue=None):
         super().__init__(message)
         self.code = code
         self.retryable = retryable
+        # Diagnostics only. Retry, access checks and handoff use the original code.
+        self.issue = issue
 
 
 def can_try_alternative(exc):
@@ -1093,7 +1095,7 @@ def _parse_status(data, origin, path, key, target, params, *, pool_continuation=
         for item in items:
             normalize(item)
     except PARSE_ERRORS as exc:
-        raise SourceError("Invalid provider record", "invalid_response", retryable=True) from exc
+        raise SourceError("Invalid provider record", "invalid_response", retryable=True, issue="invalid_root") from exc
     if not items:
         raise SourceError("Requested post unavailable", "status_unavailable", retryable=True)
     root = items[0]
@@ -1181,7 +1183,7 @@ def _primary_conversation(target, cursor, conversation):
     if replies is not None and (
         not isinstance(replies, list) or any(not isinstance(row, dict) for row in replies)
     ):
-        raise SourceError("Invalid pool replies", "invalid_response", retryable=True)
+        raise SourceError("Invalid pool replies", "invalid_response", retryable=True, issue="invalid_replies")
     return _pool_status_page(data, items, conversation, "fxembed-v2-conversation", page=cursor)
 
 
