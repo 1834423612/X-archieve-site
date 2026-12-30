@@ -96,7 +96,10 @@ def advance(saved, uid, route, items, token, added, budget, *, known_page=False)
         not valid_ticket(token) or repeated or token == saved.get("next")
         or (known_page and saved.get("knownPage")) or (route == "articles" and (not events or known_page))
     ):
-        return {**state, "listing": True}
+        outcome = "replayed" if repeated or (token and token == saved.get("next")) else (
+            "end" if token is None else "unconfirmed"
+        )
+        return {**state, "listing": True, "outcome": outcome}
     if known_page:
         state["knownPage"] = True
     state.update(next=token, seen=[*prior[-63:], signature], empty=not events)
@@ -167,6 +170,48 @@ def verified_tail(previous, current, items, token):
     )
 
 
+def checkpoint_coverage(payload, previous, current, items, token, *, first_page, ends):
+    """Prove overlap with this exact issuer checkpoint, never convert its cursor."""
+    history = payload.get("pageHistory")
+    if not history:
+        return None
+    # A partial, interrupted or pre-upgrade walk cannot certify even a
+    # plausible last page. verified_tail carries continuity across empty gaps.
+    if previous.get("pages") and not (previous.get("next") and "walkData" in previous):
+        return None
+    terminal = verified_tail(previous, current, items, token)
+    route = current["route"]
+    head = payload.get("listingHeads", {}).get(route)
+    if (first_page and head and route == payload.get("headRoute")
+            and payload.get("recent") and payload.get("matchedAnchors") and payload.get("anchors") == []):
+        # The previous head was already reached by the issuer. Require a
+        # second, distinct page here too. Never move the live account head
+        # on behalf of a detached job.
+        if previous.get("pages") and previous.get("matchedHead") != head:
+            return None
+        if recent_head(previous, current, items, token, head, matched=True, terminal=terminal):
+            return "recent_scan"
+        if current.get("recentHead"):
+            current["matchedHead"] = head
+    # A new post can shift every page boundary. The indexed time lookup
+    # only identifies candidates. Require the exact two distinct event IDs,
+    # never just an overlapping date range or a count of duplicate posts.
+    events = {r.get("eventId") or r["id"] for r in items if not r.get("_context")}
+    boundaries = False
+    if ends and len(set(ends)) == 2:
+        witness = [history[-1], *ends]
+        if not previous.get("pages") or previous.get("checkpoint") == witness:
+            remaining = set(previous.get("missingEnds", ends)) - events
+            boundaries = not remaining
+            if current.get("next"):
+                current.update(checkpoint=witness, missingEnds=sorted(remaining))
+    if not terminal or not previous.get("pages"):
+        return None
+    if boundaries or history[-1] in previous.get("seen", ()) or (events and history[-1] == digest(sorted(events))):
+        return "endpoint_exhausted"
+    return None
+
+
 def conversation_page(saved, post, ranking):
     if saved.get("post") == post and saved.get("ranking") == ranking and valid_ticket(saved.get("next")):
         return PoolPage(post, ranking, saved["next"])
@@ -201,4 +246,6 @@ def interrupted(saved, stage, transient, limited):
             return state
     for key in ("next", "retryAt", "seen", "empty", "traversed"):
         state.pop(key, None)
+    if stage == "listing":
+        state["outcome"] = "interrupted"
     return {**state, stage: True}

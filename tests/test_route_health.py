@@ -391,14 +391,33 @@ class RouteHealthTests(TestCase):
             self.assertEqual(other["payload"]["anchorUserId"], "12")
             self.assertIsNone(jobs.claim(self.db, lane="source"))
 
-    def test_concurrent_probe_wait_does_not_freeze_a_page_after_recovery(self):
+    def test_only_one_lease_enters_expired_route_while_other_reads_keep_moving(self):
         self.outage()
         self.db.execute("UPDATE timeline_health SET retry_at=now()-interval '1 second'")
+        for uid in range(20, 51):
+            self.checkpoint(str(uid))
+        probe = jobs.claim(self.db, lane="source")
+        self.assertIsNotNone(probe)
+        # The probe has not left the scheduler yet. Other slots should still
+        # be available for independent heads, media and unrelated readers.
+        self.checkpoint("81", page=False)
+        self.checkpoint("82", route="media")
+        others = [jobs.claim(self.db, lane=lane) for lane in ("source", "archive")]
+        self.assertEqual({row["payload"]["anchorUserId"] for row in others}, {"81", "82"})
+        self.assertIsNone(jobs.claim(self.db, lane="source"))
+        self.assertEqual(self.db.execute("SELECT sum(attempts) n FROM jobs").fetchone()["n"], 3)
+        jobs.process(self.db, probe)
+        self.assertIsNotNone(jobs.claim(self.db, lane="source"))
+
+    def test_concurrent_probe_wait_does_not_freeze_a_page_after_recovery(self):
         self.checkpoint("21")
         self.checkpoint("22")
-        # Two distinct owners were leased before either reached transport.
+        # An outage can start after both jobs were leased. The second
+        # transport fence must still protect the single recovery probe.
         probe = jobs.claim(self.db, lane="source")
         other = jobs.claim(self.db, lane="source")
+        self.outage()
+        self.db.execute("UPDATE timeline_health SET retry_at=now()-interval '1 second'")
         self.transport.reset_mock()
         with route_health.watch(False, "statuses", "token-21", "id:21"):
             with self.assertRaises(route_health.Cooling) as wait:

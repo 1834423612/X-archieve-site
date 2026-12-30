@@ -23,6 +23,7 @@ class SourceWakeup(TestCase):
         self.enterContext(patch.object(jobs, "_pool_idle_until", 0))
         self.enterContext(patch.object(jobs, "_next_schedule", 0))
         self.enterContext(patch.object(jobs, "monotonic", return_value=1234))
+        self.schedule = jobs.schedule
         self.enterContext(patch.object(jobs, "schedule", return_value=None))
         self.enterContext(patch.object(jobs, "_maintenance_due", return_value=False))
         self.enterContext(patch.object(jobs.queue_metrics, "flush"))
@@ -42,6 +43,121 @@ class SourceWakeup(TestCase):
             self.take("source")
             jobs.schedule.assert_called_once()
         queue_wakeup.exhausted(queue_wakeup.generation())
+
+    def test_timer_shares_new_heads_with_idle_pool_and_wakes_it_before_poll_expiry(self):
+        from contextlib import nullcontext
+
+        from worker.database import connect
+
+        with (
+            connect() as db,
+            patch.object(jobs, "connect", return_value=nullcontext(db)),
+            patch.object(jobs, "schedule", self.schedule),
+            patch.object(jobs.pool_client, "enabled", return_value=True),
+            patch.object(jobs.reply_queue, "dispatch", return_value=None),
+            queue_wakeup.available("pool"),
+            queue_wakeup.available("pool"),
+        ):
+            db.execute("""INSERT INTO targets(handle,source,state,user_id,next_sync)
+                          SELECT 'timer'||i,'fxembed','waiting',i::text,now() FROM generate_series(1,4) i""")
+            # A pool miss just happened. The scheduler sees the next four
+            # timers in its own transaction, ahead of all other readers.
+            self.assertIsNone(self.take("pool"))
+            self.assertIsNotNone(self.take("source"))
+            self.assertIsNotNone(self.take("source"))
+            self.assertIsNone(self.take("source"))
+            self.assertIsNotNone(self.take("pool"))
+            self.assertIsNotNone(self.take("pool"))
+            self.assertIsNone(self.take("source"))
+            self.assertEqual(db.execute("""SELECT count(DISTINCT payload->>'handle') n FROM jobs
+                WHERE state='leased'""").fetchone()["n"], 4)
+            db.rollback()
+
+    def test_timer_does_not_let_first_pool_batch_take_every_new_account(self):
+        from contextlib import nullcontext
+
+        from worker.database import connect
+
+        with (
+            connect() as db,
+            patch.object(jobs, "connect", return_value=nullcontext(db)),
+            patch.object(jobs, "schedule", self.schedule),
+            patch.object(jobs.pool_client, "enabled", return_value=True),
+            patch.object(jobs.reply_queue, "dispatch", return_value=None),
+            queue_wakeup.available("pool"),
+            queue_wakeup.available("pool"),
+        ):
+            db.execute("""INSERT INTO targets(handle,source,state,user_id,next_sync)
+                          SELECT 'timer'||i,'fxembed','waiting',i::text,now() FROM generate_series(1,4) i""")
+            self.assertIsNotNone(self.take("source"))
+            batch = jobs.claim(db, lane="pool", pool_slots=12)
+            self.assertEqual(len(batch), 2)
+            self.assertIsNotNone(self.take("source"))
+            self.assertFalse(db.execute("SELECT FROM jobs WHERE payload ? 'timerTurn'").fetchone())
+            db.rollback()
+
+    def test_timer_yields_a_cold_preferred_head_then_releases_if_the_pool_cannot_use_it(self):
+        from contextlib import nullcontext
+
+        from worker.database import connect
+
+        for gated in (False, True):
+            with (
+                self.subTest(gated=gated),
+                connect() as db,
+                patch.object(jobs, "connect", return_value=nullcontext(db)),
+                patch.object(jobs, "schedule", self.schedule),
+                patch.object(jobs.pool_client, "enabled", return_value=True),
+                patch.object(jobs.reply_queue, "dispatch", return_value=None),
+                patch.object(jobs, "_next_schedule", 0),
+                patch.object(jobs, "_source_idle", None),
+                queue_wakeup.available("pool"),
+            ):
+                db.execute("""INSERT INTO targets(handle,source,state,user_id,next_sync)
+                              VALUES ('cold','fxembed','waiting','33',now())""")
+                db.execute("""INSERT INTO timeline_health(source,route,pagination,level,retry_at)
+                    VALUES ('official','replies',false,4,now()+interval '5 minutes')""")
+                self.assertIsNone(self.take("source"))
+                if gated:
+                    # Pool cooldown received after the scheduler committed.
+                    db.execute("INSERT INTO provider_cooldowns VALUES ('fxembed_pool:replies',now()+interval '2 minutes')")
+                    self.assertIsNone(self.take("pool"))
+                    self.assertIsNotNone(self.take("source"))
+                else:
+                    self.assertEqual(self.take("pool")["payload"]["handle"], "cold")
+                db.rollback()
+
+    def test_timer_hint_never_blocks_manual_or_expired_work_or_a_late_cooldown(self):
+        from worker.database import connect
+
+        with (connect() as db, patch.object(jobs.pool_client, "enabled", return_value=True),
+              patch.object(jobs.reply_queue, "dispatch", return_value=None)):
+            for state in ("manual", "expired", "paced", "direct_cold", "busy"):
+                with self.subTest(state=state), db.transaction(force_rollback=True):
+                    db.execute("""INSERT INTO targets(handle,source,state,user_id,next_sync)
+                                  VALUES ('timer','fxembed','waiting','33',now())""")
+                    timers = []
+                    if state == "busy":
+                        self.schedule(db, maintenance=False, timers=timers)
+                        self.assertFalse(db.execute("SELECT FROM jobs WHERE payload ? 'timerTurn'").fetchone())
+                    else:
+                        with queue_wakeup.available("pool"), patch.object(queue_wakeup, "_pool_turn", state != "direct_cold"):
+                            self.schedule(db, maintenance=False, timers=timers)
+                    self.assertEqual(len(timers), 1)
+                    if state == "manual":
+                        db.execute("""UPDATE jobs SET payload=payload||'{"forceNext":"single"}'::jsonb""")
+                    if state == "expired":
+                        db.execute("UPDATE jobs SET created_at=now()-interval '2 seconds'")
+                    if state in ("paced", "direct_cold"):
+                        provider = "fxembed_pool:pace:replies" if state == "paced" else "fxembed"
+                        db.execute("INSERT INTO provider_cooldowns VALUES (%s,now()+interval '60 seconds')", (provider,))
+                    if state == "direct_cold":
+                        task, = jobs.claim(db, lane="pool", pool_slots=12)
+                    else:
+                        task = jobs.claim(db, lane="source", share_timers=True)
+                    self.assertIsNotNone(task)
+                    self.assertNotIn("timerTurn", task["payload"])
+                    self.assertNotIn("forceNext", task["payload"])
 
     def test_background_wave_wakes_readers_without_simulating_a_submission(self):
         queue_wakeup.exhausted(queue_wakeup.generation())

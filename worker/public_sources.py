@@ -133,6 +133,25 @@ def alternate(lane):
     return history, health_join, health_rank, due, provider, extra
 
 
+def timer_turn(lane):
+    """Bound the first look to one second. All admission and subject gates still apply.
+
+    A second claimant can be waiting on the DB lock before timers commit.
+    Put the hint on the new row, never on the process that happens to wake
+    first. A new lease consumes it atomically, even on an interrupted read.
+    """
+    if lane == "pool":
+        return sql.SQL(""" AND CASE WHEN jobs.payload->>'timerTurn'='official'
+                AND NOT jobs.payload ? 'forceNext' AND jobs.created_at>clock_timestamp()-interval '1 second' THEN
+            EXISTS (SELECT FROM provider_cooldowns WHERE provider='fxembed' AND retry_at>now())
+            OR EXISTS (SELECT FROM timeline_health WHERE source='official' AND route=subject.route
+                          AND NOT pagination AND retry_at>now()) ELSE true END""")
+    return sql.SQL(""" AND CASE WHEN jobs.payload->>'timerTurn' IN ('profile','statuses','replies')
+            AND NOT jobs.payload ? 'forceNext' AND jobs.created_at>clock_timestamp()-interval '1 second' THEN
+        EXISTS (SELECT FROM provider_cooldowns WHERE provider='fxembed_pool' AND retry_at>now())
+        OR NOT (""" + pool_limits.admitted("jobs.payload->>'timerTurn'") + ") ELSE true END")
+
+
 def eligible(lane, due, provider):
     from . import source_review
 

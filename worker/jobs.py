@@ -128,7 +128,7 @@ _LANES = {
 
 
 def claim(db, *, lane="all", allow_recovery=True, shared_claim=False, prefer_articles=False,
-          pool_slots=None):
+          pool_slots=None, share_timers=False):
     if pool_slots is not None and (lane != "pool" or not 1 <= pool_slots <= MAX_POOL_WORKERS):
         raise ValueError("Invalid pool claim size")
     jobs = _LANES[lane]
@@ -151,7 +151,7 @@ def claim(db, *, lane="all", allow_recovery=True, shared_claim=False, prefer_art
         # Resolve the handful of active leases once, not once per pair of
         # candidate and active job. Use the same precedence as public_job_owner.
         active = sql.SQL("""active AS MATERIALIZED (
-            SELECT job_id,payload,public_job_owner(payload) AS uid FROM jobs
+            SELECT job_id,job_type,lease_owner,payload,public_job_owner(payload) AS uid FROM jobs
             WHERE state='leased' AND lease_until>clock_timestamp()
               AND job_type IN ('status','timeline','window','poll_refresh')), """)
         jobs += sql.SQL(""" AND NOT EXISTS (
@@ -177,8 +177,12 @@ def claim(db, *, lane="all", allow_recovery=True, shared_claim=False, prefer_art
         history, health_join, health_rank, due, provider, extra = public_sources.alternate(lane)
         active += history
         jobs += extra
+        if pool_slots is not None:
+            jobs += public_sources.timer_turn(lane)
     elif lane in ("source", "archive", "all"):
         jobs += mirror_progress.AVAILABLE
+        if share_timers:
+            jobs += public_sources.timer_turn(lane)
         if pool_client.enabled():
             jobs += pool_transfer.available()
         if secondary_origin():
@@ -194,7 +198,18 @@ def claim(db, *, lane="all", allow_recovery=True, shared_claim=False, prefer_art
             AND h.pagination=EXISTS (SELECT FROM source_progress sp
                 WHERE sp.scope=coalesce(jobs.payload->>'scope',jobs.job_id::text)||':fxembed'
                 AND sp.cursor IS NOT NULL)""")
-        jobs += sql.SQL(" AND (h.retry_at IS NULL OR h.retry_at<=now())")
+        # The I/O probe is fenced in route_health, but several readers can
+        # win distinct jobs before the first one reaches that fence. Reserve
+        # the recovering route with its real lease under the ownership lock.
+        # No separate marker to clean up on rollback, restart or lease expiry.
+        jobs += sql.SQL(""" AND (h.retry_at IS NULL OR (h.retry_at<=now() AND NOT EXISTS (
+            SELECT FROM active a
+            WHERE a.job_type='timeline' AND a.payload->>'source'='fxembed'
+              AND NOT starts_with(a.lease_owner,'pool-') AND NOT starts_with(a.lease_owner,'mirror-')
+              AND a.payload->>'profileRoute'=h.route
+              AND h.pagination=EXISTS (SELECT FROM source_progress sp
+                  WHERE sp.scope=coalesce(a.payload->>'scope',a.job_id::text)||':fxembed'
+                    AND sp.cursor IS NOT NULL))))""")
         # A single broken cursor is a poor test of service recovery. Within
         # the same priority, interleave clean pages after failures and rotate
         # away from recent owners. A success removes the row, restoring FIFO.
@@ -261,7 +276,7 @@ def claim(db, *, lane="all", allow_recovery=True, shared_claim=False, prefer_art
     result = db.execute(
         sql.SQL("""WITH {}{}
         UPDATE jobs j SET state='leased',lease_token=lease_token+1,lease_until=now()+interval '15 minutes',
-          payload=CASE WHEN j.payload ? 'forceNext' THEN j.payload-'forceNext' ELSE j.payload END,
+          payload=CASE WHEN j.payload ?| ARRAY['forceNext','timerTurn'] THEN j.payload-'forceNext'-'timerTurn' ELSE j.payload END,
           lease_owner={},attempts=attempts+CASE WHEN %s AND j.job_type='timeline' THEN 0 ELSE 1 END,updated_at=now()
         FROM candidate c WHERE j.job_id=c.job_id RETURNING j.*""").format(
             active, candidate, owner
@@ -451,7 +466,7 @@ def recover_scheduled_jobs(db):
     """, (FIRST_CAPTURE,))
 
 
-def schedule(db, *, maintenance=True):
+def schedule(db, *, maintenance=True, timers=None):
     guard(db)
     if maintenance:
         recover_scheduled_jobs(db)
@@ -477,7 +492,10 @@ def schedule(db, *, maintenance=True):
         LIMIT 32 FOR UPDATE OF t SKIP LOCKED
         )
         SELECT due.*, prior.route AS previous_route, prior.heads AS listing_heads,
-               sp.state AS previous_coverage
+               sp.state AS previous_coverage,
+               EXISTS (SELECT FROM timeline_health h WHERE h.source='official' AND NOT h.pagination
+                        AND h.route=CASE WHEN due.capture_policy->>'reply'='false' THEN 'statuses' ELSE 'replies' END
+                        AND h.retry_at>now()) AS head_cooling
         FROM due
         LEFT JOIN LATERAL (
             SELECT payload->>'headRoute' AS route, payload->'listingHeads' AS heads,
@@ -521,6 +539,14 @@ def schedule(db, *, maintenance=True):
                     # Start on the richest available route, keeping the
                     # fallback's anchors for its next independent head.
                     p["coverageCheck"] = target["previous_coverage"]
+        if timers is not None and target["source"] == "fxembed":
+            route = "profile" if not target["user_id"] else (
+                "statuses" if target["capture_policy"].get("reply") is False else "replies"
+            )
+            turn = queue_wakeup.timer_turn(route, target["head_cooling"] and route != "profile")
+            if turn:
+                p["timerTurn"] = turn
+            timers.append(run)
         queue(db, "timeline", run, p)
         db.execute("UPDATE targets SET state='syncing' WHERE handle=%s", (target["handle"],))
     if maintenance:
@@ -528,6 +554,7 @@ def schedule(db, *, maintenance=True):
         public_recovery.release_stalled_heads(db, max(60, int(os.getenv("ARCHIVE_SYNC_SECONDS", "3600"))))
         public_recovery.resume_posts_only(db)
         public_recovery.resume_checkpoints(db)
+        public_recovery.resume_legacy_listings(db)
     return reply_queue.dispatch(db)
 
 
@@ -903,14 +930,22 @@ def _lock_page(db, j, *, conversation_scope=None, listing_items=None, target=Non
         current = db.execute(
             """SELECT t.user_id,t.state,t.capture_policy,t.source,
                sp.cursor IS NOT NULL AS walking,sp.scope IS NOT NULL AS has_progress,
-               sp.cursor IS NOT NULL AND sp.pages=1 AND sp.state='in_progress'
+               sp.pages AS checkpoint_pages,
+               CASE WHEN %s AND sp.cursor IS NOT NULL AND sp.observed_from < sp.observed_until THEN
+                   ARRAY(SELECT min(e.source_event_id) FROM timeline_events e
+                         WHERE e.owner_user_id=t.user_id AND e.event_at IN (sp.observed_from, sp.observed_until)
+                         GROUP BY e.event_at HAVING count(*)=1 AND count(e.source_event_id)=1
+                         ORDER BY e.event_at)
+               END AS checkpoint_ends,
+               sp.cursor IS NOT NULL AND sp.pages>0 AND sp.state='in_progress'
                    AND sp.provider='fxembed' AND sp.mode='timeline' AND sp.target=t.handle
-                   AND sp.endpoint='fxembed-v2-profile-'||%s AS active_head,
+                   AND sp.endpoint='fxembed-v2-profile-'||%s AS active_listing,
                EXISTS (
                    SELECT FROM protected_authors a WHERE a.user_id=t.user_id OR a.handle=t.handle
                ) AS protected FROM targets t LEFT JOIN source_progress sp ON sp.scope=%s
                WHERE t.handle=%s FOR UPDATE OF t""",
-            (j["payload"].get("profileRoute"), j["payload"].get("scope", str(j["job_id"])) + ":fxembed",
+            (listing_items is not None and bool(j["payload"].get("pageHistory")),
+             j["payload"].get("profileRoute"), j["payload"].get("scope", str(j["job_id"])) + ":fxembed",
              j["payload"]["handle"]),
         )
         if listing_items:
@@ -1605,7 +1640,7 @@ def _matched_increment(payload, current, route):
     # An official first page matched *all* old anchors, then lost its
     # continuation. A history walk or missing anchor must keep going.
     return (
-        current["active_head"] and current["state"] == "syncing"
+        current["active_listing"] and current["checkpoint_pages"] == 1 and current["state"] == "syncing"
         and route in ("replies", "statuses") and route == payload.get("profileRoute") == payload.get("headRoute")
         and payload.get("recent") and payload.get("matchedAnchors") and payload.get("anchors") == []
         and payload.get("listedStatuses") and payload.get("listingHeads", {}).get(route)
@@ -1627,17 +1662,53 @@ def _finish_pool_listing(db, job, payload, route, items, pages, *, state="endpoi
     dates = payload["pool"].pop("observed", [])
     db.execute("UPDATE jobs SET payload=%s WHERE job_id=%s", (Jsonb(payload), job["job_id"]))
     if matched:
-        # The locked first page remains resumable by its issuer. Its cursor,
+        # The locked checkpoint remains resumable by its issuer. Its cursor,
         # page count and cycle history must not describe the peer's walk.
         first, last = dates or (None, None)
-        db.execute("""UPDATE source_progress SET state='recent_scan',updated_at=now(),
+        db.execute("""UPDATE source_progress SET state=%s,updated_at=now(),
                       observed_from=least(observed_from,%s),observed_until=greatest(observed_until,%s)
-                      WHERE scope=%s""", (first, last, scope))
+                      WHERE scope=%s""", (state, first, last, scope))
     else:
         record_progress(db, scope, payload, "timeline", items, None, [], state, pages, observed=dates)
         db.execute("UPDATE source_progress SET endpoint=%s WHERE scope=%s", ("fxembed-v2-profile-" + route, scope))
-    release(db, job, "succeeded")
+    release(db, job, "succeeded", partial=state in ("posts_only", "media_only"))
     return True
+
+
+def _checkpoint_listing(db, job, payload, current, previous, items, token):
+    """Finish a public handoff only with evidence for the same owner, route and scope."""
+    saved = payload["pool"]
+    route = saved["route"]
+    if (not current["active_listing"] or route not in ("statuses", "replies", "media")
+            or not payload.get("scope") or payload.get("profileRoute") != route
+            or payload.get("anchorUserId") != current["user_id"]
+            or payload.get("userId", current["user_id"]) != current["user_id"]
+            or any(k in payload for k in ("byHandle", "anchorPostId", "publicReview", "reviewParked",
+                                          "sourceRefused", "coverageFollowup", "privateUid", "requiresLogin",
+                                          "loginRequired", "mark"))):
+        return False
+    side = payload.get("recoveryRoute")
+    if side:
+        if side != route or not payload.get("backlog") or payload.get("recent"):
+            return False
+    elif (payload.get("headRoute") != route or not payload.get("listedStatuses")
+          or (not payload.get("backlog") and current["state"] != "syncing")):
+        return False
+    proof = pool_transfer.checkpoint_coverage(
+        payload, previous, saved, items, token, first_page=current["checkpoint_pages"] == 1,
+        ends=current["checkpoint_ends"],
+    )
+    if not proof:
+        return False
+    if not side:
+        if route == "statuses" and current["capture_policy"].get("reply", True):
+            proof = "posts_only"
+        if not payload.get("recent") and not payload.get("mediaSweepQueued"):
+            schedule_sweeps(db, job, payload)
+    payload["pool"] = {k: saved[k] for k in ("uid", "route", "paged", "pages", "added", "priorPages", "observed")
+                       if k in saved}
+    payload["pool"].update(listing=True, outcome=proof)
+    return _finish_pool_listing(db, job, payload, route, items, saved["pages"], state=proof, matched=True)
 
 
 def _first_pool_listing(db, job, payload, uid, route, items, token, saved, previous, verified, policy, *, matched=False):
@@ -1672,13 +1743,25 @@ def _first_pool_listing(db, job, payload, uid, route, items, token, saved, previ
     if head == "statuses" and policy.get("reply", True):
         return False
     if payload.get("recent") and not payload.get("backlog"):
-        anchors = payload.get("listingHeads", {}).get(route) if matched else payload.get("anchors")
+        heads = payload.get("listingHeads", {})
+        prior = payload.get("headRoute")
+        # A scheduled run can restore replies after the last official scan
+        # degraded to posts/media. Compare the peer with the old *replies*
+        # anchors. The target must still hold the fallback head at commit.
+        restored = (
+            not matched and not payload.get("profileRoute") and payload.get("refreshProfile")
+            and route == ("replies" if policy.get("reply", True) else "statuses")
+            and prior != route and prior in ("media", "statuses")
+            and payload.get("coverageCheck") == ("media_only" if prior == "media" else "posts_only")
+            and payload.get("anchors") and payload["anchors"] == heads.get(prior)
+        )
+        anchors = heads.get(route) if matched or restored else payload.get("anchors")
         if matched and previous.get("pages") and previous.get("matchedHead") != anchors:
             return False
-        if (route not in ("replies", "statuses") or route != payload.get("headRoute")
+        if (route not in ("replies", "statuses") or (route != prior and not restored)
                 or payload.get("userId") != uid or payload.get("anchorUserId") != uid
                 or not anchors or payload.get("listingHeads", {}).get(route) != anchors
-                or (payload.get("coverageCheck") and not matched)
+                or (payload.get("coverageCheck") and not (matched or restored))
                 or any(payload.get(k) for k in ("recoveryRoute", "coverageReview",
                                                  "coverageFollowup", "byHandle", "forceNext"))):
             return False
@@ -1693,11 +1776,11 @@ def _first_pool_listing(db, job, payload, uid, route, items, token, saved, previ
             """SELECT FROM targets t JOIN users u USING(user_id)
                WHERE t.handle=%s AND t.user_id=%s AND t.state='syncing' AND t.head_ids=%s
                  AND (NOT %s OR u.fx_profile_checked_at>=now()-interval '1 day')""",
-            (payload["handle"], uid, anchors, bool(payload.get("refreshProfile"))),
+            (payload["handle"], uid, payload["anchors"] if restored else anchors, bool(payload.get("refreshProfile"))),
         ).fetchone() is None:
             return False
         remember_head(db, payload, route, head_ids)
-        payload.update(profileRoute=route, listedStatuses=True, anchors=[])
+        payload.update(profileRoute=route, headRoute=route, listedStatuses=True, anchors=[])
         payload["pool"] = {k: saved[k] for k in ("uid", "route", "paged", "pages", "added", "observed") if k in saved}
         payload["pool"]["listing"] = True
         return _finish_pool_listing(db, job, payload, route, items, saved["pages"], state="recent_scan",
@@ -1951,12 +2034,14 @@ def process_mirror(db, j, *, pool=False):
             if previous.get("priorPages"):
                 p["pool"]["priorPages"] = previous["priorPages"]
             can_finish = not current["has_progress"] or matched
-            if can_finish and listing_info.get("verified"):
+            if (can_finish or current["active_listing"]) and listing_info.get("verified"):
                 # The pool writes a public checkpoint only at the verified end.
                 # Its last response may be empty. Keep two dates, never the page.
                 dates = _observed_dates(eligible, removed, previous.get("observed", []))
                 if dates:
                     p["pool"]["observed"] = dates
+                if not can_finish and _checkpoint_listing(db, j, p, current, previous, items, next_token):
+                    return
             if can_finish and _first_pool_listing(
                 db, j, p, uid, variant, items, next_token, p["pool"], previous, listing_info.get("verified"),
                 current["capture_policy"], matched=matched,
@@ -2683,6 +2768,8 @@ def _take_official_job(lane, stopped, edge, allow_recovery):
 
 def _claim_job(lane, stopped, edge, allow_recovery):
     job = variant = dispatched = None
+    timers = []
+    share = stopped is not None and lane in ("source", "archive") and pool_client.enabled()
     try:
         with (
             media_sessions() if edge else nullcontext(),
@@ -2694,7 +2781,7 @@ def _claim_job(lane, stopped, edge, allow_recovery):
                 bound_queue_transaction(db)
                 if scan and lane in ("all", "archive", "source"):
                     maintenance = lane == "all" or _maintenance_due()
-                    dispatched = schedule(db, maintenance=maintenance)
+                    dispatched = schedule(db, maintenance=maintenance, timers=timers if share else None)
                     if maintenance:
                         reap_uploads(db)
                         reap_exports(db)
@@ -2704,7 +2791,8 @@ def _claim_job(lane, stopped, edge, allow_recovery):
                 if stopped is not None and lane in ("source", "archive"):
                     prefer_articles = next(_official_turns)
                 job = claim(db, lane=lane, allow_recovery=allow_recovery,
-                            shared_claim=not scan, prefer_articles=prefer_articles)
+                            shared_claim=not scan, prefer_articles=prefer_articles,
+                            share_timers=share)
                 if edge and job:
                     variant = variant_info(db, job["media_variant_id"])
             if job and lane == "pool":
@@ -2721,7 +2809,7 @@ def _claim_job(lane, stopped, edge, allow_recovery):
         raise
     # Only a committed batch can invalidate the other readers' cached miss.
     # Read pipeline results here so admission adds no SQL round-trip.
-    if dispatched is not None and dispatched.rowcount > 1 and stopped is not None:
+    if stopped is not None and (timers or (dispatched is not None and dispatched.rowcount > 0)):
         queue_wakeup.notify(first_read=False)
     return job, variant
 

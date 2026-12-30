@@ -2,7 +2,7 @@
 
 from psycopg import sql
 
-from . import pool_client, public_sources
+from . import pool_client, pool_limits, public_sources
 from .ingest import FIRST_CAPTURE, guard
 from .sources import secondary_origin
 
@@ -265,6 +265,54 @@ def resume_posts_only(db):
                                  'headRoute','statuses','deferredRoute','statuses','anchors',jsonb_build_array())
         FROM eligible e WHERE j.job_id=e.job_id
     """)
+
+
+def resume_legacy_listings(db):
+    """Give old, ambiguous end markers one bounded review during a persistent outage."""
+    if not pool_client.enabled():
+        return
+    # Older jobs retained neither an end reason nor overlap proof. Never
+    # guess from a page count. Only a successful, quiet public walk with
+    # a comparable issuer page can benefit. Keep all retry/owner fences.
+    return db.execute(sql.SQL("""
+        WITH repair AS (
+            SELECT j.job_id, j.payload->'pool' AS saved
+            FROM jobs j
+            JOIN timeline_health h ON h.source='official' AND h.route=j.payload->>'profileRoute'
+                AND h.pagination AND h.level>=2 AND h.retry_at>now() AND NOT h.probing
+            JOIN source_progress p ON p.scope=(j.payload->>'scope')||':fxembed'
+                AND p.provider='fxembed' AND p.mode='timeline' AND p.target=j.payload->>'handle'
+                AND p.endpoint='fxembed-v2-profile-'||h.route AND p.state='in_progress'
+                AND p.cursor IS NOT NULL AND p.pages>0 AND p.updated_at<now()-interval '5 minutes'
+            JOIN queue_job_sources q ON q.job_id=j.job_id AND q.source='pool' AND q.last_route=h.route
+                AND q.last_status=200 AND q.last_ok AND q.saved_pages>0 AND q.last_at<now()-interval '10 minutes'
+            WHERE j.state='ready' AND j.job_type='timeline' AND j.run_after<=now()
+              AND j.attempts<j.max_attempts AND j.payload->>'source'='fxembed'
+              AND h.route IN ('replies','statuses','media') AND j.payload->'backlog'='true'::jsonb
+              AND coalesce(j.payload->>'recoveryRoute', j.payload->>'headRoute')=h.route
+              AND j.payload->'pageHistory'->>-1 IS NOT NULL
+              AND j.payload->'pool'->>'uid'=j.payload->>'anchorUserId'
+              AND j.payload->'pool'->>'route'=h.route AND j.payload->'pool'->'paged'='true'::jsonb
+              AND j.payload->'pool'->'listing'='true'::jsonb
+              AND j.payload->'pool'->>'pages' ~ '^[1-9][0-9]{{0,6}}$'
+              AND NOT j.payload->'pool' ?| ARRAY['outcome','issue','next','retryAt','holdUntil','failures']
+              AND (j.last_error_code IS NULL OR j.last_error_code ~ '^http_5[0-9][0-9]$'
+                   OR j.last_error_code='route_cooling')
+              AND (NOT j.payload ? 'publicHandoff' OR j.payload->'publicHandoff'->>'failed'='fxembed')
+              AND public_hold_until(j.payload) IS NULL AND NOT starts_with(j.dedupe_key,'enrich:')
+              AND NOT j.payload ?| ARRAY['recheckedPool','privateUid','anchorPostId','mark','byHandle','forceNext',
+                  'loginRequired','requiresLogin','publicReview','reviewParked','sourceRefused','coverageFollowup']
+              AND {} AND NOT EXISTS (SELECT FROM protected_authors WHERE handle=j.payload->>'handle')
+              AND NOT EXISTS (SELECT FROM provider_cooldowns WHERE provider='fxembed_pool' AND retry_at>now())
+              AND {}
+            ORDER BY p.updated_at, j.job_id LIMIT 3 FOR UPDATE OF j SKIP LOCKED
+        )
+        UPDATE jobs j SET updated_at=clock_timestamp(),payload=j.payload||jsonb_build_object(
+            'recheckedPool',true, 'pool',jsonb_build_object('uid',r.saved->>'uid','route',r.saved->>'route',
+                'priorPages', coalesce((r.saved->>'priorPages')::int,0)+(r.saved->>'pages')::int,
+                'added', coalesce((r.saved->>'added')::bigint,0)))
+        FROM repair r WHERE r.job_id=j.job_id
+    """).format(_PUBLIC_TIMELINE, sql.SQL(pool_limits.admitted("h.route"))))
 
 
 def resume_checkpoints(db):

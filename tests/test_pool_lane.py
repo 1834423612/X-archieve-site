@@ -577,6 +577,150 @@ class PoolLane(TestCase):
             "profileRoute": route, "recoveryRoute": route, "backlog": True,
         }, priority=120)
 
+    def stalled_listing(self, route="statuses", *, legacy=False):
+        from psycopg.types.json import Jsonb
+
+        self.independent_listing(route)
+        self.db.execute("""INSERT INTO source_progress(scope,state,cursor,pages,provider,mode,target,endpoint,updated_at)
+            VALUES ('side:fxembed','in_progress','only-on-issuer',3,'fxembed','timeline','folio',%s,
+                    now()-interval '1 hour')""", ("fxembed-v2-profile-" + route,))
+        self.db.execute("""INSERT INTO timeline_health(source,route,pagination,level,retry_at)
+            VALUES ('official',%s,true,3,now()+interval '3 minutes')""", (route,))
+        evidence = {"pageHistory": [jobs.digest(["10", "11"])]}
+        if legacy:
+            evidence["pool"] = {"uid": "9", "route": route, "pages": 3, "added": 1, "listing": True, "paged": True}
+            self.db.execute("""INSERT INTO queue_job_sources(job_id,source,requests,failed,limited,saved_pages,
+                        added,last_at,last_route,last_status,last_ok)
+                SELECT job_id,'pool',3,0,0,3,1,now()-interval '30 minutes',%s,200,true FROM jobs""", (route,))
+        self.db.execute("UPDATE jobs SET payload=payload||%s, attempts=2,last_error_code='http_500'", (Jsonb(evidence),))
+
+    def test_pool_can_certify_overlapping_stalled_history_without_swapping_cursors(self):
+        for route in ("statuses", "media"):
+            with self.subTest(route=route), self.db.transaction(force_rollback=True):
+                self.stalled_listing(route)
+                self.recent_page([10, 11], "a")
+                self.assertNotIn("cursor", self.transport.call_args.args[1])
+                self.assertIsNone(jobs.claim(self.db, lane="source"))
+                self.transport.return_value = {"results": [{**POST, "id": "8"}]}
+                self.run_lease(self.take())
+                self.assertEqual(self.transport.call_args.args[1]["pool_page"], "p1." + "a" * 66)
+                self.assertEqual(self.db.execute("""SELECT j.state,p.state proof,p.cursor,p.pages,t.last_success
+                    FROM jobs j CROSS JOIN source_progress p CROSS JOIN targets t WHERE j.dedupe_key='side'""").fetchone(),
+                    {"state": "succeeded", "proof": "endpoint_exhausted", "cursor": "only-on-issuer",
+                     "pages": 3, "last_success": None})
+                self.assertEqual(self.db.execute("SELECT count(*) n FROM posts").fetchone()["n"], 3)
+                self.db.execute("DELETE FROM timeline_health")
+                self.assertIsNone(jobs.claim(self.db, lane="source"))
+                self.assertIsNone(jobs.claim(self.db, lane="pool"))
+
+    def test_shifted_public_pages_require_both_exact_archived_boundary_events(self):
+        for issue in (None, "wrong_item", "ambiguous", "moved", "partial", "one_end", "different_owner"):
+            with self.subTest(issue=issue), self.db.transaction(force_rollback=True):
+                self.stalled_listing()
+                # A new post shifted the page boundary since the issuer's
+                # [10,11]. Only the two original events identify its range.
+                ingest_page(self.db, {"posts": [
+                    {**POST, "createdAt": "2024-05-01T00:00:00Z"},
+                    {**POST, "id": "11", "createdAt": "2024-05-02T00:00:00Z"},
+                ]})
+                self.db.execute("""UPDATE source_progress SET observed_from='2024-05-01T00:00Z',
+                                   observed_until='2024-05-02T00:00Z'""")
+                if issue in ("ambiguous", "different_owner"):
+                    ingest_page(self.db, {"posts": [
+                        {**POST, "id": "29", "author": AUTHOR if issue == "ambiguous" else {"id": "30"},
+                         "createdAt": "2024-05-01T00:00:00Z"},
+                    ]})
+                self.recent_page([14, 11], "d", **({"partial": True} if issue == "partial" else {}))
+                if issue == "moved":
+                    self.db.execute("""UPDATE jobs SET payload=payload||'{"pageHistory":["moved"]}'::jsonb""")
+                self.transport.return_value = {"results": [
+                    {**POST, "id": "8"},
+                    {**POST, "id": "21" if issue == "wrong_item" else "10", "created_timestamp": 1714521600},
+                ]}
+                if issue == "one_end":
+                    self.transport.return_value["results"].pop()
+                self.run_lease(self.take())
+                result = self.db.execute("""SELECT j.state,p.cursor FROM jobs j CROSS JOIN source_progress p
+                    WHERE j.dedupe_key='side'""").fetchone()
+                self.assertEqual(result["cursor"], "only-on-issuer")
+                self.assertEqual(result["state"], "succeeded" if issue in (None, "different_owner") else "ready")
+
+    def test_history_without_proof_never_closes_or_restarts_on_the_same_outage(self):
+        for issue in ("missing", "partial", "replayed", "endpoint", "moved", "empty", "ticket"):
+            with self.subTest(issue=issue), self.db.transaction(force_rollback=True):
+                self.stalled_listing()
+                self.recent_page([12] if issue == "missing" else [10, 11], "q",
+                                 **({"partial": True} if issue == "partial" else {}))
+                if issue == "endpoint":
+                    self.db.execute("UPDATE source_progress SET endpoint='fxembed-v2-profile-replies'")
+                if issue == "moved":
+                    self.db.execute("UPDATE jobs SET payload=payload||'{\"pageHistory\":[\"another\"]}'")
+                if issue == "empty":
+                    self.db.execute("UPDATE jobs SET payload=payload-'pageHistory'")
+                self.transport.return_value = {"results": [{**POST, "id": "8"}]}
+                if issue == "replayed":
+                    self.transport.return_value = {"results": [POST, {**POST, "id": "11"}]}
+                elif issue == "ticket":
+                    self.transport.return_value["poolPage"] = "p1." + "q" * 66
+                self.run_lease(self.take())
+                self.assertEqual(self.db.execute("""SELECT j.state,p.state proof,p.cursor,p.pages
+                    FROM jobs j CROSS JOIN source_progress p WHERE j.dedupe_key='side'""").fetchone(),
+                    {"state": "ready", "proof": "in_progress", "cursor": "only-on-issuer", "pages": 3})
+                self.db.execute("""INSERT INTO queue_job_sources(job_id,source,requests,failed,limited,saved_pages,
+                        added,last_at,last_route,last_status,last_ok)
+                    SELECT job_id,'pool',2,0,0,2,0,now()-interval '30 minutes','statuses',200,true
+                    FROM jobs WHERE dedupe_key='side'""")
+                jobs.schedule(self.db)
+                self.assertIsNone(jobs.claim(self.db, lane="pool"))
+
+    def test_stalled_legacy_marker_is_checked_once_only_for_public_idle_same_tab(self):
+        self.stalled_listing(legacy=True)
+        for change in (
+            "UPDATE targets SET state='disabled'",
+            "UPDATE targets SET user_id='22'",
+            "UPDATE jobs SET state='paused', last_error_code='manual_pause'",
+            "UPDATE jobs SET payload=payload||'{\"privateUid\":\"9\"}'",
+            "UPDATE jobs SET payload=payload||'{\"sourceRefused\":true}'",
+            "UPDATE jobs SET payload=jsonb_set(payload,'{pool,issue}','\"pool_mixed\"')",
+            "UPDATE jobs SET payload=jsonb_set(payload,'{pool,route}','\"media\"')",
+            "UPDATE jobs SET run_after=now()+interval '30 minutes'",
+            "UPDATE queue_job_sources SET last_ok=false",
+            "UPDATE queue_job_sources SET last_at=now()",
+            "UPDATE timeline_health SET pagination=false",
+            "UPDATE timeline_health SET retry_at=now()-interval '1 minute'",
+            "INSERT INTO provider_cooldowns VALUES ('fxembed_pool:statuses',now()+interval '1 hour')",
+            "DELETE FROM source_progress",
+        ):
+            with self.subTest(change=change), self.db.transaction(force_rollback=True):
+                self.db.execute(change)
+                jobs.schedule(self.db)
+                prior = self.db.execute("SELECT payload->'pool' old FROM jobs WHERE dedupe_key='side'").fetchone()["old"]
+                self.assertTrue(prior.get("listing"))
+        jobs.schedule(self.db)
+        task = self.take()
+        self.assertEqual(task["dedupe_key"], "side")
+        self.assertEqual(task["payload"]["pool"]["priorPages"], 3)
+        self.assertEqual(task["payload"]["pool"]["added"], 1)
+        self.transport.return_value = {"results": [{**POST, "id": "12"}]}
+        self.run_lease(task)
+        jobs.schedule(self.db)
+        self.assertIsNone(jobs.claim(self.db, lane="pool"))
+        self.db.execute("DELETE FROM timeline_health")
+        self.assertEqual(jobs.claim(self.db, lane="source")["attempts"], 3)
+
+    def test_deferred_incremental_posts_can_finish_without_promoting_partial_coverage(self):
+        self.interrupted_recent("statuses", coverageCheck="media_only", recheckPartial=False, backlog=True,
+                                deferredRoute="statuses", coverageReview={"source": "pool"},
+                                pageHistory=[jobs.digest(["10", "11"])])
+        self.db.execute("""UPDATE targets SET state='waiting',capture_policy='{}',head_ids=ARRAY['23']""")
+        self.recent_page([10, 11], "a")
+        self.recent_page([19], "b")
+        self.assertEqual(self.db.execute("""SELECT j.state,p.state proof,p.cursor,t.head_ids,t.last_success
+             FROM jobs j CROSS JOIN source_progress p CROSS JOIN targets t WHERE j.dedupe_key='head'""").fetchone(),
+             {"state": "succeeded", "proof": "posts_only", "cursor": "issuer-only",
+              "head_ids": ["23"], "last_success": None})
+        self.assertIsNone(jobs.claim(self.db, lane="pool"))
+
     def test_skipped_repost_page_advances_without_reading_post_or_exclusion_ids(self):
         self.independent_listing("statuses")
         self.db.execute("""UPDATE targets SET capture_policy='{"scheduled":false,"repost":false}'""")
@@ -1356,6 +1500,35 @@ class PoolLane(TestCase):
                 self.assertEqual(self.db.execute("SELECT state FROM jobs WHERE dedupe_key='head'").fetchone()["state"],
                                  "ready")
                 self.assertIsNotNone(self.db.execute("SELECT FROM posts WHERE post_id='14'").fetchone())
+
+    def test_scheduled_pool_recovers_richer_increment_without_replaying_official_media(self):
+        # The latest official run fell back to media; its head is not a
+        # boundary for replies. Only a stored head on the restored tab counts.
+        for change in ("ok", "stale", "no shared anchor", "moved", "wrong policy", "unverified"):
+            with self.subTest(change=change), self.db.transaction(force_rollback=True):
+                heads = {"media": ["12"], "replies": ["10", "11"]}
+                self.recent_head("media", listingHeads=heads, anchors=["12"], coverageCheck="media_only")
+                self.db.execute("UPDATE targets SET head_ids=ARRAY['12']")
+                if change == "stale":
+                    self.db.execute("UPDATE users SET fx_profile_checked_at=NULL")
+                if change == "wrong policy":
+                    self.db.execute("""UPDATE targets SET capture_policy='{"reply":false}'""")
+                self.recent_page([15, 10, 12], "x", **({"partial": True} if change == "unverified" else {}))
+                if change == "moved":
+                    self.db.execute("UPDATE targets SET head_ids=ARRAY['19']")
+                self.recent_page([13] if change == "no shared anchor" else [11], "y")
+                if change != "ok":
+                    self.assertIsNone(self.db.execute("SELECT FROM source_progress").fetchone())
+                    continue
+                row = self.db.execute("""SELECT t.head_ids,t.last_success IS NOT NULL AS done,
+                    j.state, j.payload->>'headRoute' head, j.payload->'listingHeads'->'media' old,
+                    p.state AS coverage,p.pages,p.endpoint
+                    FROM targets t CROSS JOIN jobs j LEFT JOIN source_progress p ON p.scope='head:fxembed'
+                    WHERE j.dedupe_key='head'""").fetchone()
+                self.assertEqual(row, {"head_ids": ["15", "10", "12"], "done": True, "state": "succeeded",
+                    "head": "replies", "old": ["12"], "coverage": "recent_scan", "pages": 2,
+                    "endpoint": "fxembed-v2-profile-replies"})
+                self.assertIsNone(jobs.claim(self.db, lane="source"))
 
     def test_verified_recent_walk_matches_only_its_own_head_once(self):
         for route, first, second in (

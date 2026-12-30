@@ -13,6 +13,7 @@ _generation = 0
 _fresh = False
 _batch_size = 0
 _claim_pending = False
+_pool_turn = True
 _ready = [0, 0]  # official and pool readers, excluding those doing network I/O
 
 
@@ -28,6 +29,19 @@ def notify(*, first_read=True, batch_size=1):
             _fresh = True
             _claim_pending = True
         _changed.notify_all()
+
+
+def timer_turn(route, cold):
+    """Rotate individual timers too. Never wait for a busy or disabled reader."""
+    global _pool_turn
+    with _changed:
+        if not _ready[1]:
+            return None
+        if cold:
+            return route
+        first = route if _pool_turn else "official"
+        _pool_turn = not _pool_turn
+        return first
 
 
 def claim_first():
