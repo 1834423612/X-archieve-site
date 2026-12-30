@@ -696,7 +696,7 @@ def _notice(row):
     return None
 
 
-def _safe_context(row, *, reply=False):
+def _safe_context(row, *, reply=False, ancestors=()):
     if not isinstance(row, dict) or is_recommendation(row):
         return row
     if reply and (reason := _notice(row)):
@@ -704,16 +704,28 @@ def _safe_context(row, *, reply=False):
         if all(isinstance(x, str) and re.fullmatch("[1-9][0-9]{0,31}", x) for x in (pid, parent)) and pid != parent:
             return {"id": pid, "replying_to_status": parent, "type": "tombstone", "_notice": reason}
         return row
-    for key in ("quote", "quoted_tweet"):
-        quoted = row.get(key)
-        if isinstance(quoted, dict) and (reason := _notice(quoted)):
-            pid = quoted.get("id")
-            if pid and pid == row.get("id"):
-                # A purported self-quote cannot establish a separate public parent.
+    # A repost can contain a quote of a quote. Keep only typed, separate
+    # quote notices. Never turn a denied repost, ancestor or unknown field
+    # into a public record. public_result checks the whole result again.
+    if len(ancestors) >= 4:
+        return row
+    chain = (*ancestors, row.get("id"))
+    for key in ("quote", "quoted_tweet", "retweeted_tweet", "reposted_status"):
+        child = row.get(key)
+        if not isinstance(child, dict):
+            continue
+        pid = child.get("id")
+        if pid and pid in chain:
+            continue
+        if reason := _notice(child):
+            if key not in ("quote", "quoted_tweet"):
                 continue
             safe = {"type": "tombstone", "_notice": reason}
             if isinstance(pid, str) and re.fullmatch("[1-9][0-9]{0,31}", pid):
                 safe["id"] = pid
+        else:
+            safe = _safe_context(child, ancestors=chain)
+        if safe is not child:
             row = {**row, key: safe}
     return row
 

@@ -710,6 +710,135 @@ class PoolLane(TestCase):
                 jobs.schedule(self.db)
                 self.assertIsNone(jobs.claim(self.db, lane="pool"))
 
+    def failed_handoff(self, *, checkpoint=False, mixed=False, expired=False):
+        from psycopg.types.json import Jsonb
+
+        route = "replies" if checkpoint else "statuses"
+        self.independent_listing(route)
+        jid = self.db.execute("SELECT job_id FROM jobs WHERE dedupe_key='side'").fetchone()["job_id"]
+        error = "ReadTimeoutError" if expired else "http_500"
+        pool = {"uid": "9", "route": route, "pages": 2, "paged": True, "listing": True, "added": 1}
+        change = {"pool": pool, "publicHandoff": {"job": jid, "lease": 8, "failed": "fxembed", "error": error}}
+        if mixed:
+            pool.update(outcome="interrupted", issue="pool_mixed")
+        if expired:
+            change["publicReview"] = {"job": jid, "attempt": 3, "until": 1,
+                                      "tried": ["fxembed"], "denied": ["fxembed"]}
+        if checkpoint:
+            pool["outcome"] = "known"
+            change.update(userId="9", headRoute=route, listedStatuses=True, recent=False,
+                          pageHistory=[jobs.digest(["10", "11"])], sweepsQueued=True)
+            self.db.execute("""INSERT INTO source_progress(scope,state,cursor,pages,provider,mode,target,endpoint)
+                VALUES ('side:fxembed','partial_scan','issuer-only',11,'fxembed','timeline','folio',
+                        'fxembed-v2-profile-replies')""")
+        self.db.execute("""UPDATE jobs SET payload=(payload-%s::text)||%s,attempts=6,max_attempts=12,
+                           lease_token=8,last_error_code=%s,run_after=now()+interval '4 hours'
+                           WHERE job_id=%s""", ("recoveryRoute" if checkpoint else "unused", Jsonb(change), error, jid))
+        self.db.execute("""INSERT INTO queue_job_sources(job_id,source,requests,failed,limited,saved_pages,
+                         added,last_at,last_route,last_status,last_ok)
+                VALUES (%s,'pool',3,%s,0,2,1,now()-interval '30 minutes',%s,200,%s)""",
+                        (jid, int(mixed), route, not mixed))
+        return jid
+
+    def test_stalled_history_handoff_does_not_need_a_provider_wide_outage(self):
+        for case in ("legacy", "expired", "mixed", "partial"):
+            with self.subTest(case=case), self.db.transaction(force_rollback=True):
+                jid = self.failed_handoff(checkpoint=case == "partial", mixed=case == "mixed", expired=case == "expired")
+                before = self.db.execute("SELECT run_after FROM jobs WHERE job_id=%s", (jid,)).fetchone()
+                jobs.schedule(self.db)
+                self.assertIsNone(jobs.claim(self.db, lane="source"))
+                task = self.take()
+                self.assertEqual((task["job_id"], task["attempts"], task["run_after"]), (jid, 6, before["run_after"]))
+                self.assertEqual(task["payload"]["pool"], {"uid": "9", "route": task["payload"]["profileRoute"],
+                                                          "priorPages": 2, "added": 1})
+                self.assertNotIn("publicReview", task["payload"])
+                self.transport.return_value = {"results": [POST, {**POST, "id": "11"}], "poolPage": "p1." + "a" * 66}
+                self.run_lease(task)
+                self.assertNotIn("cursor", self.transport.call_args.args[1])
+                self.transport.return_value = {"results": [{**POST, "id": "8"}]}
+                self.run_lease(self.take())
+                saved = self.db.execute("""SELECT j.state,p.state proof,p.cursor,p.pages FROM jobs j
+                    JOIN source_progress p ON p.scope='side:fxembed' WHERE j.job_id=%s""", (jid,)).fetchone()
+                self.assertEqual(saved, {"state": "succeeded", "proof": "endpoint_exhausted",
+                                         "cursor": "issuer-only" if case == "partial" else None,
+                                         "pages": 11 if case == "partial" else 2})
+
+    def test_handoff_never_reopens_a_hold_changed_target_or_unproven_history(self):
+        self.failed_handoff(expired=True)
+        for change in (
+            "UPDATE targets SET state='disabled'",
+            "UPDATE targets SET user_id='22'",
+            "UPDATE jobs SET lease_token=9",
+            "UPDATE jobs SET state='paused',last_error_code='manual_pause'",
+            "UPDATE jobs SET payload=jsonb_set(payload,'{publicReview,until}','4000000000')",
+            "UPDATE jobs SET payload=jsonb_set(payload,'{publicReview,denied}','[\"fxembed_pool\"]')",
+            "UPDATE jobs SET payload=payload||'{\"privateUid\":\"9\"}'",
+            "UPDATE jobs SET payload=payload||'{\"sourceRefused\":true}'",
+            "UPDATE jobs SET payload=payload||'{\"recheckedPool\":true}'",
+            "UPDATE jobs SET payload=jsonb_set(payload,'{pool,outcome}','\"replayed\"')",
+            "UPDATE jobs SET payload=jsonb_set(payload,'{pool,uid}','\"7\"')",
+            "UPDATE jobs SET payload=jsonb_set(payload,'{pool,next}','\"opaque\"')",
+            "UPDATE jobs SET payload=jsonb_set(payload,'{pool,issue}','\"timeline_owner_mismatch\"')",
+            "UPDATE jobs SET payload=jsonb_set(payload,'{pool,retryAt}','4000000000')",
+            "UPDATE jobs SET payload=jsonb_set(payload,'{pool,added}','\"bad\"')",
+            "UPDATE jobs SET payload=jsonb_set(payload,'{publicHandoff,failed}','null')",
+            "UPDATE queue_job_sources SET last_status=403",
+            "UPDATE queue_job_sources SET last_route='media'",
+            "UPDATE queue_job_sources SET last_at=now()",
+            "INSERT INTO provider_cooldowns VALUES ('fxembed_pool:statuses',now()+interval '1 hour')",
+        ):
+            with self.subTest(change=change), self.db.transaction(force_rollback=True):
+                self.db.execute(change)
+                jobs.schedule(self.db)
+                self.assertTrue(self.db.execute("SELECT payload->'pool' ? 'listing' AS kept FROM jobs "
+                                                "WHERE dedupe_key='side'").fetchone()["kept"])
+
+    def test_partial_checkpoint_stays_open_without_overlap_even_after_a_new_public_walk(self):
+        self.failed_handoff(checkpoint=True)
+        jobs.schedule(self.db)
+        self.recent_page([34, 35], "b")
+        self.transport.return_value = {"results": [{**POST, "id": "33"}]}
+        self.run_lease(self.take())
+        jobs.schedule(self.db)
+        self.assertIsNone(jobs.claim(self.db, lane="pool"))
+        self.assertEqual(self.db.execute("""SELECT j.state,p.state proof,p.cursor,p.pages,j.attempts
+            FROM jobs j CROSS JOIN source_progress p WHERE j.dedupe_key='side'""").fetchone(),
+            {"state": "ready", "proof": "partial_scan", "cursor": "issuer-only", "pages": 11, "attempts": 6})
+
+    def test_newer_completed_same_sweep_retires_only_a_matching_empty_failure(self):
+        jid = self.failed_handoff()
+        self.db.execute("UPDATE jobs SET state='dead_letter',attempts=12,created_at=now()-interval '1 day'")
+        self.db.execute("DELETE FROM queue_job_sources")
+        queue(self.db, "timeline", "newer", {
+            "source": "fxembed", "handle": "folio", "anchorUserId": "9", "scope": "newer",
+            "profileRoute": "statuses", "recoveryRoute": "statuses", "backlog": True,
+        })
+        other = self.db.execute("UPDATE jobs SET state='succeeded' WHERE dedupe_key='newer' RETURNING job_id").fetchone()
+        self.db.execute("""INSERT INTO source_progress(scope,state,cursor,pages,provider,mode,target,endpoint)
+              VALUES ('newer:fxembed','endpoint_exhausted',NULL,8,'fxembed','timeline','folio',
+                      'fxembed-v2-profile-statuses')""")
+        for change in (
+            "UPDATE source_progress SET state='posts_only'",
+            "UPDATE source_progress SET endpoint='fxembed-v2-profile-replies'",
+            "UPDATE source_progress SET target='other'",
+            "UPDATE source_progress SET cursor='more'",
+            "UPDATE jobs SET payload=payload||'{\"anchorUserId\":\"77\"}' WHERE dedupe_key='newer'",
+            "UPDATE jobs SET payload=payload||'{\"privateUid\":\"9\"}' WHERE dedupe_key='newer'",
+            "UPDATE jobs SET payload=payload-'recoveryRoute' WHERE dedupe_key='newer'",
+            "UPDATE jobs SET state='paused',last_error_code='manual_pause' WHERE dedupe_key='side'",
+            "INSERT INTO source_progress(scope,cursor,pages,state) VALUES ('side:fxembed','resume',2,'in_progress')",
+        ):
+            with self.subTest(change=change), self.db.transaction(force_rollback=True):
+                self.db.execute(change)
+                jobs.schedule(self.db)
+                self.assertIsNone(self.db.execute("SELECT payload->'mergedInto' m FROM jobs WHERE job_id=%s",
+                                                  (jid,)).fetchone()["m"])
+        jobs.schedule(self.db)
+        self.assertEqual(self.db.execute("""SELECT state,last_error_code,attempts,payload->'mergedInto' m
+                                          FROM jobs WHERE job_id=%s""", (jid,)).fetchone(),
+                         {"state": "paused", "last_error_code": "merged_sweep", "attempts": 12, "m": other["job_id"]})
+        self.assertIsNone(jobs.claim(self.db, lane="pool"))
+
     def test_stalled_legacy_marker_is_checked_once_only_for_public_idle_same_tab(self):
         self.stalled_listing(legacy=True)
         for change in (

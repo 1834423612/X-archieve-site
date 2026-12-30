@@ -554,6 +554,7 @@ def schedule(db, *, maintenance=True, timers=None):
         public_recovery.release_stalled_heads(db, max(60, int(os.getenv("ARCHIVE_SYNC_SECONDS", "3600"))))
         public_recovery.resume_posts_only(db)
         public_recovery.resume_checkpoints(db)
+        public_recovery.reconcile_failed_listings(db)
         public_recovery.resume_legacy_listings(db)
     return reply_queue.dispatch(db)
 
@@ -937,7 +938,8 @@ def _lock_page(db, j, *, conversation_scope=None, listing_items=None, target=Non
                          GROUP BY e.event_at HAVING count(*)=1 AND count(e.source_event_id)=1
                          ORDER BY e.event_at)
                END AS checkpoint_ends,
-               sp.cursor IS NOT NULL AND sp.pages>0 AND sp.state='in_progress'
+                sp.cursor IS NOT NULL AND sp.pages>0 AND (sp.state='in_progress'
+                   OR (sp.state='partial_scan' AND %s))
                    AND sp.provider='fxembed' AND sp.mode='timeline' AND sp.target=t.handle
                    AND sp.endpoint='fxembed-v2-profile-'||%s AS active_listing,
                EXISTS (
@@ -945,7 +947,8 @@ def _lock_page(db, j, *, conversation_scope=None, listing_items=None, target=Non
                ) AS protected FROM targets t LEFT JOIN source_progress sp ON sp.scope=%s
                WHERE t.handle=%s FOR UPDATE OF t""",
             (listing_items is not None and bool(j["payload"].get("pageHistory")),
-             j["payload"].get("profileRoute"), j["payload"].get("scope", str(j["job_id"])) + ":fxembed",
+             bool(j["payload"].get("backlog")), j["payload"].get("profileRoute"),
+             j["payload"].get("scope", str(j["job_id"])) + ":fxembed",
              j["payload"]["handle"]),
         )
         if listing_items:

@@ -321,6 +321,42 @@ class SourceReview(TestCase):
                 self.assertNotIn("secret", str(posts) + str(conversation))
                 self.assertNotIn("22", conversation.replies)
 
+    def test_nested_private_quote_cannot_block_public_listing_or_leak_into_evidence(self):
+        ticket = "p1." + "b" * 65
+        hidden = {"id": "27", "reason": "protected", "author": {"id": "98", "protected": True},
+                  "text": "HIDDEN", "media": {"all": [{"url": "secret"}]}}
+        for outer, inner in (("quote", "quote"), ("quoted_tweet", "quote"),
+                             ("quote", "quoted_tweet"), ("retweeted_tweet", "quote")):
+            context = {**POST, "id": "26", inner: hidden}
+            data = {"results": [{**POST, outer: context}, {**POST, "id": "28"}], "poolPage": ticket}
+            info = {}
+            with self.subTest(outer=outer, inner=inner), patch("worker.sources.request_json", return_value=data), \
+                    sources.pool_primary():
+                rows, token = sources.fetch_page("fxembed", "timeline", "id:9", None, secondary=True,
+                                                 profile="statuses", listing_info=info)
+                self.assertEqual(token, ticket)
+                self.assertTrue(info["verified"])
+                self.assertIn("28", [row["id"] for row in rows])
+                child = next(r for r in rows if r["id"] == "26")
+                self.assertEqual(child["quoteId"], "27")
+                self.assertEqual(child["_quoteReason"], "protected")
+                self.assertNotIn("HIDDEN", str(rows))
+                self.assertNotIn("secret", str(rows))
+                self.assertEqual(hidden["text"], "HIDDEN")
+
+    def test_nested_quote_never_sanitizes_denied_subjects_aliases_or_unknown_fields(self):
+        denied = {"id": "21", "reason": "protected"}
+        for row in (
+            {**POST, "quote": {**POST, "id": "26", "quote": denied}},
+            {**POST, "quote": {**POST, "id": "26", "quote": {**denied, "id": "26"}}},
+            {**POST, "quote": {**POST, "id": "26", "unknown": denied}},
+            {**POST, "retweeted_tweet": {**denied, "id": "28"}},
+            {**POST, "protected": True, "quote": {**POST, "id": "26", "quote": {**denied, "id": "29"}}},
+        ):
+            with patch("worker.sources.request_json", return_value={"results": [row]}), sources.pool_primary(), \
+                    self.assertRaises(sources.SourceError):
+                sources.fetch_page("fxembed", "timeline", "id:9", None, secondary=True, profile="statuses")
+
     def test_pool_list_with_restricted_quote_preserves_only_safe_public_parent(self):
         data = {"results": [{**POST, "quote": {
             "id": "27", "author": {"id": "98", "protected": True}, "text": "HIDDEN"

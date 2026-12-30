@@ -267,6 +267,113 @@ def resume_posts_only(db):
     """)
 
 
+def reconcile_failed_listings(db):
+    """Resolve already covered side jobs or let one healthy peer verify a stalled public walk."""
+    # These are per-subject failures. A platform-wide outage is neither
+    # necessary nor sufficient. Match the *last* issuer lease, including the
+    # error, so an explicit wait, refusal or newer lease wins every race.
+    return db.execute(sql.SQL("""
+        WITH failed AS (
+            SELECT j.job_id,j.xmin AS revision,j.state,j.payload,j.created_at,j.attempts,j.max_attempts,
+                   j.payload->>'profileRoute' AS route,j.payload->'pool' AS saved,
+                   p.scope IS NULL AS untouched
+            FROM jobs j
+            JOIN targets t ON t.handle=j.payload->>'handle' AND t.user_id=j.payload->>'anchorUserId'
+            LEFT JOIN source_progress p ON p.scope=(j.payload->>'scope')||':fxembed'
+            WHERE j.state IN ('ready','dead_letter') AND j.job_type='timeline' AND j.attempts>=2
+              AND j.parent_job_id IS NULL AND j.payload->>'source'='fxembed'
+              AND j.payload->>'scope'=j.dedupe_key AND NOT starts_with(j.dedupe_key,'enrich:')
+              AND j.payload->'backlog'='true'::jsonb AND j.payload->>'recent' IS DISTINCT FROM 'true'
+              AND j.payload->>'profileRoute' IN ('statuses','replies','media')
+              AND j.payload->'publicHandoff' @> jsonb_build_object('job',j.job_id,'lease',j.lease_token,
+                    'failed','fxembed','error',j.last_error_code)
+              AND (j.last_error_code ~ '^http_5[0-9][0-9]$' OR j.last_error_code IN (
+                  'http_408','ReadTimeoutError','TimeoutError','ConnectTimeoutError','ConnectionResetError',
+                  'ConnectionError','NewConnectionError','NameResolutionError','ProtocolError','URLError'))
+              AND public_hold_until(j.payload) IS NULL AND NOT j.payload ?| ARRAY[
+                 'privateUid','mark','requiresLogin','loginRequired','anchorPostId','reviewParked','sourceRefused',
+                 'coverageFollowup','byHandle','forceNext','mergedInto','window','cursor','resumedCheckpoint']
+              AND coalesce(j.payload->>'userId',t.user_id)=t.user_id
+              AND coalesce(j.payload->>'checkpointOwner',t.user_id)=t.user_id
+              AND t.source='fxembed' AND t.state IN ('waiting','ready','syncing')
+              AND (j.payload->>'profileRoute'<>'replies' OR t.capture_policy->>'reply' IS DISTINCT FROM 'false')
+              AND NOT EXISTS (SELECT FROM protected_authors WHERE user_id=t.user_id OR handle=t.handle)
+              AND NOT EXISTS (SELECT FROM remote_accounts WHERE resolved_at IS NULL
+                                  AND (user_id=t.user_id OR handle=t.handle))
+              AND (NOT j.payload ? 'publicReview' OR (
+                  j.payload->'publicReview'->>'job'=j.job_id::text
+                  AND j.payload->'publicReview'->'tried'=jsonb_build_array('fxembed'::text)
+                  AND j.payload->'publicReview'->'denied'=jsonb_build_array('fxembed'::text)
+                  AND jsonb_typeof(j.payload->'publicReview'->'attempt')='number'
+                  AND j.payload->'publicReview'->'attempt'<to_jsonb(j.attempts)
+                  AND jsonb_typeof(j.payload->'publicReview'->'until')='number'
+                  AND j.payload->'publicReview'->'until'<to_jsonb(extract(epoch FROM now()))))
+              AND (j.payload->'pool' ?| ARRAY['next','retryAt','holdUntil','standby','failures']) IS NOT TRUE
+              AND (NOT j.payload ? 'pool' OR (j.payload->'pool'->>'uid'=t.user_id
+                   AND j.payload->'pool'->>'route'=j.payload->>'profileRoute'))
+              AND ((j.payload->>'recoveryRoute'=j.payload->>'profileRoute'
+                    AND j.payload->>'profileRoute' IN ('statuses','media')) OR
+                   (NOT j.payload ? 'recoveryRoute' AND j.payload->>'headRoute'=j.payload->>'profileRoute'
+                    AND j.payload->'listedStatuses'='true'::jsonb AND p.scope IS NOT NULL))
+              AND (p.scope IS NULL OR (p.provider='fxembed' AND p.mode='timeline' AND p.target=t.handle
+                   AND p.endpoint='fxembed-v2-profile-'||(j.payload->>'profileRoute')
+                   AND p.state IN ('in_progress','partial_scan') AND p.pages>0 AND p.cursor IS NOT NULL
+                   AND j.payload->'pageHistory'->>-1 IS NOT NULL))
+        ), candidates AS (
+            SELECT f.job_id,f.revision,f.saved,proof.keeper FROM failed f
+            LEFT JOIN LATERAL (
+                -- A later *complete* independent sweep of the identical scope
+                -- supersedes a failed head. A recent scan or another tab cannot.
+                SELECT n.job_id AS keeper FROM jobs n
+                JOIN source_progress s ON s.scope=(n.payload->>'scope')||':fxembed'
+                WHERE f.untouched AND n.job_type='timeline' AND n.state='succeeded'
+                  AND n.job_id>f.job_id AND n.created_at>=f.created_at AND n.parent_job_id IS NULL
+                  AND n.payload->>'handle'=f.payload->>'handle' AND n.payload->>'source'='fxembed'
+                  AND n.payload->>'anchorUserId'=f.payload->>'anchorUserId'
+                  AND coalesce(n.payload->>'userId',n.payload->>'anchorUserId')=f.payload->>'anchorUserId'
+                  AND n.payload->>'scope'=n.dedupe_key AND NOT starts_with(n.dedupe_key,'enrich:')
+                  AND n.payload->>'recoveryRoute'=f.route AND n.payload->>'profileRoute'=f.route
+                  AND n.payload->'backlog'='true'::jsonb AND n.payload->>'recent' IS DISTINCT FROM 'true'
+                  AND NOT n.payload ?| ARRAY['mark','privateUid','requiresLogin','loginRequired',
+                                             'anchorPostId','byHandle','window','cursor','resumedCheckpoint']
+                  AND s.mode='timeline' AND s.provider='fxembed' AND s.target=n.payload->>'handle'
+                  AND s.endpoint='fxembed-v2-profile-'||f.route AND s.state='endpoint_exhausted'
+                  AND s.cursor IS NULL AND s.pages>0 AND s.updated_at>=n.created_at
+                ORDER BY n.job_id DESC LIMIT 1
+            ) proof ON true
+            LEFT JOIN queue_job_sources q ON q.job_id=f.job_id AND q.source='pool' AND q.last_route=f.route
+            WHERE proof.keeper IS NOT NULL OR (
+                {enabled} AND f.state='ready' AND f.attempts<f.max_attempts AND NOT f.payload ? 'recheckedPool'
+                AND f.saved->'listing'='true'::jsonb AND f.saved->'paged'='true'::jsonb
+                AND f.saved->>'pages' ~ '^[1-9][0-9]{{0,6}}$'
+                AND coalesce(f.saved->>'priorPages','0') ~ '^[0-9]{{1,8}}$'
+                AND coalesce(f.saved->>'added','0') ~ '^[0-9]{{1,16}}$'
+                AND q.last_at<now()-interval '10 minutes' AND q.last_status=200 AND q.saved_pages>0
+                -- A bare legacy marker and two known pages lack a terminal proof.
+                -- A sanitized nested quote also merits a single independent recheck.
+                AND ((q.last_ok AND NOT f.saved ? 'issue' AND (NOT f.saved ? 'outcome'
+                      OR (NOT f.untouched AND f.saved->>'outcome'='known' AND f.saved->>'pages'='2')))
+                    OR (NOT q.last_ok AND f.saved->>'issue'='pool_mixed'
+                        AND coalesce(f.saved->>'outcome','interrupted')='interrupted'))
+                AND NOT EXISTS (SELECT FROM provider_cooldowns WHERE provider='fxembed_pool' AND retry_at>now())
+                AND {admitted})
+        ), repair AS (
+            -- A concurrent claim or policy edit must not be replaced by a stale repair.
+            SELECT c.* FROM candidates c JOIN jobs j USING(job_id) WHERE j.xmin=c.revision
+            ORDER BY c.job_id LIMIT 3 FOR UPDATE OF j SKIP LOCKED
+        )
+        UPDATE jobs j SET updated_at=clock_timestamp(),
+            state=CASE WHEN r.keeper IS NOT NULL THEN 'paused' ELSE j.state END,
+            last_error_code=CASE WHEN r.keeper IS NOT NULL THEN 'merged_sweep' ELSE j.last_error_code END,
+            payload=CASE WHEN r.keeper IS NOT NULL THEN j.payload||jsonb_build_object('mergedInto',r.keeper)
+                     ELSE (j.payload-'publicReview')||jsonb_build_object(
+                        'recheckedPool',true,'pool',jsonb_build_object('uid',r.saved->>'uid','route',r.saved->>'route',
+                        'priorPages',coalesce((r.saved->>'priorPages')::int,0)+(r.saved->>'pages')::int,
+                        'added',coalesce((r.saved->>'added')::bigint,0))) END
+        FROM repair r WHERE r.job_id=j.job_id
+    """).format(enabled=sql.Literal(pool_client.enabled()), admitted=sql.SQL(pool_limits.admitted("f.route"))))
+
+
 def resume_legacy_listings(db):
     """Give old, ambiguous end markers one bounded review during a persistent outage."""
     if not pool_client.enabled():
