@@ -1239,6 +1239,38 @@ class PoolLane(TestCase):
                     self.db.execute("DELETE FROM timeline_health")
                     self.assertEqual(jobs.claim(self.db, lane="source")["payload"]["pool"]["next"], "p1."+"y"*66)
 
+    def test_pending_overlap_does_not_pin_future_runs_or_restart_the_pool_on_detach(self):
+        for case in ("regular", "once", "progressing", "not matched", "approved pause", "fresh"):
+            with self.subTest(case=case), self.db.transaction(force_rollback=True):
+                self.interrupted_recent()
+                self.recent_page([10], "x", partial=True)
+                self.recent_page([12], "y")
+                self.db.execute("UPDATE timeline_health SET level=3")
+                if case != "fresh":
+                    self.db.execute("UPDATE source_progress SET updated_at=now()-interval '20 minutes'")
+                if case == "once":
+                    self.db.execute("""UPDATE targets SET capture_policy='{"scheduled":false}'""")
+                elif case == "progressing":
+                    self.db.execute("UPDATE jobs SET payload=payload #- '{pool,matchedOverlap}'")
+                elif case == "not matched":
+                    self.db.execute("""UPDATE jobs SET payload=payload||'{"matchedAnchors":false}'::jsonb""")
+                elif case == "approved pause":
+                    self.db.execute("UPDATE jobs SET state='paused',last_error_code='manual_pause'")
+                jobs.public_recovery.release_stalled_heads(self.db, 3600)
+                row = self.db.execute("""SELECT t.state,t.last_success,j.payload?'backlog' detached,
+                    p.cursor, j.payload->'pool'->>'next' ticket, j.attempts
+                    FROM targets t CROSS JOIN jobs j CROSS JOIN source_progress p
+                    WHERE j.dedupe_key='head'""").fetchone()
+                detached = case in ("regular", "once")
+                self.assertEqual(row, {"state": "waiting" if detached else "syncing", "last_success": None,
+                    "detached": detached, "cursor": "issuer-only", "ticket": "p1."+"y"*66, "attempts": 0})
+                if detached:
+                    self.assertIsNone(jobs.claim(self.db, lane="pool"))
+                    self.db.execute("DELETE FROM timeline_health")
+                    restored = jobs.claim(self.db, lane="source")
+                    self.assertEqual(restored["dedupe_key"], "head")
+                    self.assertEqual(restored["payload"]["deferredRoute"], "replies")
+
     def test_incremental_overlap_limit_does_not_truncate_a_history_walk(self):
         for options in ({"backlog": True}, {"matchedAnchors": False, "anchors": ["21"]}):
             with self.subTest(options=options), self.db.transaction(force_rollback=True):

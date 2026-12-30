@@ -10,7 +10,7 @@ from datetime import UTC, datetime, timedelta
 from email.utils import parsedate_to_datetime
 from threading import Lock
 
-from . import official_gate
+from . import official_gate, pool_limits
 from .database import connect
 from .media import UpstreamError
 
@@ -18,7 +18,7 @@ _monitored = ContextVar("monitor_provider_limit", default=False)
 _previous_error = ContextVar("previous_public_request_error", default=None)
 OFFICIAL = "fxembed"
 MIRROR = "fxembed_mirror"
-POOL = "fxembed_pool"
+POOL = pool_limits.POOL
 # FxEmbed v2 publishes a per-IP minute window. These delays apply only
 # when the server does not give a usable deadline, one level per probe.
 # https://docs.fxembed.com/api/introduction/
@@ -89,19 +89,28 @@ def monitor(job=None):
         _owner.reset(owner)
 
 
-def _reserve(provider):
+def _reserve(provider, route=None):
     # The deadline doubles as a single-probe lease. Its exact value is the
     # fence: a late response can never clear a newer cooldown.
     with connect() as db:
+        # A short route gate expires on its own. Only an expired, whole-provider
+        # incident needs the existing exclusive recovery probe. Keep one round trip.
+        scopes = list(pool_limits.keys(route)) if provider == POOL else []
         row = db.execute(
-            """SELECT retry_at,retry_at>clock_timestamp() AS blocked
-               FROM provider_cooldowns WHERE provider=%s FOR UPDATE""",
-            (provider,),
+            """SELECT provider,retry_at,retry_at>clock_timestamp() AS blocked
+               FROM provider_cooldowns WHERE provider=%s
+                  OR (provider=ANY(%s::text[]) AND retry_at>clock_timestamp())
+               ORDER BY retry_at DESC LIMIT 1 FOR UPDATE""",
+            (provider, scopes),
         ).fetchone()
         if not row:
             return None
         if row["blocked"]:
             raise Waiting(row["retry_at"], provider, shared=True)
+        if row["provider"] != provider:
+            # A scoped wait can expire while acquiring its row lock. It is
+            # never evidence that the entire provider needs a probe.
+            return None
         return db.execute(
             """UPDATE provider_cooldowns SET retry_at=clock_timestamp()+interval '90 seconds'
                WHERE provider=%s RETURNING retry_at""",
@@ -309,10 +318,12 @@ class Request:
         self.exhausted = False
         self.reset_hint = 0
         self.pool_blocked = self.retry_header = False
+        self.route = self.scope = None
+        self.paced_until = None
 
     def __enter__(self):
         if self.durable:
-            self.probe = _reserve(self.provider)
+            self.probe = _reserve(self.provider, self.route) if self.route else _reserve(self.provider)
         if self.official:
             if self.probe:
                 official_gate.invalidate()
@@ -344,7 +355,7 @@ class Request:
         if not self.delay or hint > self.delay:
             self.delay = hint or DELAYS[0]
             if self.durable:
-                self.until, self.delay = _pause(hint, self.probe, self.provider)
+                self.until, self.delay = _pause(hint, None if self.scope else self.probe, self.scope or self.provider)
 
     def headers(self, status, headers):
         self.status = status
@@ -352,6 +363,23 @@ class Request:
         # The JSON payload may itself be the only place a 429 is identified.
         wait, self.reset_hint = _header_limits(status, headers)
         self.exhausted = wait is not None
+        if self.provider == POOL and (keys := pool_limits.keys(self.route)):
+            info = {k.lower(): str(v).strip() for k, v in headers.items()}
+            if info.get("x-fx-pool-scope") == self.route:
+                if status in (200, 429) and wait and retry_after(info.get("retry-after", "")):
+                    self.scope = keys[0]
+                elif self.durable and status in (200, 503) and not self.exhausted and not self.retry_header:
+                    # Soft backpressure is not an upstream error or a per-post ban.
+                    value = info.get("x-fx-pool-pace-ms", "")
+                    if re.fullmatch(r"[1-9][0-9]{3,7}", value) and int(value) <= 86_400_000:
+                        with connect() as db:
+                            self.paced_until = db.execute(
+                                """INSERT INTO provider_cooldowns VALUES
+                                   (%s,clock_timestamp()+%s*interval '1 millisecond')
+                                   ON CONFLICT (provider) DO UPDATE SET
+                                   retry_at=greatest(provider_cooldowns.retry_at,excluded.retry_at)
+                                   RETURNING retry_at""", (keys[1], int(value)),
+                            ).fetchone()["retry_at"]
         if wait:
             self.pause(wait)
         elif self.exhausted and self.durable and not self.probe:
@@ -359,7 +387,7 @@ class Request:
 
     def quota_error(self, delay):
         error = UpstreamError(429, delay)
-        error.provider_only = not self.retry_header
+        error.provider_only = bool(self.scope) or not self.retry_header
         return error
 
     def body(self, data):
@@ -396,6 +424,8 @@ class Request:
                 if self.delay:
                     error.retry_after = self.delay
                     error.limit_recorded = self.durable
+                    if self.scope and self.status == 429:
+                        error.provider_only = True
                     if self.until and getattr(error, "provider_only", False):
                         error.provider_until = self.until
             # A burst across unrelated accounts is a short reader incident.
@@ -421,10 +451,14 @@ class Request:
                 _previous_error.set(previous)
             if (
                 self.probe
-                and not self.delay
+                and (self.scope or not self.delay)
                 and not incident
                 and self.status
-                and self.status < 500
+                # A local capacity response proves the Worker is reachable.
+                # A real 5xx must still retain the recovery lease.
+                and (self.status < 500 or (
+                    self.provider == POOL and self.status == 503 and isinstance(error, Waiting)
+                ))
                 and self.status != 408
             ):
                 with connect() as db:

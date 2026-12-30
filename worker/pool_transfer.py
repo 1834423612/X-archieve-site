@@ -4,6 +4,7 @@ from time import time
 
 from psycopg import sql
 
+from . import pool_limits
 from .ingest import digest
 from .pool_client import PoolPage, articles_enabled, valid_ticket
 
@@ -21,7 +22,8 @@ _HELD = sql.SQL("""(
              THEN (jobs.payload->'pool'->>'holdUntil')::bigint>extract(epoch FROM clock_timestamp())
              ELSE false END
     AND NOT EXISTS (SELECT FROM provider_cooldowns
-                     WHERE provider='fxembed_pool' AND retry_at>clock_timestamp()))""")
+                     WHERE provider='fxembed_pool' AND retry_at>clock_timestamp())
+    AND """ + pool_limits.ticket("jobs", wall=True) + ")")
 
 
 def available():

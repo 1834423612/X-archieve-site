@@ -60,6 +60,16 @@ class PoolClaimTests(TestCase):
         self.assertEqual(handles | {rest[0]["payload"]["handle"]}, {f"reader{i}" for i in (1,2,3,4,5,6,8)})
         self.assertIsNone(self.take())
 
+    def test_pool_claim_respects_the_entire_worker_bound(self):
+        for pid in range(301, 314):
+            self.status(str(pid))
+        picked = jobs.claim(self.db, lane="pool", pool_slots=12)
+        self.assertEqual(len(picked), 12)
+        self.assertEqual(len({job["job_id"] for job in picked}), 12)
+        with self.assertRaises(ValueError):
+            jobs.claim(self.db, lane="pool", pool_slots=13)
+        self.assertEqual(len(jobs.claim(self.db, lane="pool", pool_slots=12)), 1)
+
     def test_bulk_claim_preserves_independent_unbound_posts_and_scope_exclusion(self):
         for pid in range(201, 210):
             self.status(str(pid), **({"scope": "shared"} if pid < 205 else {}))
@@ -100,6 +110,32 @@ class PoolClaimTests(TestCase):
             pid,
             {"id": pid, "scope": pid, "source": "fxembed", **payload},
         )
+
+    def test_pool_releases_only_the_route_in_cooldown(self):
+        self.db.execute("""INSERT INTO provider_cooldowns VALUES
+            ('fxembed_pool:conversation',now()+interval '1 minute'),
+            ('fxembed_pool:media',now()+interval '2 minutes')""")
+        self.status("20")
+        self.timeline("still", "10", profileRoute="media")
+        self.status("23", capturePolicy={"comments": False})
+        self.timeline("open", "12", profileRoute="statuses")
+        self.timeline("unknown", None)
+        taken = [self.take() for _ in range(3)]
+        self.assertCountEqual([t["dedupe_key"] for t in taken], ["open", "unknown", "23"])
+        self.assertIsNone(self.take())
+        self.db.execute("UPDATE provider_cooldowns SET retry_at=now()-interval '1 sec'")
+        self.assertCountEqual([self.take()["dedupe_key"] for _ in range(2)], ["still", "20"])
+
+    def test_pool_conversation_pause_releases_an_issuer_hold_without_moving_its_ticket(self):
+        ticket = "p1."+"a"*66
+        self.status("20", pool={"next":ticket,"post":"20","ranking":"likes",
+                                "holdUntil":int(datetime.now(UTC).timestamp())+70})
+        self.assertIsNone(jobs.claim(self.db, lane="source"))
+        self.db.execute("""INSERT INTO provider_cooldowns VALUES
+            ('fxembed_pool:pace:conversation', now()+interval '12 seconds')""")
+        self.assertIsNone(self.take())
+        moved = jobs.claim(self.db, lane="source")
+        self.assertEqual(moved["payload"]["pool"]["next"], ticket)
 
     def test_first_pages_are_independent_for_bound_timeline_but_never_for_status(self):
         self.status()

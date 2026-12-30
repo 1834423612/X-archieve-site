@@ -10,6 +10,7 @@ from . import (
     handoff,
     mirror_progress,
     pool_client,
+    pool_limits,
     pool_progress,
     pool_transfer,
     provider_limit,
@@ -39,13 +40,14 @@ _turn = count()
 def available(db, route):
     readers = providers(route)
     waits = db.execute(
-        """SELECT provider,retry_at,false AS listing FROM provider_cooldowns
+        """SELECT CASE WHEN starts_with(provider,'fxembed_pool:') THEN 'fxembed_pool' ELSE provider END AS provider,
+                  retry_at,false AS listing FROM provider_cooldowns
            WHERE provider=ANY(%s) AND retry_at>now()
            UNION ALL
            SELECT CASE source WHEN 'official' THEN 'fxembed' ELSE 'fxembed_mirror' END,
                   retry_at,true FROM timeline_health
            WHERE source IN ('official','mirror') AND route=%s AND NOT pagination AND retry_at>now()""",
-        (readers, route),
+        ([*readers, *pool_limits.keys(route)], route),
     ).fetchall()
     blocked = {}
     for row in waits:

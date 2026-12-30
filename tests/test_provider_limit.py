@@ -174,6 +174,92 @@ class ProviderLimit(TestCase):
         self.assertEqual((moved["job_id"], moved["priority"]), (initial["job_id"], FIRST_CAPTURE))
 
     @patch("worker.pool_client.enabled", return_value=True)
+    def test_pool_route_limit_hands_off_without_blocking_the_other_endpoints(self, _):
+        from worker import public_sources
+
+        first = self.first("pool")
+        endpoint = sources.pool_client.ORIGIN + "/2/conversation/11"
+        self.respond(429, headers={"Retry-After": "600", "X-Fx-Pool-Scope": "conversation"}, body={"code": 429})
+        with self.assertRaises(UpstreamError) as caught:
+            sources.request_json(endpoint, {}, {})
+        self.assertTrue(caught.exception.limit_recorded)
+        jobs.handle_failure(self.db, first, caught.exception)
+        self.assertGreater(self.remaining("fxembed_pool:conversation"), 590)
+        self.assertFalse(self.remaining("fxembed_pool"))
+        self.assertIsNone(self.db.execute("SELECT 1 FROM public_target_holds").fetchone())
+        self.assertNotIn("fxembed_pool", public_sources.available(self.db, "conversation"))
+        self.assertIn("fxembed_pool", public_sources.available(self.db, "profile"))
+        with self.assertRaises(provider_limit.Waiting):
+            sources.request_json(endpoint, {}, {})
+        self.assertEqual(self.http.call_count, 1)
+        self.assertIsNone(jobs.claim(self.db, lane="pool"))
+        moved = jobs.claim(self.db, lane="source")
+        self.assertEqual((moved["job_id"], moved["priority"]), (first["job_id"], FIRST_CAPTURE))
+        self.respond()
+        self.send(sources.pool_client.ORIGIN)
+        self.assertEqual(self.http.call_count, 2)
+        self.expire()
+        sources.request_json(endpoint, {}, {})
+        self.assertEqual(self.http.call_count, 3)
+
+    def test_last_successful_page_does_not_close_the_whole_pool(self):
+        url = sources.pool_client.ORIGIN + "/2/profile/id:22/statuses"
+        self.respond(headers={"retry-after": "86", "x-fx-pool-scope": "replies"}, body={"results": [1]})
+        self.assertEqual(sources.request_json(url, {"with_replies": "true"}, {})["results"], [1])
+        self.assertGreater(self.remaining("fxembed_pool:replies"), 80)
+        self.assertFalse(self.remaining("fxembed_pool"))
+        self.respond()
+        sources.request_json(url, {}, {})
+        with self.assertRaises(provider_limit.Waiting):
+            sources.request_json(url, {"with_replies": "true"}, {})
+        self.assertEqual(self.http.call_count, 2)
+
+    def test_unknown_mismatched_or_untrusted_scope_keeps_the_full_deadline(self):
+        for scope, host, name in (("evil", sources.pool_client.ORIGIN, "fxembed_pool"),
+                                  ("articles", sources.pool_client.ORIGIN, "fxembed_pool"),
+                                  ("profile", sources.OFFICIAL, "fxembed")):
+            with self.subTest(scope=scope), self.db.transaction(force_rollback=True):
+                self.respond(429, headers={"retry-after": "90", "x-fx-pool-scope": scope}, body={"code": 429})
+                with self.assertRaises(UpstreamError):
+                    self.send(host)
+                self.assertGreater(self.remaining(name), 83)
+                self.assertEqual(self.remaining(name+":"+scope), 0)
+
+    def test_busy_local_slot_releases_an_expired_probe_without_pausing_the_pool(self):
+        origin = sources.pool_client.ORIGIN
+        for headers in (
+            {"X-Fx-Pool-Wait-Ms": "1200"},
+            {"X-Fx-Pool-Wait-Ms": "7900", "X-Fx-Pool-Pace-Ms": "7900",
+             "X-Fx-Pool-Scope": "conversation"},
+        ):
+            with self.subTest(headers=headers), self.db.transaction(force_rollback=True):
+                self.db.execute("INSERT INTO provider_cooldowns VALUES ('fxembed_pool',now()-interval '1 second')")
+                self.respond(503, headers=headers)
+                with self.assertRaises(provider_limit.Waiting):
+                    sources.request_json(origin + "/2/conversation/35", {}, {})
+                self.assertEqual(self.remaining("fxembed_pool"), 0)
+                self.respond()
+                self.send(origin)
+
+    def test_pool_pacing_is_local_and_a_probe_cannot_shorten_a_global_pause(self):
+        url = sources.pool_client.ORIGIN + "/2/conversation/35"
+        self.respond(headers={"X-Fx-Pool-Scope": "conversation", "X-Fx-Pool-Pace-Ms": "7900"})
+        sources.request_json(url, {}, {})
+        self.assertGreater(self.remaining("fxembed_pool:pace:conversation"), 6)
+        self.assertEqual(self.remaining("fxembed_pool"), 0)
+        with self.assertRaises(provider_limit.Waiting):
+            sources.request_json(url, {}, {})
+        self.assertEqual(self.http.call_count, 1)
+        self.respond(429, headers={"Retry-After": "900"}, body={"code": 429})
+        with self.assertRaises(UpstreamError):
+            self.send(sources.pool_client.ORIGIN)
+        self.assertGreater(self.remaining("fxembed_pool"), 890)
+        with self.assertRaises(provider_limit.Waiting) as blocked:
+            sources.request_json(url, {}, {})
+        self.assertTrue(blocked.exception.shared)
+        self.assertEqual(self.http.call_count, 2)
+
+    @patch("worker.pool_client.enabled", return_value=True)
     def test_pool_retry_after_does_not_mark_the_initial_page_finished(self, _):
         initial = self.first("pool")
         self.respond(429, headers={"Retry-After": "55"}, body={"code": 429})

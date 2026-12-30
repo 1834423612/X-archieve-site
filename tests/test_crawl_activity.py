@@ -191,6 +191,25 @@ class CrawlActivityTests(TestCase):
         self.assertEqual(cold["breakdown"]["retryCooling"],1)
         self.assertEqual(cold["jobs"][0]["queueStage"],"cooling")
 
+    @patch("worker.crawl.pool_client.enabled", return_value=True)
+    def test_pool_pauses_show_scope_without_pin_or_provider_cooldown(self, _):
+        queue(self.db, "status", "21", {"source": "fxembed", "id": "21", "pool": {
+            "next": "p1."+"a"*65, "holdUntil": int(self.now.timestamp())+60, "ranking":"likes", "post": "21",
+        }})
+        self.db.execute("""INSERT INTO provider_cooldowns VALUES
+            ('fxembed_pool:conversation',now()+interval '2 minutes'),
+            ('fxembed_pool:pace:conversation',now()+interval '12 seconds'),
+            ('fxembed_pool:pace:media',now()+interval '8 seconds'),
+            ('fxembed_pool:articles',now()-interval '1 second'),
+            ('fxembed_pool:ignored',now()+interval '1 hour')""")
+        data = self.dashboard()
+        self.assertIsNone(data["poolCoolingUntil"])
+        self.assertEqual(data["jobs"][0]["requestSource"], "official")
+        self.assertCountEqual(
+            [(r["source"], r["route"], r["pacing"]) for r in data["routeCooldowns"]],
+            [("pool", "conversation", False), ("pool", "media", True)],
+        )
+
     def test_mirror_lease_and_pinned_pages_use_their_own_cooldown(self):
         self.enterContext(patch.dict("os.environ", {"FXEMBED_SECONDARY_ORIGIN": "https://mirror.test"}))
         for key in ("10", "11", "12", "13"):

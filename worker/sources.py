@@ -19,6 +19,7 @@ from . import (
     media_queue,
     polls,
     pool_client,
+    pool_limits,
     provider_limit,
     queue_metrics,
     route_health,
@@ -417,6 +418,8 @@ def _dispatch(endpoint, params, headers):
     attempt = _attempt.get()
     if attempt is None or attempt.official != official or pool != (attempt.provider == provider_limit.POOL):
         attempt = provider_limit.Request(official, pool=pool)
+    if pool:
+        attempt.route = pool_limits.route_for(endpoint, params)
     # Library callers outside the queue have no database transaction or lease.
     # Workers always recheck the durable deadline after host pacing instead.
     if not attempt.durable:
@@ -424,7 +427,8 @@ def _dispatch(endpoint, params, headers):
         path = urlsplit(endpoint).path
         with _pace_lock:
             pauses = _pause_until or {}
-            until = max(pauses.get(attempt.provider, 0), pauses.get(path, 0))
+            keys = (attempt.provider, path, *pool_limits.keys(attempt.route))
+            until = max(pauses.get(key, 0) for key in keys)
             remaining = math.ceil(until - time.monotonic())
         if remaining > 0:
             exc = UpstreamError(429, remaining)
@@ -441,7 +445,7 @@ def _dispatch(endpoint, params, headers):
             with _pace_lock:
                 now = time.monotonic()
                 _pause_until = {k: v for k, v in (_pause_until or {}).items() if v > now}
-                for key in ((attempt.provider,) if pool else (attempt.provider, path)):
+                for key in ((attempt.scope or attempt.provider,) if pool else (attempt.provider, path)):
                     _pause_until[key] = max(_pause_until.get(key, 0), now + attempt.delay)
 
 
@@ -496,6 +500,8 @@ def _request_json(endpoint, params, headers, attempt=None):
                     attempt.provider == provider_limit.POOL and response.status == 503
                     and not (attempt.delay or attempt.exhausted or attempt.pool_blocked)
                 ):
+                    if attempt.paced_until:
+                        raise provider_limit.Waiting(attempt.paced_until, provider_limit.POOL, shared=True)
                     wait = response.headers.get("X-Fx-Pool-Wait-Ms", "")
                     if re.fullmatch(r"[1-9][0-9]{0,5}", wait):
                         # A local pool slot is busy. This is not an upstream

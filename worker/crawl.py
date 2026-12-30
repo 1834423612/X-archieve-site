@@ -13,6 +13,7 @@ from . import (
     media_queue,
     pending,
     pool_client,
+    pool_limits,
     private_targets,
     public_sources,
     queue_metrics,
@@ -547,19 +548,27 @@ def dashboard(db, args, *, private=None):
     # pagination. Ambiguous/disabled subjects still need a public control.
     private_handles = {i["target"].lower() for i in private if i["kind"] == "timeline"}
     hidden = ([int(i["id"]) for i in private], list(private_handles))
-    limits, route_cooldowns = {}, []
+    limits, route_cooldowns, pool_gates = {}, [], {}
     for row in db.execute(
         """SELECT provider,retry_at AS "until",NULL AS source,NULL AS route,NULL AS pagination,
                   NULL AS level,NULL AS "lastError",NULL AS probing
            FROM provider_cooldowns
-           WHERE provider IN ('fxembed','fxembed_mirror','fxembed_pool') AND retry_at>now()
+           WHERE (provider IN ('fxembed','fxembed_mirror','fxembed_pool')
+                  OR starts_with(provider,'fxembed_pool:')) AND retry_at>now()
            UNION ALL
            SELECT NULL,retry_at,source,route,pagination,level,last_error_code,probing
            FROM timeline_health WHERE retry_at>now()
            ORDER BY "until",source,route"""
     ):
         provider = row.pop("provider")
-        if provider is not None:
+        if provider and provider.startswith("fxembed_pool:"):
+            route = provider.split(":")[-1]
+            if provider in pool_limits.keys(route):
+                # Rows arrive in deadline order. A hard and a soft wait may
+                # overlap, but only the later deadline gates this operation.
+                row.update(source="pool", route=route, pacing=provider.startswith("fxembed_pool:pace:"))
+                pool_gates[route] = row
+        elif provider is not None:
             limits[provider] = row["until"].isoformat()
         else:
             route_cooldowns.append(row)
@@ -574,6 +583,8 @@ def dashboard(db, args, *, private=None):
     running_sources = {"official": 0, "mirror": 0, "pool": 0}
     activity = {"running": 0, "queued": 0, "retrying": 0, "nextRetryAt": None, "nextQueuedAt": None}
     pool_enabled = pool_client.enabled()
+    if pool_enabled:
+        route_cooldowns.extend(pool_gates.values())
     mirror_enabled = bool(sources.secondary_origin())
     breakdown = {
         "first": 0, "fresh": 0, "continuing": 0, "otherQueued": 0, "queuedCooling": 0, "retryCooling": 0, "retryScheduled": 0,
@@ -627,6 +638,7 @@ def dashboard(db, args, *, private=None):
                      THEN (j.payload->'pool'->>'holdUntil')::bigint>extract(epoch FROM now())
                      ELSE false END
             AND NOT EXISTS (SELECT FROM provider_cooldowns WHERE provider='fxembed_pool' AND retry_at>now())
+            AND """ + pool_limits.ticket("j") + """
             AND j.last_error_code IS DISTINCT FROM 'http_403',false) AS preferred) gate
         WHERE NOT (""" + pending.HIDDEN + """)
           AND NOT j.job_id=ANY(%s::bigint[])

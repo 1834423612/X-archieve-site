@@ -7,13 +7,13 @@ from collections import deque
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import UTC, datetime, timedelta
-from urllib.parse import urlsplit
 
 import psycopg
 from psycopg import sql
 from psycopg.types.json import Jsonb
 
 from .database import connect
+from .pool_limits import route_for
 
 _SOURCES = {"fxembed": "official", "fxembed_mirror": "mirror", "fxembed_pool": "pool"}
 _LISTING = {
@@ -103,21 +103,8 @@ def dispatched(attempt, endpoint, params):
     """Only called immediately before transport, after admission and all waits."""
     if _batch.get() is None or attempt is None or attempt.provider not in _SOURCES:
         return
-    parts = urlsplit(endpoint).path.strip("/").split("/")
-    if parts[0] == "2":
-        parts = parts[1:]
-    if len(parts) == 2 and parts[0] in ("profile", "status", "conversation", "thread"):
-        attempt.metric_route = parts[0]
-    elif (
-        len(parts) == 3
-        and parts[0] == "profile"
-        and parts[2] in ("statuses", "media", "articles")
-    ):
-        attempt.metric_route = (
-            "replies"
-            if parts[2] == "statuses" and params.get("with_replies") == "true"
-            else parts[2]
-        )
+    if route := route_for(endpoint, params):
+        attempt.metric_route = route
 
 
 def finished(attempt, ok):

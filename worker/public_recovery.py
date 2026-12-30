@@ -178,7 +178,16 @@ _STALLED = sql.SQL("""
                      'NewConnectionError','NameResolutionError','URLError'))
           AND NOT jobs.payload ?| ARRAY['recoveryRoute','backlog','privateUid','anchorPostId','byHandle',
               'loginRequired','requiresLogin','publicReview','reviewParked','forceNext','sourceRefused']
-          AND (jobs.payload->'pool' ? 'next') IS NOT TRUE
+          -- A parked, duplicate-only peer cannot advance this head.
+          -- A usable continuation must stay on the current run.
+          AND ((jobs.payload->'pool' ? 'next') IS NOT TRUE OR (
+              p.pages=1 AND p.provider='fxembed' AND p.mode='timeline' AND p.target=t.handle
+              AND p.endpoint='fxembed-v2-profile-'||h.route AND h.route IN ('replies','statuses')
+              AND jobs.payload->>'headRoute'=h.route AND jobs.payload->'recent'='true'::jsonb
+              AND jobs.payload->'matchedAnchors'='true'::jsonb
+              AND jobs.payload->'pool'->'matchedOverlap'='true'::jsonb
+              AND jobs.payload->'pool'->'standby'='true'::jsonb
+              AND jobs.payload->'pool'->>'uid'=t.user_id AND jobs.payload->'pool'->>'route'=h.route))
           AND t.source='fxembed'
           AND (jobs.payload->>'userId' IS NULL OR jobs.payload->>'userId'=t.user_id)
           AND (jobs.payload->>'checkpointOwner' IS NULL OR jobs.payload->>'checkpointOwner'=t.user_id)
