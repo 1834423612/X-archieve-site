@@ -67,6 +67,13 @@ def filter_articles(db, uid, items):
     return list(by_id.values()), known, removed
 
 
+def defer_page(saved, retry_at):
+    """Honor issuer pacing on this exact ticket, never shorten a page budget."""
+    if saved.get("next") and retry_at and retry_at > time():
+        saved["retryAt"] = max(retry_at, saved.get("retryAt", 0))
+        saved.pop("holdUntil", None)
+
+
 def page(saved):
     if "next" not in saved:
         return None

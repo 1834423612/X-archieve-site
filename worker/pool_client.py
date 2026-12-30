@@ -11,6 +11,7 @@ import urllib3
 
 from .database import ROOT
 from .media import UpstreamError
+from .media_queue import pool_ceiling
 from .source_policy import access_refused
 
 ORIGIN = "https://fxtw-pool.kjch.net"
@@ -36,7 +37,9 @@ def listing_allowed(route):
 def request_rpm():
     # The Worker additionally charges every internal upstream lookup.
     rpm = os.getenv("ARCHIVE_POOL_RPM", "200")
-    return min(1500, int(rpm)) if re.fullmatch(r"[1-9][0-9]{0,5}", rpm) else 200
+    if rpm == "auto":
+        return pool_ceiling()[1]
+    return int(rpm) if re.fullmatch(r"[1-9][0-9]{0,5}", rpm) else 200
 
 
 def valid_ticket(value):

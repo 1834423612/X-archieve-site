@@ -879,6 +879,48 @@ class PoolLane(TestCase):
         self.assertEqual(self.transport.call_args.args[1]["pool_page"], "p1."+"t"*70)
         self.assertEqual(self.take()["dedupe_key"], "old")
 
+    def test_issuer_delay_schedules_just_the_next_page_and_releases_the_peer(self):
+        from time import time
+
+        for route in ("conversation", "media", "statuses"):
+            with self.subTest(route=route), self.db.transaction(force_rollback=True):
+                def respond(url, params, headers, route=route):
+                    read = sources._attempt.get()
+                    read.route = sources.pool_limits.route_for(url, params)
+                    read.headers(200, {"X-Fx-Pool-Scope": route, "X-Fx-Pool-Next-Ms": "30000"})
+                    return self.transport.return_value
+
+                self.transport.side_effect = respond
+                start = time()
+                if route == "conversation":
+                    first = self.start_pages()
+                else:
+                    self.independent_listing(route)
+                    self.transport.return_value = {"results": [POST], "poolPage": "p1." + "t"*70}
+                    first = self.take()
+                    self.run_lease(first)
+                snapshot = self.db.execute("SELECT payload->'pool' p FROM jobs WHERE job_id=%s",
+                                           (first["job_id"],)).fetchone()["p"]
+                self.assertEqual(snapshot["next"], "p1." + "t"*70)
+                self.assertAlmostEqual(snapshot["retryAt"], start + 30, delta=2)
+                self.assertNotIn("holdUntil", snapshot)
+                self.assertIsNone(jobs.claim(self.db, lane="pool"))
+                queue(self.db, "status", "other", {"source":"fxembed", "id":"981", "scope":"other"})
+                self.assertEqual(self.take()["dedupe_key"], "other")
+                with self.db.transaction(force_rollback=True):
+                    self.assertEqual(jobs.claim(self.db, lane="source")["job_id"], first["job_id"])
+                self.db.execute("UPDATE jobs SET payload=payload#-'{pool,retryAt}'")
+                self.transport.return_value = (
+                    {"status": None, "replies": [{**REPLY, "id": "12"}]} if route == "conversation"
+                    else {"results": [{**POST, "id": "9"}]}
+                )
+                self.run_lease(self.take())
+                self.assertEqual(self.transport.call_args.args[1]["pool_page"], snapshot["next"])
+                record = self.db.execute("SELECT state, payload->'pool' p FROM jobs WHERE job_id=%s",
+                                         (first["job_id"],)).fetchone()
+                self.assertEqual(record["state"], "succeeded")
+                self.assertNotIn("retryAt", record["p"])
+
     def test_pool_reads_its_own_comment_pages_without_an_official_replay(self):
         self.start_pages()
         self.assertIsNone(jobs.claim(self.db, lane="source"))

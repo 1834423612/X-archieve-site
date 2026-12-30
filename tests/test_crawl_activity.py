@@ -210,6 +210,18 @@ class CrawlActivityTests(TestCase):
             [("pool", "conversation", False), ("pool", "media", True)],
         )
 
+    @patch("worker.crawl.pool_client.enabled", return_value=True)
+    def test_fractional_pool_deadline_does_not_report_a_ready_ticket(self, _):
+        queue(self.db, "status", "21", {"source": "fxembed", "id": "21", "pool": {
+            "next": "p1."+"a"*65, "retryAt": int(self.now.timestamp())+60.125, "ranking":"likes", "post": "21",
+        }})
+        self.db.execute("""INSERT INTO provider_cooldowns VALUES
+            ('fxembed',now()+interval '2 minutes')""")
+        data = self.dashboard(filter="queued")
+        self.assertEqual(data["breakdown"]["queuedCooling"], 1)
+        self.assertEqual(data["jobs"][0]["queueStage"], "cooling")
+        self.assertEqual(data["jobs"][0]["readySources"], [])
+
     def test_mirror_lease_and_pinned_pages_use_their_own_cooldown(self):
         self.enterContext(patch.dict("os.environ", {"FXEMBED_SECONDARY_ORIGIN": "https://mirror.test"}))
         for key in ("10", "11", "12", "13"):

@@ -9,7 +9,7 @@ from psycopg.conninfo import conninfo_to_dict, make_conninfo
 from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
 
-from .media_queue import MAX_MEDIA_SESSIONS, lane_count, pool_workers, source_workers
+from .media_queue import lane_count, media_session_limit, pool_workers, source_workers
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -128,16 +128,17 @@ def service_connections():
     url = dsn()
     tcp = _tcp_options(url)
     readers = source_workers() + pool_workers() + 1
-    # Share short quota-check slots above the original 37-reader budget.
-    # Always reserve one connection per worker plus HTTP and maintenance.
-    quota_checks = min(17, readers, 54 - readers)
+    # Preserve nested quota checkouts even when the pool size increases.
+    # The media semaphore yields capacity to additional readers, not HTTP.
+    media = min(media_session_limit(), lane_count())
+    quota_checks = min(17, readers, 72 - media - readers)
     with ConnectionPool(
         url,
         kwargs={**_options, **(tcp or {})},
         min_size=3,
         # Reserve one per lane plus shared headroom for short quota checks.
         # Keep 12 more for HTTP, exports, heartbeats and maintenance.
-        max_size=12 + min(MAX_MEDIA_SESSIONS, lane_count()) + readers + quota_checks,
+        max_size=12 + media + readers + quota_checks,
         max_idle=_IDLE_LIMIT,
         timeout=12,
         reconnect_timeout=15,

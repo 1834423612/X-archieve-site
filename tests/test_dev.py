@@ -39,6 +39,34 @@ class DevTests(unittest.TestCase):
             dev.load_dev_ingest(self.root)
             self.assertNotIn("ARCHIVE_SOURCE_WORKERS", os.environ)
 
+    def test_auto_limits_are_local_and_scope_only_the_pool(self):
+        from worker import media_queue, pool_client
+
+        public = "ARCHIVE_POOL_WORKERS=auto\nARCHIVE_POOL_RPM='auto'\n"
+        (self.root / ".env").write_text(public + "ARCHIVE_FXEMBED_RPM=auto\nARCHIVE_SOURCE_WORKERS=auto\n")
+        marker = self.root / ".state" / "fx-pool" / "capacity.json"
+        marker.parent.mkdir(parents=True)
+        with patch.dict(os.environ, {}, clear=True), patch.object(media_queue, "CAPACITY", marker):
+            dev.load_dev_ingest(self.root)
+            self.assertEqual(dict(os.environ), {"ARCHIVE_POOL_WORKERS": "auto", "ARCHIVE_POOL_RPM": "auto"})
+            self.addCleanup(media_queue.pool_ceiling.cache_clear)
+
+            def limits(content):
+                marker.write_text(content)
+                media_queue.pool_ceiling.cache_clear()
+                return media_queue.pool_workers(), pool_client.request_rpm()
+
+            self.assertEqual(limits('{}'), (2, 200))
+            self.assertEqual(limits('{"accounts": 1,"totalLimit":750,"maxInFlight":6}'), (6, 750))
+            self.assertEqual(limits('{"accounts": 2,"totalLimit":1500,"maxInFlight":12}'), (12, 1500))
+            self.assertEqual(limits('{"accounts": 5,"totalLimit":3750,"maxInFlight":30}'), (30, 3750))
+            self.assertEqual(limits('{"accounts": 30,"totalLimit":22500,"maxInFlight":180}'), (32, 22500))
+            self.assertEqual(limits('{"accounts": 1,"totalLimit":3750,"maxInFlight":30}'), (2, 200))
+            self.assertEqual(limits('{"accounts": true,"totalLimit":750,"maxInFlight":6}'), (2, 200))
+            self.assertEqual(limits('x' * 3000), (2, 200))
+            os.environ.update(ARCHIVE_POOL_WORKERS="8", ARCHIVE_POOL_RPM="400")
+            self.assertEqual(limits('{"accounts": 5,"totalLimit":3750,"maxInFlight":30}'), (8, 400))
+
     def test_no_default_tcp_or_relative_path(self):
         for value in ("", "relative.local"):
             with patch.dict(os.environ, {"ARCHIVE_API_SOCKET": value}), self.assertRaises(SystemExit):
@@ -122,7 +150,7 @@ class DevTests(unittest.TestCase):
         (self.root / ".state" / "fx-pool").mkdir(parents=True, exist_ok=True)
         (self.root / ".state" / "fx-pool" / "service-token").touch()
         self.assertEqual(dev.snapshot(self.root), old)
-        for filename in ("db/002.sql", "worker/changed.py", ".state/fx-pool/enabled"):
+        for filename in ("db/002.sql", "worker/changed.py", ".state/fx-pool/enabled", ".state/fx-pool/capacity.json"):
             (self.root / filename).touch()
             current = dev.snapshot(self.root)
             self.assertNotEqual(current, old)

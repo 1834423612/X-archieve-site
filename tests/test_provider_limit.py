@@ -225,6 +225,28 @@ class ProviderLimit(TestCase):
                 self.assertGreater(self.remaining(name), 83)
                 self.assertEqual(self.remaining(name+":"+scope), 0)
 
+    def test_page_wait_is_bound_to_its_route_and_never_a_provider_pause(self):
+        for pool, status, scope, duration, expected in (
+            (True, 200, "conversation", "29000", 29),
+            (False, 200, "conversation", "29000", 0),
+            (True, 200, "media", "29000", 0),
+            (True, 503, "conversation", "29000", 0),
+            (True, 200, "conversation", "800", 0),
+            (True, 200, "conversation", "86400001", 0),
+            (True, 200, "conversation", "-1", 0),
+            (True, 200, "conversation", "1.0", 0),
+        ):
+            with self.subTest(pool=pool, scope=scope, status=status, duration=duration):
+                read = provider_limit.Request(not pool, pool=pool)
+                read.route = "conversation"
+                with patch("worker.provider_limit.time.time", return_value=1_800_000_000):
+                    read.headers(status, {"x-fx-pool-scope": scope, "X-FX-POOL-NEXT-MS": duration})
+                self.assertEqual(read.page_retry_at, 1_800_000_000 + expected if expected else None)
+                self.assertEqual(read.delay, 0)
+                self.assertIsNone(read.paced_until)
+        self.assertEqual(self.remaining("fxembed_pool"), 0)
+        self.assertEqual(self.remaining("fxembed_pool:pace:conversation"), 0)
+
     def test_pinned_ticket_obeys_its_own_longer_wait_without_holding_other_readers(self):
         from datetime import UTC, datetime
 
@@ -366,7 +388,9 @@ class ProviderLimit(TestCase):
         self.assertEqual((moved["priority"], moved["attempts"]), (FIRST_CAPTURE, 1))
         self.assertIsNone(self.db.execute("SELECT 1 FROM public_target_holds").fetchone())
         self.expire()
-        self._read_for(6, 200)
+        with patch.object(provider_limit, "_recovered", {}) as recovered:
+            self._read_for(6, 200)
+            self.assertEqual(list(recovered), [provider_limit.OFFICIAL])
         self.assertEqual(self.remaining(), 0)
 
     def test_reader_incident_never_shortens_a_concurrent_explicit_limit(self):

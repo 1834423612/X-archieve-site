@@ -61,6 +61,14 @@ class ParallelDownloads(TestCase):
                 self.assertEqual(jobs.queue_lanes().count("source"), 28)
                 with service_connections() as pool:
                     self.assertEqual(pool.max_size, 84)
+            with (
+                patch.dict(os.environ, ARCHIVE_SOURCE_WORKERS="28", ARCHIVE_POOL_WORKERS="32"),
+                service_connections() as pool,
+            ):
+                from worker.media_queue import media_session_limit
+
+                self.assertEqual(pool.max_size, 84)
+                self.assertEqual(media_session_limit(), 4)
             os.environ["ARCHIVE_MEDIA_WORKERS"] = "24"
             self.assertEqual(jobs.queue_lanes().count("download"), 24)
             os.environ["ARCHIVE_STORAGE"] = "local"
@@ -79,7 +87,7 @@ class ParallelDownloads(TestCase):
             self.assertEqual(jobs.queue_lanes(), ["archive", "export", "pool"])
             os.environ.update(ARCHIVE_SOURCE_WORKERS="123", ARCHIVE_POOL_WORKERS="87")
             self.assertEqual(
-                jobs.queue_lanes(), ["archive"] + ["source"] * 27 + ["export"] + ["pool"] * 12
+                jobs.queue_lanes(), ["archive"] + ["source"] * 27 + ["export"] + ["pool"] * 32
             )
             with connect() as db:
                 ingest.queue(db, "download", "shared-download", {})

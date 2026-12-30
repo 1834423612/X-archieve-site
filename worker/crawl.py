@@ -735,8 +735,8 @@ def dashboard(db, args, *, private=None):
              {run_after}>now() AS waiting,coalesce({waits}>now(),false) AS blocked,
              j.payload->'pool'->>'route' AS pool_route,coalesce(j.payload->'pool' ? 'next',false) AS pool_more,
              (j.payload->'pool'->>'pages')::int AS pool_pages,coalesce((j.payload->'pool'->>'added')::int,0) AS pool_added,
-             CASE WHEN j.payload->'pool'->>'retryAt' ~ '^[0-9]{{1,12}}$'
-                  THEN to_timestamp((j.payload->'pool'->>'retryAt')::bigint) END AS pool_retry,
+             CASE WHEN j.payload->'pool'->>'retryAt' ~ '^[0-9]{{1,12}}([.][0-9]{{1,9}})?$'
+                  THEN to_timestamp((j.payload->'pool'->>'retryAt')::double precision) END AS pool_retry,
              CASE r.active_provider WHEN 'fxembed_pool' THEN 'pool'
                  WHEN 'fxembed_mirror' THEN 'mirror'
                  WHEN 'fxembed' THEN 'official' END AS "requestSource",

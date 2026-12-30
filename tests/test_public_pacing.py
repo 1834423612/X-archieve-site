@@ -51,15 +51,35 @@ class PublicPacing(TestCase):
 
     def test_rate_applies_to_the_whole_pool(self):
         endpoint = pool_client.ORIGIN + "/2/status/1"
-        with patch.dict(os.environ, ARCHIVE_POOL_RPM="1600"):
+        with patch.dict(os.environ, ARCHIVE_POOL_RPM="3750"):
             sources.pace(endpoint)
-            for _ in range(1500):
+            for _ in range(3750):
                 sources.pace(endpoint)
             self.assertEqual(round(self.now - 100, 4), 60)
         with patch.dict(os.environ, ARCHIVE_POOL_RPM="100"):
             sources.pace(endpoint)
             sources.pace(endpoint)
-            self.assertAlmostEqual(self.now, 160.64)
+            self.assertAlmostEqual(self.now, 160.616)
+
+    def test_recovery_ramps_only_a_reopened_source_and_keeps_lower_operator_limits(self):
+        limits = sources.provider_limit
+        with patch.object(limits, "_recovered", {limits.OFFICIAL: self.now}), patch.dict(
+            os.environ, ARCHIVE_FXEMBED_RPM="1000", ARCHIVE_POOL_RPM="1500",
+        ):
+            for elapsed, expected in ((0, 0.25), (15, 0.125), (30, 1/12), (60, 0.06)):
+                self.now = 100 + elapsed
+                sources.pace(self.primary)
+                sources.pace(self.primary)
+                self.assertAlmostEqual(self.now, 100 + elapsed + expected)
+            self.now = 102
+            sources.pace(pool_client.ORIGIN + "/2/status/11")
+            sources.pace(pool_client.ORIGIN + "/2/status/11")
+            self.assertAlmostEqual(self.now, 102.04)
+            sources._next_request.clear()
+            os.environ["ARCHIVE_FXEMBED_RPM"] = "60"
+            sources.pace(self.primary)
+            sources.pace(self.primary)
+            self.assertAlmostEqual(self.now, 103.04)
 
     def test_low_remaining_budget_slows_the_next_call_without_blocking_the_mirror(self):
         with patch("worker.sources.urllib3.PoolManager") as manager:
@@ -78,6 +98,10 @@ class PublicPacing(TestCase):
             for origin, limit in ((sources.OFFICIAL, 24), (pool_client.ORIGIN, 6)):
                 with self.subTest(origin=origin):
                     self.check_limit(origin, limit)
+
+    def test_thirty_pool_readers_share_the_same_admission_gate(self):
+        with patch.dict(os.environ, ARCHIVE_POOL_WORKERS="30"):
+            self.check_limit(pool_client.ORIGIN, 30)
 
     def check_limit(self, origin, limit):
         entered = [threading.Event() for _ in range(limit + 1)]

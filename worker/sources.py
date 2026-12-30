@@ -88,6 +88,7 @@ class Conversation:
     automatic: bool = False
     positive_count: bool = False
     pool_next: str | None = field(default=None, repr=False)
+    pool_retry_at: int | None = None
 
 
 PARSE_ERRORS = (ValueError, TypeError, KeyError, AttributeError, OverflowError, OSError)
@@ -205,6 +206,9 @@ def public_client():
 
 def pace(endpoint):
     host = urlsplit(endpoint).hostname
+    pool = endpoint.startswith(pool_client.ORIGIN + "/")
+    official = endpoint.startswith(OFFICIAL + "/")
+    provider = provider_limit.POOL if pool else provider_limit.OFFICIAL if official else provider_limit.MIRROR
     with _pace_lock:
         gate = _host_locks.setdefault(host, threading.Lock())
     # A waiting fallback must not block the independent host.
@@ -215,12 +219,6 @@ def pace(endpoint):
             delay = deadline - time.monotonic()
             if delay > 12 and _client.get() is not None:
                 # Long waits return an unsent queue lease without spending a retry.
-                if endpoint.startswith(pool_client.ORIGIN + "/"):
-                    provider = provider_limit.POOL
-                else:
-                    provider = (
-                        provider_limit.OFFICIAL if endpoint.startswith(OFFICIAL + "/") else provider_limit.MIRROR
-                    )
                 raise provider_limit.pacing_wait(delay, provider)
             if delay > 0:
                 time.sleep(delay)
@@ -230,12 +228,9 @@ def pace(endpoint):
                 if _next_request.get(host, 0) > deadline:
                     deadline = _next_request[host]
                     continue
-                interval = (
-                    60 / pool_client.request_rpm()
-                    if endpoint.startswith(pool_client.ORIGIN + "/")
-                    else public_interval(endpoint.startswith(OFFICIAL + "/"))
-                )
-                _next_request[host] = time.monotonic() + interval
+                interval = 60 / pool_client.request_rpm() if pool else public_interval(official)
+                now = time.monotonic()
+                _next_request[host] = now + max(interval, provider_limit.recovery_interval(provider, now))
                 return
 
 
@@ -1192,10 +1187,13 @@ def _primary_conversation(target, cursor, conversation):
 
 def public_status(target, cursor, conversation):
     """Try equivalent public endpoints only on page one, under one request budget."""
-    conversation.pool_next = None
+    conversation.pool_next = conversation.pool_retry_at = None
     if _pool_mode.get() == "primary":
-        with _public_origin(pool_client.ORIGIN):
-            return _primary_conversation(target, cursor, conversation)
+        with _public_origin(pool_client.ORIGIN) as read:
+            page = _primary_conversation(target, cursor, conversation)
+            if conversation.pool_next:
+                conversation.pool_retry_at = read.page_retry_at
+            return page
     if isinstance(cursor, pool_client.PoolPage) or pool_client.valid_ticket(cursor):
         raise SourceError("Unexpected pool ticket", "invalid_cursor")
     routes = status_routes()
@@ -1576,7 +1574,7 @@ def fetch_page(
             raise SourceError("Unsupported pool listing", "pool_scope")
         route = "statuses" if profile == "replies" else profile
         params = {"with_replies": "true"} if profile == "replies" else {}
-        with _public_origin(pool_client.ORIGIN):
+        with _public_origin(pool_client.ORIGIN) as read:
             data = _read_pool(f"/2/profile/{target}/{route}", params, page=cursor)
             rows = _pool_rows(data, target)
             next_cursor = data.get("poolPage")
@@ -1588,6 +1586,8 @@ def fetch_page(
                 )
             if next_cursor is not None and not pool_client.valid_ticket(next_cursor):
                 raise SourceError("Invalid pool response ticket", "invalid_cursor", retryable=True)
+            if listing_info is not None and next_cursor and read.page_retry_at:
+                listing_info["retryAt"] = read.page_retry_at
     elif source == "fxembed":
         if mode == "window":
             raise SourceError("Date search needs the configured search provider")

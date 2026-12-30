@@ -1437,6 +1437,7 @@ def collect_page(db, j, *, early_profile=False):
             p["pool"] = pool_transfer.conversation_checkpoint(
                 pool, target, conversation.ranking, ticket, traversed, conversation.saved_count
             )
+            pool_transfer.defer_page(p["pool"], conversation.pool_retry_at)
             supplement = bool(ticket or conversation.pool_supplement)
             cursor = None
         else:
@@ -1931,6 +1932,7 @@ def process_mirror(db, j, *, pool=False):
                     and not j["last_error_code"] and duplicates and not new_count
                 ),
             )
+            pool_transfer.defer_page(p["pool"], listing_info.get("retryAt"))
             matched = _matched_increment(p, current, variant)
             # An outage can end while two independent walks overlap. After
             # two duplicate-only pages, yield to the recovered cursor. Retain
@@ -2064,7 +2066,7 @@ def _edge_download(db, job, variant):
 
     @contextmanager
     def session():
-        with (media_sessions if db is None else nullcontext()), (
+        with (media_sessions() if db is None else nullcontext()), (
             connect() if db is None else nullcontext(db)
         ) as conn:
             try:
@@ -2675,7 +2677,7 @@ def _claim_job(lane, stopped, edge, allow_recovery):
     job = variant = dispatched = None
     try:
         with (
-            media_sessions if edge else nullcontext(),
+            media_sessions() if edge else nullcontext(),
             _schedule_slot(lane, stopped) as scan,
             connect() as db,
         ):

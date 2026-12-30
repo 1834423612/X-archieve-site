@@ -61,14 +61,14 @@ class PoolClaimTests(TestCase):
         self.assertIsNone(self.take())
 
     def test_pool_claim_respects_the_entire_worker_bound(self):
-        for pid in range(301, 314):
+        for pid in range(301, 334):
             self.status(str(pid))
-        picked = jobs.claim(self.db, lane="pool", pool_slots=12)
-        self.assertEqual(len(picked), 12)
-        self.assertEqual(len({job["job_id"] for job in picked}), 12)
+        picked = jobs.claim(self.db, lane="pool", pool_slots=32)
+        self.assertEqual(len(picked), 32)
+        self.assertEqual(len({job["job_id"] for job in picked}), 32)
         with self.assertRaises(ValueError):
-            jobs.claim(self.db, lane="pool", pool_slots=13)
-        self.assertEqual(len(jobs.claim(self.db, lane="pool", pool_slots=12)), 1)
+            jobs.claim(self.db, lane="pool", pool_slots=33)
+        self.assertEqual(len(jobs.claim(self.db, lane="pool", pool_slots=32)), 1)
 
     def test_recovering_operation_reserves_one_real_job_across_claimants(self):
         for pid in range(601, 616):

@@ -1,15 +1,57 @@
 """Worker counts and admission control for one archive."""
 
+import json
 import os
+import stat
 from contextlib import contextmanager
+from functools import cache
+from pathlib import Path
 from threading import BoundedSemaphore, Lock
 from time import monotonic
 
 # Stage requests don't need a database connection. Only allow this many
 # simultaneous claims/publications, even when the Worker window is larger.
 MAX_MEDIA_SESSIONS = 18
-MAX_POOL_WORKERS = 12
-media_sessions = BoundedSemaphore(MAX_MEDIA_SESSIONS)
+MAX_POOL_WORKERS = 32
+CAPACITY = Path(__file__).resolve().parents[1] / ".state" / "fx-pool" / "capacity.json"
+
+
+@cache
+def pool_ceiling():
+    """Load only the local CLI's verified counts, once per process. Never contact the Worker here."""
+    fallback = 2, 200
+    try:
+        if CAPACITY.parent.is_symlink() or CAPACITY.parent.parent.is_symlink():
+            return fallback
+        fd = os.open(CAPACITY, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as f:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_size > 1024:
+                return fallback
+            data = json.loads(f.read(1025))
+        if not isinstance(data, dict) or set(data) != {"accounts", "maxInFlight", "totalLimit"}:
+            return fallback
+        if not all(type(v) is int and v > 0 for v in data.values()):
+            return fallback
+        count = data["accounts"]
+        limits = data["maxInFlight"], data["totalLimit"]
+        if limits in ((count*6, count*750), (count*3, count*250)):
+            return limits
+    except (OSError, ValueError, RecursionError):
+        pass
+    return fallback
+
+
+def media_session_limit():
+    # At most 65 simultaneous source/media checkouts. Reserve 7 for nested
+    # provider checks and 12 for the UI, heartbeats and maintenance.
+    return min(MAX_MEDIA_SESSIONS, 65 - (source_workers() + pool_workers() + 1))
+
+
+@cache
+def media_sessions():
+    # Load .env before sizing this semaphore, just like the connection pool.
+    return BoundedSemaphore(media_session_limit())
 
 
 def source_workers():
@@ -17,7 +59,9 @@ def source_workers():
 
 
 def pool_workers():
-    return max(1, min(MAX_POOL_WORKERS, int(os.getenv("ARCHIVE_POOL_WORKERS", "2"))))
+    raw = os.getenv("ARCHIVE_POOL_WORKERS", "2")
+    workers = pool_ceiling()[0] if raw == "auto" else int(raw)
+    return max(1, min(MAX_POOL_WORKERS, workers))
 
 
 def lane_count():

@@ -31,9 +31,11 @@ def load_dev_ingest(root):
         for line in (root / ".env").read_text().splitlines():
             rate = re.fullmatch(
                 r"\s*(?:export\s+)?(ARCHIVE_(?:FXEMBED_RPM|POOL_RPM|SOURCE_WORKERS|POOL_WORKERS|POOL_ARTICLES|REPLY_QUEUE_LIMIT))="
-                r"""(['"]?)(0|[1-9][0-9]{0,5})\2\s*""", line
+                r"""(['"]?)(0|[1-9][0-9]{0,5}|auto)\2\s*""", line
             )
             if rate:
+                if rate[3] == "auto" and rate[1] not in ("ARCHIVE_POOL_WORKERS", "ARCHIVE_POOL_RPM"):
+                    continue
                 if rate[1] == "ARCHIVE_REPLY_QUEUE_LIMIT" and os.getenv(rate[1]) == "0":
                     continue  # Respect an explicit process-level opt-out.
                 os.environ[rate[1]] = rate[3]
@@ -52,7 +54,7 @@ def load_dev_ingest(root):
 
 def snapshot(root):
     stamps = {}
-    for pattern in ("worker/*.py", "db/*.sql", ".state/fx-pool/enabled", ".env"):
+    for pattern in ("worker/*.py", "db/*.sql", ".state/fx-pool/enabled", ".state/fx-pool/capacity.json", ".env"):
         for file in root.glob(pattern):
             with suppress(FileNotFoundError):
                 info = file.stat()

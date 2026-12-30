@@ -48,6 +48,23 @@ class DenialWindow:
 
 
 _denials = DenialWindow()
+_recovered = {}
+_recovery_lock = Lock()
+
+
+def recovery_interval(provider, now):
+    """After a whole-provider probe, spread out the first minute of queued work."""
+    with _recovery_lock:
+        since = _recovered.get(provider)
+        if since is None or now < since:
+            return 0
+        elapsed = now - since
+        if elapsed >= 60:
+            del _recovered[provider]
+            return 0
+    return 1 / (4 if elapsed < 15 else 8 if elapsed < 30 else 12)
+
+
 _owner = ContextVar("public_request_owner", default=None)
 
 
@@ -320,6 +337,7 @@ class Request:
         self.pool_blocked = self.retry_header = False
         self.route = self.scope = None
         self.paced_until = None
+        self.page_retry_at = None
 
     def __enter__(self):
         if self.durable:
@@ -366,6 +384,12 @@ class Request:
         if self.provider == POOL and (keys := pool_limits.keys(self.route)):
             info = {k.lower(): str(v).strip() for k, v in headers.items()}
             if info.get("x-fx-pool-scope") == self.route:
+                # A new signed continuation can only use its issuer. Keep
+                # that delay off the shared route, even when both are present.
+                next_ms = info.get("x-fx-pool-next-ms", "")
+                if (status == 200 and not self.exhausted and not self.retry_header
+                        and re.fullmatch(r"[1-9][0-9]{3,7}", next_ms) and int(next_ms) <= 86_400_000):
+                    self.page_retry_at = math.ceil(time.time() + int(next_ms) / 1000)
                 if status in (200, 429) and wait and retry_after(info.get("retry-after", "")):
                     self.scope = keys[0]
                 elif self.durable and status in (200, 503) and not self.exhausted and not self.retry_header:
@@ -462,10 +486,15 @@ class Request:
                 and self.status != 408
             ):
                 with connect() as db:
-                    db.execute(
+                    cleared = db.execute(
                         "DELETE FROM provider_cooldowns WHERE provider=%s AND retry_at=%s",
                         (self.provider, self.probe),
-                    )
+                    ).rowcount
+                # A route-specific pause, a local busy response or a stale
+                # probe must never slow a healthy peer.
+                if cleared and not error and self.status == 200 and not self.scope:
+                    with _recovery_lock:
+                        _recovered[self.provider] = time.monotonic()
         finally:
             if self.official:
                 healthy = self.status and self.status < 500 and self.status != 408
