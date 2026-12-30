@@ -154,7 +154,7 @@ class EdgeQueue(TestCase):
         self.assertFalse(self.conn.execute("SELECT FROM object_replicas").fetchone())
 
     def test_edge_retry_uses_existing_budget_and_redacted_codes(self):
-        for code, retryable, state in [("UPSTREAM_429", True, "ready"), ("UPSTREAM_404", False, "paused")]:
+        for code, retryable, state in [("UPSTREAM_429", True, "ready"), ("UPSTREAM_403", False, "paused")]:
             job = self.job
             self.request.side_effect = edge_media.EdgeError(code, retryable, 45)
             with self.assertRaises(edge_media.EdgeError) as ctx:
@@ -163,6 +163,83 @@ class EdgeQueue(TestCase):
             row = self.conn.execute("SELECT * FROM jobs WHERE job_id=%s",(job["job_id"],)).fetchone()
             self.assertEqual((row["state"], row["last_error_code"]), (state, "edge_"+code.lower()))
             self.job = jobs.claim(self.conn, lane="download")
+
+    def test_first_edge_404_releases_lease_and_can_recover_without_direct_download(self):
+        job = self.job
+        self.request.side_effect = edge_media.EdgeError("UPSTREAM_404")
+        with self.assertRaises(edge_media.EdgeError) as raised:
+            jobs.process(self.db, job)
+        jobs.handle_failure(self.db, job, raised.exception)
+        row = self.conn.execute(
+            """SELECT state,attempts,last_error_code,lease_owner,lease_until,
+                      run_after BETWEEN now()+interval '5 minutes' AND now()+interval '6 minutes' AS delayed
+               FROM jobs WHERE job_id=%s""", (job["job_id"],)
+        ).fetchone()
+        self.assertEqual(row, {"state": "ready", "attempts": 1, "last_error_code": "edge_upstream_404",
+                               "lease_owner": None, "lease_until": None, "delayed": True})
+        self.conn.execute("UPDATE jobs SET run_after=now()-interval '1 hour' WHERE job_id=%s", (job["job_id"],))
+        retry = jobs.claim(self.conn, lane="download")
+        self.assertEqual(retry["job_id"], job["job_id"])
+        self.request.side_effect = self.edge
+        jobs.process(self.db, retry)
+        self.assertEqual(self.conn.execute(
+            """SELECT j.state,j.attempts,j.last_error_code,v.object_sha256
+               FROM jobs j JOIN media_variants v ON j.media_variant_id=v.variant_id
+               WHERE j.job_id=%s""", (retry["job_id"],)
+        ).fetchone(), {"state": "succeeded", "attempts": 2, "last_error_code": None, "object_sha256": SHA})
+
+    def test_second_media_404_stops_even_with_retry_budget_left(self):
+        for error in (edge_media.EdgeError("UPSTREAM_404", retry_after=720), media.UpstreamError(404, 720)):
+            job = self.job
+            jobs.handle_failure(self.db, job, error)
+            result = self.conn.execute(
+                """SELECT state,run_after>=now()+interval '12 minutes' AS delayed
+                   FROM jobs WHERE job_id=%s""", (job["job_id"],)
+            ).fetchone()
+            self.assertEqual(result, {"state": "ready", "delayed": True})
+            self.conn.execute("UPDATE jobs SET run_after=now()-interval '1 hour' WHERE job_id=%s", (job["job_id"],))
+            retry = jobs.claim(self.conn, lane="download")
+            self.assertEqual(retry["job_id"], job["job_id"])
+            jobs.handle_failure(self.db, retry, error)
+            self.assertEqual(self.conn.execute(
+                """SELECT j.state,j.attempts,v.object_sha256,v.verified_at FROM jobs j
+                   JOIN media_variants v ON v.variant_id=j.media_variant_id WHERE j.job_id=%s""",
+                (job["job_id"],)
+            ).fetchone(), {"state": "paused", "attempts": 2, "object_sha256": None, "verified_at": None})
+            self.job = jobs.claim(self.conn, lane="download")
+
+    def test_cdn_recheck_never_extends_exhausted_budget_or_retries_rejected_media(self):
+        for code in ("UPSTREAM_404", "UPSTREAM_410", "INVALID_MEDIA"):
+            job = self.job
+            if code == "UPSTREAM_404":
+                job["max_attempts"] = 1
+            jobs.handle_failure(self.db, job, edge_media.EdgeError(code))
+            row = self.conn.execute("SELECT state FROM jobs WHERE job_id=%s", (job["job_id"],)).fetchone()
+            self.assertEqual(row["state"], "paused")
+            self.job = jobs.claim(self.conn, lane="download")
+
+    def test_retry_cannot_resurrect_a_media_variant_withdrawn_during_download(self):
+        for state in ("not_selected", "unavailable"):
+            job = self.job
+            self.conn.execute(
+                "UPDATE media_variants SET state=%s,required_for_slot=false WHERE variant_id=%s",
+                (state, job["media_variant_id"]),
+            )
+            jobs.handle_failure(self.db, job, edge_media.EdgeError("UPSTREAM_404"))
+            row = self.conn.execute(
+                """SELECT v.state, j.state AS job_state, v.verified_at FROM jobs j
+                   JOIN media_variants v ON v.variant_id=j.media_variant_id WHERE j.job_id=%s""",
+                (job["job_id"],),
+            ).fetchone()
+            self.assertEqual(row, {"state": state, "job_state": "succeeded", "verified_at": None})
+            self.job = jobs.claim(self.conn, lane="download")
+
+    def test_manual_retry_of_an_already_missing_file_does_not_schedule_an_extra_probe(self):
+        job = self.job
+        job["last_error_code"] = "edge_upstream_404"
+        jobs.handle_failure(self.db, job, edge_media.EdgeError("UPSTREAM_404"))
+        row = self.conn.execute("SELECT state FROM jobs WHERE job_id=%s", (job["job_id"],)).fetchone()
+        self.assertEqual(row["state"], "paused")
 
     def test_1027_defers_all_edge_downloads_without_spending_attempts(self):
         wait = edge_media.daily_wait(503, b"error code: 1027")

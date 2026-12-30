@@ -2472,6 +2472,18 @@ def handle_failure(db, j, exc):
         f"http_{status}" if status else exc.code if isinstance(exc, (SourceError, VideoValidationError, edge_media.EdgeError))
         else type(exc).__name__
     )
+    if j["job_type"] == "download" and j["media_variant_id"]:
+        # Match _downloadable: a late failure must not reactivate a withdrawn
+        # variant or overwrite a replica completed while the request was in flight.
+        changed = db.execute(
+            """UPDATE media_variants SET state='failed',last_error_code=%s
+               WHERE variant_id=%s AND state NOT IN ('verified','not_selected','unavailable')
+               RETURNING variant_id""",
+            (error, j["media_variant_id"]),
+        ).fetchone()
+        if not changed:
+            release(db, j, "succeeded")
+            return
     saved_status = False
     if j["job_type"] == "status" and j["payload"].get("source") == "fxembed":
         p = j["payload"]
@@ -2546,7 +2558,19 @@ def handle_failure(db, j, exc):
             ).fetchone():
                 defer_history(db, j, p, error, retry=not exhausted, delay=delay, reset=False)
                 return
-    if status in (401, 402, 403, 404, 410, 429) or (
+    # A media CDN can briefly serve 404 while the post and its original file
+    # are still available. Give only the first download one delayed recheck
+    # on the same URL. Do not hold a lease, reset attempts or widen access.
+    if j["job_type"] == "download" and (
+        status == 404 or (isinstance(exc, edge_media.EdgeError) and error == "edge_upstream_404")
+    ):
+        recheck = j["attempts"] == 1 and not exhausted and j.get("last_error_code") not in (
+            "http_404", "edge_upstream_404",
+        )
+        if recheck:
+            delay = max(delay, 300 + j["job_id"] % 60)
+        release(db, j, "ready" if recheck else "paused", delay, error)
+    elif status in (401, 402, 403, 404, 410, 429) or (
         isinstance(exc, (ValueError, KeyError)) and not getattr(exc, "retryable", False)
     ):
         release(db, j, "paused", delay, error)
@@ -2590,11 +2614,6 @@ def handle_failure(db, j, exc):
             """UPDATE targets SET state='waiting',next_sync=now()+make_interval(secs=>%s)
                WHERE handle=%s AND state IN ('paused','dead_letter')""",
             (max(delay, int(os.getenv("ARCHIVE_SYNC_SECONDS", "3600"))), p["handle"]),
-        )
-    if j["media_variant_id"]:
-        db.execute(
-            "UPDATE media_variants SET state='failed',last_error_code=%s WHERE variant_id=%s AND state<>'verified'",
-            (error, j["media_variant_id"]),
         )
 
 
