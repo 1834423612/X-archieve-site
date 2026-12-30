@@ -1036,6 +1036,8 @@ class PoolLane(TestCase):
         self.assertIsNone(jobs.claim(self.db, lane="source"))
         self.assertEqual(self.db.execute("SELECT pages,state FROM source_progress").fetchone(),
                          {"pages": 3, "state": "endpoint_exhausted"})
+        outcome = self.db.execute("SELECT payload->'pool'->>'outcome' proof FROM jobs WHERE dedupe_key='side'")
+        self.assertEqual(outcome.fetchone()["proof"], "endpoint_exhausted")
 
     def test_partial_or_looped_sweep_must_keep_its_independent_reader(self):
         ticket = "p1." + "c" * 64
@@ -1542,6 +1544,113 @@ class PoolLane(TestCase):
         self.assertIsNone(self.db.execute("SELECT FROM posts WHERE post_id IN ('7','8')").fetchone())
         return self.db.execute("""SELECT j.state, p.cursor, p.state coverage FROM jobs j
                                   CROSS JOIN source_progress p WHERE j.dedupe_key='head'""").fetchone()
+
+    def test_filtered_context_on_a_matching_checkpoint_can_bridge_only_identical_public_pages(self):
+        from psycopg.types.json import Jsonb
+
+        foreign = {**POST, "id": "30", "author": {"id": "23"}}
+        for case in ("same", "changed", "empty-gap", "partial", "wrong-order", "new-filtered-page"):
+            with self.subTest(case=case), self.db.transaction(force_rollback=True):
+                jid = self.failed_handoff(checkpoint=True)
+                history = [jobs.digest(["10", "11"]), jobs.digest(["12", "13"])]
+                if case == "wrong-order":
+                    history.reverse()
+                self.db.execute("UPDATE source_progress SET pages=%s", (3 if case == "empty-gap" else 2,))
+                self.db.execute("UPDATE jobs SET payload=jsonb_set(payload,'{pageHistory}',%s)", (Jsonb(history),))
+                jobs.schedule(self.db)
+                for n, token in enumerate(("a", "b")):
+                    rows = [foreign, {**POST, "id": str(10 + n * 2)}, {**POST, "id": str(11 + n * 2)}]
+                    if case == "changed" and n == 0:
+                        rows[-1]["id"] = "99"
+                    self.transport.return_value = {"results": rows, "poolPage": "p1." + token * 66,
+                                                   "partial": case == "partial" and not n}
+                    self.run_lease(self.take())
+                self.transport.return_value = {"results": [{**POST, "id": "14"}]
+                                               + ([foreign] if case == "new-filtered-page" else [])}
+                self.run_lease(self.take())
+                row = self.db.execute("""SELECT j.state,p.state verified,p.cursor FROM jobs j
+                    JOIN source_progress p ON p.scope=(j.payload->>'scope')||':fxembed' WHERE j.job_id=%s""",
+                    (jid,)).fetchone()
+                self.assertEqual(row["state"], "succeeded" if case == "same" else "ready")
+                self.assertEqual(row["verified"], "endpoint_exhausted" if case == "same" else "partial_scan")
+                self.assertEqual(row["cursor"], "issuer-only")
+                self.assertIsNone(self.db.execute("SELECT FROM posts WHERE post_id='30'").fetchone())
+
+    def test_duplicate_thread_context_needs_distinct_children_and_identical_records(self):
+        parent = {**POST, "id": "8", "author": {"id": "88"}}
+        first = {**POST, "replying_to_status": "8"}
+        second = {**first, "id": "11"}
+        for more, valid in (
+            ([dict(parent), second], True),
+            ([dict(first), second], True),
+            ([dict(parent), dict(first)], False),
+            ([{**parent, "author": {"id": "77"}}, second], False),
+            ([{**parent, "text": "changed"}, second], False),
+            ([{**first, "replying_to_status": "7"}, second], False),
+        ):
+            with self.subTest(more=more), self.db.transaction(force_rollback=True):
+                self.interrupted_recent()
+                self.transport.return_value = {"results": [parent, first, *more], "poolPage": "p1." + "a" * 66}
+                self.run_lease(self.take())
+                self.recent_page([12], "b")
+                row = self.db.execute("SELECT state FROM jobs WHERE dedupe_key='head'").fetchone()
+                self.assertEqual(row["state"] == "succeeded", valid)
+                self.assertIsNone(self.db.execute("SELECT FROM posts WHERE post_id='8'").fetchone())
+
+    def test_incremental_confirmed_first_page_can_use_exact_issuer_witness_only(self):
+        other = {**POST, "id": "8", "author": {"id": "88"}}
+        for case in ("same", "partial", "no-match", "other-owner", "second-foreign", "unknown", "promotion"):
+            with self.subTest(case=case), self.db.transaction(force_rollback=True):
+                history = jobs.digest(["10"] if case == "no-match" else ["10", "11"])
+                self.interrupted_recent(pageHistory=[history])
+                context = dict(other)
+                if case == "other-owner":
+                    context["reposted_by"] = {"id": "77"}
+                elif case == "unknown":
+                    context["author"] = {}
+                elif case == "promotion":
+                    context["recommended"] = True
+                self.transport.return_value = {
+                    "results": [context, POST, {**POST, "id": "11"}],
+                    "poolPage": "p1." + "a" * 66, "partial": case == "partial",
+                }
+                self.run_lease(self.take())
+                self.transport.return_value = {
+                    "results": [{**POST, "id": "12"}] + ([other] if case == "second-foreign" else []),
+                    "poolPage": "p1." + "b" * 66,
+                }
+                self.run_lease(self.take())
+                self.assertIsNone(self.db.execute("SELECT FROM posts WHERE post_id='8'").fetchone())
+                self.assertEqual(self.db.execute("SELECT state FROM source_progress").fetchone()["state"],
+                                 "recent_scan" if case == "same" else "in_progress")
+
+    def test_failed_timer_can_reverify_a_known_pair_or_interrupted_mixed_walk_once(self):
+        for case in ("known", "mixed", "standby", "partial", "cold"):
+            with self.subTest(case=case), self.db.transaction(force_rollback=True):
+                jid = self.failed_handoff(checkpoint=True, mixed=case in ("mixed", "standby"))
+                self.db.execute("""UPDATE targets SET state='syncing',head_ids=ARRAY['10','11']""")
+                self.db.execute("""UPDATE source_progress SET state='in_progress',pages=1""")
+                self.db.execute("""UPDATE jobs SET payload=(payload-'backlog')||'{"recent":true,
+                    "matchedAnchors":true,"anchors":[],"listingHeads":{"replies":["10","11"]}}'::jsonb
+                    WHERE job_id=%s""", (jid,))
+                if case in ("mixed", "standby"):
+                    self.db.execute("""UPDATE jobs SET payload=jsonb_set(payload,'{pool,outcome}','"interrupted"')""")
+                if case == "standby":
+                    self.db.execute("""UPDATE jobs SET payload=jsonb_set(payload,'{pool,standby}','true')""")
+                if case == "partial":
+                    self.db.execute("""UPDATE jobs SET payload=payload||'{"backlog":true}'::jsonb""")
+                    self.db.execute("UPDATE source_progress SET state='partial_scan'")
+                    self.db.execute("UPDATE targets SET state='waiting'")
+                if case == "cold":
+                    self.db.execute("UPDATE jobs SET attempts=1")
+                    self.db.execute("""INSERT INTO timeline_health(source,route,pagination,level,retry_at)
+                        VALUES ('official','replies',true,3,now()+interval '3 minutes')""")
+                jobs.schedule(self.db)
+                self.recent_page([10, 11], "a")
+                self.recent_page([12], "b")
+                result = self.db.execute("""SELECT j.state,p.state verified,p.cursor FROM jobs j
+                    JOIN source_progress p ON p.scope=(j.payload->>'scope')||':fxembed' WHERE j.job_id=%s""", (jid,)).fetchone()
+                self.assertEqual(result, {"state": "succeeded", "verified": "recent_scan", "cursor": "issuer-only"})
 
     def test_public_parents_can_explain_filtered_rows_without_entering_the_archive(self):
         parent = {**POST, "id": "8", "author": {"id": "88"}, "replying_to_status": "7"}

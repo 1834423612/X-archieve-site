@@ -6,6 +6,7 @@ import os
 import re
 import threading
 import time
+from collections import Counter
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -1522,18 +1523,28 @@ def _pool_rows(data, target):
     return rows
 
 
-def _only_reply_parents(results, owned):
-    """Explain omissions from a flat replies page without accepting foreign posts."""
+def _reply_context(results, owned):
+    """Classify foreign context. Only a fully linked thread can establish coverage on its own."""
     # _pool_rows returns original references. A copied ID, recommendation or
     # malformed repost must not be mistaken for an ancestor of an owned reply.
     kept = {id(row) for row in owned}
-    links = {}
+    links, records = {}, {}
+    copies = Counter()
     for row in results:
         if not isinstance(row, dict):
             return False
         pid = row.get("id")
-        if not isinstance(pid, str) or not re.fullmatch(r"[1-9][0-9]{0,31}", pid) or pid in links:
+        if not isinstance(pid, str) or not re.fullmatch(r"[1-9][0-9]{0,31}", pid):
             return False
+        if pid in records:
+            # The same parent can be attached to several different replies.
+            # Conflicting versions, identities and extra copies are ambiguous.
+            if records[pid] != row or (id(records[pid]) in kept) != (id(row) in kept):
+                return False
+            if id(row) not in kept:
+                copies[pid] += 1
+            continue
+        records[pid] = row
         repost = any(row.get(key) is not None for key in ("reposted_by", "reposted_status", "retweeted_tweet"))
         if id(row) not in kept:
             author = row.get("author")
@@ -1546,8 +1557,11 @@ def _only_reply_parents(results, owned):
         if parent is not None and not isinstance(parent, str):
             return False
         links[pid] = parent
-    # A thread may be out of order or share ancestors. Visit each ID once,
-    # rejecting cycles and any row not reachable from a target event.
+    if copies:
+        references = Counter(links.values())
+        if any(references[pid] < count + 1 for pid, count in copies.items()):
+            return False
+    # Walk each ancestor only once. Never use a cycle as evidence.
     visited = set()
     for item in owned:
         current = item["id"]
@@ -1558,7 +1572,13 @@ def _only_reply_parents(results, owned):
             path.add(current)
             current = links[current]
         visited.update(path)
-    return len(visited) == len(links)
+    if len(visited) == len(links):
+        return "linked"
+    # A separate, well-formed public row is not a verified parent. Only
+    # an independently saved signature can vouch for that precise page.
+    if not copies and all(not links[k] or links[k] not in links for k in links.keys() - visited):
+        return "unlinked"
+    return False
 
 
 def review_pool_head(uid):
@@ -1635,10 +1655,12 @@ def fetch_page(
                 # A legacy raw cursor, filtering or a partial response cannot
                 # certify the end of an independently paged account.
                 complete = not any(data.get(k) for k in ("partial", "cursor", "next_cursor", "has_next_page"))
-                listing_info["verified"] = complete and (
-                    len(rows) == len(data["results"])
-                    or (profile == "replies" and _only_reply_parents(data["results"], rows))
-                )
+                context = None
+                if complete and profile == "replies" and len(rows) != len(data["results"]):
+                    context = _reply_context(data["results"], rows)
+                listing_info["verified"] = complete and (len(rows) == len(data["results"]) or context == "linked")
+                if context == "unlinked":
+                    listing_info["comparePage"] = True
             if next_cursor is not None and not pool_client.valid_ticket(next_cursor):
                 raise SourceError("Invalid pool response ticket", "invalid_cursor", retryable=True)
             if listing_info is not None and next_cursor and read.page_retry_at:

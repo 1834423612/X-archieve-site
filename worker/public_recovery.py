@@ -280,10 +280,9 @@ def reconcile_failed_listings(db):
             FROM jobs j
             JOIN targets t ON t.handle=j.payload->>'handle' AND t.user_id=j.payload->>'anchorUserId'
             LEFT JOIN source_progress p ON p.scope=(j.payload->>'scope')||':fxembed'
-            WHERE j.state IN ('ready','dead_letter') AND j.job_type='timeline' AND j.attempts>=2
+            WHERE j.state IN ('ready','dead_letter') AND j.job_type='timeline' AND j.attempts>0
               AND j.parent_job_id IS NULL AND j.payload->>'source'='fxembed'
               AND j.payload->>'scope'=j.dedupe_key AND NOT starts_with(j.dedupe_key,'enrich:')
-              AND j.payload->'backlog'='true'::jsonb AND j.payload->>'recent' IS DISTINCT FROM 'true'
               AND j.payload->>'profileRoute' IN ('statuses','replies','media')
               AND j.payload->'publicHandoff' @> jsonb_build_object('job',j.job_id,'lease',j.lease_token,
                     'failed','fxembed','error',j.last_error_code)
@@ -308,17 +307,24 @@ def reconcile_failed_listings(db):
                   AND j.payload->'publicReview'->'attempt'<to_jsonb(j.attempts)
                   AND jsonb_typeof(j.payload->'publicReview'->'until')='number'
                   AND j.payload->'publicReview'->'until'<to_jsonb(extract(epoch FROM now()))))
-              AND (j.payload->'pool' ?| ARRAY['next','retryAt','holdUntil','standby','failures']) IS NOT TRUE
+              AND (j.payload->'pool' ?| ARRAY['next','retryAt','holdUntil','failures']) IS NOT TRUE
+              AND ((j.payload->'pool' ? 'standby') IS NOT TRUE OR j.payload->'pool'->>'issue'='pool_mixed')
               AND (NOT j.payload ? 'pool' OR (j.payload->'pool'->>'uid'=t.user_id
                    AND j.payload->'pool'->>'route'=j.payload->>'profileRoute'))
               AND ((j.payload->>'recoveryRoute'=j.payload->>'profileRoute'
-                    AND j.payload->>'profileRoute' IN ('statuses','media')) OR
+                    AND j.payload->>'profileRoute' IN ('statuses','media')
+                    AND j.payload->'backlog'='true'::jsonb AND j.payload->>'recent' IS DISTINCT FROM 'true') OR
                    (NOT j.payload ? 'recoveryRoute' AND j.payload->>'headRoute'=j.payload->>'profileRoute'
-                    AND j.payload->'listedStatuses'='true'::jsonb AND p.scope IS NOT NULL))
+                    AND j.payload->'listedStatuses'='true'::jsonb AND p.scope IS NOT NULL
+                    AND (j.payload->'backlog'='true'::jsonb OR
+                         (p.state='in_progress' AND t.state='syncing' AND j.payload->>'userId'=t.user_id))))
               AND (p.scope IS NULL OR (p.provider='fxembed' AND p.mode='timeline' AND p.target=t.handle
                    AND p.endpoint='fxembed-v2-profile-'||(j.payload->>'profileRoute')
                    AND p.state IN ('in_progress','partial_scan') AND p.pages>0 AND p.cursor IS NOT NULL
                    AND j.payload->'pageHistory'->>-1 IS NOT NULL))
+              AND (j.attempts>=2 OR EXISTS (
+                  SELECT FROM timeline_health h WHERE h.source='official' AND h.route=j.payload->>'profileRoute'
+                    AND h.pagination=(p.cursor IS NOT NULL) AND h.level>=2 AND h.retry_at>now() AND NOT h.probing))
         ), candidates AS (
             SELECT f.job_id,f.revision,f.saved,proof.keeper FROM failed f
             LEFT JOIN LATERAL (
@@ -352,7 +358,10 @@ def reconcile_failed_listings(db):
                 -- A bare legacy marker and two known pages lack a terminal proof.
                 -- A sanitized nested quote also merits a single independent recheck.
                 AND ((q.last_ok AND NOT f.saved ? 'issue' AND (NOT f.saved ? 'outcome'
-                      OR (NOT f.untouched AND f.saved->>'outcome'='known' AND f.saved->>'pages'='2')))
+                      OR (NOT f.untouched AND f.saved->>'outcome'='known' AND f.saved->>'pages'='2'
+                          AND (f.payload->>'recent' IS DISTINCT FROM 'true' OR
+                               (f.payload->>'matchedAnchors'='true' AND f.payload->'anchors'='[]'::jsonb
+                                AND f.payload->'listingHeads'->f.route->>0 IS NOT NULL)))))
                     OR (NOT q.last_ok AND f.saved->>'issue'='pool_mixed'
                         AND coalesce(f.saved->>'outcome','interrupted')='interrupted'))
                 AND NOT EXISTS (SELECT FROM provider_cooldowns WHERE provider='fxembed_pool' AND retry_at>now())

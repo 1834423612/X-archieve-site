@@ -1679,6 +1679,9 @@ def _matched_head(payload, route, uid):
 def _finish_pool_listing(db, job, payload, route, items, pages, *, state="endpoint_exhausted", matched=False):
     scope = payload["scope"] + ":fxembed"
     dates = payload["pool"].pop("observed", [])
+    # A pair of different empty tickets looks like a replay to advance().
+    # Record the verified conclusion, not the preliminary stop condition.
+    payload["pool"].update(listing=True, outcome=state)
     db.execute("UPDATE jobs SET payload=%s WHERE job_id=%s", (Jsonb(payload), job["job_id"]))
     if matched:
         # The locked checkpoint remains resumable by its issuer. Its cursor,
@@ -1726,7 +1729,6 @@ def _checkpoint_listing(db, job, payload, current, previous, items, token):
             schedule_sweeps(db, job, payload)
     payload["pool"] = {k: saved[k] for k in ("uid", "route", "paged", "pages", "added", "priorPages", "observed")
                        if k in saved}
-    payload["pool"].update(listing=True, outcome=proof)
     return _finish_pool_listing(db, job, payload, route, items, saved["pages"], state=proof, matched=True)
 
 
@@ -2055,7 +2057,18 @@ def process_mirror(db, j, *, pool=False):
             if previous.get("priorPages"):
                 p["pool"]["priorPages"] = previous["priorPages"]
             can_finish = not current["has_progress"] or matched
-            if (can_finish or current["active_listing"]) and listing_info.get("verified"):
+            verified = listing_info.get("verified")
+            if (not verified and listing_info.get("comparePage") and current["active_listing"]
+                    and variant == "replies" and next_token):
+                # Independent corroboration is scoped to this exact archived
+                # page. Gaps, shifted boundaries and a truncated history fail
+                # closed. Never use it to certify a new page or the tail.
+                history = p.get("pageHistory") or []
+                index = previous.get("pages", 0)
+                if len(history) == current["checkpoint_pages"] and index < len(history):
+                    events = {r.get("eventId") or r["id"] for r in items if not r.get("_context")}
+                    verified = bool(events) and digest(sorted(events)) == history[index]
+            if (can_finish or current["active_listing"]) and verified:
                 # The pool writes a public checkpoint only at the verified end.
                 # Its last response may be empty. Keep two dates, never the page.
                 dates = _observed_dates(eligible, removed, previous.get("observed", []))
@@ -2064,7 +2077,7 @@ def process_mirror(db, j, *, pool=False):
                 if not can_finish and _checkpoint_listing(db, j, p, current, previous, items, next_token):
                     return
             if can_finish and _first_pool_listing(
-                db, j, p, uid, variant, items, next_token, p["pool"], previous, listing_info.get("verified"),
+                db, j, p, uid, variant, items, next_token, p["pool"], previous, verified,
                 current["capture_policy"], matched=matched,
             ):
                 return
