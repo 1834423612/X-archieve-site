@@ -277,6 +277,7 @@ def reconcile_failed_listings(db):
             SELECT j.job_id,j.xmin AS revision,j.state,j.payload,j.created_at,j.attempts,j.max_attempts,
                    j.payload->>'profileRoute' AS route,j.payload->'pool' AS saved,
                    p.scope IS NULL AS untouched,
+                   p.scope IS NOT NULL AND j.payload->'pageHistory'->>-1 IS NULL AS empty_head,
                    -- A posts-only timer can fall back to the richer listing
                    -- when statuses is unavailable. A complete independent
                    -- statuses sweep can then cover precisely what was asked.
@@ -330,36 +331,60 @@ def reconcile_failed_listings(db):
               AND (p.scope IS NULL OR (p.provider='fxembed' AND p.mode='timeline' AND p.target=t.handle
                    AND p.endpoint='fxembed-v2-profile-'||(j.payload->>'profileRoute')
                    AND p.state IN ('in_progress','partial_scan') AND p.pages>0 AND p.cursor IS NOT NULL
-                   AND j.payload->'pageHistory'->>-1 IS NOT NULL))
+                   AND (j.payload->'pageHistory'->>-1 IS NOT NULL OR (
+                       -- A scheduled public head returned no events and then lost
+                       -- its continuation. This is NOT a complete account scan.
+                       j.state='ready' AND j.attempts>=5 AND t.state='waiting' AND t.next_sync>now()
+                       AND t.last_success<j.created_at AND t.capture_policy->>'scheduled' IS DISTINCT FROM 'false'
+                       AND t.capture_policy->>'reply' IS DISTINCT FROM 'false'
+                       AND cardinality(t.head_ids)>0 AND to_jsonb(t.head_ids)=j.payload->'listingHeads'->'media'
+                       AND j.payload @> '{{"profileRoute":"replies","recent":false,"anchors":[],"emptyPages":1,
+                           "awaitingHead":true,"backlog":true,"sweepsQueued":true,
+                           "pool":{{"pages":2,"listing":true,"paged":true,"outcome":"replayed","added":0}}}}'::jsonb
+                       AND NOT j.payload ?| ARRAY['recoveryRoute','coverageReview','publicReview','pageHistory','recheckedPool']
+                       AND NOT (j.payload->'pool' ?| ARRAY['issue','priorPages'])
+                       AND p.state='partial_scan' AND p.pages=1 AND p.observed_from IS NULL AND p.observed_until IS NULL
+                   ))))
               AND (j.attempts>=2 OR EXISTS (
                   SELECT FROM timeline_health h WHERE h.source='official' AND h.route=j.payload->>'profileRoute'
                     AND h.pagination=(p.cursor IS NOT NULL) AND h.level>=2 AND h.retry_at>now() AND NOT h.probing))
         ), candidates AS (
-            SELECT f.job_id,f.revision,f.saved,proof.keeper FROM failed f
+            SELECT f.job_id,f.revision,f.saved,proof.keeper,f.empty_head,
+                   (f.payload->>'scope')||':fxembed' AS scope FROM failed f
             LEFT JOIN LATERAL (
-                -- A later *complete* independent sweep of the identical scope
-                -- supersedes a failed head. A recent scan or another tab cannot.
-                SELECT n.job_id AS keeper FROM jobs n
-                JOIN source_progress s ON s.scope=(n.payload->>'scope')||':fxembed'
-                WHERE (f.untouched OR (f.route<>f.required_route
-                       AND n.dedupe_key=(f.payload->>'scope')||':sweep:statuses'))
-                  AND n.job_type='timeline' AND n.state='succeeded'
-                  AND n.job_id>f.job_id AND n.created_at>=f.created_at AND n.parent_job_id IS NULL
-                  AND n.payload->>'handle'=f.payload->>'handle' AND n.payload->>'source'='fxembed'
-                  AND n.payload->>'anchorUserId'=f.payload->>'anchorUserId'
-                  AND coalesce(n.payload->>'userId',n.payload->>'anchorUserId')=f.payload->>'anchorUserId'
-                  AND n.payload->>'scope'=n.dedupe_key AND NOT starts_with(n.dedupe_key,'enrich:')
-                  AND n.payload->>'recoveryRoute'=f.required_route AND n.payload->>'profileRoute'=f.required_route
-                  AND n.payload->'backlog'='true'::jsonb AND n.payload->>'recent' IS DISTINCT FROM 'true'
-                  AND NOT n.payload ?| ARRAY['mark','privateUid','requiresLogin','loginRequired',
-                                             'anchorPostId','byHandle','window','cursor','resumedCheckpoint']
-                  AND s.mode='timeline' AND s.provider='fxembed' AND s.target=n.payload->>'handle'
-                  AND s.endpoint='fxembed-v2-profile-'||f.required_route AND s.state='endpoint_exhausted'
-                  AND s.cursor IS NULL AND s.pages>0 AND s.updated_at>=n.created_at
-                ORDER BY n.job_id DESC LIMIT 1
+                -- Only a complete sweep covers its own scope. A blank replies
+                -- head needs BOTH exact side jobs, and is still partial.
+                SELECT max(confirmed.job_id) AS keeper
+                FROM unnest(CASE WHEN f.empty_head THEN ARRAY['statuses','media']
+                                 ELSE ARRAY[f.required_route] END) needed(route)
+                JOIN LATERAL (
+                    SELECT n.job_id FROM jobs n
+                    JOIN source_progress s ON s.scope=(n.payload->>'scope')||':fxembed'
+                    WHERE (f.untouched OR ((f.empty_head OR f.route<>f.required_route)
+                           AND n.dedupe_key=(f.payload->>'scope')||':sweep:'||needed.route))
+                      AND n.job_type='timeline' AND n.state='succeeded'
+                      AND n.job_id>f.job_id AND n.created_at>=f.created_at AND n.parent_job_id IS NULL
+                      AND n.payload->>'handle'=f.payload->>'handle' AND n.payload->>'source'='fxembed'
+                      AND n.payload->>'anchorUserId'=f.payload->>'anchorUserId'
+                      AND coalesce(n.payload->>'userId',n.payload->>'anchorUserId')=f.payload->>'anchorUserId'
+                      AND n.payload->>'scope'=n.dedupe_key AND NOT starts_with(n.dedupe_key,'enrich:')
+                      AND n.payload->>'recoveryRoute'=needed.route AND n.payload->>'profileRoute'=needed.route
+                      AND n.payload->'backlog'='true'::jsonb AND n.payload->>'recent' IS DISTINCT FROM 'true'
+                      AND NOT n.payload ?| ARRAY['mark','privateUid','requiresLogin','loginRequired',
+                                                 'anchorPostId','byHandle','window','cursor','resumedCheckpoint','retiredReason']
+                      AND s.mode='timeline' AND s.provider='fxembed' AND s.target=n.payload->>'handle'
+                      AND s.endpoint='fxembed-v2-profile-'||needed.route AND s.state='endpoint_exhausted'
+                      AND s.cursor IS NULL AND s.pages>0 AND s.updated_at>=n.created_at
+                    ORDER BY n.job_id DESC LIMIT 1
+                ) confirmed ON true
+                HAVING count(*)=CASE WHEN f.empty_head THEN 2 ELSE 1 END
             ) proof ON true
             LEFT JOIN queue_job_sources q ON q.job_id=f.job_id AND q.source='pool' AND q.last_route=f.route
-            WHERE proof.keeper IS NOT NULL OR (
+            WHERE (proof.keeper IS NOT NULL AND (NOT f.empty_head OR (
+                   q.last_ok AND q.last_status=200 AND q.last_at>=f.created_at
+                   AND q.requests=2 AND q.saved_pages=2 AND q.measured_pages=2 AND q.empty_pages=2
+                   AND q.failed=0 AND q.limited=0 AND q.added=0 AND q.excluded_posts=0 AND q.duplicate_posts=0
+            ))) OR (NOT f.empty_head AND
                 {enabled} AND f.required_route=f.route
                 AND f.state='ready' AND f.attempts<f.max_attempts AND NOT f.payload ? 'recheckedPool'
                 AND f.saved->'listing'='true'::jsonb AND f.saved->'paged'='true'::jsonb
@@ -382,16 +407,25 @@ def reconcile_failed_listings(db):
             -- A concurrent claim or policy edit must not be replaced by a stale repair.
             SELECT c.* FROM candidates c JOIN jobs j USING(job_id) WHERE j.xmin=c.revision
             ORDER BY c.job_id LIMIT 3 FOR UPDATE OF j SKIP LOCKED
+        ), partial AS (
+            -- Preserve the cursor, original handoff error, last full success
+            -- and next scheduled check. A blank peer does not prove deletion.
+            UPDATE source_progress p SET state='posts_only',updated_at=clock_timestamp()
+            FROM repair r WHERE r.empty_head AND p.scope=r.scope AND p.state='partial_scan'
+            RETURNING r.job_id
         )
         UPDATE jobs j SET updated_at=clock_timestamp(),
-            state=CASE WHEN r.keeper IS NOT NULL THEN 'paused' ELSE j.state END,
-            last_error_code=CASE WHEN r.keeper IS NOT NULL THEN 'merged_sweep' ELSE j.last_error_code END,
-            payload=CASE WHEN r.keeper IS NOT NULL THEN j.payload||jsonb_build_object('mergedInto',r.keeper)
+            state=CASE WHEN r.empty_head THEN 'succeeded' WHEN r.keeper IS NOT NULL THEN 'paused' ELSE j.state END,
+            last_error_code=CASE WHEN r.empty_head THEN NULL
+                                 WHEN r.keeper IS NOT NULL THEN 'merged_sweep' ELSE j.last_error_code END,
+            payload=CASE WHEN r.empty_head THEN j.payload||'{{"coverageReview":{{"source":"pool","route":"replies",
+                            "outcome":"inconclusive","added":0}}}}'::jsonb
+                     WHEN r.keeper IS NOT NULL THEN j.payload||jsonb_build_object('mergedInto',r.keeper)
                      ELSE (j.payload-'publicReview')||jsonb_build_object(
                         'recheckedPool',true,'pool',jsonb_build_object('uid',r.saved->>'uid','route',r.saved->>'route',
                         'priorPages',coalesce((r.saved->>'priorPages')::int,0)+(r.saved->>'pages')::int,
                         'added',coalesce((r.saved->>'added')::bigint,0))) END
-        FROM repair r WHERE r.job_id=j.job_id
+        FROM repair r WHERE r.job_id=j.job_id AND (NOT r.empty_head OR r.job_id IN (SELECT job_id FROM partial))
     """).format(enabled=sql.Literal(pool_client.enabled()), admitted=sql.SQL(pool_limits.admitted("f.route"))))
 
 

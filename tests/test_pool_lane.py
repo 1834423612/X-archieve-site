@@ -839,6 +839,55 @@ class PoolLane(TestCase):
                          {"state": "paused", "last_error_code": "merged_sweep", "attempts": 12, "m": other["job_id"]})
         self.assertIsNone(jobs.claim(self.db, lane="pool"))
 
+    def test_empty_reply_checkpoint_requires_scheduled_coverage_and_both_completed_alternatives(self):
+        jid = self.failed_handoff(checkpoint=True)
+        self.db.execute("""UPDATE targets SET head_ids=ARRAY['10'],capture_policy='{}',
+            next_sync=now()+interval '1 hour',last_success=now()-interval '1 hour'""")
+        self.db.execute("""UPDATE jobs SET payload=(payload-'pageHistory')||'{
+            "anchors":[],"emptyPages":1,"awaitingHead":true,"listingHeads":{"media":["10"]},
+            "pool":{"uid":"9","route":"replies","listing":true,"outcome":"replayed","paged":true,"added":0,"pages":2}
+        }'""")
+        self.db.execute("UPDATE source_progress SET pages=1")
+        self.db.execute("""UPDATE queue_job_sources SET requests=2,measured_pages=2,empty_pages=2,
+                           added=0,last_at=now()""")
+        for route in ("statuses", "media"):
+            key = "side:sweep:" + route
+            queue(self.db, "timeline", key, {
+                "source": "fxembed", "handle": "folio", "anchorUserId": "9", "scope": key,
+                "profileRoute": route, "recoveryRoute": route, "backlog": True,
+            })
+            self.db.execute("UPDATE jobs SET state='succeeded' WHERE dedupe_key=%s", (key,))
+            self.db.execute("""INSERT INTO source_progress(scope,state,pages,provider,mode,target,endpoint)
+                VALUES (%s,'endpoint_exhausted',2,'fxembed','timeline','folio',%s)""",
+                (key + ":fxembed", "fxembed-v2-profile-" + route))
+        for change in (
+            "UPDATE targets SET last_success=NULL",
+            """UPDATE targets SET capture_policy='{"scheduled":false}'""",
+            "UPDATE targets SET state='disabled'",
+            "UPDATE targets SET head_ids=ARRAY['12']",
+            "UPDATE queue_job_sources SET empty_pages=1,duplicate_posts=1",
+            "UPDATE jobs SET last_error_code='manual_pause' WHERE job_id=" + str(jid),
+            "UPDATE jobs SET lease_token=9 WHERE dedupe_key='side'",
+            """UPDATE jobs SET payload=payload||'{"publicReview":{}}' WHERE dedupe_key='side'""",
+            "UPDATE source_progress SET observed_from=now() WHERE scope='side:fxembed'",
+            "UPDATE jobs SET state='ready' WHERE dedupe_key='side:sweep:media'",
+            "UPDATE source_progress SET cursor='more' WHERE scope='side:sweep:statuses:fxembed'",
+            """UPDATE jobs SET payload=payload||'{"anchorUserId":"99"}' WHERE dedupe_key='side:sweep:statuses'""",
+            "INSERT INTO protected_authors(user_id,handle) VALUES ('9','folio')",
+        ):
+            with self.subTest(change=change), self.db.transaction(force_rollback=True):
+                self.db.execute(change)
+                self.assertEqual(jobs.public_recovery.reconcile_failed_listings(self.db).rowcount, 0)
+        self.assertEqual(jobs.public_recovery.reconcile_failed_listings(self.db).rowcount, 1)
+        self.assertEqual(jobs.public_recovery.reconcile_failed_listings(self.db).rowcount, 0)
+        self.assertEqual(self.db.execute("""SELECT j.state,j.last_error_code,p.state AS coverage,p.pages,p.cursor,
+            j.payload->'coverageReview'->>'outcome' AS opinion,
+            t.next_sync=now()+interval '1 hour' AND t.last_success=now()-interval '1 hour' AS preserved
+            FROM jobs j CROSS JOIN targets t JOIN source_progress p ON p.target=t.handle
+            WHERE j.job_id=%s AND p.scope='side:fxembed'""", (jid,)).fetchone(),
+            {"state": "succeeded", "last_error_code": None, "coverage": "posts_only", "pages": 1,
+             "cursor": "issuer-only", "opinion": "inconclusive", "preserved": True})
+
     def test_posts_only_timer_needs_its_own_completed_statuses_sweep_to_stop_reply_retries(self):
         jid = self.failed_handoff(checkpoint=True)
         self.db.execute("""UPDATE targets SET capture_policy='{"reply":false,"repost":false}' WHERE handle='folio'""")
