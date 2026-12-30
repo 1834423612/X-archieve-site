@@ -12,6 +12,8 @@ from worker import jobs, queue_wakeup
 class SourceWakeup(TestCase):
     def setUp(self):
         self.stop = threading.Event()
+        self.enterContext(patch.object(queue_wakeup, "_fresh", False))
+        self.enterContext(patch.object(queue_wakeup, "_claim_pending", False))
         self.enterContext(
             patch.dict(
                 os.environ, ARCHIVE_SOURCE_WORKERS="10", ARCHIVE_POOL_WORKERS="1"
@@ -26,6 +28,28 @@ class SourceWakeup(TestCase):
 
     def take(self, lane):
         return jobs._take_job(lane, self.stop, False, True)[0]
+
+    def test_new_submission_claims_before_one_background_scan_without_cancelling_it(self):
+        queue_wakeup.notify()
+        with patch.object(jobs, "claim", return_value={"job_id": 91, "priority": jobs.FIRST_CAPTURE}) as claim:
+            self.assertEqual(self.take("source")["job_id"], 91)
+            jobs.schedule.assert_not_called()
+            self.assertTrue(claim.call_args.kwargs["shared_claim"])
+            # More submissions while first reads are still being drained
+            # must not continually postpone the next maintenance pass.
+            queue_wakeup.notify()
+            self.take("source")
+            jobs.schedule.assert_called_once()
+        queue_wakeup.exhausted(queue_wakeup.generation())
+
+    def test_background_wave_wakes_readers_without_simulating_a_submission(self):
+        queue_wakeup.exhausted(queue_wakeup.generation())
+        before = queue_wakeup.generation()
+        queue_wakeup.notify(first_read=False)
+        self.assertNotEqual(queue_wakeup.generation(), before)
+        with queue_wakeup.available("source"), queue_wakeup.available("pool"):
+            self.assertFalse(queue_wakeup.sharing())
+            self.assertFalse(queue_wakeup.claim_first())
 
     def test_announcement_invalidates_every_empty_lane_without_hiding_another_job(self):
         with patch.object(jobs, "claim", return_value=None) as claims:

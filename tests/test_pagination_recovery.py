@@ -262,6 +262,38 @@ class PaginationRecovery(unittest.TestCase):
         self.assertTrue(self.http.call_args.args[1]["with_replies"])
         self.assertEqual(self.http.call_args.args[1]["cursor"], "second")
 
+    def test_each_listing_resumes_only_its_own_anchors_after_a_temporary_outage(self):
+        def next_head():
+            self.db.execute("UPDATE targets SET next_sync=now()")
+            self.db.execute("UPDATE users SET fx_profile_checked_at=now()")
+            schedule(self.db)
+            return self.db.execute("""SELECT job_id FROM jobs WHERE payload->>'backlog'
+                     IS DISTINCT FROM 'true' AND job_type='timeline' ORDER BY job_id DESC LIMIT 1""").fetchone()["job_id"]
+
+        self.read(page("20", "19"))
+        self.read(page())  # separate initial media listing
+        media = next_head()
+        self.http.side_effect = [UpstreamError(500), UpstreamError(500), page("16")]
+        process(self.db, self.take(media))
+        self.assertEqual(self.target()["head_ids"], ["16"])
+        recovered = next_head()
+        self.read(page("26", "20", cursor="first"), recovered)
+        self.assertEqual(self.job(recovered)["payload"]["anchors"], ["19"])
+        self.read(page("19", "18", cursor="more"), recovered)
+        self.assertEqual(self.job(recovered)["state"], "succeeded")
+        self.assertEqual(self.target()["head_ids"], ["26", "20"])
+
+    def test_changing_user_id_or_resetting_a_target_forgets_previous_listing_heads(self):
+        self.read(page("20"))
+        self.read(page())
+        for change in ("user_id='77',head_ids='{}'", "head_ids='{}'"):
+            with self.subTest(change=change), self.db.transaction(force_rollback=True):
+                self.db.execute("UPDATE targets SET next_sync=now()," + change)
+                schedule(self.db)
+                job = self.db.execute("SELECT payload FROM jobs WHERE job_type='timeline' ORDER BY job_id DESC LIMIT 1").fetchone()
+                self.assertFalse(job["payload"].get("listingHeads"))
+                self.assertFalse(job["payload"]["recent"])
+
     def test_invalid_cursor_does_not_discard_posts_or_cascade_forever(self):
         self.read(page("20", cursor=["broken"]))
         self.assertIsNotNone(self.db.execute("SELECT FROM posts WHERE post_id='20'").fetchone())

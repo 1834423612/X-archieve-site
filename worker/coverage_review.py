@@ -104,6 +104,7 @@ class Review:
             or getattr(exc, "retry_after", 0)
             or not (
                 pool_client.available(exc, verify_missing=True)
+                or isinstance(exc, route_health.Cooling)
                 or getattr(exc, "empty_head", False)
             )
             or not self.public()

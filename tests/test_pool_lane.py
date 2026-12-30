@@ -55,6 +55,47 @@ class PoolLane(TestCase):
             VALUES ('articles:fxembed','in_progress','official-only',2)""")
         self.db.execute("UPDATE jobs SET last_error_code='http_500' WHERE dedupe_key='articles'")
 
+    def test_an_inconclusive_pool_head_yields_a_boosted_first_read(self):
+        from worker.ingest import FIRST_CAPTURE
+
+        for head in ({"results": []}, {"results": [], "partial": True}):
+            with self.subTest(head=head), self.db.transaction(force_rollback=True):
+                enqueue(self.db, [("handle", "folio")])
+                self.transport.side_effect = [{"user": {**AUTHOR, "statuses": 7}}, head]
+                self.run_lease(self.take())
+                self.run_lease(self.take())
+                queue(self.db, "timeline", "manual", {"handle": "manual", "source": "fxembed"}, priority=70)
+                resume = jobs.claim(self.db, lane="source")
+                self.assertEqual(resume["payload"]["handle"], "folio")
+                self.assertEqual(resume["priority"], FIRST_CAPTURE)
+                self.assertIsNone(self.db.execute("SELECT 1 FROM source_progress").fetchone())
+
+    def test_empty_public_first_page_with_cursor_does_not_spend_first_capture(self):
+        from worker.ingest import FIRST_CAPTURE
+
+        for pool in (False, True):
+            with self.subTest(pool=pool), self.db.transaction(force_rollback=True):
+                enqueue(self.db, [("handle", "folio")])
+                key = {"poolPage": "p1." + "z" * 65} if pool else {"cursor": {"bottom": "official"}}
+                self.transport.side_effect = [
+                    {"user": {**AUTHOR, "statuses": 2}}, {"results": [], **key}, {"results": [POST]},
+                ]
+                if pool:
+                    self.run_lease(self.take())
+                    self.run_lease(self.take())
+                else:
+                    jobs.process(self.db, jobs.claim(self.db, lane="source"))
+                self.db.execute("UPDATE jobs SET run_after=now()")
+                row = self.take() if pool else jobs.claim(self.db, lane="source")
+                self.assertEqual(row["priority"], FIRST_CAPTURE)
+                if pool:
+                    self.run_lease(row)
+                else:
+                    jobs.process(self.db, row)
+                self.assertEqual(self.db.execute("SELECT priority FROM jobs WHERE job_type='timeline'").fetchone()["priority"], 100)
+                self.assertIsNotNone(self.db.execute("SELECT FROM posts WHERE post_id='10'").fetchone())
+                self.assertEqual(self.db.execute("SELECT head_ids FROM targets").fetchone()["head_ids"], ["10"])
+
     def test_articles_can_move_to_pool_during_official_cooldown(self):
         self.article_sweep()
         self.db.execute("UPDATE jobs SET last_error_code='page_budget' WHERE dedupe_key='articles'")

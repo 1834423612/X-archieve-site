@@ -32,6 +32,119 @@ class TimelineConvergence(TestCase):
     def row(self, scope):
         return self.db.execute("SELECT * FROM jobs WHERE dedupe_key=%s", (scope,)).fetchone()
 
+    def outage(self):
+        self.timeline("held", headRoute="statuses", profileRoute="statuses", mediaSweepQueued=True)
+        self.db.execute("""UPDATE jobs SET attempts=1,last_error_code='http_500',
+                           created_at=now()-interval '2 hours',updated_at=now()-interval '30 minutes'""")
+        self.db.execute("UPDATE targets SET head_ids=ARRAY['12','11']")
+        self.db.execute("""INSERT INTO source_progress(scope,state,pages,cursor,seen,updated_at)
+                           VALUES ('held:fxembed','in_progress',3,'unshared',ARRAY['unshared'],now()-interval '30 minutes')""")
+        self.db.execute("""INSERT INTO timeline_health(source,route,pagination,level,retry_at)
+                           VALUES ('official','statuses',true,3,now()+interval '3 minutes')""")
+
+    def test_busy_public_route_does_not_pin_the_account_until_five_individual_failures(self):
+        self.outage()
+        before = self.row("held")
+        progress = self.db.execute("SELECT * FROM source_progress").fetchone()
+        jobs.schedule(self.db)
+        jobs.schedule(self.db)
+        old = self.row("held")
+        self.assertTrue(old["payload"].get("backlog"))
+        self.assertEqual(old["state"], "ready")
+        for field in ("run_after", "lease_token", "attempts", "priority", "last_error_code"):
+            self.assertEqual(old[field], before[field])
+        self.assertEqual(progress, self.db.execute("SELECT * FROM source_progress").fetchone())
+        t = self.db.execute("""SELECT state,last_success,next_sync-now() AS delay FROM targets""").fetchone()
+        self.assertEqual((t["state"],t["last_success"]), ("waiting",None))
+        self.assertTrue(0 < t["delay"].total_seconds() <= 120)
+        self.assertIsNone(jobs.claim(self.db, lane="source"))
+        self.db.execute("UPDATE targets SET next_sync=now()")
+        jobs.schedule(self.db)
+        jobs.schedule(self.db)
+        head = jobs.claim(self.db, lane="source")
+        self.assertEqual(head["payload"]["anchors"], ["12", "11"])
+        self.assertFalse(head["payload"].get("profileRoute"))
+        self.assertNotEqual(head["job_id"], old["job_id"])
+        self.assertEqual(self.db.execute("SELECT count(*) AS n FROM jobs").fetchone()["n"], 2)
+        self.db.execute("DELETE FROM timeline_health")
+        self.assertIsNone(jobs.claim(self.db, lane="source"))
+        jobs.release(self.db, head, "succeeded")
+        resumed = jobs.claim(self.db, lane="source")
+        self.assertEqual(resumed["job_id"],old["job_id"])
+        self.assertEqual(resumed["attempts"],2)
+        self.assertEqual(self.db.execute("SELECT cursor FROM source_progress").fetchone()["cursor"], "unshared")
+
+    def test_idle_recovery_skips_a_single_miss_live_work_first_reads_and_visibility_holds(self):
+        self.outage()
+        for change in (
+            "UPDATE timeline_health SET level=1",
+            "UPDATE timeline_health SET retry_at=now()-interval '1 second'",
+            "UPDATE timeline_health SET pagination=false",
+            "UPDATE source_progress SET updated_at=now()",
+            "UPDATE source_progress SET cursor=NULL,pages=0",
+            "UPDATE jobs SET priority=40",
+            "UPDATE jobs SET last_error_code='http_403'",
+            "UPDATE jobs SET run_after=now()+interval '1 hour'",
+            "UPDATE jobs SET state='leased',lease_owner='test',lease_until=now()+interval '1 minute'",
+            "UPDATE jobs SET payload=payload||'{\"pool\":{\"next\":\"mine\"}}'::jsonb",
+            "UPDATE jobs SET payload=payload||'{\"privateUid\":\"9\"}'::jsonb",
+            "UPDATE jobs SET payload=payload||'{\"forceNext\":\"single\"}'::jsonb",
+            "UPDATE jobs SET payload=payload||'{\"userId\":\"8\"}'::jsonb",
+            "UPDATE targets SET state='paused'",
+            "UPDATE targets SET user_id='33'",
+            "UPDATE targets SET head_ids='{}'",
+            ("INSERT INTO provider_cooldowns VALUES ('fxembed_pool',now()+interval '5 minutes'); "
+             "INSERT INTO public_target_holds VALUES ('fxembed_pool','uid:9',now()+interval '5 minutes')"),
+            "INSERT INTO provider_cooldowns VALUES ('fxembed',now()+interval '1 minute')",
+        ):
+            with self.subTest(change=change), self.db.transaction(force_rollback=True):
+                self.db.execute(change)
+                jobs.schedule(self.db)
+                self.assertNotIn("backlog", self.row("held")["payload"])
+
+    def test_ordinary_poll_does_not_repeat_writer_recovery_scans(self):
+        self.outage()
+        with patch.object(jobs.pending, "retire", wraps=jobs.pending.retire) as retired, \
+             patch.object(jobs.public_recovery, "resume_checkpoints", wraps=jobs.public_recovery.resume_checkpoints) as resumed:
+            jobs.schedule(self.db, maintenance=False)
+            self.assertNotIn("backlog", self.row("held")["payload"])
+            retired.assert_not_called()
+            resumed.assert_not_called()
+            jobs.schedule(self.db, maintenance=True)
+            retired.assert_called_once()
+            resumed.assert_called_once()
+            self.assertTrue(self.row("held")["payload"]["backlog"])
+
+    def test_same_author_with_another_foreground_or_deferred_walk_cannot_split_again(self):
+        self.outage()
+        for options in ({}, {"backlog": True, "deferredRoute": "statuses"}):
+            with self.subTest(options=options), self.db.transaction(force_rollback=True):
+                self.timeline("second", profileRoute="statuses", **options)
+                jobs.schedule(self.db)
+                self.assertNotIn("backlog", self.row("held")["payload"])
+
+    def test_no_new_media_sweep_during_an_explicit_hold_or_login_review(self):
+        self.outage()
+        self.db.execute("UPDATE jobs SET payload=payload-'mediaSweepQueued'")
+        for change in (
+            ("INSERT INTO provider_cooldowns VALUES ('fxembed_pool',now()+interval '5 minutes'); "
+             "INSERT INTO public_target_holds VALUES ('fxembed_pool','uid:9',now()+interval '5 minutes')"),
+            "UPDATE jobs SET payload=payload||'{\"requiresLogin\":true}'::jsonb",
+            "UPDATE jobs SET payload=payload||'{\"publicReview\":{}}'::jsonb",
+            "UPDATE jobs SET payload=payload||'{\"userId\":\"99\"}'::jsonb",
+        ):
+            with self.subTest(change=change), self.db.transaction(force_rollback=True):
+                self.db.execute(change)
+                jobs.schedule_healthy_media(self.db)
+                self.assertIsNone(self.db.execute("SELECT FROM jobs WHERE parent_job_id IS NOT NULL").fetchone())
+
+    def test_overdue_history_gives_the_head_its_normal_sync_interval(self):
+        self.outage()
+        self.db.execute("UPDATE jobs SET created_at=now()-interval '30 minutes'")
+        with patch.dict("os.environ", ARCHIVE_SYNC_SECONDS="3600"):
+            jobs.schedule(self.db)
+            self.assertEqual(self.db.execute("SELECT extract(epoch from next_sync-now()) AS n FROM targets").fetchone()["n"], 1800)
+
     def head_meets_history(self, cursor="token", **history):
         self.timeline("old", backlog=True, **{"profileRoute": "replies", **history})
         self.db.execute(

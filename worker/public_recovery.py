@@ -3,7 +3,7 @@
 from psycopg import sql
 
 from . import pool_client, public_sources
-from .ingest import guard
+from .ingest import FIRST_CAPTURE, guard
 from .sources import secondary_origin
 
 
@@ -140,6 +140,72 @@ def resume_legacy_forbidden(db):
         guard(db)
         total = db.execute(_LEGACY_REVIEW.format(foreground, sql.SQL("false"))).fetchone()["total"]
         return total + db.execute(_LEGACY_REVIEW.format(backlog, _PUBLIC_POST)).fetchone()["total"]
+
+
+# The global probe admits one owner at a time. Waiting for every job to
+# accumulate five failures can freeze unrelated heads for hours. Retire
+# only foreground ownership, never the continuation, budget or timestamp
+# of the last committed page. This runs inside the scheduled writer fence.
+_STALLED = sql.SQL("""
+    WITH outages AS MATERIALIZED (
+        SELECT route FROM timeline_health WHERE source='official' AND pagination
+            AND level>=2 AND retry_at>now() AND NOT probing
+    ), work AS MATERIALIZED (
+        SELECT state, payload->>'handle' AS handle,
+               payload->>'backlog'='true' AS history, payload->>'deferredRoute' AS deferred
+        FROM jobs WHERE job_type='timeline' AND state IN ('ready','leased')
+           AND EXISTS (SELECT FROM outages)
+    ), solo AS MATERIALIZED (
+        SELECT handle, array_agg(deferred) FILTER (WHERE deferred IS NOT NULL) AS deferred
+        FROM work GROUP BY handle
+        HAVING count(*) FILTER (WHERE state='leased' OR history IS NOT TRUE)=1
+    ), candidates AS (
+        SELECT jobs.job_id, t.handle, jobs.created_at
+        FROM jobs
+        JOIN outages h ON h.route=jobs.payload->>'profileRoute'
+        JOIN solo ON solo.handle=jobs.payload->>'handle' AND (h.route=ANY(solo.deferred)) IS NOT TRUE
+        JOIN targets t ON t.handle=jobs.payload->>'handle' AND t.state='syncing'
+            AND t.user_id=jobs.payload->>'anchorUserId' AND cardinality(t.head_ids)>0
+        JOIN source_progress p ON p.scope=coalesce(jobs.payload->>'scope',jobs.job_id::text)||':fxembed'
+            AND p.cursor IS NOT NULL AND p.pages>0 AND p.state='in_progress'
+            AND p.updated_at<=now()-interval '15 minutes'
+        WHERE jobs.job_type='timeline' AND jobs.state='ready' AND jobs.priority>%s
+          AND jobs.run_after<=now() AND jobs.attempts<jobs.max_attempts
+          AND jobs.payload->>'source'='fxembed' AND jobs.payload ? 'headRoute'
+          AND (jobs.last_error_code IS NULL OR jobs.last_error_code ~ '^http_5[0-9][0-9]$'
+               OR jobs.last_error_code IN ('route_cooling','http_408','TimeoutError','ProtocolError',
+                     'ConnectTimeoutError','ReadTimeoutError','ConnectionResetError','ConnectionError',
+                     'NewConnectionError','NameResolutionError','URLError'))
+          AND NOT jobs.payload ?| ARRAY['recoveryRoute','backlog','privateUid','anchorPostId','byHandle',
+              'loginRequired','requiresLogin','publicReview','reviewParked','forceNext','sourceRefused']
+          AND (jobs.payload->'pool' ? 'next') IS NOT TRUE
+          AND t.source='fxembed'
+          AND (jobs.payload->>'userId' IS NULL OR jobs.payload->>'userId'=t.user_id)
+          AND (jobs.payload->>'checkpointOwner' IS NULL OR jobs.payload->>'checkpointOwner'=t.user_id)
+          AND NOT starts_with(jobs.dedupe_key,'enrich:') AND NOT jobs.payload ? 'mark'
+          AND (t.user_id IN (SELECT user_id FROM protected_authors
+                 UNION ALL SELECT user_id FROM remote_accounts WHERE resolved_at IS NULL
+                 UNION ALL SELECT user_id FROM targets WHERE state='disabled')) IS NOT TRUE
+          AND (t.handle IN (SELECT handle FROM protected_authors
+                 UNION ALL SELECT handle FROM remote_accounts WHERE resolved_at IS NULL)) IS NOT TRUE
+          AND public_hold_until(jobs.payload) IS NULL
+          AND NOT EXISTS (SELECT FROM provider_cooldowns WHERE provider='fxembed' AND retry_at>now())
+        ORDER BY p.updated_at,jobs.job_id LIMIT 8 FOR UPDATE OF jobs,t SKIP LOCKED
+    ), moved AS (
+        UPDATE jobs j SET payload=j.payload||jsonb_build_object(
+            'backlog',true,'deferredRoute',j.payload->>'profileRoute'),updated_at=now()
+        FROM candidates c WHERE j.job_id=c.job_id RETURNING c.handle,c.created_at,j.job_id
+    )
+    UPDATE targets t SET state='waiting',
+        next_sync=greatest(t.next_sync, m.created_at+make_interval(secs=>%s),
+                           now()+make_interval(secs=>5+mod(m.job_id,90)::int))
+    FROM moved m WHERE t.handle=m.handle
+""")
+
+
+def release_stalled_heads(db, sync_seconds):
+    """Resume normal head checks without marking a partial archive complete."""
+    return db.execute(_STALLED, (FIRST_CAPTURE, sync_seconds))
 
 
 def resume_checkpoints(db):

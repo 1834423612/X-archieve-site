@@ -11,15 +11,29 @@ from time import monotonic
 _changed = threading.Condition()
 _generation = 0
 _fresh = False
+_claim_pending = False
 _ready = [0, 0]  # official and pool readers, excluding those doing network I/O
 
 
-def notify():
-    global _generation, _fresh
+def notify(*, first_read=True):
+    global _generation, _fresh, _claim_pending
     with _changed:
         _generation += 1
-        _fresh = True
+        if first_read and not _fresh:
+            # Coalesce submissions until one reader exhausts the wave. A
+            # refill of background comments must not cap the pool at one.
+            _fresh = True
+            _claim_pending = True
         _changed.notify_all()
+
+
+def claim_first():
+    """Give a committed batch one turn ahead of maintenance, across readers."""
+    global _claim_pending
+    with _changed:
+        pending = _claim_pending and _fresh
+        _claim_pending = False
+        return pending
 
 
 def generation():

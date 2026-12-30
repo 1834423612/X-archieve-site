@@ -383,6 +383,36 @@ class CoverageReview(TestCase):
             )
         )
 
+    def test_a_cooling_unpinned_head_keeps_the_other_readers_verified_posts(self):
+        from worker import route_health
+
+        for all_cold in (True, False):
+            with self.subTest(all_cold=all_cold), self.db.transaction(force_rollback=True):
+                job = self.timeline()
+                real_fetch = sources.fetch_page
+                self.transport.reset_mock()
+                self.transport.side_effect = [
+                    {"results": [post("99")], "poolPage": "p1." + "a" * 64},
+                    {"results": [post("8")], "cursor": {"bottom": "own"}},
+                ]
+
+                def cooled(*args, all_cold=all_cold, real_fetch=real_fetch, **options):
+                    if not options.get("secondary") and (all_cold or options["profile"] == "replies"):
+                        raise route_health.Cooling(self.db.execute("SELECT now() t").fetchone()["t"])
+                    return real_fetch(*args, **options)
+
+                with patch.object(sources, "fetch_page", side_effect=cooled):
+                    payload = self.process(job)
+                self.assertEqual(payload["coverageReview"]["added"], 1)
+                self.assertEqual(self.transport.call_count, 1 if all_cold else 2)
+                self.assertTrue(self.transport.call_args_list[0].args[0].startswith(pool_client.ORIGIN))
+                self.assertIsNotNone(self.db.execute("SELECT FROM posts WHERE post_id='99'").fetchone())
+                progress = self.db.execute("SELECT state,cursor FROM source_progress WHERE scope='review:fxembed'").fetchone()
+                if all_cold:
+                    self.assertEqual(progress, {"state": "posts_only", "cursor": None})
+                else:
+                    self.assertEqual(progress["cursor"], "own")
+
     def test_usable_pool_head_is_saved_even_when_the_official_timeline_is_down(self):
         self.transport.side_effect = [
             UpstreamError(500),

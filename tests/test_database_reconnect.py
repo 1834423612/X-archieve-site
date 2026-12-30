@@ -75,6 +75,31 @@ class DatabaseReconnect(TestCase):
             self.assertEqual(db.execute("SHOW idle_in_transaction_session_timeout").fetchone(), ("15min",))
             self.assertEqual(db.execute("SHOW idle_session_timeout").fetchone(), ("2h",))
 
+    def test_public_page_transaction_bound_cannot_leak_to_an_export_or_override_a_dba_limit(self):
+        with database.psycopg.connect(database.dsn()) as db:
+            if db.info.server_version < 170000:
+                self.skipTest("transaction_timeout requires PostgreSQL 17")
+            db.execute("SET transaction_timeout = 0")
+            db.commit()
+            database._configure_remote(db)
+            with db.pipeline():
+                database.bound_queue_transaction(db)
+                page = db.execute("SHOW transaction_timeout")
+            self.assertEqual(page.fetchone(), ("10min",))
+            db.commit()
+            self.assertEqual(db.execute("SHOW transaction_timeout").fetchone(), ("0",))
+            db.execute("SET transaction_timeout = '2min'")
+            db.commit()
+            database.bound_queue_transaction(db)
+            self.assertEqual(db.execute("SHOW transaction_timeout").fetchone(), ("2min",))
+            db.rollback()
+            self.assertEqual(db.execute("SHOW transaction_timeout").fetchone(), ("2min",))
+
+    def test_local_unconfigured_connections_do_not_change_transaction_policy(self):
+        with database.psycopg.connect(database.dsn()) as db:
+            database.bound_queue_transaction(db)
+            self.assertEqual(db.info.transaction_status, 0)
+
     def test_wake_discards_only_idle_sessions_then_checks_the_replacement(self):
         with (
             patch.object(database, "time", return_value=1000) as clock,

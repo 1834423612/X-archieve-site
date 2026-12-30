@@ -1413,6 +1413,11 @@ def anchored_page(uid, cursor, route, *, by_handle=None, expect_items=False, rev
         except route_health.Cooling as exc:
             if route or cursor:
                 raise
+            # This is a local circuit for a single listing, not a provider
+            # or subject refusal. Use the same guarded one-head check as
+            # for an actual transient error before degrading to media.
+            if review and variant == "replies" and not by_handle:
+                review.check(exc)
             if not deferred or exc.until < deferred.until:
                 deferred = exc
             continue
@@ -1428,12 +1433,12 @@ def anchored_page(uid, cursor, route, *, by_handle=None, expect_items=False, rev
         return items, next_cursor, variant
     # Only return the attempt to the queue if we actually skipped every call.
     # A miss on one listing says nothing about the ones we couldn't query.
+    if review and review.items:
+        # Also preserve a successful independent read if every remaining
+        # listing was cooling. Never import its pagination ticket.
+        review.supplement_only = True
+        return [], None, "statuses"
     if attempted is not None:
-        if review and review.items:
-            # Save the independent public head under the writer fence, without
-            # promoting its items or ticket to the official pagination stream.
-            review.supplement_only = True
-            return [], None, "statuses"
         if deferred and transient is None:
             raise SourceError("Incomplete timeline lookup", "invalid_response", retryable=True)
         raise transient or attempted

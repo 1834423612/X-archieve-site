@@ -74,8 +74,27 @@ def _configure_remote(conn):
                          ('idle_session_timeout', '30min'),
                          ('lock_timeout', '12s')) AS defaults(setting, fallback)
             WHERE current_setting(setting) = '0'
+            UNION ALL
+            SELECT set_config(name, seconds::text, false)
+            FROM (VALUES ('tcp_keepalives_idle', 60), ('tcp_keepalives_interval', 10),
+                         ('tcp_keepalives_count', 3)) AS limits(name, seconds)
+            JOIN pg_settings USING (name)
+            WHERE source='default' AND current_setting(name)::int > seconds
         """)
+    conn._archive_guard_pages = conn.info.server_version >= 170000
     _idle(conn)
+
+
+def bound_queue_transaction(conn):
+    # A lost client halfway through the extended-query protocol can leave
+    # PostgreSQL 'active / ClientRead'. The idle-in-transaction limit never
+    # fires in that state. Scope this to one claim/page, including its I/O,
+    # and pipeline the SET with its reads. Long exports share these sessions.
+    if getattr(conn, "_archive_guard_pages", False) is True:
+        conn.execute("""
+            SELECT set_config('transaction_timeout', '10min', true)
+            WHERE current_setting('transaction_timeout')='0'
+        """)
 
 
 def _check_session(conn):

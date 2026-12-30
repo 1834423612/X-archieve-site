@@ -42,7 +42,7 @@ from . import (
     sources,
     supervisor,
 )
-from .database import ROOT, connect, migrate
+from .database import ROOT, bound_queue_transaction, connect, migrate
 from .export_jobs import (
     build_export,
     reap_export_objects,
@@ -300,7 +300,7 @@ def heartbeat(job):
         stop.set()
 
 
-def release(db, j, state, delay=0, error=None, reset=False, *, partial=False, update_target=True):
+def release(db, j, state, delay=0, error=None, reset=False, *, partial=False, update_target=True, keep_first=False):
     check_reply = error == "reply_scope_changed" and j["payload"].get("replyQueue")
     if check_reply:
         guard(db)
@@ -310,7 +310,7 @@ def release(db, j, state, delay=0, error=None, reset=False, *, partial=False, up
         j["payload"].pop("publicReview", None)
     # A failed read is not a saved page. Keep the boost for a compatible
     # reader taking over the first capture, even after an explicit wait.
-    saved_page = not error or error == "page_budget"
+    saved_page = not keep_first and (not error or error == "page_budget")
     db.execute(
         """UPDATE jobs SET state=%s,lease_owner=NULL,lease_until=NULL,run_after=now()+make_interval(secs=>%s),
                   priority=CASE WHEN priority=%s AND %s AND job_type IN ('status','timeline') THEN 100 ELSE priority END,
@@ -338,8 +338,8 @@ def release(db, j, state, delay=0, error=None, reset=False, *, partial=False, up
         )
 
 
-def schedule(db):
-    guard(db)
+def recover_scheduled_jobs(db):
+    """Run bounded repairs under the scheduler fence, outside the hot claim path."""
     pending.retire(db)
     account_review.schedule_rechecks(db)
     if reply_queue.limit():
@@ -405,9 +405,16 @@ def schedule(db):
             SELECT payload->>'handle' FROM recovered
             WHERE job_type='timeline' AND payload->>'backlog' IS DISTINCT FROM 'true')
     """)
+
+
+def schedule(db, *, maintenance=True):
+    guard(db)
+    if maintenance:
+        recover_scheduled_jobs(db)
     # Older workers detached even a failed first page. Let its retry budget
     # finish before launching another scheduled head for the same account.
     for target in db.execute("""
+        WITH due AS MATERIALIZED (
         SELECT * FROM targets t WHERE t.state IN ('ready','waiting') AND t.next_sync<=now()
         AND NOT EXISTS (SELECT FROM remote_accounts a WHERE a.user_id=t.user_id
                         AND a.reason='suspended' AND a.resolved_at IS NULL)
@@ -419,7 +426,25 @@ def schedule(db):
               AND j.payload->>'handle'=t.handle AND j.payload->>'backlog'='true'
               AND coalesce(j.payload->>'anchorUserId',j.payload->>'userId')=t.user_id
               AND NOT j.payload ? 'recoveryRoute' AND s.pages=0 AND s.cursor IS NULL)
-        FOR UPDATE
+        ORDER BY t.next_sync,t.handle
+        LIMIT 32 FOR UPDATE OF t SKIP LOCKED
+        )
+        SELECT due.*, prior.route AS previous_route, prior.heads AS listing_heads,
+               sp.state AS previous_coverage
+        FROM due
+        LEFT JOIN LATERAL (
+            SELECT payload->>'headRoute' AS route, payload->'listingHeads' AS heads,
+                   coalesce(payload->>'scope',job_id::text)||':fxembed' AS scope
+            FROM jobs
+            WHERE due.source='fxembed' AND due.user_id IS NOT NULL
+              AND job_type='timeline' AND payload->>'source'=due.source
+              AND payload ? 'headRoute' AND NOT payload ? 'recoveryRoute'
+              AND (state='succeeded' OR payload->>'backlog'='true')
+              AND payload->>'handle'=due.handle AND payload->>'anchorUserId'=due.user_id
+            ORDER BY job_id DESC LIMIT 1
+        ) prior ON true
+        LEFT JOIN source_progress sp ON sp.scope=prior.scope
+        ORDER BY due.next_sync,due.handle
     """).fetchall():
         run = uuid.uuid4().hex
         p = {
@@ -433,27 +458,28 @@ def schedule(db):
         if target["source"] == "fxembed" and target["user_id"]:
             if target["last_success"] and target["state"] == "waiting":
                 p["refreshProfile"] = True
-            previous = db.execute(
-                """SELECT payload->>'headRoute' AS route, (
-                     SELECT state FROM source_progress
-                     WHERE scope=coalesce(jobs.payload->>'scope',jobs.job_id::text)||':fxembed'
-                   ) AS coverage FROM jobs
-                   WHERE job_type='timeline' AND payload ? 'headRoute' AND NOT payload ? 'recoveryRoute'
-                   AND (state='succeeded' OR payload->>'backlog'='true')
-                   AND payload->>'handle'=%s AND payload->>'anchorUserId'=%s
-                   ORDER BY job_id DESC LIMIT 1""",
-                (target["handle"], target["user_id"]),
-            ).fetchone()
-            if previous:
-                p.update(anchorUserId=target["user_id"], headRoute=previous["route"])
-                if previous["coverage"] in ("media_only", "posts_only"):
-                    # The ordinary incremental job owns this repair. Start on
-                    # the richest available route without replaying the old list.
-                    p["coverageCheck"] = previous["coverage"]
+            prior = target["previous_route"]
+            if prior:
+                p.update(anchorUserId=target["user_id"], headRoute=prior)
+                if target["head_ids"]:
+                    # A legacy job has a single route. Never seed a different
+                    # route from it or revive a map after a manual reset.
+                    heads = target["listing_heads"]
+                    if heads is None:
+                        heads = {prior: target["head_ids"]}
+                    p["listingHeads"] = heads
+                    p["anchors"] = heads.get(prior, [])
+                    p["recent"] = bool(p["anchors"])
+                if target["previous_coverage"] in ("media_only", "posts_only"):
+                    # Start on the richest available route, keeping the
+                    # fallback's anchors for its next independent head.
+                    p["coverageCheck"] = target["previous_coverage"]
         queue(db, "timeline", run, p)
         db.execute("UPDATE targets SET state='syncing' WHERE handle=%s", (target["handle"],))
-    schedule_healthy_media(db)
-    public_recovery.resume_checkpoints(db)
+    if maintenance:
+        schedule_healthy_media(db)
+        public_recovery.release_stalled_heads(db, max(60, int(os.getenv("ARCHIVE_SYNC_SECONDS", "3600"))))
+        public_recovery.resume_checkpoints(db)
     return reply_queue.dispatch(db)
 
 
@@ -473,11 +499,15 @@ def schedule_healthy_media(db):
              WHERE j.job_type='timeline' AND j.state='ready' AND j.run_after<=now()
                AND j.payload->>'source'='fxembed' AND t.source='fxembed' AND t.state='syncing'
                AND h.route IN ('replies','statuses') AND j.attempts<j.max_attempts
-               AND NOT j.payload ?| ARRAY['recoveryRoute','sweepsQueued','backlog','mediaSweepQueued']
-               AND NOT EXISTS (SELECT FROM provider_cooldowns WHERE provider='fxembed')
+               AND NOT j.payload ?| ARRAY['recoveryRoute','sweepsQueued','backlog','mediaSweepQueued',
+                  'privateUid','loginRequired','requiresLogin','publicReview','reviewParked','sourceRefused']
+               AND public_hold_until(j.payload) IS NULL
+               AND coalesce(j.payload->>'userId',t.user_id)=t.user_id
+               AND coalesce(j.payload->>'checkpointOwner',t.user_id)=t.user_id
+               AND NOT EXISTS (SELECT FROM provider_cooldowns WHERE provider='fxembed' AND retry_at>now())
                AND NOT EXISTS (SELECT FROM timeline_health WHERE source='official'
                                AND route='media' AND retry_at>now())
-               AND NOT EXISTS (SELECT FROM protected_authors WHERE user_id=t.user_id)
+               AND NOT EXISTS (SELECT FROM protected_authors WHERE user_id=t.user_id OR handle=t.handle)
                AND NOT EXISTS (SELECT FROM remote_accounts WHERE resolved_at IS NULL
                                AND (user_id=t.user_id OR handle=t.handle))
                AND NOT EXISTS (SELECT FROM jobs a WHERE a.job_type='timeline'
@@ -765,6 +795,7 @@ def checkpoint_identity(db, j, payload):
     # operation. Callers which manage their own transaction retain full rollback.
     db.execute("UPDATE jobs SET payload=%s WHERE job_id=%s", (Jsonb(payload), j["job_id"]))
     db.commit()
+    bound_queue_transaction(db)
     j["payload"] = payload.copy()
 
 
@@ -791,6 +822,16 @@ def checkpoint_stopped(db, j):
         return False
     release(db, j, "paused", error="checkpoint_scope_changed" if timeline else "reply_scope_changed")
     return True
+
+
+def remember_head(db, payload, route, events):
+    # Match only event IDs from this exact public listing. A repost may
+    # refer to the same original on multiple timelines.
+    head = events[:6]
+    if route in ("replies", "statuses", "media"):
+        payload.setdefault("listingHeads", {})[route] = head
+    db.execute("UPDATE targets SET head_ids=%s WHERE handle=%s AND head_ids IS DISTINCT FROM %s",
+               (head, payload["handle"], head))
 
 
 def collect_page(db, j, *, early_profile=False):
@@ -1194,7 +1235,8 @@ def collect_page(db, j, *, early_profile=False):
                 "media",
             )
             if route != p.get("headRoute"):
-                p.update(recent=False, anchors=[])
+                anchors = p.get("listingHeads", {}).get(route, [])
+                p.update(recent=bool(anchors), anchors=anchors)
             p["headRoute"] = route
         p = {**p, "profileRoute": route}
         if route in ("replies", "statuses"):
@@ -1333,8 +1375,11 @@ def collect_page(db, j, *, early_profile=False):
     budget = max(1, int(os.getenv("ARCHIVE_PAGES_PER_RUN", "25")))
     more = bool(cursor or supplement)
     at_limit = more and pages % budget == 0
-    if mode == "timeline" and pages == 1 and events and not p.get("backlog"):
-        db.execute("UPDATE targets SET head_ids=%s WHERE handle=%s", (events[:6], p["handle"]))
+    if mode == "timeline" and not p.get("backlog") and (pages == 1 or p.pop("awaitingHead", False)):
+        if events:
+            remember_head(db, p, route, events)
+        elif cursor and not stalled:
+            p["awaitingHead"] = True
     remaining = set(p.get("anchors", [])) - set(events)
     recent_end = joined or (p.get("recent") and bool(p.get("anchors")) and not remaining and pages >= 2)
     if recent_end:
@@ -1402,6 +1447,12 @@ def collect_page(db, j, *, early_profile=False):
             "ready",
             delay=max(1, int(os.getenv("ARCHIVE_PAGE_INTERVAL", "6"))),
             reset=True,
+            # A gap or a page entirely outside the selected policy is not
+            # the requested head. Give it one more turn, never a whole walk.
+            keep_first=(
+                mode == "timeline" and j["priority"] == FIRST_CAPTURE and pages == 1
+                and not any(not row.get("_context") for row in capture_plan.selected(items, policy))
+            ),
         )
 
 
@@ -1431,8 +1482,8 @@ def _first_pool_listing(db, job, payload, uid, route, items, token, saved, previ
         return False
     if token and not saved.get("next"):
         return False  # duplicate, invalid, or stalled page
-    if not previous.get("next") and route == "replies" and events:
-        db.execute("UPDATE targets SET head_ids=%s WHERE handle=%s", (events[:6],payload["handle"]))
+    if route == "replies" and events and "replies" not in payload.get("listingHeads", {}):
+        remember_head(db, payload, route, events)
     payload.update(anchorUserId=uid, userId=uid, headRoute="replies", listedStatuses=True)
     saved["primary"] = True
     if saved.get("next"):
@@ -1471,6 +1522,7 @@ def process_mirror(db, j, *, pool=False):
     next_token = None
     retry, limited = False, 0
     state, added = "unavailable", 0
+    listed = set()
     listing_info = {}
     route = p.get("profileRoute")
     variant = route if route in ("media", "articles") else "statuses"
@@ -1660,13 +1712,22 @@ def process_mirror(db, j, *, pool=False):
         ) else 0
         db.execute("""UPDATE jobs SET last_error_code=NULL,run_after=now()+make_interval(secs=>%s)
                       WHERE job_id=%s""", (delay, j["job_id"]))
+    # An empty supplement is not proof of an empty account. Preserve the
+    # first-read slot for the other reader. A valid second pool page or a
+    # confirmed no-posts profile ends the boost even under a narrow policy.
+    first_done = state == "supplement" and (
+        bool(listed)
+        or (pool and (previous.get("pages", 0) > 0 or (
+            listing_info.get("verified") and not next_token and p.get("reportedStatuses") == 0
+        )))
+    )
     # The primary still owns the retry budget, timestamps, error and cursor.
     db.execute(
         """UPDATE jobs SET state='ready', lease_owner=NULL,lease_until=NULL,
                     payload=%s,updated_at=now(),
                     priority=CASE WHEN priority=%s AND %s THEN 100 ELSE priority END
                   WHERE job_id=%s""",
-        (Jsonb(p), FIRST_CAPTURE, state == "supplement", j["job_id"]),
+        (Jsonb(p), FIRST_CAPTURE, first_done, j["job_id"]),
     )
 
 
@@ -2225,6 +2286,7 @@ def _take_pool_job(stopped):
                     generation = queue_wakeup.generation()
                 if not stopped.is_set():
                     with db.pipeline() if Pipeline.is_supported() else nullcontext():
+                        bound_queue_transaction(db)
                         batch = claim(db, lane="pool", pool_slots=count, prefer_articles=next(_pool_turns)) or []
                     if stopped.is_set():
                         db.rollback()
@@ -2263,7 +2325,7 @@ def _take_pool_job(stopped):
 def _schedule_slot(lane, stopped):
     """Coalesce due scans across background readers until their transaction exits."""
     global _next_schedule
-    if lane not in ("source", "archive") or stopped is None or source_workers() == 1:
+    if lane not in ("source", "archive") or stopped is None:
         yield True
         return
     with _maintenance_lock:
@@ -2275,6 +2337,11 @@ def _schedule_slot(lane, stopped):
         return
     deadline = 0.0
     try:
+        # A direct submission is already in jobs. Claim it before running
+        # another scan. Leave the scan due for the next free worker.
+        if queue_wakeup.claim_first():
+            yield False
+            return
         yield True
         # The connection context has committed. A stop may have rolled the
         # transaction back, so let a replacement reader retry immediately.
@@ -2343,9 +2410,11 @@ def _claim_job(lane, stopped, edge, allow_recovery):
         ):
             # Keep the writer lock for a pipelined claim only, never for I/O.
             with db.pipeline() if Pipeline.is_supported() else nullcontext():
+                bound_queue_transaction(db)
                 if scan and lane in ("all", "archive", "source"):
-                    dispatched = schedule(db)
-                    if lane == "all" or _maintenance_due():
+                    maintenance = lane == "all" or _maintenance_due()
+                    dispatched = schedule(db, maintenance=maintenance)
+                    if maintenance:
                         reap_uploads(db)
                         reap_exports(db)
                 if stopped is not None and stopped.is_set():
@@ -2372,7 +2441,7 @@ def _claim_job(lane, stopped, edge, allow_recovery):
     # Only a committed batch can invalidate the other readers' cached miss.
     # Read pipeline results here so admission adds no SQL round-trip.
     if dispatched is not None and dispatched.rowcount > 1 and stopped is not None:
-        queue_wakeup.notify()
+        queue_wakeup.notify(first_read=False)
     return job, variant
 
 
@@ -2401,6 +2470,8 @@ def tick(*, lane="all", stopped=None, window=None, allow_recovery=True):
                     provider_limit.monitor(),
                     pool_scope(job, db),
                 ):
+                    if job.get("job_type") in ("timeline", "status"):
+                        bound_queue_transaction(db)
                     if job.get("_poolLease") and job["job_type"] == "timeline":
                         process_mirror(db, job, pool=True)
                     elif job.get("_mirrorLease"):
