@@ -687,6 +687,13 @@ for (const width of [320, 1376]) {
       await expect(legend).toHaveCount(0);
       live.dualSource = false;
       const { trend, sources } = live.metrics;
+      for (const row of trend.slice(5)) {
+        Object.assign(row, { requests: 0, succeeded: 0, failed: 0, sources: {} });
+      }
+      Object.assign(trend[5], {
+        requests: 15, succeeded: 15, failed: 0,
+        sources: { pool: { requests: 15, succeeded: 15, failed: 0 } },
+      });
       Object.assign(trend[0], {
         requests: 0, succeeded: 0, failed: 0, sources: {},
       });
@@ -717,6 +724,7 @@ for (const width of [320, 1376]) {
       );
       await expect(legend).toContainText("官方 " + sources.official.requests);
       await expect(legend).toContainText("小号池 " + sources.pool.requests);
+      await expect(report).toContainText('15 分钟里有 3 分钟收到小号池的请求结果');
       if (width === 320) {
         await page.evaluate(() => (document.documentElement.dataset.theme = "dark"));
         await minute.tap();

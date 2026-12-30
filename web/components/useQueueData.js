@@ -74,7 +74,9 @@ function nextPoll(data) {
     data.providerCoolingUntil,
     data.mirrorCoolingUntil,
     data.poolEnabled && data.poolCoolingUntil,
-    ...(data.routeCooldowns ?? []).map((r) => r.until),
+    // Pacing can change after each page. Normal polling already refreshes
+    // these short hints without scheduling an extra full dashboard request.
+    ...(data.routeCooldowns ?? []).filter((r) => !r.pacing).map((r) => r.until),
     data.activity?.nextRetryAt,
     data.activity?.nextQueuedAt,
     data.privateFx?.nextAt,

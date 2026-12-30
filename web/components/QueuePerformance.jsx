@@ -212,6 +212,10 @@ function Report({ data, stale, children }) {
   const { pool } = m.sources;
   const [source, setSource] = useViewState("crawl-source", null);
   const detail = m.sources[source];
+  // Older cached dashboards do not have per-source minute buckets.
+  const poolMinutes = m.trend?.length === m.windowMinutes && m.trend?.every((row) => row.sources)
+    ? m.trend.filter((row) => row.sources.pool?.requests > 0).length
+    : null;
   const visibleSources = Object.keys(names).filter((k) => {
     const counts = m.sources[k];
     const enabled = k === "official" || (k === "mirror" ? data.dualSource : data.poolEnabled);
@@ -350,6 +354,11 @@ function Report({ data, stale, children }) {
                 <Value>{number(pool.added)}</Value> 条帖子
               </b>
             </p>
+            {poolMinutes != null && (
+              <p className="mt-1 text-[13px] leading-5 text-secondary">
+                {m.windowMinutes} 分钟里有 {poolMinutes} 分钟收到小号池的请求结果。成功率只统计已返回的请求。
+              </p>
+            )}
             {pool.measuredPages > 0 ? (
               <p className="mt-1 text-[13px] leading-5 text-secondary">
                 {pool.measuredPages < pool.savedPages && (
@@ -442,7 +451,7 @@ function Report({ data, stale, children }) {
             Worker。已停用来源的历史请求仍计入所选时段。限流协调请求另计，不包含在此表。
           </p>
           <p className="mt-1">
-            按分钟统计归档站已返回结果的公开请求。一次请求可能触发多次上游读取，限流属于失败。成功返回不代表有新帖。新增只计小号池在列表中首次保存的帖子，含本人回复。
+            按分钟统计归档站已返回结果的公开请求。一次请求可能触发多次上游读取，限流失败计入失败次数。成功请求也可能用完剩余额度，等待期间没有发出的请求不计入成功率。成功返回不代表有新帖。新增只计小号池在列表中首次保存的帖子，含本人回复。
           </p>
           <p className="mt-1">
             新入队按创建时间统计。账号列表有缺口时，系统可另建历史补抓任务。单帖提交、用帖子定位账号和未标明来源的任务归入“手动或其他”。待补齐任务不计入已完成。仅回复数量有差异的已存原帖可正常完成。

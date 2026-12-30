@@ -5,6 +5,9 @@ import { Value } from "./QueuePerformance";
 import Icon from "./Icon";
 
 const routeNames = {
+  profile: "账号资料",
+  status: "单帖",
+  conversation: "评论",
   statuses: "帖子",
   replies: "帖子和回复",
   media: "媒体",
@@ -302,8 +305,10 @@ export function Cooldowns({
         </div>
       </div>
     );
-  const active = (routes ?? [])
-    .filter((r) => Date.parse(r.until) > Date.now())
+  const future = (routes ?? []).filter((r) => Date.parse(r.until) > Date.now());
+  const poolWaits = future.filter((r) => r.source === "pool");
+  const active = future
+    .filter((r) => r.source !== "pool")
     .map((r) => {
       const limit = r.source === "mirror" ? mirrorUntil : until;
       return Date.parse(limit) > Date.parse(r.until)
@@ -354,8 +359,21 @@ export function Cooldowns({
             disabled={!poolEnabled}
             count={runningSources?.pool}
             until={poolUntil}
+            waiting={poolWaits.length > 0}
           />
         </div>
+      )}
+      {poolEnabled && !poolUntil && poolWaits.length > 0 && (
+        <ul aria-label="小号池接口等待" className="col-span-full mt-1 border-t border-line pt-1.5 text-secondary">
+          {poolWaits.map((gate) => (
+            <li key={gate.route} className="flex flex-wrap items-baseline justify-between gap-x-2">
+              <span className="font-medium text-content">
+                {routeNames[gate.route] ?? "列表"}{gate.pacing ? "按剩余额度调速" : "额度已用完"}
+              </span>
+              <span>最早 <Deadline until={gate.until} /> 继续</span>
+            </li>
+          ))}
+        </ul>
       )}
       {cooling > 0 && (
         <p className="col-span-full text-secondary" role="status">

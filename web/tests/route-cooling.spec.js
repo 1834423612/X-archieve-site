@@ -189,3 +189,31 @@ test("接口冷却按来源和翻页范围显示，任务保留原错误和独�
   await expect(delayed).toContainText("第 6 次尝试");
   await expect(delayed).not.toContainText("接口冷却中");
 });
+
+test("小号池按接口展示等待，不能把评论等待误报为全池或官方连续失败", async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 760 });
+  const at = (seconds) => new Date(Date.now()+seconds*1000).toISOString();
+  const until = at(320);
+  const rows = [
+    { source: "pool", route: "conversation", until, pacing:false },
+    { source: "pool", route: "media", until:at(35), pacing:true },
+    { source: "pool", route: "statuses", until:at(-413), pacing:false },
+    { source: "official", route: "articles", until:at(500), pagination:true },
+  ];
+  await page.route("**/api/**", (route) =>route.fulfill({
+    json:new URL(route.request().url()).pathname === "/api/crawl" ? {
+      counts:{all:0, active:0, paused:0, done:0}, page:1,pages:1, targets:[], jobs:[],
+      interval:6,syncSeconds:3600, pageBudget:25,poolEnabled:true,routeCooldowns:rows,currentWork:{},
+      providerCoolingUntil:at(610),
+    } : { posts:0,accounts:[],targets:[],jobs:[] },
+  }));
+  await page.goto("/crawl");
+  const panel = page.getByRole("group",{name:"公开来源状态"});
+  await expect(panel).toContainText("小号池 · 部分等待");
+  await expect(panel).toContainText("评论额度已用完");
+  await expect(panel).toContainText("媒体按剩余额度调速");
+  await expect(panel).not.toContainText(/小号池 · 冷却|帖子额度已用完/);
+  await expect(panel.locator('time[datetime="'+until+'"]')).toHaveCount(1);
+  await expect(page.getByText("本站暂缓 1 类请求")).toBeVisible();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320);
+});
