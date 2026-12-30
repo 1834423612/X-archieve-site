@@ -996,7 +996,9 @@ export function TargetRow({
             : target.headSaved
               ? "首屏已保存 · 暂无完整同步记录"
               : target.state === "syncing" && !suspended
-                ? "等待首屏"
+                ? target.poolAdded > 0
+                  ? `号池已保存 ${target.poolAdded} 条 · 正在核对首屏`
+                  : "等待首屏"
                 : "尚无同步记录"}
         </p>
         {!disabled && !suspended && target.historyJobs > 0 && (

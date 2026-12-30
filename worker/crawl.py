@@ -448,6 +448,7 @@ def targets(db, *, include_history=False):
         """SELECT t.handle,t.source,t.state,t.capture_policy AS "capturePolicy",t.last_success AS "lastSuccess",t.next_sync AS "nextSync",
                   coalesce(cardinality(t.head_ids)>0,false) AS "headSaved",
                   coalesce(history.n,0) AS "historyJobs",
+                  coalesce(history.pool_added,0) AS "poolAdded",
                   (SELECT ra.reason FROM remote_accounts ra WHERE ra.resolved_at IS NULL AND
                       (ra.user_id=t.user_id OR (t.user_id IS NULL AND ra.handle=t.handle
                        AND (ra.user_id IS NULL OR t.state='disabled'))) ORDER BY observed_at DESC LIMIT 1) AS "remoteState",
@@ -458,10 +459,16 @@ def targets(db, *, include_history=False):
                        WHERE ra.handle=t.handle AND ra.reason='protected' AND ra.resolved_at IS NULL))) author_protected
            FROM targets t LEFT JOIN current_authors a ON a.id=t.user_id
            LEFT JOIN (
-               SELECT payload->>'handle' AS handle,coalesce(payload->>'anchorUserId',payload->>'userId') AS uid,
-                      count(*) AS n
+               SELECT payload->>'handle' AS handle,
+                      coalesce(payload->>'anchorUserId',payload->>'userId',payload->'pool'->>'uid') AS uid,
+                      count(*) FILTER (WHERE payload->>'backlog'='true') AS n,
+                      max(CASE WHEN payload->>'backlog' IS DISTINCT FROM 'true'
+                               AND payload->'pool'->>'added' ~ '^[1-9][0-9]{0,11}$'
+                               AND payload->'pool'->>'uid'=coalesce(payload->>'anchorUserId',
+                                   payload->>'userId',payload->'pool'->>'uid')
+                               THEN (payload->'pool'->>'added')::bigint END) AS pool_added
                FROM jobs WHERE %s AND job_type='timeline' AND state IN ('ready','leased')
-                 AND payload->>'source'='fxembed' AND payload->>'backlog'='true'
+                 AND payload->>'source'='fxembed' AND (payload->>'backlog'='true' OR payload ? 'pool')
                  AND NOT payload ?| ARRAY['privateUid','mark','retiredReason','loginRequired','requiresLogin']
                  AND NOT starts_with(dedupe_key,'enrich:')
                GROUP BY 1,2
@@ -471,7 +478,7 @@ def targets(db, *, include_history=False):
     ).fetchall()
     for row in rows:
         if not include_history:
-            del row["historyJobs"]
+            del row["historyJobs"], row["poolAdded"]
         attach_author(row, row["handle"])
     return timestamps(rows)
 

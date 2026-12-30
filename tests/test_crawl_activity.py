@@ -55,6 +55,23 @@ class CrawlActivityTests(TestCase):
         self.db.execute("UPDATE jobs SET state='paused' WHERE dedupe_key='open'")
         self.assertFalse(any(row["historyJobs"] for row in self.dashboard()["targets"]))
 
+    def test_partial_pool_progress_belongs_only_to_the_active_owner(self):
+        self.db.execute("""INSERT INTO targets(handle,source,state,user_id)
+            VALUES ('folio','fxembed','syncing','9')""")
+        for key, extra, uid in (("right", {}, "9"), ("others", {}, "8"),
+                                ("login", {"privateUid": "9"}, "9"), ("history", {"backlog": True}, "9"),
+                                ("stale", {"anchorUserId": "8"}, "9")):
+            queue(self.db, "timeline", key, {
+                "handle": "folio", "source": "fxembed", "userId": None, **extra,
+                "pool": {"uid": uid, "added": 77 if key == "right" else 88, "pages": 4, "paged": True},
+            })
+        row = self.dashboard()["targets"][0]
+        self.assertEqual(row["poolAdded"], 77)
+        self.assertFalse(row["headSaved"])
+        self.assertIsNone(row["lastSuccess"])
+        self.db.execute("UPDATE jobs SET state='succeeded' WHERE dedupe_key='right'")
+        self.assertEqual(self.dashboard()["targets"][0]["poolAdded"], 0)
+
     def test_first_filter_matches_claim_priority_including_a_resolved_profile(self):
         from worker.crawl import enqueue
         enqueue(self.db, [("handle", "folio"), ("status", "21"), ("status", "22")])

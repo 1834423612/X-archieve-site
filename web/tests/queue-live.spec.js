@@ -107,6 +107,7 @@ for (const width of [340, 1366]) {
     live.targets = [
       { handle: "notempty", source: "fxembed", state: "syncing", headSaved: true, historyJobs: 2 },
       { handle: "awaiting", source: "fxembed", state: "syncing", headSaved: false, historyJobs: 0 },
+      { handle: "partial", source: "fxembed", state: "syncing", headSaved: false, poolAdded: 77 },
     ];
     await page.getByRole("group", { name: "筛选抓取任务" }).getByRole("button", { name: "账号" }).click();
     const archived = page.locator('[data-reading-item="crawl-account-notempty"]');
@@ -115,6 +116,9 @@ for (const width of [340, 1366]) {
     await expect(archived).not.toContainText("尚无同步记录");
     await expect(archived).not.toContainText("上次同步");
     await expect(page.locator('[data-reading-item="crawl-account-awaiting"]')).toContainText("等待首屏");
+    const partial = page.locator('[data-reading-item="crawl-account-partial"]');
+    await expect(partial).toContainText("号池已保存 77 条");
+    await expect(partial).not.toContainText(/等待首屏|上次同步/);
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   });
 
