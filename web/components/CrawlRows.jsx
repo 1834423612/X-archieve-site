@@ -15,7 +15,8 @@ const states = {
   scheduled: "等待调度",
   retry: "等待重试",
   checking: "换源核实",
-  source_check: "单个来源返回 403，正在核实其他公开来源。",
+  source_check: "正在向其他公开来源核实。",
+  sources_missing: "多个公开来源都未找到该账号，已停止重试。请核对用户名。",
   source_unconfirmed: "不同来源的结果不一致，稍后自动复查。",
   sources_forbidden: "多个公开来源均返回 403，暂时无法确认访问权限。",
   issuer_retry: "该页只能由原来源续读，已保留断点。",
@@ -444,7 +445,10 @@ function JobNotice({ job, status, earliest, canRetry }) {
   if (status === "checking") {
     return (
       <p className="mt-1 text-secondary">
-        {job.reviewSources?.map(sourceName).join("、") || "单个来源"}返回 403，等待其他公开来源核实。
+        {job.missingSources?.length
+          ? `${job.missingSources.map(sourceName).join("、")}未找到账号`
+          : `${job.reviewSources?.map(sourceName).join("、") || "单个来源"}返回 403`}
+        ，等待其他公开来源核实。
       </p>
     );
   }
@@ -733,7 +737,7 @@ function runCategory(job, filter, openPrivate, canRetry) {
   if (job.state === "succeeded" && job.needsCoverage) return "partial";
   if (!canRetry) return null;
   if (job.error === "post_unavailable") return "paused";
-  if (/^(manual_pause|sources_forbidden|post_|profile_)/.test(job.error))
+  if (/^(manual_pause|sources_forbidden|sources_missing|post_|profile_)/.test(job.error))
     return null;
   return "paused";
 }

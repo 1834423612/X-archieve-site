@@ -332,7 +332,7 @@ def retry_job(db, jid):
              payload={payload}-'checkpointOwner'-'publicReview'-'publicHandoff',
              run_after=CASE WHEN last_error_code IN ('http_429','manual_pause') THEN greatest(run_after,now())
                            ELSE now() END,
-             last_error_code=CASE WHEN last_error_code IN ('manual_pause','sources_forbidden','reply_scope_changed')
+             last_error_code=CASE WHEN last_error_code IN ('manual_pause','sources_forbidden','sources_missing','reply_scope_changed')
                                   THEN NULL ELSE last_error_code END
           WHERE job_id=%s AND state IN ('paused','dead_letter')
           AND NOT EXISTS (SELECT FROM jobs j WHERE j.job_id=jobs.job_id AND ({terminal}))
@@ -346,7 +346,7 @@ def retry_job(db, jid):
                OR EXISTS (SELECT FROM public_reply_targets rp JOIN posts p USING(post_id)
                    WHERE rp.post_id=jobs.payload->>'id' AND rp.user_id=jobs.payload->>'userId'
                      AND rp.handle=jobs.payload->>'replyHandle' AND p.availability IN ('available','unknown')))
-          AND (last_error_code IS DISTINCT FROM 'sources_forbidden' OR (
+          AND (coalesce(last_error_code,'') NOT IN ('sources_forbidden','sources_missing') OR (
               NOT EXISTS (SELECT FROM private_fx_runs r WHERE r.job_id=jobs.job_id
                           AND r.state IN ('queued','running','waiting','retry'))
               AND NOT EXISTS (SELECT FROM private_fx_progress p WHERE p.job_id=jobs.job_id)
@@ -503,6 +503,9 @@ def _describe_job(job):
     job["readySources"] = [names[key] for key in ready]
     if ready:
         job["requestSource"] = names[ready[0]] if len(ready) == 1 else None
+    missing = job.pop("review_missing", None)
+    if missing and job.get("error") in ("source_check", "source_unconfirmed", "sources_missing"):
+        job["missingSources"] = [names[key] for key in names if key in missing]
     denied = job.pop("review_denied", None)
     if denied and job.get("error") in ("source_check", "source_unconfirmed", "sources_forbidden", "issuer_retry"):
         job["reviewSources"] = [names[key] for key in names if key in denied]
@@ -691,6 +694,7 @@ def dashboard(db, args, *, private=None):
       ), details AS (
       SELECT r.job_id::text id,r.mode,r.target,r.provider,r.job_state state,j.last_error_code error,
              j.payload->'publicReview'->'denied' AS review_denied,
+             j.payload->'publicReview'->'missing' AS review_missing,
              CASE WHEN j.last_error_code='reply_scope_changed' AND j.payload ? 'replyQueue'
                THEN CASE
                  WHEN EXISTS (SELECT FROM remote_posts rp WHERE rp.post_id=r.target AND rp.resolved_at IS NULL)

@@ -348,6 +348,7 @@ def recover_scheduled_jobs(db):
     """Run bounded repairs under the scheduler fence, outside the hot claim path."""
     pending.retire(db)
     account_review.schedule_rechecks(db)
+    source_review.resume_missing_profiles(db)
     if reply_queue.limit():
         public_recovery.resume_missing_reply(db)
     # Reuse the same lease history, scope, cursor and provider. Only extend the
@@ -1058,6 +1059,10 @@ def collect_page(db, j, *, early_profile=False):
                 # A missing profile can still have a public listing by handle.
                 # Keep any cursor on the exact route that issued it.
                 verify_owner = True
+                j["_missingProfile"] = (
+                    isinstance(exc, UpstreamError) and exc.status == 404
+                    and not getattr(exc, "pool_blocked", False)
+                )
                 p["byHandle"] = True
         if uid and account_review.due(j, progress):
             reviewing = j.get("last_error_code") in account_review.CODES or p.get("reviewParked")
@@ -1636,6 +1641,9 @@ def process_mirror(db, j, *, pool=False):
             )
             items = owned_timeline(rows, uid, with_replies=variant == "replies")
     except UpstreamError as exc:
+        if not uid and exc.status == 404 and j["priority"] == FIRST_CAPTURE:
+            j["_missingProfile"] = True
+            raise
         if (pool or source_review.current(j) or getattr(exc, "generic_forbidden", False)
                 or getattr(exc, "provider_only", False)):
             raise

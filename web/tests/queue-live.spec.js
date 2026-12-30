@@ -452,7 +452,19 @@ test("来源核实提示优先于单一来源冷却", async ({ page }) => {
     ...sample(1), error: "source_check", queueStage: "checking",
     reviewSources: ["pool"], routeCoolingUntil: new Date(Date.now() + 60000).toISOString(),
   };
+  live.jobs[1] = {
+    ...sample(2), error: "source_check", queueStage: "checking",
+    missingSources: ["official"], pages: 0, hasProgress: false,
+  };
+  live.jobs[2] = {
+    ...sample(3), state: "paused", error: "sources_missing", queueStage: "paused",
+    missingSources: ["official", "pool"], pages: 0, hasProgress: false,
+  };
+  await page.getByRole("button", { name: "刷新抓取状态" }).evaluate((b) => b.click());
   await expect(page.locator('[data-job-id="1"]')).toContainText("换源核实", { timeout: 10000 });
+  await expect(page.locator('[data-job-id="1"]')).toContainText("小号池返回 403");
+  await expect(page.locator('[data-job-id="2"]')).toContainText("官方未找到账号");
+  await expect(page.locator('[data-job-id="3"]')).toContainText("多个公开来源都未找到该账号");
 });
 test("任务维持阅读位置、跟踪跨页并且不遗留过时状态", async ({ page }) => {
   const { live, queries } = await setup(page);

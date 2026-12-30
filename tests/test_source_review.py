@@ -42,6 +42,119 @@ class SourceReview(TestCase):
     def row(self):
         return self.db.execute("SELECT * FROM jobs WHERE dedupe_key='review'").fetchone()
 
+    def new_profile(self):
+        from worker.crawl import enqueue
+
+        self.enterContext(patch.dict("os.environ", {"FXEMBED_SECONDARY_ORIGIN": ""}))
+        enqueue(self.db, [("handle", "folio")])
+        return self.db.execute("SELECT * FROM jobs WHERE job_type='timeline'").fetchone()
+
+    def fail_profile(self, lane, error):
+        job = self.take(lane)
+        with patch("worker.sources.request_json", side_effect=error) as http, self.assertRaises(
+            UpstreamError
+        ) as caught, jobs.pool_scope(job):
+            if lane == "source":
+                jobs.process(self.db, job)
+            else:
+                jobs.process_mirror(self.db, job, pool=True)
+        jobs.handle_failure(self.db, job, caught.exception)
+        return http.call_count
+
+    def test_unknown_first_account_can_be_verified_by_pool_after_four_official_misses(self):
+        first = self.new_profile()
+        self.assertEqual(self.fail_profile("source", UpstreamError(404)), 4)
+        self.assertIsNone(jobs.claim(self.db, lane="source"))
+        task = self.take("pool")
+        self.assertEqual((task["job_id"], task["priority"]), (first["job_id"], first["priority"]))
+        self.assertNotIn("byHandle", task["payload"])
+        with patch("worker.sources.request_json", return_value={"user": POST["author"]}), jobs.pool_scope(task):
+            jobs.process_mirror(self.db, task, pool=True)
+        self.assertEqual(self.db.execute("SELECT user_id FROM targets").fetchone()["user_id"], "9")
+        next_job = self.take("pool")
+        self.assertNotIn("publicReview", next_job["payload"])
+        with patch("worker.sources.request_json", return_value={"results": [POST]}), jobs.pool_scope(next_job):
+            jobs.process_mirror(self.db, next_job, pool=True)
+        self.assertTrue(self.db.execute("SELECT 1 FROM posts WHERE post_id='21'").fetchone())
+
+    def test_two_independent_profile_misses_stop_in_either_order_without_suspension(self):
+        for a, b in (("source", "pool"), ("pool", "source")):
+            with self.subTest(start=a), self.db.transaction(force_rollback=True):
+                first = self.new_profile()
+                self.fail_profile(a, UpstreamError(404))
+                self.assertIsNone(jobs.claim(self.db, lane=a))
+                self.fail_profile(b, UpstreamError(404))
+                jobs.schedule(self.db)
+                row = self.db.execute("SELECT state,last_error_code FROM jobs WHERE job_id=%s", (first["job_id"],)).fetchone()
+                self.assertEqual(row, {"state": "paused", "last_error_code": "sources_missing"})
+                self.assertIsNone(self.db.execute("SELECT 1 FROM remote_accounts").fetchone())
+                self.assertIsNone(jobs.claim(self.db, lane="pool"))
+                self.assertIsNone(jobs.claim(self.db, lane="source"))
+
+    def test_missing_profile_queue_explains_peer_check_then_stops_until_manual_retry(self):
+        from worker.crawl import dashboard, retry_job
+
+        job = self.new_profile()
+        self.fail_profile("source", UpstreamError(404))
+        row = dashboard(self.db, {"filter": "first"})["jobs"][0]
+        self.assertEqual((row["queueStage"], row["missingSources"]), ("checking", ["official"]))
+        self.assertNotIn("reviewSources", row)
+        self.fail_profile("pool", UpstreamError(404))
+        row = dashboard(self.db, {"filter": "paused"})["jobs"][0]
+        self.assertEqual((row["error"], row["missingSources"]), ("sources_missing", ["official", "pool"]))
+        self.assertTrue(retry_job(self.db, job["job_id"]))
+        j = self.take("source")
+        self.assertIsNone(j["last_error_code"])
+        self.assertNotIn("publicReview", j["payload"])
+
+    def test_new_profile_explicit_wait_is_never_a_missing_review(self):
+        self.new_profile()
+        self.fail_profile("source", UpstreamError(404, 180))
+        self.assertIsNone(jobs.claim(self.db, lane="pool"))
+        self.assertIsNone(self.db.execute("SELECT 1 FROM jobs WHERE payload?'publicReview'").fetchone())
+
+    def test_legacy_stopped_first_account_checks_an_unused_reader_only_with_clean_evidence(self):
+        for blocked in (
+            "manual_pause", "no_evidence", "held", "protected", "replaced", "pool_tried",
+            "rerun", "anchor", "limited", "prior_progress", "clean",
+        ):
+            with self.subTest(reason=blocked), self.db.transaction(force_rollback=True):
+                old = self.new_profile()
+                j = self.take("source")
+                jobs.release(self.db, j, "paused", error="manual_pause" if blocked == "manual_pause" else "http_404")
+                if blocked != "no_evidence":
+                    self.db.execute("""INSERT INTO queue_job_sources(
+                        job_id,source,requests,failed,limited,saved_pages,added,last_at,last_route,last_status,last_ok)
+                        VALUES (%s,'official',4,4,0,0,0,clock_timestamp(),'media',404,false)""", (j["job_id"],))
+                if blocked == "held":
+                    self.db.execute("INSERT INTO provider_cooldowns VALUES ('fxembed',now()+interval '1 hour')")
+                    self.db.execute("INSERT INTO public_target_holds VALUES ('fxembed','handle:folio',now()+interval '1 hour')")
+                if blocked == "protected":
+                    self.db.execute("INSERT INTO protected_authors(user_id,handle) VALUES ('9','folio')")
+                if blocked == "replaced":
+                    self.db.execute("UPDATE targets SET user_id='9'")
+                if blocked == "pool_tried":
+                    self.db.execute("UPDATE jobs SET payload=payload||'{\"pool\":{\"profile\":true}}'::jsonb")
+                if blocked == "rerun":
+                    self.db.execute("UPDATE jobs SET lease_token=lease_token+1")
+                if blocked == "anchor":
+                    self.db.execute("""UPDATE jobs SET payload=payload||'{"anchors":["123"]}'::jsonb""")
+                if blocked == "limited":
+                    self.db.execute("UPDATE queue_job_sources SET limited=1")
+                if blocked == "prior_progress":
+                    self.db.execute("""INSERT INTO source_progress(scope,state,pages)
+                        SELECT (payload->>'scope')||':fxembed','in_progress',2 FROM jobs""")
+                jobs.recover_scheduled_jobs(self.db)
+                jobs.recover_scheduled_jobs(self.db)
+                self.assertIsNone(jobs.claim(self.db, lane="source"))
+                if blocked != "clean":
+                    self.assertIsNone(jobs.claim(self.db, lane="pool"))
+                    self.assertEqual(self.db.execute("SELECT state FROM targets").fetchone()["state"], "paused")
+                else:
+                    recovered = self.take("pool")
+                    self.assertEqual((recovered["job_id"], recovered["attempts"]), (old["job_id"], 1))
+                    self.assertEqual(self.db.execute("SELECT state FROM targets").fetchone()["state"], "syncing")
+
     def test_failed_pool_does_not_consume_the_unused_mirror_turn(self):
         old = self.start()
         jobs.handle_failure(self.db, old, UpstreamError(500))
