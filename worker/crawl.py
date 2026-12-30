@@ -443,9 +443,11 @@ def attach_author(row, requested_handle):
     )
 
 
-def targets(db):
+def targets(db, *, include_history=False):
     rows = db.execute(
         """SELECT t.handle,t.source,t.state,t.capture_policy AS "capturePolicy",t.last_success AS "lastSuccess",t.next_sync AS "nextSync",
+                  coalesce(cardinality(t.head_ids)>0,false) AS "headSaved",
+                  coalesce(history.n,0) AS "historyJobs",
                   (SELECT ra.reason FROM remote_accounts ra WHERE ra.resolved_at IS NULL AND
                       (ra.user_id=t.user_id OR (t.user_id IS NULL AND ra.handle=t.handle
                        AND (ra.user_id IS NULL OR t.state='disabled'))) ORDER BY observed_at DESC LIMIT 1) AS "remoteState",
@@ -454,9 +456,22 @@ def targets(db):
                   (EXISTS(SELECT FROM protected_authors pa WHERE pa.user_id=t.user_id)
                    OR (t.user_id IS NULL AND EXISTS(SELECT FROM remote_accounts ra
                        WHERE ra.handle=t.handle AND ra.reason='protected' AND ra.resolved_at IS NULL))) author_protected
-           FROM targets t LEFT JOIN current_authors a ON a.id=t.user_id ORDER BY t.handle"""
+           FROM targets t LEFT JOIN current_authors a ON a.id=t.user_id
+           LEFT JOIN (
+               SELECT payload->>'handle' AS handle,coalesce(payload->>'anchorUserId',payload->>'userId') AS uid,
+                      count(*) AS n
+               FROM jobs WHERE %s AND job_type='timeline' AND state IN ('ready','leased')
+                 AND payload->>'source'='fxembed' AND payload->>'backlog'='true'
+                 AND NOT payload ?| ARRAY['privateUid','mark','retiredReason','loginRequired','requiresLogin']
+                 AND NOT starts_with(dedupe_key,'enrich:')
+               GROUP BY 1,2
+           ) history ON t.source='fxembed' AND history.handle=t.handle AND history.uid=t.user_id
+           ORDER BY t.handle""",
+        (include_history,),
     ).fetchall()
     for row in rows:
+        if not include_history:
+            del row["historyJobs"]
         attach_author(row, row["handle"])
     return timestamps(rows)
 
@@ -800,7 +815,7 @@ def dashboard(db, args, *, private=None):
         elif int(job["id"]) in watch:
             watched.append(job)
     metrics = queue_metrics.dashboard(db, primary + watched)
-    tracked = targets(db)
+    tracked = targets(db, include_history=True)
     return {
         "jobs": timestamps(primary),
         "currentWork": current_work,

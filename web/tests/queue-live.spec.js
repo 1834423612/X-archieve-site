@@ -101,6 +101,23 @@ async function setup(page) {
   return { live, queries };
 }
 for (const width of [340, 1366]) {
+  test("首屏保存和历史翻页不冒充完整同步 " + width, async ({ page }) => {
+    await page.setViewportSize({ width, height: 855 });
+    const { live } = await setup(page);
+    live.targets = [
+      { handle: "notempty", source: "fxembed", state: "syncing", headSaved: true, historyJobs: 2 },
+      { handle: "awaiting", source: "fxembed", state: "syncing", headSaved: false, historyJobs: 0 },
+    ];
+    await page.getByRole("group", { name: "筛选抓取任务" }).getByRole("button", { name: "账号" }).click();
+    const archived = page.locator('[data-reading-item="crawl-account-notempty"]');
+    await expect(archived).toContainText("首屏已保存");
+    await expect(archived).toContainText("历史续抓 2 项");
+    await expect(archived).not.toContainText("尚无同步记录");
+    await expect(archived).not.toContainText("上次同步");
+    await expect(page.locator('[data-reading-item="crawl-account-awaiting"]')).toContainText("等待首屏");
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  });
+
   test("首次抓取单独核对正在运行和等待的首屏，完成后可以返回 " + width, async ({ page }) => {
     await page.setViewportSize({ width, height: 855 });
     const { live, queries } = await setup(page);

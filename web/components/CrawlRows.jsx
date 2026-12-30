@@ -993,8 +993,15 @@ export function TargetRow({
           {providerName(target.source)} ·{" "}
           {target.lastSuccess
             ? "上次同步 " + dateLabel(target.lastSuccess, true)
-            : "尚无同步记录"}
+            : target.headSaved
+              ? "首屏已保存 · 暂无完整同步记录"
+              : target.state === "syncing" && !suspended
+                ? "等待首屏"
+                : "尚无同步记录"}
         </p>
+        {!disabled && !suspended && target.historyJobs > 0 && (
+          <p className="tabular-nums">历史续抓 {target.historyJobs} 项</p>
+        )}
         {suspended ? (
           <p>已停止抓取，仍可查看归档。</p>
         ) : disabled ? (

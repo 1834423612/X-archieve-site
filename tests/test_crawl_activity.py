@@ -37,6 +37,24 @@ class CrawlActivityTests(TestCase):
     def status(self, key):
         queue(self.db, "status", key, {"source": "fxembed", "id": key})
 
+    def test_saved_head_and_active_history_are_not_a_full_sync_or_another_owners_work(self):
+        self.db.execute("""INSERT INTO targets(handle,source,state,user_id,head_ids)
+            VALUES ('folio','fxembed','syncing','9',ARRAY['51','50']), ('newer','fxembed','syncing',NULL,'{}')""")
+        for scope, owner, more in (("open", "9", {}), ("old", "8", {}), ("hidden", "9", {"privateUid": "9"}),
+                                   ("inactive", "9", {})):
+            queue(self.db, "timeline", scope, {"handle": "folio", "anchorUserId": owner, "backlog": True,
+                                              "source": "fxembed", "scope": scope, **more})
+        self.db.execute("UPDATE jobs SET state='succeeded' WHERE dedupe_key='inactive'")
+        rows = {row["handle"]: row for row in self.dashboard()["targets"]}
+        self.assertTrue(rows["folio"]["headSaved"])
+        self.assertEqual(rows["folio"]["historyJobs"], 1)
+        self.assertIsNone(rows["folio"]["lastSuccess"])
+        self.assertNotIn("head_ids", rows["folio"])
+        self.assertFalse(rows["newer"]["headSaved"])
+        self.assertEqual(rows["newer"]["historyJobs"], 0)
+        self.db.execute("UPDATE jobs SET state='paused' WHERE dedupe_key='open'")
+        self.assertFalse(any(row["historyJobs"] for row in self.dashboard()["targets"]))
+
     def test_first_filter_matches_claim_priority_including_a_resolved_profile(self):
         from worker.crawl import enqueue
         enqueue(self.db, [("handle", "folio"), ("status", "21"), ("status", "22")])
