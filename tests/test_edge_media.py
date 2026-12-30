@@ -117,8 +117,8 @@ class EdgeQueue(TestCase):
         self.request.side_effect = replace
         with self.assertRaises(jobs.LostLease):
             jobs.process(self.db, self.job)
-        self.assertFalse(self.conn.execute("SELECT FROM media_variants WHERE state='verified'").fetchone())
-        self.assertFalse(self.conn.execute("SELECT FROM jobs WHERE state='succeeded'").fetchone())
+        self.assertIsNone(self.conn.execute("SELECT FROM media_variants WHERE state='verified'").fetchone())
+        self.assertIsNone(self.conn.execute("SELECT FROM jobs WHERE state='succeeded'").fetchone())
 
     def test_replaced_source_or_lost_lease_cannot_be_activated(self):
         def replace(action, body):
