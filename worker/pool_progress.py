@@ -14,18 +14,21 @@ def batch_candidates(eligible, order, slots):
     return sql.SQL("""ranked AS (
         SELECT jobs.job_id, jobs.xmin AS revision, subject.uid, subject.handle,
                jobs.payload->>'id' AS pid, jobs.payload->>'scope' AS scope,
+               CASE WHEN ({op}) IN (SELECT route FROM recovering) THEN ({op}) END AS probe,
                row_number() OVER (ORDER BY {}) AS pos {}
     ), firsts AS (
         SELECT *, min(pos) OVER (PARTITION BY uid) AS by_uid,
                   min(pos) OVER (PARTITION BY handle) AS by_handle,
                   min(pos) OVER (PARTITION BY pid) AS by_post,
-                  min(pos) OVER (PARTITION BY scope) AS by_scope
+                  min(pos) OVER (PARTITION BY scope) AS by_scope,
+                  min(pos) OVER (PARTITION BY probe) AS by_probe
         FROM ranked
     ), candidate AS (
         SELECT jobs.job_id FROM firsts f JOIN jobs ON jobs.job_id=f.job_id AND jobs.xmin=f.revision
-        WHERE (f.uid IS NULL OR f.pos=f.by_uid) AND (f.handle IS NULL OR f.pos=f.by_handle)
+        WHERE (f.probe IS NULL OR f.pos=f.by_probe)
+          AND (f.uid IS NULL OR f.pos=f.by_uid) AND (f.handle IS NULL OR f.pos=f.by_handle)
           AND (f.pid IS NULL OR f.pos=f.by_post) AND (f.scope IS NULL OR f.pos=f.by_scope)
-        ORDER BY f.pos FOR UPDATE OF jobs SKIP LOCKED LIMIT {})""").format(order, eligible, sql.Literal(slots))
+        ORDER BY f.pos FOR UPDATE OF jobs SKIP LOCKED LIMIT {})""").format(order, eligible, sql.Literal(slots), op=sql.SQL(pool_limits.OPERATION))
 
 
 # Also used by expired lease cleanup, where only jobs is in scope.
@@ -50,7 +53,7 @@ CANDIDATES = sql.SQL("""jobs.job_type IN ('timeline','status') AND jobs.payload-
 
 # Bound the shared lookback by jobs_collection_recent_idx. Group once, not one
 # history scan per backlog job. A different tab is still an independent read.
-JOINS = sql.SQL(""" LEFT JOIN targets pt ON jobs.job_type='timeline' AND pt.handle=jobs.payload->>'handle'
+_SUBJECT = sql.SQL(""" LEFT JOIN targets pt ON jobs.job_type='timeline' AND pt.handle=jobs.payload->>'handle'
     LEFT JOIN posts pp ON jobs.job_type='status' AND pp.post_id=jobs.payload->>'id'
     LEFT JOIN source_progress pc ON pc.scope=coalesce(jobs.payload->>'scope',jobs.job_id::text)||':fxembed'
     CROSS JOIN LATERAL (SELECT
@@ -73,7 +76,8 @@ JOINS = sql.SQL(""" LEFT JOIN targets pt ON jobs.job_type='timeline' AND pt.hand
         CASE WHEN jobs.job_type='timeline' THEN pt.user_id
              ELSE coalesce(pp.author_user_id,jobs.payload->>'userId',jobs.payload->>'checkpointOwner',
                  jobs.payload->>'replyOwnerId') END AS uid,
-        coalesce(jobs.payload->>'handle',jobs.payload->>'replyHandle') AS handle) subject
+        coalesce(jobs.payload->>'handle',jobs.payload->>'replyHandle') AS handle) subject""")
+JOINS = _SUBJECT + sql.SQL("""
     LEFT JOIN recent ON recent.kind=jobs.job_type
         AND recent.subject_key=CASE WHEN jobs.job_type='status' THEN jobs.payload->>'id'
                                    ELSE coalesce('uid:'||pt.user_id,pt.handle) END""")
@@ -100,6 +104,22 @@ RECENT = sql.SQL("""recent AS MATERIALIZED (
                 >now()-interval '10 minutes'
         GROUP BY 1,2
     ), """)
+
+# As the clock crosses a quota deadline, all free readers otherwise wake
+# together and reserve the same operation. A real lease under the existing
+# ownership lock is the probe. It expires or finishes like any other lease.
+# Keep a short ramp while the two slots may become ready at different times.
+RECENT += sql.SQL("""recovering AS MATERIALIZED (
+    SELECT DISTINCT split_part(provider, ':', -1) AS route
+    FROM provider_cooldowns WHERE starts_with(provider, 'fxembed_pool:')
+      AND retry_at BETWEEN now()-interval '15 seconds' AND now()
+), recovering_busy AS MATERIALIZED (
+    SELECT DISTINCT ({op}) AS route FROM jobs {subject}
+    WHERE jobs.state='leased' AND jobs.lease_until>clock_timestamp()
+      AND starts_with(jobs.lease_owner,'pool-')
+      AND jobs.job_type IN ('timeline','status')
+      AND ({op}) IN (SELECT route FROM recovering)
+), """).format(op=sql.SQL(pool_limits.OPERATION), subject=_SUBJECT)
 
 # A local transport backoff can use another endpoint. Explicit provider waits
 # and target holds are applied by the shared claim query before leasing.

@@ -70,6 +70,41 @@ class PoolClaimTests(TestCase):
             jobs.claim(self.db, lane="pool", pool_slots=13)
         self.assertEqual(len(jobs.claim(self.db, lane="pool", pool_slots=12)), 1)
 
+    def test_recovering_operation_reserves_one_real_job_across_claimants(self):
+        for pid in range(601, 616):
+            self.status(str(pid))
+        for pid in range(701, 706):
+            self.status(str(pid), capturePolicy={"comments": False})
+        self.db.execute("""INSERT INTO provider_cooldowns
+            VALUES ('fxembed_pool:pace:conversation',now()-interval '1 second')""")
+        group = jobs.claim(self.db, lane="pool", pool_slots=12)
+        roots = [j for j in group if int(j["payload"]["id"]) >= 700]
+        threads = [j for j in group if int(j["payload"]["id"]) < 700]
+        self.assertEqual(len(roots), 5)
+        self.assertEqual(len(threads), 1)
+        self.assertIsNone(self.take())
+        self.assertEqual(jobs.claim(self.db, lane="pool", pool_slots=12), [])
+        self.assertTrue(jobs.claim(self.db, lane="source"))
+        self.db.execute("UPDATE jobs SET state='succeeded',lease_owner=NULL,lease_until=NULL WHERE job_id=%s",
+                        (threads[0]["job_id"],))
+        self.assertEqual(len(jobs.claim(self.db, lane="pool", pool_slots=12)), 1)
+        self.db.execute("UPDATE provider_cooldowns SET retry_at=now()-interval '1 minute'")
+        self.assertEqual(len(jobs.claim(self.db, lane="pool", pool_slots=12)), 12)
+
+    def test_expired_route_limits_recover_independently_in_the_same_batch(self):
+        for uid in range(81, 86):
+            self.timeline(handle=f"new{uid}", uid=str(uid), profileRoute="statuses")
+        for pid in range(801, 804):
+            self.status(str(pid))
+        self.db.execute("""INSERT INTO provider_cooldowns VALUES
+            ('fxembed_pool:statuses',now()-interval '1 second'),
+            ('fxembed_pool:pace:conversation',now()-interval '1 second')""")
+        picked = jobs.claim(self.db, lane="pool", pool_slots=12)
+        self.assertCountEqual([j["job_type"] for j in picked], ["status", "timeline"])
+        self.assertIsNone(self.take())
+        self.db.execute("UPDATE jobs SET lease_until=now()-interval '1 second' WHERE state='leased'")
+        self.assertEqual(len(jobs.claim(self.db, lane="pool", pool_slots=12)), 2)
+
     def test_bulk_claim_preserves_independent_unbound_posts_and_scope_exclusion(self):
         for pid in range(201, 210):
             self.status(str(pid), **({"scope": "shared"} if pid < 205 else {}))

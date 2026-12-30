@@ -35,11 +35,12 @@ def admitted(route, *, wall=False):
         WHERE starts_with(provider, 'fxembed_pool:') AND retry_at>{clock})"""
 
 
-CLAIM = admitted("""CASE WHEN subject.stage='profile' THEN 'profile'
+OPERATION = """CASE WHEN subject.stage='profile' THEN 'profile'
     WHEN subject.stage='status' THEN CASE
         WHEN jobs.payload->'capturePolicy'->'comments'='false'::jsonb THEN 'status'
         ELSE 'conversation' END
-    ELSE subject.route END""")
+    ELSE subject.route END"""
+CLAIM = admitted(OPERATION) + f" AND ({OPERATION}) NOT IN (SELECT route FROM recovering_busy)"
 
 
 def ticket(alias, *, wall=False):
