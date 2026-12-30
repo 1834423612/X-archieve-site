@@ -301,7 +301,9 @@ def author_history(uid):
 @app.get("/api/posts/<pid>")
 def detail(pid):
     with reader_connection() as db:
-        return reader.detail(db, identifier(pid), event_id=request.args.get("eventId")) or abort(404)
+        return reader.detail(
+            db, identifier(pid), event_id=request.args.get("eventId"), reply_cursor=request.args.get("replyCursor")
+        ) or abort(404)
 
 
 @app.put("/api/posts/<pid>/marks")

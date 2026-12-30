@@ -36,6 +36,7 @@ from . import (
     public_sources,
     queue_metrics,
     queue_wakeup,
+    reply_branches,
     reply_queue,
     route_health,
     source_review,
@@ -283,7 +284,12 @@ def claim(db, *, lane="all", allow_recovery=True, shared_claim=False, prefer_art
         ),
         ((lane + "-" if lane in ("mirror", "pool") else "") + uuid.uuid4().hex, lane in ("mirror", "pool")),
     )
-    return result.fetchall() if pool_slots is not None else result.fetchone()
+    selected = result.fetchall() if pool_slots is not None else result.fetchone()
+    if lane == "pool" and not selected:
+        expansion = reply_branches.claim(db)
+        if expansion:
+            return [expansion] if pool_slots is not None else expansion
+    return selected
 
 
 def renew(db, j):
@@ -551,6 +557,7 @@ def schedule(db, *, maintenance=True, timers=None):
         db.execute("UPDATE targets SET state='syncing' WHERE handle=%s", (target["handle"],))
     if maintenance:
         schedule_healthy_media(db)
+        reply_branches.expire(db)
         public_recovery.release_stalled_heads(db, max(60, int(os.getenv("ARCHIVE_SYNC_SECONDS", "3600"))))
         public_recovery.resume_posts_only(db)
         public_recovery.resume_checkpoints(db)
@@ -759,7 +766,7 @@ def record_progress(db, scope, payload, mode, items, cursor, seen, state, pages,
 
 def capture_replies(
     db, scope, target, conversation, progress, items, cursor, *, profile_ids,
-    incomplete=False, traversed=None,
+    incomplete=False, traversed=None, job_id=None, branch_depth=0,
 ):
     """Keep distinct reply IDs across pages and count only records retained locally."""
     previous = set(progress.get("reply_ids") or [])
@@ -811,6 +818,20 @@ def capture_replies(
     ingest_page(
         db, {"posts": unique}, "fxembed", endpoint=conversation.endpoint, profile_ids=profile_ids
     )
+    # An overlapping page can add an upstream label to a previously
+    # archived edge even when all of its contents have been deduplicated.
+    reply_branches.label(db, conversation.labels, archived)
+    if job_id and (not branch_depth or new):
+        reply_branches.enqueue(db, job_id, scope, target, conversation, branch_depth + 1)
+    conversation.saved_count = len(new)
+    if branch_depth:
+        if new:
+            db.execute(
+                """UPDATE source_progress SET reply_ids=%s,direct_reply_ids=%s,updated_at=now()
+                   WHERE scope=%s""",
+                (sorted(archived), sorted(direct), scope),
+            )
+        return None
     reported = progress.get("reported_replies")
     if reported is None:
         reported = conversation.reported
@@ -836,7 +857,6 @@ def capture_replies(
             scope,
         ),
     )
-    conversation.saved_count = len(new)
     return cursor
 
 
@@ -1501,7 +1521,7 @@ def collect_page(db, j, *, early_profile=False):
             traversed = set(pool.get("traversed", [])) if request_cursor else set()
             checkpoint = dict(progress, cursor=pool.get("next"), seen=[pool.get("next")])
             ticket = capture_replies(
-                db, scope, target, conversation, checkpoint, items, conversation.pool_next,
+                db, scope, target, conversation, checkpoint, items, conversation.pool_next, job_id=j["job_id"],
                 profile_ids=profile_ids, traversed=traversed,
             )
             p["pool"] = pool_transfer.conversation_checkpoint(
@@ -1514,7 +1534,7 @@ def collect_page(db, j, *, early_profile=False):
             revisiting = p.get("replyRechecks") or "replyTraversal" in p or pool.get("status")
             traversed = set(p.pop("replyTraversal", [])) if revisiting else None
             cursor = capture_replies(
-                db, scope, target, conversation, progress, items, cursor, profile_ids=profile_ids,
+                db, scope, target, conversation, progress, items, cursor, profile_ids=profile_ids, job_id=j["job_id"],
                 traversed=traversed,
             )
             if traversed is not None and cursor:
@@ -1527,7 +1547,8 @@ def collect_page(db, j, *, early_profile=False):
                 p["pool"] = {k: pool[k] for k in ("status", "paged", "added", "pages") if k in pool}
         if (not supplement and not cursor and not request_cursor and not progress.get("pages")
                 and conversation.automatic and conversation.positive_count and conversation.has_replies
-                and not conversation.replies and not conversation.unavailable and not p.get("replyCheck")):
+                and not conversation.replies and not conversation.unavailable
+                and not conversation.branches and not p.get("replyCheck")):
             # An empty list contradicting a live counter gets one more look.
             # Terminal tombstones and completed visible subsets need no scan.
             p["replyCheck"] = "empty"
@@ -2300,6 +2321,8 @@ def _edge_download(db, job, variant):
 def process(db, j, *, early_profile=False):
     if j["state"] != "leased":
         raise LostLease()
+    if j.get("_replyBranch"):
+        return reply_branches.run(db, j, capture_replies)
     kind = j["job_type"]
     if kind == "poll_refresh":
         polls.refresh(db, j)
@@ -2400,6 +2423,9 @@ def return_pool_lease(db, j, exc):
 
 
 def handle_failure(db, j, exc):
+    if j.get("_replyBranch"):
+        reply_branches.finish(db, j, exc)
+        return
     guard(db)
     fence(db, j)
     if j["job_type"] == "poll_refresh" and not isinstance(exc, provider_limit.Waiting):
@@ -2706,6 +2732,9 @@ def recover_lease(job, failure):
             except LostLease:
                 pass
             return
+        if job.get("_replyBranch"):
+            reply_branches.finish(db, job, OSError())
+            return
         # Return only the lease we still own. Leave durable checkpoints, provider
         # errors, download state and any newer worker's token untouched.
         db.execute(
@@ -2993,7 +3022,9 @@ def tick(*, lane="all", stopped=None, window=None, allow_recovery=True):
                     provider_limit.monitor(job),
                     pool_scope(job, db),
                 ):
-                    if job.get("_poolLease") and job["job_type"] == "timeline":
+                    if job.get("_replyBranch"):
+                        process(db, job)
+                    elif job.get("_poolLease") and job["job_type"] == "timeline":
                         process_mirror(db, job, pool=True)
                     elif job.get("_mirrorLease"):
                         process_mirror(db, job)

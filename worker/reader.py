@@ -598,68 +598,135 @@ def _post(db, pid, event_id=None):
     return iso(row) if row else None
 
 
-def _thread(db, pid):
-    # UNION by id terminates even for cyclic relation data from an import.
-    ids = db.execute(
-        """WITH RECURSIVE thread(id) AS (
-             SELECT post_id FROM posts WHERE post_id=%s
-             UNION
-             SELECT r.source_post_id FROM thread t JOIN post_relations r
-               ON r.target_post_id=t.id AND r.relation_type='reply_to'
-           )
-           SELECT id FROM thread WHERE id<>%s LIMIT 501""",
-        (pid, pid),
-    ).fetchall()
-    if not ids:
-        return [], False
-    page = [r["id"] for r in ids[:500]]
-    rows = db.execute(RELATED_POSTS + ORDER, (page,)).fetchall()
-    children = {}
-    for row in rows:
-        children.setdefault(row["replyTo"], []).append(iso(row))
-    if len(rows) < len(page):
-        # Explicit conversation markers only. An ordinary missing parent,
-        # excluded post or protected preview must not become a reply.
-        markers = db.execute(
-            """SELECT p.post_id AS id,r.target_post_id AS "replyTo",
-                      c.body->>'_unavailableReason' AS unavailable
-               FROM posts p JOIN post_relations r ON r.source_post_id=p.post_id
-               JOIN captured_items c ON c.post_id=p.post_id
-                   AND c.response_id=p.availability_evidence_response_id
-               WHERE p.post_id=ANY(%s) AND p.is_stub AND p.availability='unavailable'
-                 AND r.relation_type='reply_to' AND r.target_post_id=c.body->>'replyTo'
-                 AND c.body->'_unavailable'='true'::jsonb
-                 AND NOT EXISTS (SELECT FROM exclusions WHERE post_id=p.post_id)""",
-            (page,),
-        )
-        affected = set()
-        for marker in markers:
-            children.setdefault(marker["replyTo"], []).append(marker)
-            affected.add(marker["replyTo"])
-        # A marker has no publication time. Use numeric status order only
-        # for sibling groups containing one, retaining the normal order elsewhere.
-        for parent in affected:
-            children[parent].sort(key=lambda child: int(child["id"]), reverse=True)
-    replies = []
-    stack = [(p, 1) for p in reversed(children.get(pid, []))]
+REPLY_PAGE_SIZE = 40
+
+# Walk only identifiers, the display event and explicit labels. The heavy
+# projection (full text, media, polls, accounts, links) runs once per page.
+# The same scoped posts/relations and visibility gates apply at every depth.
+THREAD_KEYS = f"""WITH RECURSIVE thread(id, parent) AS (
+    SELECT source_post_id,target_post_id FROM post_relations
+    WHERE target_post_id=%s AND relation_type='reply_to'
+    UNION
+    SELECT r.source_post_id,r.target_post_id FROM thread t JOIN post_relations r
+      ON r.target_post_id=t.id AND r.relation_type='reply_to'
+), nodes AS (
+    SELECT DISTINCT ON (t.id,t.parent) t.id,t.parent,l.label,e.event_at,e.event_id,
+        CASE WHEN p.is_stub AND p.availability='unavailable' THEN (
+            SELECT c.body->>'_unavailableReason' FROM captured_items c
+            WHERE c.post_id=p.post_id AND c.response_id=p.availability_evidence_response_id
+              AND c.body->>'replyTo'=t.parent AND c.body->'_unavailable'='true'::jsonb
+            LIMIT 1
+        ) END AS unavailable
+    FROM thread t JOIN posts p ON p.post_id=t.id
+    LEFT JOIN timeline_events e ON e.displayed_post_id=p.post_id
+    LEFT JOIN reply_labels l ON l.post_id=t.id AND l.parent_id=t.parent
+    WHERE (e.event_id IS NOT NULL AND {VISIBLE_LINK}) OR
+        (p.is_stub AND p.availability='unavailable'
+         AND NOT EXISTS (SELECT FROM exclusions x WHERE x.post_id=p.post_id))
+    ORDER BY t.id,t.parent,(e.event_kind='repost'),e.event_id
+)
+SELECT id,parent,label,unavailable FROM nodes
+WHERE event_id IS NOT NULL OR unavailable IS NOT NULL
+ORDER BY event_at DESC NULLS LAST,event_id DESC"""
+
+
+def _reply_order(db, pid):
+    children, undated = {}, set()
+    for node in db.execute(THREAD_KEYS, (pid,)):
+        children.setdefault(node["parent"], []).append(node)
+        if node["unavailable"]:
+            undated.add(node["parent"])
+    for parent in undated:
+        # Only groups containing a typed tombstone lack a reliable time.
+        children[parent].sort(key=lambda node: int(node["id"]), reverse=True)
+    groups = {"normal": [], "folded": []}
+    seen = {pid}
+    stack = [(node, 1, False) for node in reversed(children.get(pid, []))]
     while stack:
-        child, depth = stack.pop()
-        replies.append(dict(child, depth=depth))
-        stack.extend((p, depth + 1) for p in reversed(children.get(child["id"], [])))
-    return replies, len(ids) > 500
+        node, depth, folded = stack.pop()
+        if node["id"] in seen:
+            continue
+        seen.add(node["id"])
+        # Keep descendants together, without labeling unmarked children.
+        folded = folded or node["label"] == "probable_spam"
+        groups["folded" if folded else "normal"].append((node, depth))
+        stack.extend((n, depth + 1, folded) for n in reversed(children.get(node["id"], [])))
+    return groups
 
 
-def detail(db, pid, *, event_id=None):
+def _thread(db, pid, event_id, cursor):
+    # The cursor is just a seek position, never a grant. Anchor on two
+    # adjacent IDs so new heads and the deletion of one endpoint are safe.
+    prefix = f"r1.{pid}.{event_id or '0'}."
+    group, previous, following = "normal", "", ""
+    if cursor is not None:
+        if not cursor.startswith(prefix) or not re.fullmatch(
+            r"(normal|folded)\.[0-9]{0,32}\.[0-9]{1,32}", cursor[len(prefix):]
+        ):
+            raise ValueError("Invalid reply cursor")
+        group, previous, following = cursor[len(prefix):].split(".")
+    groups = _reply_order(db, pid)
+    ordered = groups[group]
+    start = 0
+    if previous:
+        positions = {node["id"]: i for i, (node, _) in enumerate(ordered)}
+        if previous in positions:
+            start = positions[previous] + 1
+        elif following in positions:
+            start = positions[following]
+        elif ordered:
+            raise ValueError("Stale reply cursor")
+    end = start + REPLY_PAGE_SIZE
+    selected = ordered[start:end]
+    ids = [n["id"] for n, _ in selected if not n["unavailable"]]
+    lookup = {r["id"]: iso(r) for r in db.execute(RELATED_POSTS, (ids,))} if ids else {}
+    replies = []
+    for node, depth in selected:
+        if node["unavailable"]:
+            row = {"id": node["id"], "replyTo": node["parent"], "unavailable": node["unavailable"]}
+        else:
+            row = lookup.get(node["id"])
+            if not row or row["replyTo"] != node["parent"]:
+                continue
+        if node["label"]:
+            row["replyVisibility"] = node["label"]
+        replies.append(dict(row, depth=depth))
+    next_cursor = None
+    if end < len(ordered):
+        next_cursor = prefix + f"{group}.{ordered[end-1][0]['id']}.{ordered[end][0]['id']}"
+    result = {"replies": replies, "replyCursor": next_cursor, "repliesTruncated": bool(next_cursor)}
+    if cursor is None:
+        folded = groups["folded"]
+        result.update(
+            replyTotal=len(groups["normal"]) + len(folded),
+            foldedReplyCount=len(folded),
+            foldedReplyCursor=prefix + "folded.." + folded[0][0]["id"] if folded else None,
+        )
+    return result
+
+
+def detail(db, pid, *, event_id=None, reply_cursor=None):
+    if reply_cursor is not None:
+        event_filter = " AND e.event_id::text=%s AND e.event_kind='repost'" if event_id is not None else ""
+        params = (pid, identifier(event_id)) if event_id is not None else (pid,)
+        if db.execute(
+            "SELECT 1 FROM timeline_events e JOIN posts p ON e.displayed_post_id=p.post_id "
+            "WHERE p.post_id=%s" + event_filter + " LIMIT 1", params,
+        ).fetchone() is None:
+            return None
+        page = _thread(db, pid, event_id, reply_cursor)
+        _attach_context(db, [row for row in page["replies"] if "unavailable" not in row])
+        return page
     post = _post(db, pid, event_id)
     if not post:
         return None
-    replies, truncated = _thread(db, pid)
+    page = _thread(db, pid, event_id, None)
     linked = [key for key in (post["replyTo"], post["quoteId"]) if key]
     full = {}
     if linked:
         full = {r["id"]: iso(r) for r in db.execute(RELATED_POSTS, (linked,))}
     parent = full.get(post["replyTo"])
-    visible = [reply for reply in replies if "unavailable" not in reply]
+    visible = [reply for reply in page["replies"] if "unavailable" not in reply]
     _attach_context(db, [parent, *visible] if parent else visible)
     versions = db.execute(
         """SELECT v.version_id::text id, v.full_text AS text,v.rich_text->>'article' article,
@@ -674,8 +741,7 @@ def detail(db, pid, *, event_id=None):
         "post": post,
         "parent": parent,
         "quote": full.get(post["quoteId"]),
-        "replies": replies,
-        "repliesTruncated": truncated,
+        **page,
         "versions": list(map(iso, versions)),
     }
 

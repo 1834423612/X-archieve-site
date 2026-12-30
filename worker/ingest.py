@@ -753,6 +753,7 @@ def exclude_many(db, ids):
                THEN 'visible_only' ELSE 'partial' END WHERE reply_ids && %s::text[]""",
         (ids, ids, ids),
     )
+    db.execute("DELETE FROM reply_expansions WHERE post_id=ANY(%s)", (ids,))
     db.execute("DELETE FROM parse_failures WHERE post_id=ANY(%s)", (ids,))
     db.execute("DELETE FROM jobs WHERE job_type='poll_refresh' AND dedupe_key=ANY(%s)", (ids,))
     db.execute("DELETE FROM private_fx_items WHERE post_id=ANY(%s)", (ids,))

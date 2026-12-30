@@ -116,7 +116,11 @@ def export_bundle(db, path, database_dump=False):
                 archive,
                 "relations.jsonl",
                 db.execute(
-                    "SELECT source_post_id,target_post_id,relation_type FROM post_relations ORDER BY source_post_id,target_post_id"
+                    """SELECT r.source_post_id,r.target_post_id,r.relation_type,l.evidence AS spam_evidence
+                       FROM post_relations r LEFT JOIN reply_labels l
+                         ON l.post_id=r.source_post_id AND l.parent_id=r.target_post_id
+                        AND l.relation_type=r.relation_type
+                       ORDER BY source_post_id,target_post_id"""
                 ),
             )
             lines(
@@ -403,6 +407,14 @@ def restore_bundle(db, path, latest_journal):
                         ORDER BY response_id DESC LIMIT 1 ON CONFLICT DO NOTHING""",
                 (source, target, row["relation_type"], source, target),
             )
+            if row["relation_type"] == "reply_to" and row.get("spam_evidence") in ("item", "prompt"):
+                db.execute(
+                    """INSERT INTO reply_labels(post_id,parent_id,label,evidence)
+                       SELECT source_post_id,target_post_id,'probable_spam',%s
+                       FROM post_relations WHERE source_post_id=%s AND target_post_id=%s AND relation_type='reply_to'
+                       ON CONFLICT DO NOTHING""",
+                    (row["spam_evidence"], source, target),
+                )
         if "privateLinks" in files:
             _restore_private_links(db, records("privateLinks"))
         else:

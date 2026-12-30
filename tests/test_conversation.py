@@ -150,6 +150,18 @@ class Capture(unittest.TestCase):
     def progress(self):
         return self.db.execute("SELECT * FROM source_progress WHERE scope='capture:fxembed'").fetchone()
 
+    def test_logical_restore_keeps_explicit_reply_label(self):
+        self.fetch(page(post("11", "10", reply_visibility="probable_spam"), reported=1))
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle = Path(tmp) / "sample.zip"
+            export_bundle(self.db, bundle)
+            self.db.rollback()
+            restore_bundle(self.db, bundle, Path(tmp))
+        label = self.db.execute(
+            "SELECT label,evidence FROM reply_labels WHERE post_id='11' AND parent_id='10'"
+        ).fetchone()
+        self.assertEqual(label, {"label": "probable_spam", "evidence": "item"})
+
     def test_cursor_dedup_and_restore_preserve_direct_and_nested_progress(self):
         self.fetch(page(post("11", "10"), post("12", "11"), post("11", "10"), cursor="next"))
         row = self.progress()

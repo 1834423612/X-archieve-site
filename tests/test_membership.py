@@ -237,6 +237,27 @@ class Membership(TestCase):
         self.assertEqual(self.client.get("/api/feed?home=1&countOnly=1").json, {"total": 0})
         self.assertEqual(self.client.get("/api/feed?home=1&includeTotal=0").json["posts"], [])
 
+    def test_folded_reply_pages_must_recheck_root_and_every_edge_grant(self):
+        ingest_page(self.db, {"posts": [
+            {"id": "7084", "author": self.posts[0]["author"], "text": "folded", "kind": "reply", "replyTo": "7082"},
+            {"id": "7085", "author": self.posts[2]["author"], "text": "foreign", "kind": "reply", "replyTo": "7082"},
+        ]})
+        self.db.execute("""INSERT INTO reply_labels(post_id,parent_id,label,evidence) VALUES
+            ('7084','7082','probable_spam','prompt'),('7085','7082','probable_spam','item')""")
+        self.use("alice", canCaptureAccount=True)
+        self.assertEqual(self.submit("@alpha").json["linked"], 1)
+        endpoint = "/api/posts/7082"
+        page = self.client.get(endpoint).json
+        self.assertEqual(page["foldedReplyCount"], 1)
+        query = {"replyCursor": page["foldedReplyCursor"]}
+        rows = self.client.get(endpoint, query_string=query).json["replies"]
+        self.assertEqual([p["id"] for p in rows], ["7084"])
+        self.use("bob")
+        self.assertEqual(self.client.get(endpoint, query_string=query).status_code, 404)
+        self.use("alice")
+        self.db.execute("INSERT INTO protected_authors(user_id,handle) VALUES ('88','alpha')")
+        self.assertEqual(self.client.get(endpoint, query_string=query).status_code, 404)
+
     def test_owner_pages_keep_grant_scope_for_pin_and_handle_after_revocation(self):
         self.db.execute("INSERT INTO profile_pins(user_id,post_id) VALUES ('88','7081')")
         self.use("alice", canCapturePost=True)

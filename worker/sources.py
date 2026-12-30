@@ -92,6 +92,10 @@ class Conversation:
     positive_count: bool = False
     pool_next: str | None = field(default=None, repr=False)
     pool_retry_at: int | None = None
+    # Restricted to verified edges before persistence. Never export branch
+    # capabilities in source records, cursor history or error messages.
+    labels: dict[tuple[str, str], str] = field(default_factory=dict)
+    branches: list[tuple[str, str, str]] = field(default_factory=list, repr=False)
 
 
 PARSE_ERRORS = (ValueError, TypeError, KeyError, AttributeError, OverflowError, OSError)
@@ -1173,13 +1177,22 @@ def _pool_status_page(data, items, conversation, endpoint, *, page=None):
         _pool_mode.get() == "primary" and conversation.has_replies
         and not incomplete and (page is None or ticket != page.ticket)
     )
+    if conversation.has_replies and not incomplete and isinstance(data.get("replyBranches"), list):
+        for branch in data["replyBranches"][:64]:
+            if not isinstance(branch, dict) or not pool_client.valid_ticket(branch.get("poolPage")):
+                continue
+            key, kind, token = branch.get("id"), branch.get("kind"), branch["poolPage"]
+            if (kind in ("more_replies", "more_threads", "probable_spam")
+                    and isinstance(key, str) and re.fullmatch("[a-f0-9]{64}", key)
+                    and token != ticket and (not page or token != page.ticket)):
+                conversation.branches.append((key, kind, token))
     conversation.pool_next = ticket if can_advance else None
     conversation.pool_supplement = incomplete or ((more or ticket is not None) and not conversation.pool_next)
     # The queue keeps pool_next separately. Never export it as an anonymous cursor.
     return {
         k: v
         for k, v in data.items()
-        if k not in ("cursor", "next_cursor", "has_next_page", "poolPage")
+        if k not in ("cursor", "next_cursor", "has_next_page", "poolPage", "replyBranches")
     }, items
 
 
@@ -1203,6 +1216,8 @@ def _primary_conversation(target, cursor, conversation):
 def public_status(target, cursor, conversation):
     """Try equivalent public endpoints only on page one, under one request budget."""
     conversation.pool_next = conversation.pool_retry_at = None
+    conversation.branches.clear()
+    conversation.labels.clear()
     if _pool_mode.get() == "primary":
         with _public_origin(pool_client.ORIGIN) as read:
             page = _primary_conversation(target, cursor, conversation)
@@ -1358,7 +1373,20 @@ def public_status(target, cursor, conversation):
     raise transient or failure
 
 
-def conversation_rows(target, replies, thread, previous, *, revisited=None):
+def _reply_label(row):
+    """Accept only explicit flags, never the post body, rank or engagement."""
+    if any(row.get(k) is True for k in ("is_spam", "isSpam", "is_probable_spam", "isProbableSpam")):
+        return "item"
+    for key in ("reply_visibility", "replyVisibility", "spam_type", "spamType"):
+        tag = row.get(key)
+        if isinstance(tag, str) and tag.lower().replace("_", "") in (
+            "spam", "probablespam", "possiblespam", "suspectedspam", "likelyspam", "potentialspam"
+        ):
+            return "prompt" if row.get("reply_visibility_source") == "prompt" else "item"
+    return None
+
+
+def conversation_rows(target, replies, thread, previous, *, revisited=None, labels=None):
     """Order only descendants of the focal post or a reply saved in this job.
 
     The two provider lists can be out of order, overlap, or contain other
@@ -1381,6 +1409,11 @@ def conversation_rows(target, replies, thread, previous, *, revisited=None):
                 and (parent == target or parent in previous)
             ):
                 revisited.add(pid)
+            if (labels is not None and isinstance(pid, str) and not _notice(row)
+                    and not any(row.get(k) for k in ("reposted_by", "reposted_status", "retweeted_tweet"))):
+                evidence = _reply_label(row)
+                if evidence and (pid, parent) not in labels:
+                    labels[(pid, parent)] = evidence
             children.setdefault(parent, []).append(row)
     seen = {target, *previous}
     pending = list(seen)
@@ -1621,7 +1654,7 @@ def fetch_page(
             # full comment list. Never consume foreign cursors or ancestors.
             uid = items[0]["author"]["id"]
             thread = data.get("thread")
-            rows = conversation_rows(target, [], thread, set())
+            rows = conversation_rows(target, [], thread, set(), labels=conversation.labels)
             rows = [
                 row for row in rows
                 if isinstance(row.get("author"), dict) and row["author"].get("id") == uid
@@ -1634,7 +1667,7 @@ def fetch_page(
             rows = conversation_rows(
                 target, data["replies"] if conversation.has_replies else [],
                 data.get("thread"), conversation.previous,
-                revisited=conversation.revisited,
+                revisited=conversation.revisited, labels=conversation.labels,
             )
             tokens = data.get("cursor") or {}
             next_cursor = tokens.get("bottom") if isinstance(tokens, dict) else tokens
