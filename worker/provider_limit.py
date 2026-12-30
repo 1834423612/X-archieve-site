@@ -3,10 +3,12 @@
 import math
 import re
 import time
+from collections import deque
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import UTC, datetime, timedelta
 from email.utils import parsedate_to_datetime
+from threading import Lock
 
 from . import official_gate
 from .database import connect
@@ -24,6 +26,45 @@ DELAYS = (60, 120, 300)
 _WINDOWS = ("x-rate-limit-", "x-ratelimit-", "ratelimit-", "rate-limit-")
 
 
+class DenialWindow:
+    """Correlate unexplained errors across public authors without writing per request."""
+
+    def __init__(self):
+        self.samples = {}
+        self.lock = Lock()
+
+    def observe(self, provider, owner, denied, now):
+        with self.lock:
+            recent = self.samples.setdefault(provider, deque(maxlen=6))
+            while recent and now - recent[0][0] > 30:
+                recent.popleft()
+            if not denied and not recent:
+                return False
+            recent.append((now, owner if denied else None))
+            if denied and len({uid for _, uid in recent if uid}) >= 5:
+                recent.clear()
+                return True
+            return False
+
+
+_denials = DenialWindow()
+_owner = ContextVar("public_request_owner", default=None)
+
+
+def _public_owner(job):
+    if not job or job.get("job_type") not in ("timeline", "status"):
+        return None
+    p = job.get("payload", {})
+    if p.get("source") != OFFICIAL or any(k in p for k in (
+        "privateUid", "requiresLogin", "loginRequired", "mark", "anchorPostId",
+    )):
+        return None
+    uid = p.get("anchorUserId") or p.get("userId") or p.get("checkpointOwner") or p.get("replyOwnerId")
+    handle = p.get("handle") or p.get("replyHandle")
+    # Several unknown posts may belong to one inaccessible author.
+    return str(uid) if uid else f"@{str(handle).lower()}" if handle else None
+
+
 class Waiting(Exception):
     """Admission is deferred. A shared provider wait does not consume a job retry."""
 
@@ -36,7 +77,8 @@ class Waiting(Exception):
 
 
 @contextmanager
-def monitor():
+def monitor(job=None):
+    owner = _owner.set(_public_owner(job))
     token = _monitored.set(True)
     previous = _previous_error.set(None)
     try:
@@ -44,6 +86,7 @@ def monitor():
     finally:
         _previous_error.reset(previous)
         _monitored.reset(token)
+        _owner.reset(owner)
 
 
 def _reserve(provider):
@@ -338,6 +381,7 @@ class Request:
             self.pause(delay)
 
     def __exit__(self, kind, error, tb):
+        incident = 0
         try:
             # Delay a no-hint backoff decision until after reading the bounded
             # error body so its explicit wait takes precedence over the default.
@@ -354,6 +398,16 @@ class Request:
                     error.limit_recorded = self.durable
                     if self.until and getattr(error, "provider_only", False):
                         error.provider_until = self.until
+            # A burst across unrelated accounts is a short reader incident.
+            # Gate new requests through the existing shared probe. Never tag
+            # a denial as a quota response or override explicit target holds.
+            owner = _owner.get()
+            if self.durable and owner and self.status and not self.delay:
+                denied = self.status == 403 and getattr(self, "generic_forbidden", False) and (
+                    error is None or isinstance(error, UpstreamError)
+                )
+                if _denials.observe(self.provider, owner, denied, time.monotonic()):
+                    _, incident = _pause(DELAYS[0], self.probe, self.provider)
             if self.durable and (self.provider != POOL or (not error and self.status == 200)):
                 # A successful profile lookup does not spend the budget for a blocked
                 # first page. A failed request before a blocked fallback does count.
@@ -368,6 +422,7 @@ class Request:
             if (
                 self.probe
                 and not self.delay
+                and not incident
                 and self.status
                 and self.status < 500
                 and self.status != 408
@@ -380,4 +435,4 @@ class Request:
         finally:
             if self.official:
                 healthy = self.status and self.status < 500 and self.status != 408
-                official_gate.finish(self.delay or (0 if healthy else -1))
+                official_gate.finish(self.delay or incident or (0 if healthy else -1))

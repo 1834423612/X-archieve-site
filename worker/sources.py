@@ -1440,7 +1440,10 @@ def anchored_page(uid, cursor, route, *, by_handle=None, expect_items=False, rev
         return [], None, "statuses"
     if attempted is not None:
         if deferred and transient is None:
-            raise SourceError("Incomplete timeline lookup", "invalid_response", retryable=True)
+            # Every actual call missed but another listing was skipped by
+            # this reader's local circuit. Charge the 404 attempt here while
+            # letting another reader check its own head during the backoff.
+            raise SourceError("Incomplete timeline lookup", "route_cooling", retryable=True)
         raise transient or attempted
     if deferred:
         raise deferred

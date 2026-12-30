@@ -149,6 +149,17 @@ class IngestBatchTest(unittest.TestCase):
         )
         self.assertEqual(self.db.execute("SELECT count(*) n FROM jobs").fetchone()["n"], 3)
 
+    def test_profile_binding_does_not_create_receipts_for_stale_leases(self):
+        from worker.ingest import save_public_profile
+
+        self.db.execute("""INSERT INTO targets(handle,user_id,source,state) VALUES
+            ('changed','8','fxembed','syncing'), ('stopped','9','fxembed','disabled')""")
+        for handle in ("unknown", "changed", "stopped"):
+            with self.subTest(handle=handle), self.assertRaisesRegex(ValueError, "Tracked account"):
+                save_public_profile(self.db, handle, {"id": "9", "screen_name": handle})
+        for table in ("fetch_runs", "raw_responses", "users"):
+            self.assertIsNone(self.db.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone())
+
     def test_deferred_write_error_rolls_back_entire_page(self):
         self.db.execute("ALTER TABLE captured_items ADD CHECK (ordinal < 1)")
         with self.assertRaises(psycopg.errors.CheckViolation), self.db.transaction():

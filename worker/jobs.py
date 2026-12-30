@@ -357,7 +357,22 @@ def recover_scheduled_jobs(db):
     # Older workers paused an entire target on a stalled cursor or a generic
     # provider parse error. Retry just its latest foreground checkpoint once.
     db.execute("""
-        WITH recovered AS (
+        WITH interrupted_heads AS (
+            -- Older readers conflated a skipped head and a missing media
+            -- listing with malformed responses. Keep the official deadline
+            -- and attempt count. Ordinary admission still fences each reader.
+            UPDATE jobs j SET last_error_code='route_cooling'
+            FROM queue_job_sources q
+            WHERE j.job_type='timeline' AND j.state='ready' AND j.last_error_code='invalid_response'
+              AND j.priority=%s AND j.payload->>'source'='fxembed' AND j.run_after>now() AND j.attempts>0
+              AND NOT j.payload ?| ARRAY['profileRoute','backlog','privateUid','mark','loginRequired',
+                  'requiresLogin','anchorPostId','pool','publicHandoff','publicReview','sourceRefused']
+              AND q.job_id=j.job_id AND q.source='official' AND q.last_status=404 AND NOT q.last_ok
+              AND q.last_route='media' AND q.saved_pages=0 AND q.limited=0
+              AND q.last_at>=j.updated_at-interval '1 minute'
+              AND EXISTS (SELECT FROM timeline_health h WHERE h.source='official' AND NOT h.pagination
+                  AND h.route IN ('replies','statuses') AND q.last_at BETWEEN h.last_failure AND h.retry_at)
+        ), recovered AS (
             UPDATE jobs j SET state='ready', updated_at=now(),
                 max_attempts=CASE WHEN j.max_attempts=5 AND j.attempts=5 THEN 12 ELSE j.max_attempts END,
                 run_after=CASE WHEN j.last_error_code='http_429' THEN j.run_after
@@ -368,7 +383,7 @@ def recover_scheduled_jobs(db):
               AND j.state IN ('paused','dead_letter') AND j.attempts>0
               AND ((j.max_attempts=5 AND j.attempts=5 AND (
                     j.last_error_code ~ '^http_5[0-9]{2}$' OR j.last_error_code IN (
-                    'http_408','http_429','invalid_response','missing_replies','URLError',
+                    'http_408','http_429','invalid_response','route_cooling','missing_replies','URLError',
                     'TimeoutError','ConnectionError','ConnectionResetError','NewConnectionError',
                     'NameResolutionError','ConnectTimeoutError','ReadTimeoutError','ProtocolError')))
                 OR (j.last_error_code='http_429' AND j.attempts<j.max_attempts))
@@ -410,7 +425,7 @@ def recover_scheduled_jobs(db):
             SELECT handle FROM resumed UNION ALL
             SELECT payload->>'handle' FROM recovered
             WHERE job_type='timeline' AND payload->>'backlog' IS DISTINCT FROM 'true')
-    """)
+    """, (FIRST_CAPTURE,))
 
 
 def schedule(db, *, maintenance=True):
@@ -581,7 +596,7 @@ def schedule_sweeps(db, job, payload, *, articles_only=False):
     db.execute("UPDATE jobs SET payload=%s WHERE job_id=%s", (Jsonb(payload), job["job_id"]))
 
 
-def pending_history(db, job, payload, uid, route, cursor):
+def _pending_history(db, job, payload, uid, route, cursor):
     """Only the same account and lookup route can share an opaque continuation."""
     return db.execute(
         """SELECT FROM jobs j JOIN source_progress s
@@ -601,7 +616,7 @@ def pending_history(db, job, payload, uid, route, cursor):
             "true" if payload.get("byHandle") else "false",
             payload["handle"],
         ),
-    ).fetchone() is not None
+    )
 
 
 def defer_history(db, job, payload, error, *, retry, delay=300, reset=True):
@@ -686,7 +701,7 @@ def capture_replies(
             "SELECT post_id FROM exclusions WHERE post_id=ANY(%s)",
             (list(conversation.replies),),
         )
-    }
+    } if conversation.replies else set()
     new = conversation.replies.keys() - previous - excluded
     direct.update(pid for pid in new if conversation.replies[pid] == target)
     archived = previous | new
@@ -815,27 +830,43 @@ def _terminal_check(db, j):
     )
 
 
-def _lock_page(db, j):
+def _lock_page(db, j, *, conversation_scope=None, listing_ids=None):
     # Issue these checks under the same writer fence, in lock order, before
     # awaiting any result. The service pipeline needs only one round trip.
     guard(db)
     lease = _lease_check(db, j)
     terminal = _terminal_check(db, j) if j["payload"].get("source") == "fxembed" else None
-    current = None
-    if j["job_type"] == "timeline":
+    current = progress = listing = None
+    if j["job_type"] == "status":
+        current = mirror_progress.post_access(db, j["payload"])
+        if conversation_scope:
+            progress = db.execute("SELECT * FROM source_progress WHERE scope=%s", (conversation_scope,))
+    elif j["job_type"] == "timeline":
         current = db.execute(
-            """SELECT user_id,state,capture_policy,source,
-               EXISTS (SELECT FROM source_progress WHERE scope=%s AND cursor IS NOT NULL) AS walking,
+            """SELECT t.user_id,t.state,t.capture_policy,t.source,
+               sp.cursor IS NOT NULL AS walking,sp.scope IS NOT NULL AS has_progress,
                EXISTS (
                    SELECT FROM protected_authors a WHERE a.user_id=t.user_id OR a.handle=t.handle
-               ) AS protected FROM targets t WHERE handle=%s FOR UPDATE OF t""",
+               ) AS protected FROM targets t LEFT JOIN source_progress sp ON sp.scope=%s
+               WHERE t.handle=%s FOR UPDATE OF t""",
             (j["payload"].get("scope", str(j["job_id"])) + ":fxembed", j["payload"]["handle"]),
         )
+        if listing_ids:
+            # Check the bounded source page once before applying the latest
+            # policy. Only eligible IDs will be counted and persisted below.
+            listing = db.execute(
+                """SELECT post_id,false AS removed FROM posts WHERE post_id=ANY(%s) AND NOT is_stub
+                   UNION ALL SELECT post_id,true FROM exclusions WHERE post_id=ANY(%s)""",
+                (listing_ids, listing_ids),
+            )
     if not lease.fetchone():
         raise LostLease()
     if checkpoint_stopped(db, j, terminal=terminal):
-        return True, None
-    return False, current.fetchone() if current is not None else None
+        return True, None, None
+    row = current.fetchone() if current is not None else None
+    if row and listing is not None:
+        row["existing"] = listing.fetchall()
+    return False, row, progress
 
 
 def checkpoint_stopped(db, j, *, terminal=None):
@@ -880,6 +911,8 @@ def collect_page(db, j, *, early_profile=False):
     # Queue independent local reads before the final access check. No network
     # request to an upstream is allowed until all eligibility checks pass.
     progress_read = db.execute("SELECT * FROM source_progress WHERE scope=%s", (scope,))
+    if mode == "status":
+        access = mirror_progress.post_access(db, p)
     if mode == "timeline":
         tracked_read = db.execute(
             """SELECT t.user_id,t.capture_policy, r.user_id AS prior_uid FROM targets t
@@ -891,7 +924,9 @@ def collect_page(db, j, *, early_profile=False):
     if checkpoint_stopped(db, j):
         return
     progress = progress_read.fetchone() or {}
-    if mode == "status" and mirror_progress.private_post(db, p):
+    if mode == "status":
+        access = access.fetchone()
+    if mode == "status" and access["locked"]:
         release(db, j, "paused", error=mirror_progress.post_stop_reason(p))
         return
     if mode == "status" and not reply_queue.allowed(db, p, j["job_id"]):
@@ -911,10 +946,7 @@ def collect_page(db, j, *, early_profile=False):
             raise SourceError("Conversation owner changed", "root_author_mismatch")
         reply_queue.close(db, j, release, reason="replies_unavailable")
         return
-    if (
-        mode == "status"
-        and db.execute("SELECT 1 FROM exclusions WHERE post_id=%s", (p["id"],)).fetchone()
-    ):
+    if mode == "status" and access["excluded"]:
         release(db, j, "succeeded")
         return
     target = p["id"] if mode == "status" else p["handle"]
@@ -1135,10 +1167,10 @@ def collect_page(db, j, *, early_profile=False):
             )
     except PartialPage as exc:
         items, cursor, failed, route = exc.items, exc.cursor, exc.failures, exc.profile
-    stopped, current_target = _lock_page(db, j)
+    stopped, current, latest = _lock_page(db, j, conversation_scope=scope if conversation else None)
     if stopped:
         return
-    if mode == "status" and mirror_progress.private_post(db, p):
+    if mode == "status" and current["locked"]:
         release(db, j, "paused", error=mirror_progress.post_stop_reason(p))
         return
     if mode == "status" and (p.get("replyQueue") or p.get("replyRechecks") or p.get("checkpointOwner")):
@@ -1154,16 +1186,13 @@ def collect_page(db, j, *, early_profile=False):
             for item in items
         ):
             raise SourceError("Conversation owner changed", "root_author_mismatch")
-    if (
-        mode == "status"
-        and db.execute("SELECT 1 FROM exclusions WHERE post_id=%s", (target,)).fetchone()
-    ):
+    if mode == "status" and current["excluded"]:
         release(db, j, "succeeded")
         return
     if mode == "timeline":
         # An operator may have changed the strategy while this page was in flight.
-        if current_target:
-            policy = current_target["capture_policy"]
+        if current:
+            policy = current["capture_policy"]
         # Old checkpoint jobs can use a numeric ID without an anchor. Apply
         # the same identity check before both normal and partial-page writes.
         if not uid:
@@ -1200,7 +1229,7 @@ def collect_page(db, j, *, early_profile=False):
         }
     if conversation:
         # Exclusions may have changed while the network request was in flight.
-        progress = db.execute("SELECT * FROM source_progress WHERE scope=%s", (scope,)).fetchone() or {}
+        progress = latest.fetchone() or {}
         if restart:
             # Reset pagination only after a successful read. Retain all saved
             # reply IDs and let the new traversal cross overlapping pages once.
@@ -1212,7 +1241,7 @@ def collect_page(db, j, *, early_profile=False):
             and db.execute("SELECT 1 FROM exclusions WHERE post_id=%s", (p["anchorPostId"],)).fetchone()
         ):
             raise SourceError("Excluded account anchor", "anchor_mismatch")
-        if not current_target or current_target["user_id"] not in (None, uid):
+        if not current or current["user_id"] not in (None, uid):
             raise SourceError("Account identity changed", "profile_mismatch")
     invalid_cursor = anchored and any(f[3] == "invalid_cursor" for f in failed)
     if failed:
@@ -1301,6 +1330,13 @@ def collect_page(db, j, *, early_profile=False):
     events = [i.get("eventId") or i["id"] for i in items if not i.get("_context")]
     signature = None
     duplicate_page = False
+    # Both checks see the fenced state. Ingestion adds neither exclusions
+    # nor older timeline cursors, so overlap them with the receipt read.
+    removed = _progress_exclusions(db, items)
+    history = (
+        _pending_history(db, j, p, uid, route, cursor)
+        if anchored and cursor and not p.get("backlog") else None
+    )
     if conversation:
         if conversation.mirror:
             p["mirror"] = {"state": "handoff", "added": 0}
@@ -1388,18 +1424,11 @@ def collect_page(db, j, *, early_profile=False):
     pages = progress.get("pages", 0) + 1
     cycle = bool(cursor and (cursor in seen or cursor == progress.get("cursor")))
     stalled = cycle or duplicate_page or invalid_cursor
-    # Share the pending-history round trip under the page lock.
-    removed = _progress_exclusions(db, items)
     joined = False
     if stalled:
         # Keep the input token, never rewind to a stale output token.
         cursor = progress.get("cursor")
-    elif (
-        anchored
-        and cursor
-        and not p.get("backlog")
-        and pending_history(db, j, p, uid, route, cursor)
-    ):
+    elif cursor and history is not None and history.fetchone() is not None:
         # The new head is saved. Leave the original job, retry budget, pause
         # and input token intact, even at the new job's page budget boundary.
         joined = True
@@ -1516,8 +1545,6 @@ def _first_pool_listing(db, job, payload, uid, route, items, token, saved, previ
             and payload.get("reportedStatuses") != 0):
         return False
     scope = payload["scope"] + ":fxembed"
-    if db.execute("SELECT 1 FROM source_progress WHERE scope=%s", (scope,)).fetchone():
-        return False
     if token and not saved.get("next"):
         return False  # duplicate, invalid, or stalled page
     if route == "replies" and events and "replies" not in payload.get("listingHeads", {}):
@@ -1644,7 +1671,9 @@ def process_mirror(db, j, *, pool=False):
         if pool or source_review.current(j):
             raise
         retry = True
-    stopped, current = _lock_page(db, j)
+    articles = variant == "articles" and (pool or j.get("_poolTried") == "listing")
+    listing_ids = [item["id"] for item in items] if items and not articles else None
+    stopped, current, _ = _lock_page(db, j, listing_ids=listing_ids)
     if stopped:
         return
     if (current and current["source"] == "fxembed" and not current["protected"]
@@ -1662,15 +1691,11 @@ def process_mirror(db, j, *, pool=False):
                 # Advance on the entire source page, even if all of it is filtered.
                 eligible = capture_plan.selected(items, current["capture_policy"])
                 # Don't overwrite a better snapshot or revive an exclusion.
-                if variant == "articles" and (pool or j.get("_poolTried") == "listing"):
+                if articles:
                     eligible, known, removed = pool_transfer.filter_articles(db, uid, eligible)
                 else:
                     known, removed = set(), set()
-                    for row in db.execute(
-                        """SELECT post_id,false AS removed FROM posts WHERE post_id=ANY(%s) AND NOT is_stub
-                           UNION ALL SELECT post_id,true FROM exclusions WHERE post_id=ANY(%s)""",
-                        ([i["id"] for i in eligible],) * 2,
-                    ):
+                    for row in current["existing"]:
                         known.add(row["post_id"])
                         if row["removed"]:
                             removed.add(row["post_id"])
@@ -1739,8 +1764,9 @@ def process_mirror(db, j, *, pool=False):
                     p["pool"].pop("holdUntil", None)
             if previous.get("priorPages"):
                 p["pool"]["priorPages"] = previous["priorPages"]
-            if _first_pool_listing(db, j, p, uid, variant, items, next_token, p["pool"], previous,
-                                   listing_info.get("verified")):
+            if not current["has_progress"] and _first_pool_listing(
+                db, j, p, uid, variant, items, next_token, p["pool"], previous, listing_info.get("verified")
+            ):
                 return
         else:
             p["pool"] = pool_transfer.interrupted(previous, j["_poolStage"], False, False)
@@ -2511,7 +2537,7 @@ def tick(*, lane="all", stopped=None, window=None, allow_recovery=True):
                     db.pipeline() if job.get("job_type") in ("timeline", "status") and Pipeline.is_supported()
                     else nullcontext(),
                     route_health.monitor(),
-                    provider_limit.monitor(),
+                    provider_limit.monitor(job),
                     pool_scope(job, db),
                 ):
                     if job.get("job_type") in ("timeline", "status"):

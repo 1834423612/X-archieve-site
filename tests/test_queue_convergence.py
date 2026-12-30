@@ -51,7 +51,59 @@ class TimelineConvergence(TestCase):
             log.seek(0)
             barriers = sum(b"\tReadyForQuery" in line or b"\tFlush" in line for line in log)
         self.assertEqual(self.db.execute("SELECT count(*) n FROM posts").fetchone()["n"], 20)
-        self.assertLessEqual(barriers, 10)
+        self.assertLessEqual(barriers, 7)
+
+    def test_failed_page_in_pipeline_does_not_commit_posts_cursor_or_release(self):
+        if not psycopg.Pipeline.is_supported():
+            self.skipTest("libpq lacks pipelines")
+        self.timeline("sample", headRoute="replies", profileRoute="replies")
+        job = jobs.claim(self.db, lane="source")
+        self.db.execute("ALTER TABLE captured_items ADD CHECK (ordinal < 1)")
+        items = [{"id": str(301 + i), "text": "example", "author": {"id": "9"}} for i in range(2)]
+        with (
+            self.assertRaises(psycopg.errors.CheckViolation),
+            self.db.transaction(),
+            patch("worker.jobs.anchored_page", return_value=(items, "next", "replies")),
+            self.db.pipeline(),
+        ):
+            jobs.process(self.db, job)
+        self.assertIsNone(self.db.execute("SELECT 1 FROM source_progress").fetchone())
+        self.assertIsNone(self.db.execute("SELECT 1 FROM posts").fetchone())
+        self.assertEqual(self.row("sample")["state"], "leased")
+
+    def test_public_status_reuses_pipeline_and_rechecks_after_network(self):
+        if not psycopg.Pipeline.is_supported():
+            self.skipTest("libpq lacks pipelines")
+        queue(self.db, "status", "single", {"source": "fxembed", "id": "21"})
+        job = jobs.claim(self.db, lane="source")
+        post = {"id": "21", "text": "verified root", "author": {"id": "9", "screen_name": "folio"}}
+        with patch("worker.sources.request_json", return_value={
+            "status": post, "replies": [],
+        }), tempfile.TemporaryFile() as log:
+            self.db.pgconn.trace(log.fileno())
+            try:
+                with self.db.pipeline():
+                    jobs.process(self.db, job)
+            finally:
+                self.db.pgconn.untrace()
+            log.seek(0)
+            barriers = sum(b"\tReadyForQuery" in line or b"\tFlush" in line for line in log)
+        self.assertEqual(self.row("single")["state"], "succeeded")
+        self.assertEqual(self.db.execute("SELECT count(*) n FROM posts").fetchone()["n"], 1)
+        self.assertLessEqual(barriers, 8)
+
+    def test_public_status_excluded_while_reading_never_reappears(self):
+        queue(self.db, "status", "single", {"source": "fxembed", "id": "21"})
+        job = jobs.claim(self.db, lane="source")
+
+        def exclude(*args, **kwargs):
+            self.db.execute("INSERT INTO exclusions(post_id) VALUES ('21')")
+            return {"status": {"id": "21", "text": "removed", "author": {"id": "9"}}, "replies": []}
+
+        with patch("worker.sources.request_json", side_effect=exclude), self.db.pipeline():
+            jobs.process(self.db, job)
+        self.assertIsNone(self.db.execute("SELECT 1 FROM posts").fetchone())
+        self.assertIsNone(self.db.execute("SELECT 1 FROM source_progress").fetchone())
 
     def outage(self):
         self.timeline("held", headRoute="statuses", profileRoute="statuses", mediaSweepQueued=True)

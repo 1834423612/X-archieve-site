@@ -25,6 +25,8 @@ def local_error(job, exc):
         exc.status == 408 or 500 <= exc.status < 600
     ):
         return f"http_{exc.status}"
+    if getattr(exc, "code", None) == "route_cooling" and getattr(exc, "retryable", False):
+        return "route_cooling"
     if isinstance(exc, route_health.Cooling):
         # The queue keeps the previous diagnostic on a skipped route probe.
         return job.get("last_error_code") or "route_cooling"

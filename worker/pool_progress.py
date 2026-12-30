@@ -2,6 +2,7 @@
 
 from psycopg import sql
 
+from .ingest import FIRST_CAPTURE
 from .pool_client import articles_enabled
 
 
@@ -210,11 +211,14 @@ def eligible():
 
 
 # Continue an active pool lease first, rotating among leases by the last update.
-# Without a lease, due heads have a short lead over pages and future local retries.
+# Keep simultaneous first captures in submission order. Preferring unresolved
+# handles here would fetch every profile before the first post can be saved.
 RANK = sql.SQL("""CASE WHEN subject.saved ? 'next' AND
-                       CASE WHEN subject.saved->>'holdUntil' ~ '^[0-9]{1,12}([.][0-9]{1,9})?$'
+                       CASE WHEN subject.saved->>'holdUntil' ~ '^[0-9]{{1,12}}([.][0-9]{{1,9}})?$'
                             THEN (subject.saved->>'holdUntil')::numeric>extract(epoch FROM now())
                             ELSE false END THEN 0 ELSE 1 END,
                   CASE WHEN subject.saved ? 'next' THEN jobs.updated_at+interval '1 minute'
                        ELSE least(jobs.run_after,jobs.updated_at+interval '2 minutes') END,
-                  CASE WHEN subject.stage='profile' THEN 0 ELSE 1 END,""")
+                  CASE WHEN subject.stage='profile' AND jobs.priority<>{} THEN 0 ELSE 1 END,""").format(
+    sql.Literal(FIRST_CAPTURE)
+)

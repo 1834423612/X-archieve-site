@@ -147,18 +147,18 @@ def profile_author(name, profile):
 def save_public_profile(db, name, profile):
     """Bind the verified profile under the caller's archive guard and job fence."""
     author = profile_author(name, profile)
-    if not db.execute(
-        """UPDATE targets SET user_id=%s WHERE handle=%s AND state<>'disabled'
-           AND (user_id IS NULL OR user_id=%s) RETURNING handle""",
-        (author["id"], name.lower(), author["id"]),
-    ).fetchone():
+    observe_public_profile(db, author, profile, bind=name.lower())
+
+
+def observe_public_profile(db, author, profile, *, bind=None):
+    """Only a scheduled read needs to bind an active target to this identity."""
+    observed = _start_observation(
+        db, "fxembed", "fxembed-v2-profile", "profile",
+        target=(bind, author["id"]) if bind is not None else None,
+    ).fetchone()
+    if not observed:
         raise ValueError("Tracked account unavailable or identity changed")
-    observe_public_profile(db, author, profile)
-
-
-def observe_public_profile(db, author, profile):
-    """Record a validated public observation independently of sync enrollment."""
-    rid = observation(db, "fxembed", "fxembed-v2-profile", "profile")
+    rid = observed["response_id"]
     upsert_author(db, author, rid, promote=True, raw_profile=snapshot_profile(profile, author["id"]))
     db.execute("UPDATE users SET fx_profile_checked_at=now() WHERE user_id=%s", (author["id"],))
     if profile.get("protected") is False:
@@ -461,15 +461,26 @@ def observation(db, source, endpoint, purpose):
     return _start_observation(db, source, endpoint, purpose).fetchone()["response_id"]
 
 
-def _start_observation(db, source, endpoint, purpose):
+def _start_observation(db, source, endpoint, purpose, *, target=None):
+    # An inactive or reassigned target must leave no profile receipt. The
+    # binding and dependent insert share one round trip under the writer lock.
+    binding, dependency, args = "", "", ()
+    if target is not None:
+        handle, uid = target
+        binding = """matched AS (
+            UPDATE targets SET user_id=%s WHERE handle=%s AND state<>'disabled'
+            AND (user_id IS NULL OR user_id=%s) RETURNING handle
+        ),"""
+        dependency = "FROM matched"
+        args = (uid, handle, uid)
     return db.execute(
-        """WITH run AS (
+        f"""WITH {binding} run AS (
                INSERT INTO fetch_runs(source_name,source_version,purpose,state,finished_at)
-               VALUES (%s,'1',%s,'finished',now()) RETURNING run_id
+               SELECT %s,'1',%s,'finished',now() {dependency} RETURNING run_id
            )
            INSERT INTO raw_responses(run_id,endpoint_name,body_sanitization_version,record_scoped,last_parse_state,last_parsed_at)
            SELECT run_id,%s,'normalized-record-v1',true,'parsed',now() FROM run RETURNING response_id""",
-        (source, purpose, endpoint or source),
+        (*args, source, purpose, endpoint or source),
     )
 
 
@@ -595,8 +606,10 @@ def ingest_page(
     excluded = {row["post_id"] for row in removed}
     saved = 0
     authors = None if restore_profiles_separately else {}
-    # The transaction guard remains held across all batches. Pipeline exits
-    # surface any deferred SQL errors before the caller advances a checkpoint.
+    # Keep the caller's pipeline open through the last batch so it can
+    # flush writes with the fenced progress update. Earlier batches still
+    # sync before loading the next set of versions. A failed statement
+    # rolls back the entire transaction including its checkpoint.
     for start in range(0, len(ids), batch_size):
         batch = ids[start : start + batch_size]
         current = (first if not start else _selected_versions(db, batch)).fetchall()
@@ -615,7 +628,10 @@ def ingest_page(
                 (list(existing),),
             )
         } if existing else {}
-        with db.pipeline() if Pipeline.is_supported() else nullcontext():
+        flush_batch = Pipeline.is_supported() and (
+            start + batch_size < len(ids) or not db.pgconn.pipeline_status
+        )
+        with db.pipeline() if flush_batch else nullcontext():
             for ordinal, pid in enumerate(batch, start):
                 if pid in excluded:
                     continue

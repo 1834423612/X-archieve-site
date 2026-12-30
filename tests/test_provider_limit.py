@@ -231,6 +231,73 @@ class ProviderLimit(TestCase):
         jobs.handle_failure(self.db, initial, UpstreamError(500))
         self.assertEqual(jobs.claim(self.db, lane="pool")["priority"], FIRST_CAPTURE)
 
+    def _read_for(self, uid, status=403, body=None, **extra):
+        job = {"job_type": "timeline", "payload": {"source": "fxembed", "anchorUserId": str(uid), **extra}}
+        with provider_limit.monitor(job):
+            self.respond(status, body=body)
+            if status == 403:
+                with self.assertRaises((UpstreamError, sources.SourceError) if body else UpstreamError) as caught:
+                    self.send()
+                self.assertFalse(getattr(caught.exception, "limit_recorded", False))
+            else:
+                self.send()
+
+    @patch("worker.pool_client.enabled", return_value=True)
+    def test_cross_account_403_burst_defers_only_that_reader_and_keeps_new_jobs_first(self, _):
+        self.enterContext(patch("worker.provider_limit._denials", provider_limit.DenialWindow()))
+        for uid in range(1, 5):
+            self._read_for(uid)
+        self._read_for(5, 200, {"code": 403})
+        self.assertAlmostEqual(self.remaining(), 60, delta=2)
+        self.assertEqual(self.remaining(provider_limit.POOL), 0)
+        with self.assertRaises(provider_limit.Waiting):
+            self.send()
+        self.assertEqual(self.http.call_count, 5)
+        queue(self.db, "status", "new", {"id": "91", "source": "fxembed"}, priority=FIRST_CAPTURE)
+        self.assertIsNone(jobs.claim(self.db, lane="source"))
+        moved = jobs.claim(self.db, lane="pool")
+        self.assertEqual((moved["priority"], moved["attempts"]), (FIRST_CAPTURE, 1))
+        self.assertIsNone(self.db.execute("SELECT 1 FROM public_target_holds").fetchone())
+        self.expire()
+        self._read_for(6, 200)
+        self.assertEqual(self.remaining(), 0)
+
+    def test_reader_incident_never_shortens_a_concurrent_explicit_limit(self):
+        self.enterContext(patch("worker.provider_limit._denials", provider_limit.DenialWindow()))
+        for uid in range(1, 5):
+            self._read_for(uid)
+        job = {"job_type": "timeline", "payload": {"source": "fxembed", "anchorUserId": "5"}}
+        with provider_limit.monitor(job), self.assertRaises(UpstreamError) as caught, provider_limit.Request(True) as req:
+            provider_limit._pause(600, None, provider_limit.OFFICIAL)
+            req.headers(403, {})
+            req.generic_forbidden = True
+            raise UpstreamError(403)
+        self.assertAlmostEqual(self.remaining(), 600, delta=2)
+        self.assertFalse(getattr(caught.exception, "limit_recorded", False))
+        self.assertEqual(caught.exception.status, 403)
+
+    def test_private_repeated_explicit_and_scattered_denials_never_close_a_reader(self):
+        self.enterContext(patch("worker.provider_limit._denials", provider_limit.DenialWindow()))
+        for uid in range(1, 8):
+            self._read_for(1)
+        for uid in range(2, 9):
+            self._read_for(uid, body={"reason": "blocked"})
+            self._read_for(uid, privateUid=str(uid))
+        for uid in range(9, 16):
+            self._read_for(uid, 200)
+            self._read_for(uid)
+        self.assertEqual(self.remaining(), 0)
+
+    def test_denial_window_is_bounded_by_time_reader_and_distinct_owner(self):
+        history = provider_limit.DenialWindow()
+        for uid in range(1, 5):
+            self.assertFalse(history.observe("a", str(uid), True, 1))
+            self.assertFalse(history.observe("b", str(uid), True, 1))
+        self.assertFalse(history.observe("a", "5", True, 32))
+        self.assertFalse(history.observe("b", "1", True, 20))
+        self.assertTrue(history.observe("b", "5", True, 20))
+        self.assertFalse(history.observe("b", "6", True, 21))
+
     def test_429_without_hint_stops_all_lanes_and_backs_off_only_once_per_probe(self):
         self.respond(429)
         for delay in (60, 120, 300, 300):

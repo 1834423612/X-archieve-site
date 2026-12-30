@@ -151,6 +151,50 @@ class RouteHealthTests(TestCase):
             sources.anchored_page("21", None, None)
         self.assertTrue(err.exception.retryable)
 
+    @patch("worker.pool_client.enabled", return_value=True)
+    def test_missing_media_during_feed_outage_hands_off_an_unverified_first_account(self, _):
+        from worker.crawl import enqueue
+        from worker.ingest import FIRST_CAPTURE
+
+        self.outage("replies", None)
+        self.outage("statuses", None)
+        enqueue(self.db, [("handle", "folio")])
+        self.transport.side_effect = UpstreamError(404)
+        job = jobs.claim(self.db, lane="source")
+        with self.assertRaises(sources.SourceError) as caught:
+            jobs.process(self.db, job)
+        jobs.handle_failure(self.db, job, caught.exception)
+        row = self.db.execute("SELECT attempts,run_after>now() AS waiting FROM jobs WHERE job_type='timeline'").fetchone()
+        self.assertEqual(row, {"attempts": 1, "waiting": True})
+        self.assertIsNone(jobs.claim(self.db, lane="source"))
+        self.assertIsNone(self.db.execute("SELECT 1 FROM remote_accounts").fetchone())
+        other = jobs.claim(self.db, lane="pool")
+        self.assertIsNotNone(other)
+        self.assertEqual((other["job_id"], other["priority"]), (job["job_id"], FIRST_CAPTURE))
+        self.assertFalse(other["payload"].get("byHandle"))
+
+    @patch("worker.pool_client.enabled", return_value=True)
+    def test_old_first_capture_needs_an_actual_missing_listing_during_a_local_outage(self, _):
+        from worker.crawl import enqueue
+
+        self.outage("statuses", None)
+        enqueue(self.db, [("handle", "folio")])
+        job = jobs.claim(self.db, lane="source")
+        jobs.release(self.db, job, "ready", 300, "invalid_response")
+        jobs.recover_scheduled_jobs(self.db)
+        self.assertIsNone(jobs.claim(self.db, lane="pool"))
+        self.db.execute("""INSERT INTO queue_job_sources(
+            job_id,source,requests,failed,limited,saved_pages,added,last_at,last_route,last_status,last_ok)
+            VALUES (%s,'official',3,3,0,0,0,clock_timestamp(),'media',404,false)""", (job["job_id"],))
+        jobs.recover_scheduled_jobs(self.db)
+        self.assertIsNone(jobs.claim(self.db, lane="source"))
+        other = jobs.claim(self.db, lane="pool")
+        self.assertIsNotNone(other)
+        self.assertEqual(other["attempts"], 1)
+        self.assertEqual(other["run_after"], self.db.execute(
+            "SELECT now()+interval '300 seconds' AS next"
+        ).fetchone()["next"])
+
     def test_yield_one_probe_then_back_off_if_still_unhealthy(self):
         self.outage()
         self.db.execute("update timeline_health set retry_at=now()-interval '1 second'")

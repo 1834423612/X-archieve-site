@@ -329,6 +329,47 @@ class PoolLane(TestCase):
         self.assertIsNone(jobs.claim(self.db,lane="pool"))
         self.assertNotIn("next", jobs.claim(self.db,lane="source")["payload"]["pool"])
 
+    def test_profile_and_first_pool_listing_bound_writer_lock_round_trips(self):
+        import tempfile
+
+        from psycopg import Pipeline
+
+        if not Pipeline.is_supported():
+            self.skipTest("libpq lacks pipelines")
+        enqueue(self.db, [("handle", "folio")])
+        self.transport.side_effect = [
+            {"user": {**AUTHOR, "statuses": 2}},
+            {"results": [POST], "poolPage": "p1." + "v" * 60},
+        ]
+        syncs = []
+        for _ in range(2):
+            task = self.take()
+            with tempfile.TemporaryFile() as log:
+                self.db.pgconn.trace(log.fileno())
+                try:
+                    with self.db.pipeline():
+                        self.run_lease(task)
+                finally:
+                    self.db.pgconn.untrace()
+                log.seek(0)
+                syncs.append(sum(b"\tReadyForQuery" in line or b"\tFlush" in line for line in log))
+        self.assertTrue(all(n <= 5 for n in syncs), syncs)
+        self.assertEqual(self.db.execute("SELECT head_ids FROM targets").fetchone()["head_ids"], ["10"])
+
+    def test_new_batch_saves_first_listing_before_loading_every_remaining_profile(self):
+        enqueue(self.db, [("handle", "folio"), ("handle", "spare"), ("handle", "other")])
+        self.db.execute("INSERT INTO provider_cooldowns VALUES ('fxembed',now()+interval '5 minutes')")
+        first = self.take()
+        self.transport.return_value = {"user": {**AUTHOR, "statuses": 2}}
+        self.run_lease(first)
+        next_page = self.take()
+        self.assertEqual(next_page["job_id"], first["job_id"])
+        self.transport.return_value = {"results": [POST], "poolPage": "p1." + "x" * 60}
+        self.run_lease(next_page)
+        self.assertIsNotNone(self.db.execute("SELECT 1 FROM posts WHERE post_id='10'").fetchone())
+        # Once a real page is saved, fresh accounts take the next slot.
+        self.assertNotEqual(self.take()["job_id"], first["job_id"])
+
     def test_pool_finishes_new_account_without_replaying_entire_list(self):
         enqueue(self.db, [("handle", "folio")])
         self.transport.side_effect = [

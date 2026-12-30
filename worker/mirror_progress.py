@@ -96,15 +96,19 @@ def post_stop_reason(payload):
     return "post_protected"
 
 
-def private_post(db, payload):
-    # Recheck before I/O and again under the writer fence. A primary worker
-    # may hold a conversation cursor that belongs to the anonymous host.
-    if payload.get("source") != "fxembed":
-        return False
+def post_access(db, payload):
+    # Recheck before I/O and again under the writer fence. Return the
+    # pending cursor so the lease and progress reads can travel with it.
     return db.execute(
-        "SELECT public_post_locked(%s,public_job_owner(%s)) AS locked",
-        (payload["id"], Jsonb(payload)),
-    ).fetchone()["locked"]
+        """SELECT CASE WHEN %s THEN public_post_locked(%s,public_job_owner(%s))
+                       ELSE false END AS locked,
+                  EXISTS (SELECT FROM exclusions WHERE post_id=%s) AS excluded""",
+        (payload.get("source") == "fxembed", payload["id"], Jsonb(payload), payload["id"]),
+    )
+
+
+def private_post(db, payload):
+    return payload.get("source") == "fxembed" and post_access(db, payload).fetchone()["locked"]
 
 
 def checkpoint(db, uid, route):
