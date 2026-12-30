@@ -136,20 +136,25 @@ def dispatch(db):
     )
 
 
-def allowed(db, payload, job_id):
+def target_read(db, payload):
+    """Issue this read alongside the page guard, never reuse it across HTTP."""
+    if payload.get("replyQueue") and not payload.get("replyRechecks") and payload.get("source") == "fxembed":
+        return db.execute(
+            """SELECT 1 FROM public_reply_targets
+               WHERE post_id=%s AND user_id=%s AND handle=%s""",
+            (payload.get("id"), payload.get("userId"), payload.get("replyHandle")),
+        )
+    return None
+
+
+def allowed(db, payload, job_id, *, check=None):
     if payload.get("replyRechecks"):
         return bool(limit() and public_recovery.still_public(db, job_id))
     if not payload.get("replyQueue"):
         return True
-    return bool(
-        limit()
-        and payload.get("source") == "fxembed"
-        and db.execute(
-            """SELECT 1 FROM public_reply_targets
-               WHERE post_id=%s AND user_id=%s AND handle=%s""",
-            (payload.get("id"), payload.get("userId"), payload.get("replyHandle")),
-        ).fetchone()
-    )
+    if not limit() or payload.get("source") != "fxembed":
+        return False
+    return (check if check is not None else target_read(db, payload)).fetchone() is not None
 
 
 def automatic(payload):

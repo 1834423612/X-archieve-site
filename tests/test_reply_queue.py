@@ -389,6 +389,25 @@ class ReplyQueueTest(TestCase):
         self.publish(row())
         self.assertFalse(self.children())
 
+    def test_reply_target_is_read_again_under_the_lease_after_io(self):
+        self.publish(row())
+        job = self.lease()
+
+        def delayed(*args, **kwargs):
+            self.db.execute("""UPDATE targets SET capture_policy=capture_policy||'{"comments":false}'::jsonb
+                               WHERE handle='reader'""")
+            return {
+                "status": row(),
+                "replies": [row("11", author="8", replying_to={"status": "10"})],
+            }
+
+        self.http.side_effect = delayed
+        with patch.object(reply_queue, "target_read", wraps=reply_queue.target_read) as checks:
+            jobs.process(self.db, job)
+        self.assertEqual(checks.call_count, 2)
+        self.assertFalse(self.db.execute("SELECT FROM posts WHERE post_id='11'").fetchone())
+        self.assertEqual(self.children()[0]["state"], "paused")
+
     def test_response_received_after_owner_lock_is_discarded(self):
         self.publish(row())
 

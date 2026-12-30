@@ -896,6 +896,7 @@ def _lock_page(db, j, *, conversation_scope=None, listing_items=None, target=Non
     current = progress = listing = None
     if j["job_type"] == "status":
         current = mirror_progress.post_access(db, j["payload"])
+        reply_check = reply_queue.target_read(db, j["payload"])
         if conversation_scope:
             progress = db.execute("SELECT * FROM source_progress WHERE scope=%s", (conversation_scope,))
     elif j["job_type"] == "timeline":
@@ -922,6 +923,8 @@ def _lock_page(db, j, *, conversation_scope=None, listing_items=None, target=Non
     if checkpoint_stopped(db, j, terminal=terminal):
         return True, None, None
     row = current.fetchone() if current is not None else None
+    if row and j["job_type"] == "status":
+        row["reply_allowed"] = reply_queue.allowed(db, j["payload"], j["job_id"], check=reply_check)
     if row and listing is not None:
         if row["capture_policy"] != target["capture_policy"] or row["user_id"] != target["user_id"]:
             # The fetch ran without a writer lock. Recheck against the locked
@@ -976,6 +979,7 @@ def collect_page(db, j, *, early_profile=False):
     progress_read = db.execute("SELECT * FROM source_progress WHERE scope=%s", (scope,))
     if mode == "status":
         access = mirror_progress.post_access(db, p)
+        reply_check = reply_queue.target_read(db, p)
     if mode == "timeline":
         tracked_read = db.execute(
             """SELECT t.user_id,t.capture_policy, r.user_id AS prior_uid FROM targets t
@@ -992,7 +996,7 @@ def collect_page(db, j, *, early_profile=False):
     if mode == "status" and access["locked"]:
         release(db, j, "paused", error=mirror_progress.post_stop_reason(p))
         return
-    if mode == "status" and not reply_queue.allowed(db, p, j["job_id"]):
+    if mode == "status" and not reply_queue.allowed(db, p, j["job_id"], check=reply_check):
         release(db, j, "paused", error="reply_scope_changed")
         return
     if mode == "status" and reply_queue.automatic(p) and p.get("replyCheck") == "root":
@@ -1243,7 +1247,7 @@ def collect_page(db, j, *, early_profile=False):
         release(db, j, "paused", error=mirror_progress.post_stop_reason(p))
         return
     if mode == "status" and (p.get("replyQueue") or p.get("replyRechecks") or p.get("checkpointOwner")):
-        if not reply_queue.allowed(db, p, j["job_id"]):
+        if not current["reply_allowed"]:
             release(db, j, "paused", error="reply_scope_changed")
             return
         expected_owner = p.get("checkpointOwner") or p.get("replyOwnerId", uid)
@@ -2712,6 +2716,21 @@ def _claim_job(lane, stopped, edge, allow_recovery):
     return job, variant
 
 
+@contextmanager
+def _page_pipeline(db):
+    if not Pipeline.is_supported():
+        bound_queue_transaction(db)
+        yield
+        return
+    with db.pipeline():
+        bound_queue_transaction(db)
+        yield
+        # Include COMMIT with the pending writes. Otherwise the archive-wide
+        # transaction lock stays held for another network round trip. This
+        # runs only after all page contexts (including pool_scope) succeed.
+        db.commit()
+
+
 def tick(*, lane="all", stopped=None, window=None, allow_recovery=True):
     job = failure = None
     edge = lane == "download" and edge_media.configured()
@@ -2731,14 +2750,11 @@ def tick(*, lane="all", stopped=None, window=None, allow_recovery=True):
                 with (
                     queue_metrics.track(job),
                     connect() as db,
-                    db.pipeline() if job.get("job_type") in ("timeline", "status") and Pipeline.is_supported()
-                    else nullcontext(),
+                    _page_pipeline(db) if job.get("job_type") in ("timeline", "status") else nullcontext(),
                     route_health.monitor(),
                     provider_limit.monitor(job),
                     pool_scope(job, db),
                 ):
-                    if job.get("job_type") in ("timeline", "status"):
-                        bound_queue_transaction(db)
                     if job.get("_poolLease") and job["job_type"] == "timeline":
                         process_mirror(db, job, pool=True)
                     elif job.get("_mirrorLease"):
@@ -2759,7 +2775,7 @@ def tick(*, lane="all", stopped=None, window=None, allow_recovery=True):
             # If persisting a real failure disconnects, retry its fenced write
             # after reconnecting (including any provider Retry-After).
             failure = exc
-            with connect() as db:
+            with connect() as db, _page_pipeline(db) if job.get("job_type") in ("timeline", "status") else nullcontext():
                 handle_failure(db, job, exc)
         else:
             if window:

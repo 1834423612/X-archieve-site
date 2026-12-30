@@ -128,13 +128,16 @@ def service_connections():
     url = dsn()
     tcp = _tcp_options(url)
     readers = source_workers() + pool_workers() + 1
+    # Share short quota-check slots above the original 37-reader budget.
+    # Always reserve one connection per worker plus HTTP and maintenance.
+    quota_checks = min(17, readers, 54 - readers)
     with ConnectionPool(
         url,
         kwargs={**_options, **(tcp or {})},
         min_size=3,
         # Reserve one per lane plus shared headroom for short quota checks.
         # Keep 12 more for HTTP, exports, heartbeats and maintenance.
-        max_size=12 + min(MAX_MEDIA_SESSIONS, lane_count()) + readers + min(17, readers),
+        max_size=12 + min(MAX_MEDIA_SESSIONS, lane_count()) + readers + quota_checks,
         max_idle=_IDLE_LIMIT,
         timeout=12,
         reconnect_timeout=15,

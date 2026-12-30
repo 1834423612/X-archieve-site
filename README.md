@@ -202,11 +202,11 @@ DATABASE_URL='postgresql://user:password@db.example.com:5432/archive?sslmode=ver
 
 单帖任务优先使用 FxEmbed 的 `/2/conversation/{id}`。会话第一页返回 404、服务错误或内容不可用时，可依次尝试 `/2/status/{id}` 和 `/status/{id}`。这些都是 FxEmbed 公开端点。后两者只能保存单帖。账号时间线的评论按独立低优先级队列补抓。也可手动提交单帖，已有快照可在帖子菜单更新。程序不读浏览器登录信息。
 
-[FxEmbed v2](https://docs.fxembed.com/api/introduction/#rate-limiting) 每个出口 IP 每分钟最多请求 1,000 次。示例用 `ARCHIVE_SOURCE_WORKERS=24` 同时处理至多 24 项公开任务，`ARCHIVE_FXEMBED_RPM=1000` 对全部线程合计生效，请求起始间隔至少 60 毫秒。共用出口的多个实例应分摊额度。未配置速率时沿用 `ARCHIVE_PAGE_INTERVAL`。自建匿名源独立使用 `ARCHIVE_MIRROR_INTERVAL=6`。上游要求等待时自动降速，同一作者按顺序处理，个人会话保持串行。
+[FxEmbed v2](https://docs.fxembed.com/api/introduction/#rate-limiting) 每个出口 IP 每分钟最多请求 1,000 次。示例用 `ARCHIVE_SOURCE_WORKERS=24` 同时处理至多 24 项公开任务，可按需调到 28 项。`ARCHIVE_FXEMBED_RPM=1000` 对全部线程合计生效，请求起始间隔至少 60 毫秒。共用出口的多个实例应分摊额度。未配置速率时沿用 `ARCHIVE_PAGE_INTERVAL`。自建匿名源独立使用 `ARCHIVE_MIRROR_INTERVAL=6`。上游要求等待时自动降速，同一作者按顺序处理，个人会话保持串行。
 
 抓取队列的「来源表现」按分钟显示堆叠柱。蓝色代表官方直连，绿色代表小号池，橙色代表自建镜像。各色柱段中的红色斜纹代表失败请求。悬停或点按某一分钟可查看各来源请求总数和失败数。
 
-[小号池](docs/fxembed-pool.md) 可单独设置并发和每分钟请求次数。确认 Worker 支持后，最多可设 `ARCHIVE_POOL_WORKERS=12` 和 `ARCHIVE_POOL_RPM=1500`。部署支持公开文章的号池版本后可设置 `ARCHIVE_POOL_ARTICLES=1`。开发模式修改项目 `.env` 中这些数值后，后端完成当前页再重载。生产环境修改后需重启后端。合并运行的后端按需建立数据库连接，公开 24 路、号池 12 路、媒体 18 路以上时连接池上限为 84。小型数据库或多实例部署请按可用连接数下调并发。
+[小号池](docs/fxembed-pool.md) 可单独设置并发和每分钟请求次数。确认 Worker 支持后，最多可设 `ARCHIVE_POOL_WORKERS=12` 和 `ARCHIVE_POOL_RPM=1500`。部署支持公开文章的号池版本后可设置 `ARCHIVE_POOL_ARTICLES=1`。开发模式修改项目 `.env` 中这些数值后，后端完成当前页再重载。生产环境修改后需重启后端。合并运行的后端按需建立数据库连接，公开 24 至 28 路、号池 12 路、媒体至少 18 路时，连接池上限均为 84。小型数据库或多实例部署请按可用连接数下调并发。
 
 会话按热度读取，只有新的有效翻页凭据才会继续翻页。受限回复有可核对的帖子 ID 和父帖关系时保留不可用占位。计数差额无法证明具体原因，也不会被当作真实回复保存。原帖或媒体不完整时保留补抓逻辑，下载失败的文件仍由媒体队列重试。
 

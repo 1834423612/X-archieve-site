@@ -4,14 +4,41 @@ import os
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from unittest import TestCase
+from unittest import TestCase, skipUnless
 from unittest.mock import patch
+
+import psycopg
 
 from worker import edge_media, ingest, jobs, media
 from worker.database import connect, service_connections
 
 
 class ParallelDownloads(TestCase):
+    @skipUnless(jobs.Pipeline.is_supported(), "requires libpq pipeline support")
+    def test_page_commit_releases_guard_and_rolls_back_failed_pipeline(self):
+        with connect() as db, connect() as reader:
+            db.execute("CREATE TEMP TABLE page_results (id integer PRIMARY KEY)")
+            db.commit()
+            # A completed page releases the writer before its session is returned.
+            with jobs._page_pipeline(db):
+                ingest.guard(db)
+                db.execute("INSERT INTO page_results VALUES (1)")
+            self.assertTrue(reader.execute(
+                "SELECT pg_try_advisory_xact_lock(%s) ok", (ingest.LOCK,)
+            ).fetchone()["ok"])
+            reader.rollback()
+            # A pending error aborts the *whole* transaction, including earlier statements.
+            with self.assertRaises(psycopg.errors.UniqueViolation), jobs._page_pipeline(db):
+                ingest.guard(db)
+                db.execute("INSERT INTO page_results VALUES (2)")
+                db.execute("INSERT INTO page_results VALUES (1)")
+            db.rollback()
+            with self.assertRaises(jobs.LostLease), jobs._page_pipeline(db):
+                db.execute("INSERT INTO page_results VALUES (3)")
+                raise jobs.LostLease()
+            db.rollback()
+            self.assertEqual(db.execute("SELECT id FROM page_results").fetchall(), [{"id": 1}])
+
     def test_high_concurrency_only_for_configured_worker_and_reserves_api_capacity(
         self,
     ):
@@ -30,6 +57,10 @@ class ParallelDownloads(TestCase):
             self.assertNotIn("archive", lanes)
             with service_connections() as pool:
                 self.assertEqual(pool.max_size, 78)
+            with patch.dict(os.environ, ARCHIVE_SOURCE_WORKERS="28", ARCHIVE_POOL_WORKERS="12"):
+                self.assertEqual(jobs.queue_lanes().count("source"), 28)
+                with service_connections() as pool:
+                    self.assertEqual(pool.max_size, 84)
             os.environ["ARCHIVE_MEDIA_WORKERS"] = "24"
             self.assertEqual(jobs.queue_lanes().count("download"), 24)
             os.environ["ARCHIVE_STORAGE"] = "local"
@@ -48,7 +79,7 @@ class ParallelDownloads(TestCase):
             self.assertEqual(jobs.queue_lanes(), ["archive", "export", "pool"])
             os.environ.update(ARCHIVE_SOURCE_WORKERS="123", ARCHIVE_POOL_WORKERS="87")
             self.assertEqual(
-                jobs.queue_lanes(), ["archive"] + ["source"] * 23 + ["export"] + ["pool"] * 12
+                jobs.queue_lanes(), ["archive"] + ["source"] * 27 + ["export"] + ["pool"] * 12
             )
             with connect() as db:
                 ingest.queue(db, "download", "shared-download", {})

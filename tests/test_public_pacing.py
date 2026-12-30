@@ -137,4 +137,4 @@ class PublicPacing(TestCase):
         self.assertEqual(lanes.count("download"), 2)
         self.assertEqual(lanes.count("export"), 1)
         with patch.dict(os.environ, {"ARCHIVE_SOURCE_WORKERS": "999"}):
-            self.assertEqual(jobs.queue_lanes().count("source"), 24)
+            self.assertEqual(jobs.queue_lanes().count("source"), 28)
