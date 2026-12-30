@@ -734,6 +734,8 @@ class PoolLane(TestCase):
             [{"results": []}],
             [{"results": [], "poolPage": ticket}, {"results": [], "poolPage": "p1." + "d" * 60}],
             [first, first],
+            [first, {"results": [POST]}],
+            [first, {"results": [], "poolPage": "p1." + "d" * 60}, {"results": [], "poolPage": ticket}],
             [first, {"results": [{**POST, "id": "8"}], "poolPage": ticket}],
             [{**first, "has_next_page": True}, {"results": [{**POST, "id": "2"}]}],
             [first, {"results": [{**POST, "id": "8"}], "has_next_page": True}],
@@ -1162,6 +1164,55 @@ class PoolLane(TestCase):
                     WHERE j.dedupe_key='head'""").fetchone(), {"state": "succeeded", "ticket": False,
                     "cursor": "issuer-only", "pages": 1, "coverage": "recent_scan", "done": True,
                     "head_ids": ["10","11"]})
+
+    def test_restored_replies_can_confirm_an_increment_after_a_reduced_previous_scan(self):
+        for previous in ("media_only", "posts_only"):
+            with self.subTest(previous=previous), self.db.transaction(force_rollback=True):
+                self.interrupted_recent(coverageCheck=previous, recheckPartial=False)
+                self.recent_page([10, 11], "x")
+                self.recent_page([12], "y")
+                self.assertIsNone(jobs.claim(self.db, lane="pool"))
+                self.assertEqual(self.db.execute("""SELECT j.state, p.state proof, p.cursor, p.pages,
+                    t.last_success IS NOT NULL done FROM jobs j CROSS JOIN source_progress p CROSS JOIN targets t
+                    WHERE j.dedupe_key='head'""").fetchone(), {"state": "succeeded", "proof": "recent_scan",
+                    "cursor": "issuer-only", "pages": 1, "done": True})
+
+    def test_partial_or_unconfirmed_recovery_does_not_remove_the_original_checkpoint(self):
+        for route, flags in (
+            ("replies", {"recheckPartial": True}),
+            ("replies", {}),
+            ("replies", {"coverageReview": {"source": "pool"}}),
+            ("replies", {"forceNext": "profile"}),
+            ("statuses", {}),
+        ):
+            with self.subTest(route=route, flags=flags), self.db.transaction(force_rollback=True):
+                self.interrupted_recent(route, coverageCheck="media_only", **flags)
+                self.recent_page([10, 11], "x")
+                self.recent_page([12], "y")
+                self.assertEqual(self.db.execute("""SELECT j.state, p.state proof, p.cursor, t.last_success
+                    FROM jobs j CROSS JOIN source_progress p CROSS JOIN targets t
+                    WHERE j.dedupe_key='head'""").fetchone(), {"state": "ready", "proof": "in_progress",
+                    "cursor": "issuer-only", "last_success": None})
+
+    def test_confirmed_recent_head_can_finish_at_a_verified_empty_tail(self):
+        for final in ("end", "two gaps", "resumed", "repeat", "cycle", "missing", "partial"):
+            with self.subTest(final=final), self.db.transaction(force_rollback=True):
+                self.interrupted_recent()
+                self.recent_page([10] if final == "missing" else [10, 11], "x")
+                if final == "end":
+                    self.recent_page([], "y", poolPage=None)
+                else:
+                    self.recent_page([], "y", **({"partial": True} if final == "partial" else {}))
+                    self.assertIsNone(self.db.execute("SELECT last_success FROM targets").fetchone()["last_success"])
+                    token = {"repeat": "y", "cycle": "x"}.get(final, "z")
+                    self.recent_page([12] if final == "resumed" else [], token)
+                completed = final in ("end", "two gaps", "resumed")
+                self.assertEqual(self.db.execute("""SELECT j.state, p.state proof, p.cursor, p.pages,
+                     t.last_success IS NOT NULL done FROM jobs j CROSS JOIN source_progress p CROSS JOIN targets t
+                     WHERE j.dedupe_key='head'""").fetchone(), {
+                     "state": "succeeded" if completed else "ready",
+                     "proof": "recent_scan" if completed else "in_progress",
+                     "cursor": "issuer-only", "pages": 1, "done": completed})
 
     def test_incremental_takeover_keeps_an_unconfirmed_checkpoint_and_parks_repeated_overlap(self):
         for case in ("unverified", "missing", "replayed", "moved", "wrong endpoint", "superseded", "partial"):

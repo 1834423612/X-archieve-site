@@ -99,24 +99,31 @@ def advance(saved, uid, route, items, token, added, budget, *, known_page=False)
     return state
 
 
-def recent_head(previous, current, items, token, anchors):
-    """Require an unbroken pool walk, all original events and a distinct second page."""
+def recent_head(previous, current, items, token, anchors, *, matched=False, terminal=False):
+    """Require an unbroken walk, all anchors, and a distinct page or corroborated end."""
     events = [r.get("eventId") or r["id"] for r in items if not r.get("_context")]
-    if not events or (token is not None and (not valid_ticket(token) or token == previous.get("next"))):
+    if token is not None and (not valid_ticket(token) or token == previous.get("next")):
         return None
     if not previous.get("pages"):
+        if not events:
+            return None
         head, remaining = events[:6], anchors
     elif (previous.get("recentHead") and previous.get("next")
           and previous.get("uid") == current["uid"] and previous.get("route") == current["route"]):
         # Two known pages can stop advance() too. A replay or an interrupted
         # page may never stand in for that second read, even on a new ticket.
-        if not current.get("next") and digest(sorted(set(events))) in previous.get("seen", []):
-            return None
         head, remaining = previous["recentHead"], previous["remaining"]
+        if not events:
+            # Once both readers found the same head, preserve proof over
+            # one gap. Only verified_tail can certify an empty last page.
+            if not matched or remaining or not previous.get("walkData"):
+                return None
+        elif not current.get("next") and digest(sorted(set(events))) in previous.get("seen", []):
+            return None
     else:
         return None
     missing = sorted(set(remaining) - set(events))
-    if not missing and current["pages"] >= 2:
+    if not missing and current["pages"] >= 2 and (events or terminal):
         return head
     if current.get("next"):
         current.update(recentHead=head, remaining=missing)
@@ -133,14 +140,21 @@ def verified_tail(previous, current, items, token):
     found = rows or previous.get("walkData", False)
     if current.get("next"):
         current["walkData"] = found
+        if not rows and found:
+            current["gapOrigin"] = digest(previous["next"])
         return False
     if not found:
         return False
+    if rows and token is None:
+        # A replay remains a replay if the response drops its next ticket.
+        events = {row.get("eventId") or row["id"] for row in items if not row.get("_context")}
+        return digest(sorted(events)) not in previous.get("seen", [])
     # As with the direct listing, allow a single gap. A replayed page or
     # ticket is not an end, even when the second response was empty.
     return token is None or (
         not rows and previous.get("empty") is True and valid_ticket(token)
         and valid_ticket(previous.get("next")) and token != previous.get("next")
+        and bool(previous.get("gapOrigin")) and digest(token) != previous["gapOrigin"]
     )
 
 

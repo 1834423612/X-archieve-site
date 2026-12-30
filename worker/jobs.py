@@ -1604,8 +1604,14 @@ def _matched_increment(payload, current, route):
         and payload.get("recent") and payload.get("matchedAnchors") and payload.get("anchors") == []
         and payload.get("listedStatuses") and payload.get("listingHeads", {}).get(route)
         and payload.get("userId") == payload.get("anchorUserId") == current["user_id"]
+        # coverageCheck records the *previous* run. Only a new, complete
+        # replies head from the issuer can supersede that reduced coverage.
+        and (not payload.get("coverageCheck") or (
+            route == "replies" and payload["coverageCheck"] in ("media_only", "posts_only")
+            and payload.get("recheckPartial") is False
+        ))
         and not any(payload.get(k) for k in ("backlog", "recoveryRoute", "publicReview", "anchorPostId",
-                                              "recheckPartial", "coverageReview", "coverageCheck",
+                                              "recheckPartial", "coverageReview",
                                               "coverageFollowup", "byHandle", "forceNext"))
     )
 
@@ -1666,10 +1672,13 @@ def _first_pool_listing(db, job, payload, uid, route, items, token, saved, previ
         if (route not in ("replies", "statuses") or route != payload.get("headRoute")
                 or payload.get("userId") != uid or payload.get("anchorUserId") != uid
                 or not anchors or payload.get("listingHeads", {}).get(route) != anchors
-                or any(payload.get(k) for k in ("recoveryRoute", "coverageCheck", "coverageReview",
+                or (payload.get("coverageCheck") and not matched)
+                or any(payload.get(k) for k in ("recoveryRoute", "coverageReview",
                                                  "coverageFollowup", "byHandle", "forceNext"))):
             return False
-        head_ids = pool_transfer.recent_head(previous, saved, items, token, anchors)
+        head_ids = pool_transfer.recent_head(
+            previous, saved, items, token, anchors, matched=matched, terminal=terminal,
+        )
         if matched and saved.get("recentHead"):
             saved["matchedHead"] = anchors
         # _lock_page already holds this target. A stale profile still needs
