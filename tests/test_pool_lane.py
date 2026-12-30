@@ -1400,6 +1400,38 @@ class PoolLane(TestCase):
         self.db.execute("""INSERT INTO timeline_health(source,route,pagination,retry_at)
                         VALUES ('official',%s,true,now()+interval '1 hour')""", (route,))
 
+    def reply_head_with_context(self, parents, *, partial=False):
+        self.interrupted_recent()
+        self.transport.return_value = {
+            "results": [*parents, {**POST, "replying_to": {"status": "8"}}, {**POST, "id": "11"}],
+            "poolPage": "p1." + "a" * 66, "partial": partial,
+        }
+        self.run_lease(self.take())
+        self.recent_page([12], "b")
+        # Neither a parent nor a bystander can create an author or an event.
+        self.assertIsNone(self.db.execute("SELECT FROM users WHERE user_id<>'9'").fetchone())
+        self.assertIsNone(self.db.execute("SELECT FROM posts WHERE post_id IN ('7','8')").fetchone())
+        return self.db.execute("""SELECT j.state, p.cursor, p.state coverage FROM jobs j
+                                  CROSS JOIN source_progress p WHERE j.dedupe_key='head'""").fetchone()
+
+    def test_public_parents_can_explain_filtered_rows_without_entering_the_archive(self):
+        parent = {**POST, "id": "8", "author": {"id": "88"}, "replying_to_status": "7"}
+        root = {**POST, "id": "7", "author": {"id": "77"}}
+        self.assertEqual(self.reply_head_with_context([root, parent]),
+                         {"state": "succeeded", "cursor": "issuer-only", "coverage": "recent_scan"})
+
+    def test_unrelated_or_ambiguous_rows_never_certify_a_filtered_page(self):
+        parent = {**POST, "id": "8", "author": {"id": "88"}}
+        for extras, partial in (
+            ([parent, {**parent, "id": "7"}], False), ([parent, parent], False),
+            ([{**parent, "reposted_by": {"id": "13"}}], False), ([parent], True),
+            ([{**parent, "replying_to_status": "8"}], False), ([{**parent, "author": {}}], False),
+            ([{**parent, "type": "user_card"}], False),
+        ):
+            with self.subTest(extras=extras, partial=partial), self.db.transaction(force_rollback=True):
+                self.assertEqual(self.reply_head_with_context(extras, partial=partial),
+                                 {"state": "ready", "cursor": "issuer-only", "coverage": "in_progress"})
+
     def test_verified_peer_stops_at_an_already_matched_incremental_boundary(self):
         for route in ("replies", "statuses"):
             with self.subTest(route=route), self.db.transaction(force_rollback=True):

@@ -1510,6 +1510,45 @@ def _pool_rows(data, target):
     return rows
 
 
+def _only_reply_parents(results, owned):
+    """Explain omissions from a flat replies page without accepting foreign posts."""
+    # _pool_rows returns original references. A copied ID, recommendation or
+    # malformed repost must not be mistaken for an ancestor of an owned reply.
+    kept = {id(row) for row in owned}
+    links = {}
+    for row in results:
+        if not isinstance(row, dict):
+            return False
+        pid = row.get("id")
+        if not isinstance(pid, str) or not re.fullmatch(r"[1-9][0-9]{0,31}", pid) or pid in links:
+            return False
+        repost = any(row.get(key) is not None for key in ("reposted_by", "reposted_status", "retweeted_tweet"))
+        if id(row) not in kept:
+            author = row.get("author")
+            if (repost or not isinstance(author, dict) or not isinstance(author.get("id"), str)
+                    or not re.fullmatch(r"[1-9][0-9]{0,31}", author["id"])
+                    or is_recommendation(row) or is_recommendation(author) or _notice(row)
+                    or row.get("type") not in (None, "tweet", "status")):
+                return False
+        parent = None if repost else reply_parent(row)
+        if parent is not None and not isinstance(parent, str):
+            return False
+        links[pid] = parent
+    # A thread may be out of order or share ancestors. Visit each ID once,
+    # rejecting cycles and any row not reachable from a target event.
+    visited = set()
+    for item in owned:
+        current = item["id"]
+        path = set()
+        while current in links and current not in visited:
+            if current in path:
+                return False
+            path.add(current)
+            current = links[current]
+        visited.update(path)
+    return len(visited) == len(links)
+
+
 def review_pool_head(uid):
     """One optional listing. The standalone pool lane alone can own its ticket."""
     if _pool_mode.get() != "optional" or _pool_recorder.get() is _POOL_SPENT:
@@ -1583,8 +1622,10 @@ def fetch_page(
             if listing_info is not None:
                 # A legacy raw cursor, filtering or a partial response cannot
                 # certify the end of an independently paged account.
-                listing_info["verified"] = len(rows) == len(data["results"]) and not any(
-                    data.get(k) for k in ("partial", "cursor", "next_cursor", "has_next_page")
+                complete = not any(data.get(k) for k in ("partial", "cursor", "next_cursor", "has_next_page"))
+                listing_info["verified"] = complete and (
+                    len(rows) == len(data["results"])
+                    or (profile == "replies" and _only_reply_parents(data["results"], rows))
                 )
             if next_cursor is not None and not pool_client.valid_ticket(next_cursor):
                 raise SourceError("Invalid pool response ticket", "invalid_cursor", retryable=True)
