@@ -69,6 +69,57 @@ class EdgeQueue(TestCase):
         self.s3.head_object.assert_called_once_with(Bucket=CONFIG["R2_BUCKET"], Key=replica["location_key"])
         self.assertEqual(self.conn.execute("SELECT count(*) n FROM jobs WHERE state='succeeded'").fetchone()["n"], 3)
 
+    def test_publish_and_reuse_have_bounded_remote_database_round_trips(self):
+        if not media.Pipeline.is_supported():
+            self.skipTest("libpq lacks pipelines")
+        samples = []
+        for _ in range(3):
+            variant = media.variant_info(self.conn, self.job["media_variant_id"])
+            with tempfile.TemporaryFile() as log:
+                self.conn.pgconn.trace(log.fileno())
+                try:
+                    jobs._edge_download(self.db, self.job, variant)
+                finally:
+                    self.conn.pgconn.untrace()
+                log.seek(0)
+                samples.append(sum(b"\tReadyForQuery" in line or b"\tFlush" in line for line in log))
+            self.job = jobs.claim(self.conn, lane="download")
+        self.assertIsNone(self.job)
+        self.assertEqual(self.conn.execute(
+            "SELECT count(*) n FROM media_variants WHERE state='verified'"
+        ).fetchone()["n"], 3)
+        self.assertLessEqual(samples[0], 11, samples)
+        self.assertLessEqual(max(samples[1:]), 5, samples)
+
+    def test_post_rule_added_during_upload_does_not_block_the_same_profile_bytes(self):
+        def moderate(action, body):
+            if action == "publish":
+                self.conn.execute("INSERT INTO media_rules VALUES ('89000',%s) ON CONFLICT DO NOTHING", (SHA,))
+            return self.edge(action, body)
+
+        self.request.side_effect = moderate
+        for _ in range(3):
+            jobs.process(self.db, self.job)
+            self.job = jobs.claim(self.conn, lane="download")
+        variants = self.conn.execute(
+            """SELECT s.post_version_id IS NULL AS profile,v.state,v.object_sha256
+               FROM media_variants v JOIN media_slots s USING(slot_id) ORDER BY profile"""
+        ).fetchall()
+        self.assertEqual(variants[0], {"profile": False, "state": "not_selected", "object_sha256": None})
+        self.assertEqual(variants[1:], [{"profile": True, "state": "verified", "object_sha256": SHA}] * 2)
+
+    def test_lease_lost_during_publish_cannot_finish_or_attach(self):
+        def replace(action, body):
+            if action == "publish":
+                self.conn.execute("UPDATE jobs SET lease_owner='other' WHERE job_id=%s", (self.job["job_id"],))
+            return self.edge(action, body)
+
+        self.request.side_effect = replace
+        with self.assertRaises(jobs.LostLease):
+            jobs.process(self.db, self.job)
+        self.assertFalse(self.conn.execute("SELECT FROM media_variants WHERE state='verified'").fetchone())
+        self.assertFalse(self.conn.execute("SELECT FROM jobs WHERE state='succeeded'").fetchone())
+
     def test_replaced_source_or_lost_lease_cannot_be_activated(self):
         def replace(action, body):
             if action == "publish":

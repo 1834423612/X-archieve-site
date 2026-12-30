@@ -1860,9 +1860,11 @@ def _edge_download(db, job, variant):
     vid = job["media_variant_id"]
 
     def check(conn):
-        fence(conn, job)
+        # Queue the two reads in lock order. No write is issued until both
+        # the current lease and the exact variant have been checked.
+        lease = _lease_check(conn, job)
         current = variant_info(conn, vid)
-        if (not current or current["state"] not in ("queued", "failed", "downloading", "stored")
+        if (not lease.fetchone() or not current or current["state"] not in ("queued", "failed", "downloading", "stored")
                 or any(current[k] != variant[k] for k in (
                     "source_url", "source_url_observed_at", "response_id", "media_kind", "slot_id",
                 ))):

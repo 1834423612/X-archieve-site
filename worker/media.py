@@ -268,18 +268,29 @@ def variant_info(db, vid):
     ).fetchone()
 
 
+def _attachment(db, vid, sha):
+    # Read selection rules and the previous digest in one snapshot under
+    # the publication guard. Rules on posts never apply to profile images.
+    return db.execute(
+        """SELECT v.object_sha256,EXISTS (
+                 SELECT FROM media_rules m WHERE m.user_id=p.author_user_id AND m.sha256=%s
+           ) AS blocked
+           FROM media_variants v JOIN media_slots s USING(slot_id)
+           LEFT JOIN post_versions pv ON pv.version_id=s.post_version_id
+           LEFT JOIN posts p ON p.post_id=pv.post_id
+           WHERE v.variant_id=%s AND NOT EXISTS (SELECT FROM exclusions WHERE post_id=p.post_id)""",
+        (sha, vid),
+    ).fetchone()
+
+
 def attach(db, vid, sha, restore_verified=False):
-    data = variant_info(db, vid)
+    return _attach(db, vid, sha, restore_verified, _attachment(db, vid, sha))
+
+
+def _attach(db, vid, sha, restore_verified, data):
     if not data:
         return False
-    blocked = (
-        not restore_verified
-        and data["post_id"]
-        and db.execute(
-            "SELECT 1 FROM media_rules WHERE user_id=%s AND sha256=%s",
-            (data["author_user_id"], sha),
-        ).fetchone()
-    )
+    blocked = not restore_verified and data["blocked"]
     if blocked:
         db.execute(
             """UPDATE media_variants SET state='not_selected',required_for_slot=false,
@@ -300,18 +311,20 @@ def attach(db, vid, sha, restore_verified=False):
 
 def plan_upload(db, vid, sha, size, mime, restore_verified=False):
     guard(db)
-    return _plan_upload(db, vid, sha, size, mime, restore_verified)
+    replica, fresh, _ = _plan_upload(db, vid, sha, size, mime, restore_verified)
+    return replica, fresh
 
 
 def _plan_upload(db, vid, sha, size, mime, restore_verified):
-    if not variant_info(db, vid):
-        return None, False
-    existing = db.execute(
+    replicas = db.execute(
         "SELECT * FROM object_replicas WHERE object_sha256=%s AND state='verified' AND NOT retired LIMIT 1",
         (sha,),
-    ).fetchone()
-    if existing:
-        return (existing if attach(db, vid, sha, restore_verified) else None), False
+    )
+    data = _attachment(db, vid, sha)
+    if not data:
+        return None, False, None
+    if existing := replicas.fetchone():
+        return (existing if _attach(db, vid, sha, restore_verified, data) else None), False, None
     backend = os.getenv("ARCHIVE_STORAGE", "local")
     if backend not in ("local", "r2"):
         raise ValueError("Unsupported storage backend")
@@ -323,10 +336,13 @@ def _plan_upload(db, vid, sha, size, mime, restore_verified):
     key = f"objects/{sha[:2]}/{sha}/{uuid.uuid4().hex}"
     row = db.execute(
         """INSERT INTO object_replicas(object_sha256,backend,storage_name,location_key)
-                      VALUES (%s,%s,%s,%s) RETURNING *""",
+                      VALUES (%s,%s,%s,%s) RETURNING *, (SELECT identity FROM archive_identity) AS intent_identity""",
         (sha, backend, storage, key),
     ).fetchone()
-    return row, True
+    # Resolve the local crash journal's namespace with the reservation.
+    # It never goes to the transport, and never outlives this transaction.
+    identity = row.pop("intent_identity")
+    return row, True, identity
 
 
 def finish_upload(db, vid, r, restore_verified=False):
@@ -335,12 +351,14 @@ def finish_upload(db, vid, r, restore_verified=False):
 
 
 def _finish_upload(db, vid, r, restore_verified):
-    other = db.execute(
+    replicas = db.execute(
         """SELECT replica_id FROM object_replicas WHERE object_sha256=%s AND state='verified'
                         AND NOT retired AND replica_id<>%s LIMIT 1""",
         (r["object_sha256"], r["replica_id"]),
-    ).fetchone()
+    )
+    # Never reuse the pre-PUT policy snapshot after the lock was released.
     keep = attach(db, vid, r["object_sha256"], restore_verified)
+    other = replicas.fetchone()
     # put() has already read the bytes back and verified their digest. Even
     # a losing upload consumes storage until GC removes that exact key.
     retire = other is not None or not keep
@@ -356,13 +374,14 @@ def _finish_upload(db, vid, r, restore_verified):
     return r["replica_id"]
 
 
-def intent_dir(db):
-    identity = db.execute("SELECT identity FROM archive_identity").fetchone()["identity"]
+def intent_dir(db, identity=None):
+    if identity is None:
+        identity = db.execute("SELECT identity FROM archive_identity").fetchone()["identity"]
     return Path(os.getenv("ARCHIVE_INTENT_DIR", ROOT / ".state" / "transfers")) / str(identity)
 
 
-def record_intent(db, r):
-    root = intent_dir(db)
+def record_intent(db, r, *, identity=None):
+    root = intent_dir(db, identity)
     root.mkdir(mode=0o700, exist_ok=True, parents=True)
     name = r["location_key"].split("/")[-1]
     # Stage the record and fsync the directory before the first external write.
@@ -441,12 +460,12 @@ def publish_inspected(
                source_content_type=%s WHERE variant_id=%s""",
             (width, height, duration, codec, mime, vid),
         )
-        r, fresh = _plan_upload(db, vid, sha, size, mime, restore_verified)
+        r, fresh, identity = _plan_upload(db, vid, sha, size, mime, restore_verified)
         if not fresh:
             if complete_job:
                 complete_job(db)
             return r["replica_id"] if r else None
-        intent = record_intent(db, r)
+        intent = record_intent(db, r, identity=identity)
         if durable:
             db.execute("SELECT pg_advisory_lock(735399402,hashtext(%s))", (r["location_key"],))
     if durable:
