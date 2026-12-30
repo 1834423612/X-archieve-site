@@ -192,7 +192,7 @@ def private():
 
 
 @contextlib.contextmanager
-def reader_connection():
+def reader_connection(*, owner=None, profile=False):
     # Commit (or roll back) at the handler boundary, before any streaming.
     with request.environ.pop("xarchive.reader_stack", contextlib.ExitStack()) as stack:
         db = request.environ.pop("xarchive.reader_db", None)
@@ -201,7 +201,7 @@ def reader_connection():
         if g.member:
             membership.scope(db, g.member)
             if request.endpoint in {"feed", "account", "all_accounts", "detail"}:
-                db = scoped_reads.Reader(db)
+                db = scoped_reads.Reader(db, owner=owner, profile=profile)
         yield db
 
 
@@ -255,7 +255,7 @@ def health():
 
 @app.get("/api/feed")
 def feed():
-    with reader_connection() as db:
+    with reader_connection(owner=request.args.get("owner")) as db:
         return reader.feed(db, request.args, viewer=g.site_user["id"] if g.site_user else None)
 
 
@@ -274,7 +274,7 @@ def all_accounts():
 
 @app.get("/api/accounts/<uid>")
 def account(uid):
-    with reader_connection() as db:
+    with reader_connection(owner=uid, profile=True) as db:
         result = reader.accounts(db, uid)
         return {"account": result} if result else abort(404)
 

@@ -247,6 +247,40 @@ class Membership(TestCase):
         self.assertEqual(self.client.get("/api/feed", query_string=args).json["posts"], [])
         self.assertEqual(self.client.get("/api/feed?kind=original&owner=88").json["total"], 0)
 
+    def test_member_owner_queries_limit_the_working_set_without_losing_related_grants(self):
+        from worker import membership, reader, scoped_reads
+
+        ingest_page(self.db, {"posts": [
+            {"id": "7084", "author": {"id": "90", "handle": "delta"}, "text": "shared",
+             "owner": {"id": "88", "handle": "alpha"}, "kind": "repost", "eventId": "7085"},
+            {"id": "7086", "author": {"id": "88", "handle": "alpha"}, "text": "in reply", "replyTo": "7083"},
+            {"id": "7087", "author": {"id": "89", "handle": "omega"}, "text": "unrelated"},
+        ]})
+        self.db.execute("""INSERT INTO site_links(owner_id,kind,target,x_uid)
+            VALUES (%s,'handle','alpha','88'),(%s,'handle','omega','89')""", (self.members["alice"]["id"],) * 2)
+        membership.scope(self.db, self.members["alice"])
+        entire = scoped_reads.Reader(self.db)
+        feed = scoped_reads.Reader(self.db, owner="88")
+        header = scoped_reads.Reader(self.db, owner="90", profile=True)
+        self.assertNotIn("7087", {r["post_id"] for r in feed.execute("SELECT post_id FROM posts")})
+        self.assertEqual({r["owner_user_id"] for r in feed.execute("SELECT owner_user_id FROM timeline_events")}, {"88"})
+        self.assertEqual(reader.accounts(header, "90"), reader.accounts(entire, "90"))
+        self.assertIsNotNone(reader.accounts(header, "90"))
+        args = {"owner": "88", "limit": "12"}
+        rows = reader.feed(feed, args)
+        self.assertEqual(rows, reader.feed(entire, args))
+        by_id = {p["id"]: p for p in rows["posts"]}
+        self.assertEqual(by_id["7081"]["quote"]["author"]["id"], "89")
+        self.assertEqual(by_id["7086"]["parentAuthor"]["id"], "89")
+        self.assertEqual(by_id["7084"]["author"]["id"], "90")
+        self.db.execute("DELETE FROM xarchive.site_links WHERE x_uid='89'")
+        limited = reader.feed(feed, args)
+        self.assertEqual(limited, reader.feed(entire, args))
+        self.assertFalse(any(row.get("quote") or row.get("parentAuthor") for row in limited["posts"]))
+        self.db.execute("DELETE FROM xarchive.site_links WHERE x_uid='88'")
+        self.assertIsNone(reader.accounts(header, "90"))
+        self.assertEqual(reader.feed(feed, args)["posts"], [])
+
     def test_default_deny_and_capture_permissions(self):
         self.use(None)
         self.assertEqual(self.client.get("/api/feed").status_code, 401)
