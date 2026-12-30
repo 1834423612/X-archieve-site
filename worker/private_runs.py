@@ -8,9 +8,9 @@ import time
 import psycopg
 from flask import Blueprint
 
+from . import capture_plan, supervisor
 from . import private_fx as fx
 from . import private_routing as routing
-from . import supervisor
 from .ingest import guard
 from .source_policy import access_refused, can_switch, private_retry_stop
 
@@ -436,7 +436,7 @@ def _request(run, prepared):
         _advance(
             db, run, payload, response, uid, more, count,
             reposts=run["include_reposts"] and policy.get("repost", True),
-            restart=policy != target.get("capturePolicy", {}),
+            restart=capture_plan.content_changed(policy, target.get("capturePolicy", {})),
         )
 
     try:

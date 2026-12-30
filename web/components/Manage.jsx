@@ -538,10 +538,10 @@ export function Manage({ status, refresh }) {
                     href={t.author?.id ? "/authors/" + t.author.id : null}
                   >
                     <small>{providerName(t.source)}</small>
-                    <CaptureSettings target={t} compact />
+                    <CaptureSettings target={t} refresh={refresh} compact />
                   </AuthorIdentity>
                   <span className="shrink-0 text-xs text-secondary">
-                    {textState(t.state)}
+                    {t.state === "waiting" && t.capturePolicy?.scheduled === false ? "单次同步" : textState(t.state)}
                   </span>
                 </li>
               ))}

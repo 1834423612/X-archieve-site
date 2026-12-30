@@ -318,6 +318,31 @@ test("单源批量提交也立即排队，保留分页上限和同步频率", as
   await expect(main).not.toContainText("双源");
 });
 
+test("已完成的单次同步不显示下次时间或来源冷却，改回定时同步保留范围", async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 685 });
+  const later = "2099-01-01T00:00:00Z";
+  const main = await openCrawl(page, false, [], {
+    poolEnabled: true, providerCoolingUntil: later, poolCoolingUntil: later,
+    targets: [{
+      handle: "solo", source: "fxembed", state: "waiting",
+      capturePolicy: { scheduled: false, reply: false },
+      nextSync: later, lastSuccess: "2026-12-01T01:00:00Z",
+    }],
+  });
+  await main.getByRole("button", { name: "账号", exact: true }).click();
+  const target = main.locator('[data-reading-item="crawl-account-solo"]');
+  await expect(target).toContainText("单次同步");
+  await expect(target).not.toContainText(/限流|下次同步|暂停同步/);
+  await expect(target.getByRole("button", { name: "立即同步" })).toBeEnabled();
+  await target.getByRole("button", { name: "抓取设置 @solo" }).click();
+  const dialog = page.getByRole("dialog", { name: "抓取设置 @solo" });
+  await expect(dialog.getByRole("button", { name: "仅同步这一次" })).toHaveAttribute("aria-pressed", "true");
+  await dialog.getByRole("button", { name: "定时同步" }).click();
+  const save = page.waitForRequest("**/api/targets/solo/policy");
+  await dialog.getByRole("button", { name: "保存", exact: true }).click();
+  expect((await save).postDataJSON()).toEqual({ strategy: { scheduled: true, reply: false } });
+});
+
 test("只为可接手的任务显示共享来源，单源冷却保留账号同步入口", async ({ page }) => {
   await page.setViewportSize({ width: 320, height: 760 });
   const first = "2099-01-01T00:00:00Z";

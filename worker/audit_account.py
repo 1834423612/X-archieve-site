@@ -157,7 +157,8 @@ def media_inventory(db, uid):
 def audit_account(db, name):
     name = handle(name.removeprefix("@")).lower()
     target = db.execute(
-        """SELECT user_id AS id,state,source,last_success AS "lastSuccess",next_sync AS "nextSync"
+        """SELECT user_id AS id,state,source,last_success AS "lastSuccess",
+                  CASE WHEN capture_policy->>'scheduled' IS DISTINCT FROM 'false' THEN next_sync END AS "nextSync"
            FROM targets WHERE handle=%s""",
         (name,),
     ).fetchone()

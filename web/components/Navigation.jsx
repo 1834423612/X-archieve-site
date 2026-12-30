@@ -655,7 +655,7 @@ export function Composer({ modal = false, embedded = false, done }) {
           <p className="flex gap-1.5 border-b border-line py-2 text-[13px] text-secondary">
             <Icon icon="lucide:lock-keyhole" size={16} />
             {admin
-              ? "每行一项。提交账号或主页链接会加入定期同步，提交帖子链接不会。"
+              ? "每行一项。账号可选择定时或单次同步，帖子只抓取一次。"
               : "每行一项。已有内容会关联到你的归档，其余内容等待抓取。"}
           </p>
         )}

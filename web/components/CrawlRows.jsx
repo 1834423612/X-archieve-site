@@ -32,6 +32,7 @@ const states = {
   dead_letter: "重试已用尽",
   succeeded: "已完成",
   waiting: "等待同步",
+  once: "单次同步",
   syncing: "已安排同步",
   disabled: "已暂停",
   suspended: "原站已停用",
@@ -968,11 +969,14 @@ export function TargetRow({
   const suspended = target.remoteState === "suspended";
   const disabled = target.state === "disabled";
   const failed = ["paused", "dead_letter"].includes(target.state);
-  const pending = ["waiting", "ready"].includes(target.state);
+  const once = target.capturePolicy?.scheduled === false;
+  const idle = once && target.state === "waiting";
+  const pending = !idle && ["waiting", "ready"].includes(target.state);
   const now = Date.now();
   const limited =
     !disabled &&
     !failed &&
+    !idle &&
     target.source === "fxembed" &&
     Date.parse(providerUntil) > now;
   const next = latest(
@@ -988,13 +992,13 @@ export function TargetRow({
         href={authorHref(target.author)}
         trailing={
           <State
-            value={suspended ? "suspended" : limited ? "limited" : target.state}
+            value={suspended ? "suspended" : idle ? "once" : limited ? "limited" : target.state}
           />
         }
       >
         <LoginFlag open={openPrivate} />
         <p>
-          {providerName(target.source)} ·{" "}
+          {providerName(target.source)}{once && !idle && " · 仅同步这一次"} ·{" "}
           {target.lastSuccess
             ? "上次同步 " + dateLabel(target.lastSuccess, true)
             : target.headSaved
@@ -1011,9 +1015,15 @@ export function TargetRow({
         {suspended ? (
           <p>已停止抓取，仍可查看归档。</p>
         ) : disabled ? (
-          <p>已停止定时检查新帖，恢复同步后继续。</p>
+          <p>{once ? "本次同步已暂停，恢复后继续。" : "已停止定时检查新帖，恢复同步后继续。"}</p>
         ) : failed ? (
           <p>上次同步中断，请查看待处理任务。</p>
+        ) : idle ? (
+          <p>
+            {target.historyJobs > 0
+              ? "正在继续本次抓取，结束后不会定时更新。"
+              : "不会定时更新。点击立即同步可再抓取一次。"}
+          </p>
         ) : limited ? (
           <p>
             额度恢复后自动继续，最早 <RunTime value={next} />
@@ -1044,18 +1054,20 @@ export function TargetRow({
                   立即同步
                 </button>
               )}
-              <button
-                className={button}
-                disabled={busy}
-                onClick={() =>
-                  act(
-                    prefix + (disabled ? "resume" : "pause"),
-                    disabled ? "已恢复定时同步。" : "已暂停定时同步。",
-                  )
-                }
-              >
-                {disabled ? "恢复同步" : "暂停同步"}
-              </button>
+              {(!idle || target.historyJobs > 0) && (
+                <button
+                  className={button}
+                  disabled={busy}
+                  onClick={() =>
+                    act(
+                      prefix + (disabled ? "resume" : "pause"),
+                      (disabled ? "已恢复" : "已暂停") + (once ? "本次同步。" : "定时同步。"),
+                    )
+                  }
+                >
+                  {disabled ? "恢复同步" : "暂停同步"}
+                </button>
+              )}
             </>
           )}
         </div>}

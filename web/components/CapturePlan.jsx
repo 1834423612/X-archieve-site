@@ -14,6 +14,34 @@ const fields = {
   comments: "评论",
 };
 
+function SyncFrequency({ scheduled, disabled, onChange }) {
+  return (
+    <div
+      role="group"
+      aria-label="同步频率"
+      className="col-span-full flex min-w-0 flex-wrap items-center justify-between gap-x-2 gap-y-1 py-1.5"
+    >
+      <span className="text-[13px] font-medium text-secondary">
+        {scheduled === null ? "频率不一" : "同步频率"}
+      </span>
+      <div className="inline-flex max-w-full items-center gap-0.5 rounded-full bg-surface p-0.5 ring-1 ring-line">
+        {[true, false].map((value) => (
+          <button
+            key={String(value)}
+            type="button"
+            className="min-h-9 rounded-full px-3 text-[13px] font-medium text-secondary hover:bg-content/5 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent disabled:opacity-45 aria-pressed:bg-content aria-pressed:font-bold aria-pressed:text-canvas aria-pressed:hover:bg-content transition-transform pointer-coarse:min-h-10"
+            aria-pressed={scheduled === value}
+            disabled={disabled}
+            onClick={() => onChange(value)}
+          >
+            {value ? "定时同步" : "仅同步这一次"}
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+}
+
 function entry(line, i) {
   let handle = line.trim().replace(/^@/, "");
   let post;
@@ -105,9 +133,21 @@ export function CapturePlan({ rows, busy, onConfirm, cancel }) {
     });
   }
   const selected = unique.filter((row) => enabled(row, "selected"));
+  const accounts = selected.filter((row) => !row.post);
   const custom = selected.some((row) =>
-    Object.keys(fields).some((key) => !enabled(row, key)),
+    !enabled(row, "scheduled") || Object.keys(fields).some((key) => !enabled(row, key)),
   );
+  function frequency(row) {
+    const list = row ? [row] : accounts;
+    const timed = list.filter((item) => enabled(item, "scheduled")).length;
+    return (
+      <SyncFrequency
+        scheduled={timed && timed < list.length ? null : timed === list.length}
+        disabled={busy || !list.length || (row && !enabled(row, "selected"))}
+        onChange={(value) => change(list, "scheduled", value)}
+      />
+    );
+  }
   const invalid = selected.find(
     (row) =>
       !row.post &&
@@ -233,7 +273,7 @@ export function CapturePlan({ rows, busy, onConfirm, cancel }) {
     const chosen = rows.filter((r) => enabled(r, "selected"));
     const strategies = chosen.map((row) =>
       Object.fromEntries(
-        Object.keys(fields)
+        [...Object.keys(fields), ...(row.post ? [] : ["scheduled"])]
           .filter((key) => !enabled(row, key))
           .map((key) => [key, false]),
       ),
@@ -284,9 +324,10 @@ export function CapturePlan({ rows, busy, onConfirm, cancel }) {
             </button>
           </div>
           {controls(null)}
+          {unique.filter((item) => !item.post).length > 1 && frequency()}
         </div>
       )}
-      <div className="max-h-[42dvh] divide-y divide-line overflow-y-auto overscroll-contain border-y border-line">
+      <div className="max-h-[clamp(10rem,calc(100dvh-28rem),42dvh)] divide-y divide-line overflow-y-auto overscroll-contain border-y border-line">
         {unique.map((row) => {
           const author = authors[row.key];
           return (
@@ -309,11 +350,12 @@ export function CapturePlan({ rows, busy, onConfirm, cancel }) {
                       ? "暂无资料，可直接提交"
                       : row.post
                         ? "帖子 " + row.post
-                        : "定期同步"}
+                        : null}
                 </span>
               </AuthorIdentity>
               {toggle([row], "selected", "选择 " + row.key, row)}
               {controls(row)}
+              {!row.post && frequency(row)}
             </div>
           );
         })}
@@ -359,6 +401,7 @@ export function CaptureSettings({
   notify,
   compact = false,
   profile = false,
+  join = false,
 }) {
   const [draft, setDraft] = useState(null);
   const [once, setOnce] = useState(false);
@@ -375,6 +418,7 @@ export function CaptureSettings({
       );
     setBusy(true);
     try {
+      let result;
       if (target)
         await mutate(
           "/targets/" + encodeURIComponent(handle) + "/policy",
@@ -382,9 +426,9 @@ export function CaptureSettings({
           { strategy: draft },
         );
       else
-        await mutate("/crawl", "POST", {
+        result = await mutate("/crawl", "POST", {
           text: "@" + handle,
-          strategies: [draft],
+          ...(Object.keys(draft).length ? { strategies: [draft] } : {}),
         });
       setDraft(null);
       refresh?.();
@@ -392,7 +436,11 @@ export function CaptureSettings({
       notify?.(
         target
           ? "已保存 @" + handle + " 的抓取设置"
-          : "已提交 @" + handle + " 的同步请求",
+          : result?.linked || result?.duplicates
+            ? "@" + handle + " 已关联归档，沿用原同步设置"
+            : draft.scheduled === false
+              ? "@" + handle + " 已加入队列，仅同步这一次"
+              : "已提交 @" + handle + " 的同步请求",
       );
     } catch (e) {
       setError(e.message);
@@ -404,12 +452,14 @@ export function CaptureSettings({
     <>
       <button
         type="button"
-        aria-label={title}
-        title={title}
+        aria-label={join ? "加入同步 @" + handle : title}
+        title={join ? "选择同步频率和抓取内容" : title}
         aria-haspopup="dialog"
         className={
-          profile
-            ? button + " max-[419px]:gap-1.5 max-[419px]:px-3"
+          join
+            ? primary + " shrink-0 whitespace-nowrap text-sm"
+            : profile
+              ? button + " max-[419px]:gap-1.5 max-[419px]:px-3"
             : compact
               ? textButton
               : "inline-flex min-h-9 items-center gap-1.5 rounded-full px-1 text-sm font-medium text-link hover:underline"
@@ -420,8 +470,7 @@ export function CaptureSettings({
           setError("");
         }}
       >
-        <Icon icon="lucide:sliders-horizontal" size={16} />
-        抓取设置
+        {join ? "加入同步" : <><Icon icon="lucide:sliders-horizontal" size={16} />抓取设置</>}
       </button>
       {draft && (
         <ArchiveDialog name={title} close={() => setDraft(null)}>
@@ -454,10 +503,22 @@ export function CaptureSettings({
             />
           ) : (
             <>
-              <p className="mt-3 mb-1 text-[13px] text-secondary">
+              <div className="mt-2">
+                <SyncFrequency
+                  scheduled={draft.scheduled !== false}
+                  disabled={busy}
+                  onChange={(scheduled) => setDraft({ ...draft, scheduled })}
+                />
+              </div>
+              <p className="mt-2 mb-1 text-[13px] text-secondary">
+                {draft.scheduled === false && (
+                  <span className="mb-1 block text-content">
+                    {target ? "保留已有归档，本轮结束后不再定时更新。" : "完成本轮归档后不再自动更新。"}
+                  </span>
+                )}
                 {target ? (
                   <>
-                    修改范围并保存后，正在运行的任务会按新范围从断点自动重启。
+                    只改频率不会中断抓取。修改内容范围后，正在运行的任务会按新范围从断点自动重启。
                     已发出的请求可能完成，已归档内容会保留。
                     <span className="mt-1 block">
                       私密任务仍限于本轮授权。若未授权转帖，需在个人会话中开启「包含转推」。
@@ -465,7 +526,7 @@ export function CaptureSettings({
                   </>
                 ) : (
                   <>
-                    此账号尚未定期同步。确认后按以下选项加入队列。
+                    确认后按所选频率和内容加入队列。已归档的账号沿用原设置。
                     {author?.protected &&
                       "私密内容仍需单独授权，转帖还需在私密任务中开启。"}
                   </>
@@ -528,7 +589,7 @@ export function CaptureSettings({
                   disabled={busy}
                   onClick={save}
                 >
-                  {busy ? "保存中…" : target ? "保存" : "加入同步"}
+                  {busy ? "保存中…" : target ? "保存" : draft.scheduled === false ? "开始本次同步" : "加入同步"}
                 </button>
               </div>
             </>

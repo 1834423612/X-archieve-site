@@ -261,36 +261,31 @@ function SyncControl({ author: a, status, refresh, notify, dock }) {
         管理同步
       </Link>
     );
-  const label = active ? "暂停同步" : target ? "恢复同步" : "加入同步";
+  if (!target) {
+    const add = <CaptureSettings join author={a} refresh={refresh} notify={notify} />;
+    return dock ? createPortal(add, dock) : add;
+  }
+  const once = target.capturePolicy?.scheduled === false;
+  const again = once && target.state === "waiting";
+  const label = again ? "立即同步" : active ? "暂停同步" : "恢复同步";
   async function toggle() {
     if (pending) return;
     setPending(true);
     try {
-      if (target) {
-        await mutate(
-          "/targets/" +
-            encodeURIComponent(target.handle) +
-            (active ? "/pause" : "/resume"),
-          "POST",
-          {},
-        );
-        notify(
-          active
+      await mutate(
+        "/targets/" +
+          encodeURIComponent(target.handle) +
+          (again ? "/sync" : active ? "/pause" : "/resume"),
+        "POST",
+        {},
+      );
+      notify(
+        again
+          ? "已安排 @" + a.handle + " 再同步一次"
+          : active
             ? "已暂停 @" + a.handle + " 的同步，保留历史归档"
-            : "已恢复 @" + a.handle + " 的定期同步",
-        );
-      } else {
-        const result = await mutate("/crawl", "POST", { text: "@" + a.handle });
-        notify(
-          "@" +
-            a.handle +
-            (result.linked
-              ? " 正在关联已有归档"
-              : result.added
-                ? " 已加入定期同步"
-                : " 已在同步列表中"),
-        );
-      }
+            : "已恢复 @" + a.handle + (once ? " 的本次同步" : " 的定期同步"),
+      );
       refresh();
     } catch (e) {
       notify(e.message);
@@ -307,7 +302,7 @@ function SyncControl({ author: a, status, refresh, notify, dock }) {
       disabled={pending}
       onClick={toggle}
       title={
-        active ? "暂停此账号的定期抓取，保留历史归档" : "仅在本站定期抓取此账号"
+        again ? "再同步一次，保留当前频率" : active ? "暂停抓取，保留历史归档" : "恢复此账号的同步"
       }
       aria-label={label + " @" + a.handle}
     >
@@ -922,7 +917,9 @@ export function Sidebar({ section, filters, actions, accounts, open }) {
                       </span>
                     </AuthorIdentity>
                     <span className="shrink-0 text-sm text-secondary">
-                      {syncLabels[target.state] || "状态未知"}
+                      {target.state === "waiting" && target.capturePolicy?.scheduled === false
+                        ? "单次同步"
+                        : syncLabels[target.state] || "状态未知"}
                     </span>
                   </Link>
                 </li>

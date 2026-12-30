@@ -82,6 +82,129 @@ class CapturePlan(TestCase):
             [r["post_id"] for r in self.db.execute("SELECT post_id FROM posts")], ["31"]
         )
 
+    def test_single_sync_finishes_the_run_without_a_later_timer_or_shared_policy_overwrite(self):
+        response = self.client.post("/api/crawl", json={
+            "text": "https://x.com/alpha\n@beta\nhttps://x.com/gamma/status/77",
+            "strategies": [{"scheduled": False, "repost": False}, {}, {"comments": False}],
+        })
+        self.assertEqual(response.status_code, 202)
+        self.assertEqual(response.json["added"], 2)
+        self.assertEqual(self.add("@Alpha", {"scheduled": True}).json["duplicates"], 1)
+        for _ in range(2):
+            job = jobs.claim(self.db, lane="source")
+            self.assertEqual(job["job_type"], "timeline")
+            jobs.release(self.db, job, "succeeded")
+        self.db.execute("UPDATE targets SET next_sync=now()-interval '2 days'")
+        for _ in range(3):
+            jobs.schedule(self.db)
+        targets = {t["handle"]: t for t in self.client.get("/api/status").json["targets"]}
+        self.assertEqual(targets["alpha"]["capturePolicy"], {"scheduled": False, "repost": False})
+        self.assertEqual(targets["alpha"]["state"], "waiting")
+        self.assertIsNone(targets["alpha"]["nextSync"])
+        self.assertTrue(targets["alpha"]["lastSuccess"])
+        self.assertEqual(targets["beta"]["state"], "syncing")
+        self.assertTrue(targets["beta"]["nextSync"])
+        self.assertEqual(self.timeline_count("alpha"), 1)
+        self.assertEqual(self.timeline_count("beta"), 2)
+        # Manual sync remains available without silently restoring the timer.
+        self.assertEqual(self.client.post("/api/targets/alpha/sync", json={}).status_code, 200)
+        jobs.schedule(self.db)
+        self.assertEqual(self.timeline_count("alpha"), 2)
+        self.assertTrue(self.db.execute(
+            """SELECT 1 FROM targets WHERE handle='alpha' AND capture_policy->>'scheduled'='false'"""
+        ).fetchone())
+
+    def timeline_count(self, handle):
+        return self.db.execute(
+            "SELECT count(*) n FROM jobs WHERE job_type='timeline' AND payload->>'handle'=%s", (handle,)
+        ).fetchone()["n"]
+
+    def test_one_time_change_between_pages_keeps_current_cursor_without_requesting_a_fresh_head(self):
+        self.assertEqual(self.add("@alpha", {"reply": False, "comments": False}).status_code, 202)
+        self.db.execute("UPDATE targets SET user_id='88' WHERE handle='alpha'")
+        first = jobs.claim(self.db, lane="source")
+        author = {"id": "88", "handle": "alpha"}
+        page = [{"id": "53", "author": author, "text": "new"}]
+        with patch("worker.jobs.anchored_page", return_value=(page, "next", "replies")):
+            jobs.process(self.db, first)
+        policy = {"scheduled": False, "reply": False, "comments": False}
+        self.assertEqual(self.client.post(
+            "/api/targets/alpha/policy", json={"strategy": policy}
+        ).status_code, 200)
+        self.db.execute("UPDATE jobs SET run_after=now() WHERE job_id=%s", (first["job_id"],))
+        second = jobs.claim(self.db, lane="source")
+        self.assertEqual(second["job_id"], first["job_id"])
+        page = [{"id": "52", "author": author, "text": "older"},
+                {"id": "51", "kind": "reply", "author": author, "text": "no reply"}]
+        with patch("worker.jobs.anchored_page", return_value=(page, None, "replies")) as fetch:
+            jobs.process(self.db, second)
+        self.assertEqual(fetch.call_args.args, ("88", "next", "replies"))
+        # A supplementary media page still belongs to this run, even if
+        # the timer has been switched off while processing a prior page.
+        self.db.execute("UPDATE jobs SET run_after=now() WHERE job_id=%s", (first["job_id"],))
+        last = jobs.claim(self.db, lane="source")
+        self.assertEqual(last["job_id"], first["job_id"])
+        self.assertEqual(last["payload"]["profileRoute"], "media")
+        with patch("worker.jobs.anchored_page", return_value=([], None, "media")):
+            jobs.process(self.db, last)
+        self.db.execute("UPDATE targets SET next_sync=now()-interval '2 days'")
+        jobs.schedule(self.db)
+        self.assertEqual(self.timeline_count("alpha"), 1)
+        self.assertEqual(
+            self.db.execute("SELECT post_id FROM posts ORDER BY post_id").fetchall(),
+            [{"post_id": "52"}, {"post_id": "53"}],
+        )
+        target = self.client.get("/api/status").json["targets"][0]
+        self.assertEqual(target["capturePolicy"], policy)
+        self.assertIsNone(target["nextSync"])
+        self.assertTrue(target["lastSuccess"])
+
+    def test_schedule_only_change_preserves_lease_content_policy_and_legacy_edits(self):
+        self.assertEqual(self.add("@alpha", {"reply": False}).status_code, 202)
+        j = jobs.claim(self.db, lane="source")
+        with patch("worker.api.private_runs.restart_for_policy") as restart:
+            res = self.client.post("/api/targets/alpha/policy", json={
+                "strategy": {"scheduled": False, "reply": False},
+            })
+            self.assertEqual(res.status_code, 200)
+            restart.assert_not_called()
+        jobs.fence(self.db, j)
+        jobs.release(self.db, j, "succeeded", partial=True)
+        self.db.execute("UPDATE targets SET next_sync=now()-interval '1 second'")
+        # A content-only update from an older tab cannot turn the timer back on.
+        res = self.client.post("/api/targets/alpha/policy", json={"strategy": {"comments": False}})
+        self.assertEqual(res.json["capturePolicy"], {"comments": False, "scheduled": False})
+        jobs.schedule(self.db)
+        self.assertEqual(self.timeline_count("alpha"), 1)
+        with patch("worker.api.private_runs.restart_for_policy") as restart:
+            res = self.client.post("/api/targets/alpha/policy", json={
+                "strategy": {"comments": False, "scheduled": True},
+            })
+            restart.assert_not_called()
+        self.assertEqual(res.json["capturePolicy"], {"comments": False})
+        jobs.schedule(self.db)
+        self.assertEqual(self.timeline_count("alpha"), 2)
+
+    def test_anchor_uses_one_time_strategy_only_when_adding_a_new_target(self):
+        options = {"scheduled": False, "repost": False}
+        res = self.client.post("/api/crawl", json={
+            "text": "@alpha", "anchorPostId": "101", "strategies": [options],
+        })
+        self.assertEqual(res.status_code, 202)
+        self.assertEqual(res.json["added"], 1)
+        self.assertEqual(
+            self.db.execute("SELECT capture_policy FROM targets WHERE handle='alpha'").fetchone()["capture_policy"],
+            options,
+        )
+
+    def test_one_time_sync_is_only_a_boolean_account_option(self):
+        for name, value in (("@alpha", "false"), ("@alpha", 0), ("https://x.com/alpha/status/99", False)):
+            self.assertEqual(self.add(name, {"scheduled": value}).status_code, 400)
+        self.assertEqual(self.client.post("/api/crawl", json={
+            "text": "@alpha\n@ALPHA", "strategies": [{"scheduled": False}, {"scheduled": True}],
+        }).status_code, 400)
+        self.assertEqual(self.timeline_count("alpha"), 0)
+
     def test_anchor_checkpoint_honors_policy_changed_during_the_lookup(self):
         response = self.client.post(
             "/api/crawl", json={"text": "@alpha", "anchorPostId": "21"}

@@ -220,7 +220,7 @@ def enqueue(db, items, *, refresh=False, policies=None):
     return summary
 
 
-def enqueue_anchor(db, items, pid):
+def enqueue_anchor(db, items, pid, *, policies=None):
     """Use a public post ID only as a hint. The worker verifies the actual author."""
     if (
         len(items) != 1
@@ -239,7 +239,7 @@ def enqueue_anchor(db, items, pid):
     if name in _tracked_aliases(db, [name]):
         result["duplicates"] = 1
         return result
-    if _new_target(db, name, {}, pid).fetchone():
+    if _new_target(db, name, (policies or {}).get(items[0], {}), pid).fetchone():
         result["added"] = 1
         return result
     target = db.execute("SELECT state,source FROM targets WHERE handle=%s FOR UPDATE", (name,)).fetchone()
@@ -445,7 +445,8 @@ def attach_author(row, requested_handle):
 
 def targets(db, *, include_history=False):
     rows = db.execute(
-        """SELECT t.handle,t.source,t.state,t.capture_policy AS "capturePolicy",t.last_success AS "lastSuccess",t.next_sync AS "nextSync",
+        """SELECT t.handle,t.source,t.state,t.capture_policy AS "capturePolicy",t.last_success AS "lastSuccess",
+                  CASE WHEN t.capture_policy->>'scheduled' IS DISTINCT FROM 'false' THEN t.next_sync END AS "nextSync",
                   coalesce(cardinality(t.head_ids)>0,false) AS "headSaved",
                   coalesce(history.n,0) AS "historyJobs",
                   coalesce(history.pool_added,0) AS "poolAdded",
@@ -718,7 +719,8 @@ def dashboard(db, args, *, private=None):
                  WHEN 'fxembed' THEN 'official' END AS "requestSource",
              r.retry AS "autoRetry", j.payload->'mirror' AS mirror,
              r.bucket='partial' AS "needsCoverage",
-             CASE WHEN r.bucket='partial' AND t.state='waiting' THEN t.next_sync END AS "nextSync",
+             CASE WHEN r.bucket='partial' AND t.state='waiting'
+                  AND t.capture_policy->>'scheduled' IS DISTINCT FROM 'false' THEN t.next_sync END AS "nextSync",
              j.payload->'replyRechecks' AS "replyRechecks",
              j.payload->>'coverageCheck' AS "coverageCheck",
              NULL::timestamptz AS "recheckAfter",

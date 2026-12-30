@@ -19,7 +19,7 @@ def policies(items, submitted):
         raise ValueError("抓取选项和提交的条目不匹配。")
     choices = {}
     for item, options in zip(items, submitted):
-        allowed = {*KINDS, "comments"} if item[0] == "handle" else {"comments"}
+        allowed = {*KINDS, "comments", "scheduled"} if item[0] == "handle" else {"comments"}
         if (
             not isinstance(options, dict)
             or not options.keys() <= allowed
@@ -32,6 +32,11 @@ def policies(items, submitted):
         if choices.setdefault(item, policy) != policy:
             raise ValueError("同一条目不能同时使用不同的抓取选项。")
     return choices
+
+
+def content_changed(before, after):
+    """Changing the timer never invalidates a running page or a session grant."""
+    return any(before.get(k, True) != after.get(k, True) for k in (*KINDS, "comments"))
 
 
 def selected(items, policy):

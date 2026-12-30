@@ -51,6 +51,49 @@ test("窄屏批量设置只改已选条目，保留未选策略并定位缺少�
   await expect(box).toHaveValue(text);
 });
 
+for (const width of [320, 1360]) {
+  test(width + " 仅同步这一次按账号设置，重复项、批量恢复和单帖互不影响", async ({ page }) => {
+    await page.setViewportSize({ width, height: 760 });
+    let submitted;
+    await page.route("**/api/**", (route) => {
+      const request = route.request();
+      const path = new URL(request.url()).pathname;
+      if (path === "/api/crawl" && request.method() === "POST")
+        submitted = request.postDataJSON();
+      return route.fulfill({ json: { jobs: [], targets: [], counts: {}, page: 1, pages: 1 } });
+    });
+    await page.goto("/crawl");
+    const text = "@alpha\n@beta\n@ALPHA\nhttps://x.com/view/status/55";
+    await page.getByRole("textbox", { name: "帖子链接或账号" }).fill(text);
+    await page.getByRole("button", { name: "加入队列" }).click();
+    const panel = page.getByRole("region", { name: "抓取选项" });
+    const batch = panel.getByRole("group", { name: "批量设置" });
+    const alpha = panel.getByRole("group", { name: "@alpha" });
+    const beta = panel.getByRole("group", { name: "@beta" });
+    const once = (row) => row.getByRole("button", { name: "仅同步这一次" });
+    const timer = (row) => row.getByRole("button", { name: "定时同步" });
+    await expect(timer(alpha)).toHaveAttribute("aria-pressed", "true");
+    await expect(once(panel.getByRole("group", { name: "post:55" }))).toHaveCount(0);
+    await once(batch).click();
+    await expect(once(beta)).toHaveAttribute("aria-pressed", "true");
+    await batch.getByRole("button", { name: "恢复默认" }).click();
+    await expect(timer(alpha)).toHaveAttribute("aria-pressed", "true");
+    await panel.getByLabel("选择 @beta").click();
+    await once(batch).click();
+    await expect(once(beta)).toBeDisabled();
+    await panel.getByLabel("选择 @beta").click();
+    await expect(timer(beta)).toHaveAttribute("aria-pressed", "true");
+    await expect(once(alpha)).toHaveAttribute("aria-pressed", "true");
+    await expect(timer(batch)).toHaveAttribute("aria-pressed", "false");
+    await expect(once(batch)).toHaveAttribute("aria-pressed", "false");
+    await alpha.getByLabel("转帖").click();
+    expect(await panel.evaluate((e) => e.scrollWidth - e.clientWidth)).toBe(0);
+    await panel.getByRole("button", { name: "确认加入队列" }).click();
+    const choice = { scheduled: false, repost: false };
+    await expect.poll(() => submitted).toEqual({ text, strategies: [choice, {}, choice, {}] });
+  });
+}
+
 for (const width of [360, 1360]) {
   test(
     width + " 抓取前按条目选择，任务及资料页可复用并修改策略",
@@ -149,7 +192,7 @@ for (const width of [360, 1360]) {
       author.protected = true;
       await page.reload();
       await page.getByRole("button", { name: "抓取设置 @alpha" }).click();
-      await expect(dialog).toContainText("此账号尚未定期同步");
+      await expect(dialog).toContainText("确认后按所选频率和内容加入队列");
       await expect(dialog).toContainText("私密内容仍需单独授权");
       await expect(dialog).not.toContainText("重启");
       await expect(dialog.getByRole("button", { name: "加入同步" })).toBeVisible();

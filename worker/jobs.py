@@ -438,6 +438,9 @@ def schedule(db, *, maintenance=True):
     for target in db.execute("""
         WITH due AS MATERIALIZED (
         SELECT * FROM targets t WHERE t.state IN ('ready','waiting') AND t.next_sync<=now()
+        -- A manual sync explicitly sets ready. Only the timer consumes
+        -- waiting targets. Cursors and the rest of this run stay eligible.
+        AND (t.state='ready' OR t.capture_policy->>'scheduled' IS DISTINCT FROM 'false')
         AND NOT EXISTS (SELECT FROM remote_accounts a WHERE a.user_id=t.user_id
                         AND a.reason='suspended' AND a.resolved_at IS NULL)
         AND NOT EXISTS (

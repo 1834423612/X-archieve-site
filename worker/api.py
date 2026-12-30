@@ -453,7 +453,7 @@ def crawl_batch():
         if "anchorPostId" in data:
             if "refresh" in data:
                 raise ValueError("核对作者和更新帖子快照不能合并提交。")
-            result = crawl.enqueue_anchor(db, items, data["anchorPostId"])
+            result = crawl.enqueue_anchor(db, items, data["anchorPostId"], policies=policies)
         elif "refresh" in data:
             result = crawl.enqueue(db, items, refresh=data["refresh"])
         else:
@@ -525,15 +525,21 @@ def target_control(name, action):
             # Same lock order as the page scheduler: session, then ingest.
             private_runs._lock(db)
             guard(db)
-            result = db.execute(
-                """UPDATE targets SET capture_policy=%s WHERE handle=%s
-                   AND capture_policy IS DISTINCT FROM %s RETURNING handle""",
-                (Jsonb(policy), name, Jsonb(policy)),
+            target = db.execute(
+                "SELECT capture_policy FROM targets WHERE handle=%s FOR UPDATE", (name,)
             ).fetchone()
-            if not result and not db.execute("SELECT 1 FROM targets WHERE handle=%s", (name,)).fetchone():
+            if not target:
                 abort(404)
-            wake = result and private_runs.restart_for_policy(db, name)
-            if result:
+            before = target["capture_policy"]
+            # Older clients submit content switches only. Explicit true
+            # re-enables the normal timer, stored as the default (absent).
+            if "scheduled" not in data["strategy"] and before.get("scheduled") is False:
+                policy["scheduled"] = False
+            if policy != before:
+                db.execute("UPDATE targets SET capture_policy=%s WHERE handle=%s", (Jsonb(policy), name))
+            changed = capture_plan.content_changed(before, policy)
+            wake = changed and private_runs.restart_for_policy(db, name)
+            if changed:
                 # A leased public page already re-reads the filter on save.
                 # Reclaim only due work, preserving its scope and rate limits.
                 db.execute(

@@ -94,6 +94,11 @@ test("查看归档作者不会添加同步，主动加入后可暂停和恢复",
   await expect(add).toBeVisible();
   expect(requests).toEqual([]);
   await add.click();
+  const options = page.getByRole("dialog", { name: "抓取设置 @Visitor" });
+  await expect(options.getByRole("button", { name: "定时同步" })).toHaveAttribute("aria-pressed", "true");
+  await expect(options.getByRole("button", { name: "仅同步这一次" })).toBeVisible();
+  expect(requests).toEqual([]);
+  await options.getByRole("button", { name: "加入同步" }).click();
   await main.getByRole("button", { name: "暂停同步 @Visitor" }).click();
   await main.getByRole("button", { name: "恢复同步 @Visitor" }).click();
   await expect(
@@ -103,6 +108,21 @@ test("查看归档作者不会添加同步，主动加入后可暂停和恢复",
     ["/api/crawl", { text: "@Visitor" }],
     ["/api/targets/visitor/pause", {}],
     ["/api/targets/visitor/resume", {}],
+  ]);
+});
+
+test("从作者资料单次加入，在确认前不创建抓取任务", async ({ page }) => {
+  const requests = await archive(page, []);
+  await page.goto("/authors");
+  const main = page.getByRole("main");
+  await main.getByRole("link", { name: /回复作者/ }).click();
+  await main.getByRole("button", { name: "加入同步 @Visitor" }).click();
+  const options = page.getByRole("dialog", { name: "抓取设置 @Visitor" });
+  await options.getByRole("button", { name: "仅同步这一次" }).click();
+  expect(requests).toEqual([]);
+  await options.getByRole("button", { name: "开始本次同步" }).click();
+  await expect.poll(() => requests).toEqual([
+    ["/api/crawl", { text: "@Visitor", strategies: [{ scheduled: false }] }],
   ]);
 });
 

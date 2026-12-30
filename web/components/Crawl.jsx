@@ -143,7 +143,7 @@ function Intake({ data, busy, submit }) {
             id="crawl-hint"
             className="border-b border-line pb-2 text-[13px] text-secondary group-focus-within:border-accent"
           >
-            每行一项，最多 50 项。自动去重，定时同步账号。
+            每行一项，最多 50 项。下一步可为每个账号选择同步频率。
           </p>
         </div>
       </div>
@@ -466,7 +466,7 @@ export function Crawl({ onChange }) {
       running: "抓取中",
       retry: "等待重试",
       tracked: "跟踪任务",
-      targets: "定时同步",
+      targets: "账号同步",
       private: session?.targets.some((item) => item.reason === "sources_forbidden")
         ? "登录与核实"
         : "需登录",
