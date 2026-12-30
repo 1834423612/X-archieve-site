@@ -1875,6 +1875,60 @@ class PoolLane(TestCase):
                     "endpoint": "fxembed-v2-profile-replies"})
                 self.assertIsNone(jobs.claim(self.db, lane="source"))
 
+    def gap_scan(self, pool, *, missing=(48,), second=None, change=None):
+        head = [str(i) for i in range(50, 44, -1)]
+        self.recent_head(anchors=head, listingHeads={"replies": head})
+        self.db.execute("UPDATE targets SET head_ids=%s", (head,))
+        ingest_page(self.db, {"posts": [
+            {**POST, "id": str(i), "createdAt": f"2026-01-01T10:00:{i}Z"} for i in range(38, 51)
+        ]})
+        self.db.execute("UPDATE timeline_events SET first_observed_at=now()-interval '1 hour'")
+        if change == "excluded":
+            self.db.execute("INSERT INTO exclusions(post_id) VALUES ('48')")
+        if change == "new":
+            self.db.execute("UPDATE timeline_events SET first_observed_at=now() WHERE source_event_id='43'")
+        if change == "stale":
+            self.db.execute("UPDATE jobs SET payload=payload-'listingHeads' WHERE dedupe_key='head'")
+        first = [51] + [i for i in range(50, 44, -1) if i not in missing]
+        for ids, token in ((first, "x"), (second or [44, 43, 42, 41, 40, 39], "y")):
+            if pool:
+                self.recent_page(ids, token, **({"partial": True} if change == "partial" and token == "x" else {}))
+            else:
+                self.db.execute("UPDATE jobs SET run_after=now() WHERE dedupe_key='head'")
+                self.transport.return_value = {
+                    "results": [{**POST, "id": str(i)} for i in ids], "cursor": {"bottom": token},
+                }
+                task = jobs.claim(self.db, lane="source")
+                self.assertIsNotNone(task)
+                jobs.process(self.db, task)
+        return self.db.execute("""SELECT j.state,j.payload,p.state AS coverage,p.pages FROM jobs j
+          LEFT JOIN source_progress p ON p.scope='head:fxembed' WHERE j.dedupe_key='head'""").fetchone()
+
+    def test_increment_crosses_one_missing_internal_post_with_a_verified_older_page(self):
+        for pool in (False, True):
+            with self.subTest(pool=pool), self.db.transaction(force_rollback=True):
+                result = self.gap_scan(pool)
+                self.assertEqual((result["state"], result["coverage"], result["pages"]),
+                                 ("succeeded", "recent_scan", 2))
+                self.assertEqual(result["payload"]["skippedAnchor"], "48")
+                self.assertEqual(self.db.execute("SELECT availability FROM posts WHERE post_id='48'").fetchone(),
+                                 {"availability": "available"})
+                self.assertIsNotNone(self.db.execute("SELECT FROM posts WHERE post_id='51'").fetchone())
+                self.assertEqual(self.db.execute("SELECT head_ids FROM targets").fetchone()["head_ids"],
+                                 ["51", "50", "49", "47", "46", "45"])
+
+    def test_gap_needs_both_boundaries_and_an_independent_prior_page(self):
+        cases = [{"missing": (50,)}, {"missing": (45,)}, {"missing": (48, 47)},
+                 {"second": [44, 43]}, {"second": [44, 44, 42, 41, 40, 39]},
+                 {"second": [50, 43, 42, 41, 40, 39]}, {"change": "new"},
+                 {"change": "excluded"}, {"change": "stale"}]
+        for pool in (False, True):
+            for options in cases + ([{"change": "partial"}] if pool else []):
+                with self.subTest(pool=pool, options=options), self.db.transaction(force_rollback=True):
+                    result = self.gap_scan(pool, **options)
+                    self.assertNotEqual(result["state"], "succeeded")
+                    self.assertNotIn("skippedAnchor", result["payload"])
+
     def test_verified_recent_walk_matches_only_its_own_head_once(self):
         for route, first, second in (
             ("replies", (15, 10, 11), (12,)), ("replies", (10,), (11,)), ("statuses", (14, 10), (11,)),
