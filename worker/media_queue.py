@@ -8,6 +8,7 @@ from time import monotonic
 # Stage requests don't need a database connection. Only allow this many
 # simultaneous claims/publications, even when the Worker window is larger.
 MAX_MEDIA_SESSIONS = 18
+MAX_POOL_WORKERS = 12
 media_sessions = BoundedSemaphore(MAX_MEDIA_SESSIONS)
 
 
@@ -16,7 +17,7 @@ def source_workers():
 
 
 def pool_workers():
-    return max(1, min(6, int(os.getenv("ARCHIVE_POOL_WORKERS", "2"))))
+    return max(1, min(MAX_POOL_WORKERS, int(os.getenv("ARCHIVE_POOL_WORKERS", "2"))))
 
 
 def lane_count():

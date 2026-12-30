@@ -30,7 +30,7 @@ class FirstCapture(TestCase):
             yield self.db
             events.append("commit")
 
-        self.wake.side_effect = lambda: events.append("notify")
+        self.wake.side_effect = lambda **kwargs: events.append("notify")
         batch = {"text": "@alpha\nx.com/i/status/51\n@beta\nx.com/i/status/52"}
         with patch("worker.api.connect", side_effect=transaction):
             self.assertEqual(
@@ -40,6 +40,7 @@ class FirstCapture(TestCase):
                 self.client.post("/api/crawl", json=batch).json["duplicates"], 4
             )
         self.assertEqual(events, ["commit", "notify", "commit"])
+        self.wake.assert_called_once_with(batch_size=4)
         rows = self.db.execute(
             "SELECT payload,priority,state,run_after<=now() AS due FROM jobs"
         ).fetchall()
@@ -84,7 +85,7 @@ class FirstCapture(TestCase):
 
     def test_first_capture_is_not_reapplied_on_resume_refresh_or_anchor_retry(self):
         self.client.post("/api/capture", json={"url": "x.com/i/status/11"})
-        self.wake.assert_called_once_with()
+        self.wake.assert_called_once_with(batch_size=1)
         self.client.post("/api/crawl", json={"text": "alpha\nbeta"})
         self.assertTrue(crawl.control_target(self.db, "alpha", "pause"))
         self.assertTrue(crawl.control_target(self.db, "alpha", "resume"))
@@ -131,7 +132,7 @@ class FirstCapture(TestCase):
                 ).status_code,
                 200,
             )
-            self.wake.assert_called_once_with()
+            self.wake.assert_called_once_with(batch_size=1)
         self.assertEqual(
             self.db.execute("SELECT priority FROM jobs").fetchone()["priority"],
             FIRST_CAPTURE,
@@ -169,4 +170,4 @@ class FirstCapture(TestCase):
             self.db.execute("SELECT payload FROM jobs").fetchall(),
             [{"payload": claimed["payload"]}],
         )
-        self.wake.assert_called_once_with()
+        self.wake.assert_called_once_with(batch_size=1)

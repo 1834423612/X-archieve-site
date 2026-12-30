@@ -13,6 +13,7 @@ class SourceWakeup(TestCase):
     def setUp(self):
         self.stop = threading.Event()
         self.enterContext(patch.object(queue_wakeup, "_fresh", False))
+        self.enterContext(patch.object(queue_wakeup, "_batch_size", 0))
         self.enterContext(patch.object(queue_wakeup, "_claim_pending", False))
         self.enterContext(
             patch.dict(
@@ -108,6 +109,25 @@ class SourceWakeup(TestCase):
                 resume.set()
             self.assertIsNone(old.result(3))
             self.assertEqual(new.result(3)["job_id"], 42)
+
+    def test_large_submissions_share_capacity_without_serializing_each_first_read(self):
+        with queue_wakeup.available("pool") as old, queue_wakeup.available("source"):
+            queue_wakeup.notify(batch_size=2)
+            self.assertEqual(queue_wakeup.pool_capacity(12), 1)
+            queue_wakeup.notify(batch_size=10)
+            queue_wakeup.exhausted(old)
+            self.assertEqual(queue_wakeup.pool_capacity(12), 6)
+            self.assertEqual(queue_wakeup.pool_capacity(2), 2)
+            queue_wakeup.notify(first_read=False)
+            self.assertEqual(queue_wakeup.pool_capacity(12), 6)
+            self.assertTrue(queue_wakeup.claim_first())
+            self.assertFalse(queue_wakeup.claim_first())
+            queue_wakeup.exhausted(queue_wakeup.generation())
+            self.assertEqual(queue_wakeup.pool_capacity(12), 12)
+            queue_wakeup.notify(batch_size=4)
+            self.assertEqual(queue_wakeup.pool_capacity(12), 2)
+        with queue_wakeup.available("pool"):
+            self.assertEqual(queue_wakeup.pool_capacity(12), 12)
 
     def test_new_pair_uses_single_pool_lease_while_official_reader_is_ready(self):
         official = threading.Event()

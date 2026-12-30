@@ -11,14 +11,17 @@ from time import monotonic
 _changed = threading.Condition()
 _generation = 0
 _fresh = False
+_batch_size = 0
 _claim_pending = False
 _ready = [0, 0]  # official and pool readers, excluding those doing network I/O
 
 
-def notify(*, first_read=True):
-    global _generation, _fresh, _claim_pending
+def notify(*, first_read=True, batch_size=1):
+    global _generation, _fresh, _claim_pending, _batch_size
     with _changed:
         _generation += 1
+        if first_read:
+            _batch_size = (_batch_size if _fresh else 0) + batch_size
         if first_read and not _fresh:
             # Coalesce submissions until one reader exhausts the wave. A
             # refill of background comments must not cap the pool at one.
@@ -68,8 +71,19 @@ def available(lane):
 
 
 def sharing():
+    """Serialize same-source claims only for small submissions with two readers."""
     with _changed:
-        return _fresh and all(_ready)
+        return _fresh and _batch_size < 4 and all(_ready)
+
+
+def pool_capacity(workers):
+    """Share a fresh wave, not a single connection, between idle providers."""
+    with _changed:
+        if not _fresh or not all(_ready):
+            return workers
+        # Always leave a newly submitted pair to two independent readers.
+        # For a burst, amortize the ownership lock over a bounded batch.
+        return min(workers, max(2, (workers + 1) // 2), max(1, _batch_size // 2))
 
 
 def exhausted(previous):

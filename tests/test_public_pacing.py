@@ -51,15 +51,15 @@ class PublicPacing(TestCase):
 
     def test_rate_applies_to_the_whole_pool(self):
         endpoint = pool_client.ORIGIN + "/2/status/1"
-        with patch.dict(os.environ, ARCHIVE_POOL_RPM="600"):
+        with patch.dict(os.environ, ARCHIVE_POOL_RPM="1600"):
             sources.pace(endpoint)
-            for _ in range(500):
+            for _ in range(1500):
                 sources.pace(endpoint)
             self.assertEqual(round(self.now - 100, 4), 60)
         with patch.dict(os.environ, ARCHIVE_POOL_RPM="100"):
             sources.pace(endpoint)
             sources.pace(endpoint)
-            self.assertAlmostEqual(self.now, 160.72)
+            self.assertAlmostEqual(self.now, 160.64)
 
     def test_low_remaining_budget_slows_the_next_call_without_blocking_the_mirror(self):
         with patch("worker.sources.urllib3.PoolManager") as manager:

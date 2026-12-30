@@ -433,7 +433,7 @@ def _notify_capture(summary):
     # Call only after the connection context commits, never on a duplicate,
     # rejected request, or a link to an existing archive.
     if summary and (summary["added"] or summary["queued"]):
-        queue_wakeup.notify()
+        queue_wakeup.notify(batch_size=summary["added"] + summary["queued"])
 
 
 def submit(db, items, policies=None):

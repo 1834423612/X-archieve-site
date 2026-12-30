@@ -48,7 +48,7 @@ class ParallelDownloads(TestCase):
             self.assertEqual(jobs.queue_lanes(), ["archive", "export", "pool"])
             os.environ.update(ARCHIVE_SOURCE_WORKERS="123", ARCHIVE_POOL_WORKERS="87")
             self.assertEqual(
-                jobs.queue_lanes(), ["archive"] + ["source"] * 23 + ["export"] + ["pool"] * 6
+                jobs.queue_lanes(), ["archive"] + ["source"] * 23 + ["export"] + ["pool"] * 12
             )
             with connect() as db:
                 ingest.queue(db, "download", "shared-download", {})

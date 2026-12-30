@@ -36,7 +36,7 @@ def listing_allowed(route):
 def request_rpm():
     # The Worker additionally charges every internal upstream lookup.
     rpm = os.getenv("ARCHIVE_POOL_RPM", "200")
-    return min(500, int(rpm)) if re.fullmatch(r"[1-9][0-9]{0,5}", rpm) else 200
+    return min(1500, int(rpm)) if re.fullmatch(r"[1-9][0-9]{0,5}", rpm) else 200
 
 
 def valid_ticket(value):

@@ -69,6 +69,7 @@ from .media import (
     variant_info,
 )
 from .media_queue import (
+    MAX_POOL_WORKERS,
     DownloadWindow,
     lane_count,
     media_sessions,
@@ -128,7 +129,7 @@ _LANES = {
 
 def claim(db, *, lane="all", allow_recovery=True, shared_claim=False, prefer_articles=False,
           pool_slots=None):
-    if pool_slots is not None and (lane != "pool" or not 1 <= pool_slots <= 6):
+    if pool_slots is not None and (lane != "pool" or not 1 <= pool_slots <= MAX_POOL_WORKERS):
         raise ValueError("Invalid pool claim size")
     jobs = _LANES[lane]
     active = sql.SQL("")
@@ -2536,9 +2537,9 @@ def _take_pool_job(stopped):
             return ticket.result()
         # Decide at leadership, not registration. A new pair should not both
         # go to the pool, but a busy official source must not slow down a batch.
-        capacity = 1 if queue_wakeup.sharing() else pool_workers()
+        capacity = queue_wakeup.pool_capacity(pool_workers())
         # The first waiter leads one transaction. Finish gathering the group
-        # during checkout so even a burst doesn't queue six DB connections.
+        # during checkout so a burst still needs just one DB connection.
         _pool_claim.wait_for(lambda: len(_pool_waiters) >= capacity or stopped.is_set(), 0.025)
 
     count = 0
