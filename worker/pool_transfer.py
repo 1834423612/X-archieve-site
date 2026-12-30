@@ -97,6 +97,27 @@ def advance(saved, uid, route, items, token, added, budget, *, known_page=False)
     return state
 
 
+def verified_tail(previous, current, items, token):
+    """Certify only one uninterrupted, unfiltered walk from a public listing's head."""
+    if previous.get("pages") and ("walkData" not in previous or not previous.get("next")):
+        return False
+    # walkData belongs to this route only. Added includes other tabs and
+    # excludes duplicates, so it cannot distinguish an empty walk.
+    rows = any(not item.get("_context") for item in items)
+    found = rows or previous.get("walkData", False)
+    if current.get("next"):
+        current["walkData"] = found
+        return False
+    if not found:
+        return False
+    # As with the direct listing, allow a single gap. A replayed page or
+    # ticket is not an end, even when the second response was empty.
+    return token is None or (
+        not rows and previous.get("empty") is True and valid_ticket(token)
+        and valid_ticket(previous.get("next")) and token != previous.get("next")
+    )
+
+
 def conversation_page(saved, post, ranking):
     if saved.get("post") == post and saved.get("ranking") == ranking and valid_ticket(saved.get("next")):
         return PoolPage(post, ranking, saved["next"])

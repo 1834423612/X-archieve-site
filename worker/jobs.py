@@ -210,7 +210,7 @@ def claim(db, *, lane="all", allow_recovery=True, shared_claim=False, prefer_art
             SELECT FROM provider_cooldowns WHERE provider='cf_ingest' AND retry_at>now()))""")
     # The download predicate and sort key match jobs_download_claim_idx.
     # Source-only conditions involving now() would force a full backlog sort.
-    group_rank = reply_rank = article_rank = sql.SQL("")
+    group_rank = aging_rank = article_rank = sql.SQL("")
     if prefer_articles and lane in ("source", "archive", "pool"):
         # Apply only after all eligibility and ownership checks. Keep manual
         # work and interrupted leases ahead of background article sweeps.
@@ -224,12 +224,14 @@ def claim(db, *, lane="all", allow_recovery=True, shared_claim=False, prefer_art
     else:
         group_rank = sql.SQL("""CASE WHEN job_type IN ('timeline','status') AND priority={} THEN -1
             WHEN job_type IN ('download','gc') THEN 0 ELSE 1 END,""").format(sql.Literal(FIRST_CAPTURE))
-        reply_rank = sql.SQL("""WHEN jobs.job_type='status' AND jobs.payload ?| ARRAY['replyQueue','replyRechecks']
-              AND jobs.run_after<=now()-interval '5 minutes' THEN least(priority,99)""")
+        aging_rank = sql.SQL("""WHEN jobs.job_type='status' AND jobs.payload ?| ARRAY['replyQueue','replyRechecks']
+              AND jobs.run_after<=now()-interval '5 minutes' THEN least(priority,99)
+            WHEN jobs.job_type='timeline' AND priority>100 AND jobs.payload ? 'recoveryRoute'
+              AND greatest(jobs.updated_at,jobs.run_after)<=now()-interval '5 minutes' THEN 99""")
     if lane == "pool":
         # Serve delayed second pages before a busy sync queue outlives the
         # 90s handoff window. New heads and explicit retries still win.
-        reply_rank += sql.SQL("""
+        aging_rank += sql.SQL("""
             WHEN jobs.job_type='status' AND jobs.payload->'pool' ? 'next'
             AND jobs.run_after<=now()-interval '30 seconds' THEN least(priority,99)""")
     eligible = sql.SQL("FROM jobs {} WHERE {} AND attempts<max_attempts AND {}").format(
@@ -245,9 +247,9 @@ def claim(db, *, lane="all", allow_recovery=True, shared_claim=False, prefer_art
             WHEN jobs.last_error_code='source_check' THEN least(priority,90)
             {}
             -- A steady stream of account syncs must not starve the bounded
-            -- comment queue. Only age due work, never relax admission gates.
+            -- comment queue or a side listing. Only age due work, never relax admission gates.
             {}
-            ELSE priority END,{} run_after,job_id""").format(group_rank, article_rank, reply_rank, health_rank)
+            ELSE priority END,{} run_after,job_id""").format(group_rank, article_rank, aging_rank, health_rank)
     owner = sql.SQL("%s")
     if pool_slots and pool_slots > 1:
         candidate = pool_progress.batch_candidates(eligible, order, pool_slots)
@@ -325,8 +327,26 @@ def release(db, j, state, delay=0, error=None, reset=False, *, partial=False, up
         public_recovery.finish_unavailable_replies(db, j["job_id"])
     if state in ("paused", "dead_letter") and j["job_type"] in ("status", "timeline"):
         pending.retire(db, j["job_id"])
-    handle = j["payload"].get("handle")
-    if update_target and handle and j["job_type"] == "timeline" and not j["payload"].get("backlog"):
+    payload = j["payload"]
+    handle = payload.get("handle")
+    if (update_target and handle and j["job_type"] == "timeline" and state == "succeeded"
+            and not partial and payload.get("source") == "fxembed" and payload.get("listedStatuses")
+            and payload.get("backlog") and not payload.get("recoveryRoute")
+            and payload.get("headRoute") == "replies" and payload.get("anchorUserId")):
+        # A detached first scan can be the only run the owner requested.
+        # Report completion only for the latest full head. Never re-arm the
+        # timer, overwrite a pause, or mark a side listing as a full sync.
+        db.execute(
+            """UPDATE targets t SET last_success=now()
+               WHERE t.handle=%s AND t.user_id=%s AND t.source='fxembed'
+                 AND t.state='waiting' AND t.capture_policy->>'scheduled'='false'
+                 AND NOT EXISTS (SELECT FROM jobs n WHERE n.job_id>%s AND n.job_type='timeline'
+                       AND n.payload->>'source'=t.source AND n.payload->>'handle'=t.handle
+                       AND NOT n.payload ?| ARRAY['recoveryRoute','mark','privateUid']
+                       AND NOT starts_with(n.dedupe_key,'enrich:'))""",
+            (handle, payload["anchorUserId"], j["job_id"]),
+        )
+    if update_target and handle and j["job_type"] == "timeline" and not payload.get("backlog"):
         target_state = {"ready": "syncing", "succeeded": "waiting"}.get(state, state)
         db.execute(
             """UPDATE targets SET state=%s,last_success=CASE WHEN %s THEN now() ELSE last_success END,
@@ -1531,8 +1551,17 @@ def collect_page(db, j, *, early_profile=False):
         )
 
 
+def _finish_pool_listing(db, job, payload, route, items, pages):
+    scope = payload["scope"] + ":fxembed"
+    db.execute("UPDATE jobs SET payload=%s WHERE job_id=%s", (Jsonb(payload), job["job_id"]))
+    record_progress(db, scope, payload, "timeline", items, None, [], "endpoint_exhausted", pages)
+    db.execute("UPDATE source_progress SET endpoint=%s WHERE scope=%s", ("fxembed-v2-profile-" + route, scope))
+    release(db, job, "succeeded")
+    return True
+
+
 def _first_pool_listing(db, job, payload, uid, route, items, token, saved, previous, verified):
-    """Let a verified first walk finish on the pool. Never close another walk."""
+    """Finish a verified first walk or independent sweep. Never close another walk."""
     # A failed head without an official checkpoint may finish on a verified
     # pool walk. Admission still owns the target hold and the retry deadline.
     error = job["last_error_code"]
@@ -1543,17 +1572,23 @@ def _first_pool_listing(db, job, payload, uid, route, items, token, saved, previ
         or (error == "http_429" and job["attempts"] > 0)
     ):
         return False
-    if (not verified or route not in ("replies", "media")
+    if not verified or payload.get("publicReview") or payload.get("anchorPostId"):
+        return False
+    terminal = pool_transfer.verified_tail(previous, saved, items, token)
+    if payload.get("backlog") and payload.get("recoveryRoute") == route and route in ("media", "statuses"):
+        # The caller checked for an existing source_progress under the
+        # writer fence. This side job has no other cursor or account timer.
+        if terminal and not payload.get("recent") and payload.get("anchorUserId") == uid:
+            return _finish_pool_listing(db, job, payload, route, items, saved["pages"])
+        return False
+    if (route not in ("replies", "media")
             or payload.get("recent") or payload.get("backlog") or payload.get("recoveryRoute")
-            or payload.get("publicReview") or payload.get("anchorPostId")
             or (job["priority"] != FIRST_CAPTURE and not previous.get("primary"))):
         return False
     events = [row.get("eventId") or row["id"] for row in items if not row.get("_context")]
-    if (not events and not token and not previous.get("next") and route == "replies"
-            and payload.get("reportedStatuses") != 0):
+    if not terminal and not token and route == "replies" and payload.get("reportedStatuses") != 0:
         return False
-    scope = payload["scope"] + ":fxembed"
-    if token and not saved.get("next"):
+    if token and not saved.get("next") and not terminal:
         return False  # duplicate, invalid, or stalled page
     if route == "replies" and events and "replies" not in payload.get("listingHeads", {}):
         remember_head(db, payload, route, events)
@@ -1568,11 +1603,7 @@ def _first_pool_listing(db, job, payload, uid, route, items, token, saved, previ
         return False
     pages = previous.get("priorPages", 0) + saved["pages"]
     saved["pages"] = pages
-    db.execute("UPDATE jobs SET payload=%s WHERE job_id=%s", (Jsonb(payload),job["job_id"]))
-    record_progress(db, scope, payload, "timeline", items, None, [], "endpoint_exhausted", pages)
-    db.execute("UPDATE source_progress SET endpoint='fxembed-v2-profile-media' WHERE scope=%s", (scope,))
-    release(db, job, "succeeded")
-    return True
+    return _finish_pool_listing(db, job, payload, route, items, pages)
 
 
 def process_mirror(db, j, *, pool=False):

@@ -370,6 +370,131 @@ class PoolLane(TestCase):
         # Once a real page is saved, fresh accounts take the next slot.
         self.assertNotEqual(self.take()["job_id"], first["job_id"])
 
+    def test_first_pool_head_counts_empty_tail_only_after_a_verified_result(self):
+        for has_posts in (False, True):
+            with self.subTest(has_posts=has_posts), self.db.transaction(force_rollback=True):
+                enqueue(self.db, [("handle", "folio")])
+                self.transport.side_effect = [
+                    {"user": {**AUTHOR, "statuses": 100}},
+                    *([{"results": [POST], "poolPage": "p1." + "a"*60}] if has_posts else []),
+                    {"results": [], "poolPage": "p1." + "b"*60},
+                    {"results": [], "poolPage": "p1." + "c"*60},
+                    {"results": []},
+                ]
+                for _ in range(3 + int(has_posts)):
+                    self.run_lease(self.take())
+                if not has_posts:
+                    self.assertIsNone(self.db.execute("SELECT 1 FROM source_progress").fetchone())
+                    resume = jobs.claim(self.db, lane="source")
+                    self.assertIsNotNone(resume)
+                    self.assertNotEqual(resume["payload"].get("profileRoute"), "media")
+                    continue
+                media = self.take()
+                self.assertEqual(media["payload"]["profileRoute"], "media")
+                self.run_lease(media)
+                self.assertEqual(self.db.execute("SELECT state FROM jobs WHERE job_id=%s",
+                                                (media["job_id"],)).fetchone(), {"state": "succeeded"})
+                self.assertEqual(self.db.execute("SELECT pages,cursor FROM source_progress").fetchone(),
+                                 {"pages": 4, "cursor": None})
+
+    def independent_listing(self, route="media"):
+        self.db.execute("""INSERT INTO targets(handle,user_id,source,state,capture_policy)
+                         VALUES ('folio','9','fxembed','waiting','{"scheduled":false}')""")
+        queue(self.db, "timeline", "side", {
+            "source": "fxembed", "handle": "folio", "anchorUserId": "9", "scope": "side",
+            "profileRoute": route, "recoveryRoute": route, "backlog": True,
+        }, priority=120)
+
+    def test_independent_verified_sweep_finishes_without_replaying_the_list(self):
+        for route in ("media", "statuses"):
+            with self.subTest(route=route), self.db.transaction(force_rollback=True):
+                self.independent_listing(route)
+                self.transport.side_effect = [
+                    {"results": [POST], "poolPage": "p1." + "q" * 64},
+                    {"results": [{**POST, "id": "9"}]},
+                ]
+                self.run_lease(self.take())
+                self.assertIsNone(jobs.claim(self.db, lane="source"))
+                self.run_lease(self.take())
+                self.assertEqual(self.db.execute("SELECT state FROM jobs WHERE dedupe_key='side'").fetchone(),
+                                 {"state": "succeeded"})
+                self.assertIsNone(jobs.claim(self.db, lane="source"))
+                self.assertEqual(self.db.execute(
+                    "SELECT pages,cursor,endpoint FROM source_progress WHERE scope='side:fxembed'"
+                ).fetchone(), {"pages": 2, "cursor": None, "endpoint": "fxembed-v2-profile-" + route})
+                self.assertEqual(self.db.execute("SELECT state,last_success,capture_policy FROM targets").fetchone(),
+                                 {"state": "waiting", "last_success": None, "capture_policy": {"scheduled": False}})
+
+    def test_verified_empty_tail_finishes_only_after_data_and_two_distinct_empty_pages(self):
+        self.independent_listing()
+        self.transport.side_effect = [
+            {"results": [POST], "poolPage": "p1." + "a" * 60},
+            {"results": [], "poolPage": "p1." + "b" * 60},
+            {"results": [], "poolPage": "p1." + "c" * 60},
+        ]
+        for _ in range(3):
+            self.run_lease(self.take())
+        self.assertIsNone(jobs.claim(self.db, lane="source"))
+        self.assertEqual(self.db.execute("SELECT pages,state FROM source_progress").fetchone(),
+                         {"pages": 3, "state": "endpoint_exhausted"})
+
+    def test_partial_or_looped_sweep_must_keep_its_independent_reader(self):
+        ticket = "p1." + "c" * 64
+        first = {"results": [POST], "poolPage": ticket}
+        for responses in (
+            [{"results": []}],
+            [{"results": [], "poolPage": ticket}, {"results": [], "poolPage": "p1." + "d" * 60}],
+            [first, first],
+            [first, {"results": [{**POST, "id": "8"}], "poolPage": ticket}],
+            [{**first, "has_next_page": True}, {"results": [{**POST, "id": "2"}]}],
+            [first, {"results": [{**POST, "id": "8"}], "has_next_page": True}],
+        ):
+            with self.subTest(responses=responses), self.db.transaction(force_rollback=True):
+                self.independent_listing()
+                self.transport.side_effect = responses
+                for _ in responses:
+                    self.run_lease(self.take())
+                self.assertIsNone(self.db.execute("SELECT 1 FROM source_progress WHERE scope='side:fxembed'").fetchone())
+                self.assertEqual(jobs.claim(self.db, lane="source")["dedupe_key"], "side")
+
+    def test_completed_peer_walk_leaves_the_original_checkpoint_and_budget_intact(self):
+        self.independent_listing()
+        self.db.execute("""INSERT INTO source_progress(scope,state,cursor,pages)
+                         VALUES ('side:fxembed','in_progress','official-only',2)""")
+        self.db.execute("UPDATE jobs SET last_error_code='http_500',attempts=2")
+        self.transport.side_effect = [
+            {"results": [POST], "poolPage": "p1." + "q" * 64},
+            {"results": [{**POST, "id": "9"}]},
+        ]
+        for _ in range(2):
+            self.run_lease(self.take())
+        self.assertEqual(self.db.execute("SELECT state,pages,cursor FROM source_progress").fetchone(),
+                         {"state": "in_progress", "pages": 2, "cursor": "official-only"})
+        self.assertEqual(self.db.execute("SELECT state,attempts FROM jobs").fetchone(),
+                         {"state": "ready", "attempts": 2})
+
+    def test_an_aged_sweep_takes_one_turn_without_displacing_first_capture_or_ignoring_cooldown(self):
+        for lane in ("source", "pool"):
+            with self.subTest(lane=lane), self.db.transaction(force_rollback=True):
+                self.independent_listing()
+                self.db.execute("""UPDATE jobs SET run_after=now()-interval '15 minutes',
+                                  updated_at=now()-interval '6 minutes'""")
+                self.db.execute("INSERT INTO targets(handle,user_id,source,state) VALUES ('normal','8','fxembed','syncing')")
+                queue(self.db, "timeline", "normal", {
+                    "source": "fxembed", "handle": "normal", "anchorUserId": "8", "scope": "normal",
+                })
+                enqueue(self.db, [("handle", "brandnew")])
+                first = jobs.claim(self.db, lane=lane)
+                self.assertEqual(first["payload"]["handle"], "brandnew")
+                jobs.release(self.db, first, "succeeded")
+                with self.db.transaction(force_rollback=True):
+                    self.db.execute("UPDATE jobs SET run_after=now()+interval '2 minutes' WHERE dedupe_key='side'")
+                    self.assertEqual(jobs.claim(self.db, lane=lane)["dedupe_key"], "normal")
+                aged = jobs.claim(self.db, lane=lane)
+                self.assertEqual(aged["dedupe_key"], "side")
+                jobs.release(self.db, aged, "ready", reset=True)
+                self.assertEqual(jobs.claim(self.db, lane=lane)["dedupe_key"], "normal")
+
     def test_pool_finishes_new_account_without_replaying_entire_list(self):
         enqueue(self.db, [("handle", "folio")])
         self.transport.side_effect = [

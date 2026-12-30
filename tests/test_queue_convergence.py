@@ -247,6 +247,37 @@ class TimelineConvergence(TestCase):
         self.assertIsNotNone(self.db.execute("SELECT FROM posts WHERE post_id='20'").fetchone())
         return self.row("new")["state"]
 
+    def test_once_only_deferred_head_records_success_without_resetting_its_timer(self):
+        self.db.execute("""UPDATE targets SET state='waiting',capture_policy='{"scheduled":false}',
+                            next_sync=now()-interval '1 hour',head_ids=ARRAY['12']""")
+        self.timeline("held", headRoute="replies", profileRoute="replies", listedStatuses=True,
+                      backlog=True, deferredRoute="replies")
+        self.db.execute("""INSERT INTO source_progress(scope,state,pages,cursor)
+                          VALUES ('held:fxembed','in_progress',2,'saved')""")
+        for skip in ("partial", "sweep", "newer", "disabled", "scheduled", "changed_owner", "unlisted", None):
+            with self.subTest(skip=skip), self.db.transaction(force_rollback=True):
+                job = jobs.claim(self.db, lane="source")
+                if skip == "unlisted":
+                    job["payload"].pop("listedStatuses")
+                if skip == "sweep":
+                    job["payload"]["recoveryRoute"] = "replies"
+                if skip == "newer":
+                    self.timeline("manual", recent=True, anchors=["12"])
+                if skip == "scheduled":
+                    self.db.execute("UPDATE targets SET capture_policy='{}'")
+                if skip == "disabled":
+                    self.db.execute("UPDATE targets SET state='disabled'")
+                if skip == "changed_owner":
+                    self.db.execute("UPDATE targets SET user_id='19'")
+                jobs.release(self.db, job, "succeeded", partial=skip == "partial")
+                result = self.db.execute(
+                    "SELECT last_success IS NOT NULL ok, next_sync<now() retained FROM targets"
+                ).fetchone()
+                self.assertEqual(result, {"ok": skip is None, "retained": True})
+                if skip is None:
+                    jobs.schedule(self.db)
+                    self.assertEqual(self.db.execute("SELECT count(*) n FROM jobs").fetchone()["n"], 1)
+
     def test_incremental_head_joins_existing_history_without_resetting_attempts(self):
         self.assertEqual(self.head_meets_history(), "succeeded")
         progress = self.db.execute(
