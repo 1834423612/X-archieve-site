@@ -2078,6 +2078,10 @@ def process_mirror(db, j, *, pool=False):
                   WHERE job_id=%s""",
         (Jsonb(p), FIRST_CAPTURE, first_done, j["job_id"]),
     )
+    if pool and state == "supplement":
+        page = p["pool"]
+        if page.get("next") and not page.get("retryAt") and not page.get("matchedOverlap"):
+            j["_poolContinuation"] = True
 
 
 def _save_download(db, job, variant, path):
@@ -2609,6 +2613,7 @@ _next_maintenance = 0.0
 _next_schedule = 0.0
 _pool_idle_until = 0.0
 _pool_idle_generation = None
+_pool_commits = 0
 _source_idle = None
 _pool_claim = threading.Condition()
 _pool_waiters = []
@@ -2618,6 +2623,14 @@ _shared_source_claim = threading.Lock()
 # picks ordinary work when no article list is currently readable.
 _official_turns = cycle((True, False, False))
 _pool_turns = cycle((True, False, False))
+
+
+def _pool_page_committed():
+    """The returning reader can refill immediately, without waking every lane."""
+    global _pool_idle_until, _pool_commits
+    with _pool_claim:
+        _pool_commits += 1
+        _pool_idle_until = 0.0
 
 
 def _take_pool_job(stopped):
@@ -2650,6 +2663,7 @@ def _take_pool_job(stopped):
                 with _pool_claim:
                     count = min(capacity, len(_pool_waiters))
                     generation = queue_wakeup.generation()
+                    revision = _pool_commits
                 if not stopped.is_set():
                     with db.pipeline() if Pipeline.is_supported() else nullcontext():
                         bound_queue_transaction(db)
@@ -2665,7 +2679,7 @@ def _take_pool_job(stopped):
             # Checkout itself may have failed. Wake everyone instead of
             # making each remaining waiter repeat the same timeout.
             count = len(_pool_waiters)
-        elif not batch and generation == queue_wakeup.generation():
+        elif not batch and generation == queue_wakeup.generation() and revision == _pool_commits:
             # Waiters joining after a concurrent commit need their own scan.
             _pool_idle_generation = generation
             _pool_idle_until = monotonic() + 2.5
@@ -2893,6 +2907,8 @@ def tick(*, lane="all", stopped=None, window=None, allow_recovery=True):
             with connect() as db, _page_pipeline(db) if job.get("job_type") in ("timeline", "status") else nullcontext():
                 handle_failure(db, job, exc)
         else:
+            if job.get("_poolContinuation"):
+                _pool_page_committed()
             if window:
                 window.completed()
     except LostLease:

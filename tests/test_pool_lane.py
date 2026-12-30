@@ -594,6 +594,43 @@ class PoolLane(TestCase):
                 SELECT job_id,'pool',3,0,0,3,1,now()-interval '30 minutes',%s,200,true FROM jobs""", (route,))
         self.db.execute("UPDATE jobs SET payload=payload||%s, attempts=2,last_error_code='http_500'", (Jsonb(evidence),))
 
+    def test_commit_reopens_an_idle_pool_for_the_next_page_without_dropping_pacing(self):
+        from contextlib import contextmanager, nullcontext
+        from threading import Event
+
+        from worker import queue_wakeup
+
+        @contextmanager
+        def lost_after_write():
+            with self.db.transaction():
+                yield
+                raise jobs.LostLease()
+
+        self.independent_listing("statuses")
+        for mode in ("more", "budget", "terminal", "lost"):
+            with (self.subTest(mode=mode), self.db.transaction(force_rollback=True),
+                  patch.object(jobs, "connect", return_value=nullcontext(self.db)),
+                  patch.object(jobs, "_page_pipeline", return_value=lost_after_write() if mode == "lost" else nullcontext()),
+                  patch.object(jobs.queue_metrics, "track", return_value=nullcontext()),
+                  patch.object(jobs, "monotonic", return_value=400.0),
+                  patch.object(jobs, "pool_workers", return_value=1),
+                  patch.object(jobs, "_pool_idle_until", 0),
+                  patch.dict("os.environ", ARCHIVE_PAGES_PER_RUN="1" if mode == "budget" else "25")):
+                lease = self.take()
+                stopped = Event()
+                self.assertIsNone(jobs._take_pool_job(stopped))
+                self.transport.return_value = {"results": [POST]}
+                if mode != "terminal":
+                    self.transport.return_value["poolPage"] = "p1." + "b" * 65
+                generation = queue_wakeup.generation()
+                with patch.object(jobs, "_take_job", return_value=(lease, None)):
+                    jobs.tick(lane="pool", stopped=stopped)
+                self.assertEqual(queue_wakeup.generation(), generation)
+                with patch.object(jobs, "claim", wraps=jobs.claim) as next_scan:
+                    continuation = jobs._take_pool_job(stopped)
+                    self.assertEqual(next_scan.call_count, int(mode == "more"))
+                    self.assertEqual(continuation is not None, mode == "more")
+
     def test_pool_can_certify_overlapping_stalled_history_without_swapping_cursors(self):
         for route in ("statuses", "media"):
             with self.subTest(route=route), self.db.transaction(force_rollback=True):

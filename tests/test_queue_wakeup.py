@@ -195,6 +195,20 @@ class SourceWakeup(TestCase):
                 self.assertIsNone(self.take(lane))
                 self.assertEqual(claim.call_count, 2)
 
+    def test_continuation_commit_supersedes_an_in_flight_pool_miss_only(self):
+        first = queue_wakeup.generation()
+
+        def raced(*args, **kwargs):
+            jobs._pool_page_committed()
+            return []
+
+        with patch.object(jobs, "claim", side_effect=raced) as lease:
+            self.assertIsNone(self.take("pool"))
+            lease.side_effect = None
+            lease.return_value = [{"job_id": 92}]
+            self.assertEqual(self.take("pool")["job_id"], 92)
+        self.assertEqual(queue_wakeup.generation(), first)
+
     def test_waiter_after_submission_does_not_inherit_an_old_pool_miss(self):
         scanning = threading.Event()
         resume = threading.Event()
