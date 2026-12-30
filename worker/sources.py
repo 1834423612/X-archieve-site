@@ -1394,10 +1394,16 @@ def resolve_anchor(name, pid, pinned_id=None):
     return uid, items
 
 
-def anchored_page(uid, cursor, route, *, by_handle=None, expect_items=False, review=None):
+def anchored_page(uid, cursor, route, *, by_handle=None, expect_items=False, review=None, posts_first=False):
     """Each listing owns its cursor. Switch only on an unavailable first page."""
     candidates = (route,) if route else timeline_routes()
+    if posts_first and not route and not cursor:
+        # A different listing can fill an unavailable head, never a cursor.
+        candidates = tuple(sorted(candidates, key=lambda name: name != "statuses"))
     target = by_handle or "id:" + uid
+    # Only an unavailable preferred head merits an independent coverage
+    # check. The fallback list can be richer than the selected content;
+    # coverage_review applies the live policy before saving any of it.
     deferred = None
     attempted = None
     transient = None
@@ -1416,7 +1422,7 @@ def anchored_page(uid, cursor, route, *, by_handle=None, expect_items=False, rev
             # This is a local circuit for a single listing, not a provider
             # or subject refusal. Use the same guarded one-head check as
             # for an actual transient error before degrading to media.
-            if review and variant == "replies" and not by_handle:
+            if review and variant == candidates[0] and not by_handle:
                 review.check(exc)
             if not deferred or exc.until < deferred.until:
                 deferred = exc
@@ -1424,7 +1430,7 @@ def anchored_page(uid, cursor, route, *, by_handle=None, expect_items=False, rev
         except (UpstreamError, SourceError, OSError, urllib3.exceptions.HTTPError) as exc:
             if route or cursor or not can_try_alternative(exc):
                 raise
-            if review and variant == "replies" and not by_handle:
+            if review and variant == candidates[0] and not by_handle:
                 review.check(exc)
             attempted = exc
             if not isinstance(exc, UpstreamError) or exc.status != 404:

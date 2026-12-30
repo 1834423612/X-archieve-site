@@ -397,6 +397,126 @@ class PoolLane(TestCase):
                 self.assertEqual(self.db.execute("SELECT pages,cursor FROM source_progress").fetchone(),
                                  {"pages": 4, "cursor": None})
 
+    def test_posts_only_account_starts_on_statuses_and_completes_on_the_pool(self):
+        enqueue(self.db, [("handle", "folio")], policies={("handle", "folio"): {"reply": False, "scheduled": False}})
+        self.transport.side_effect = [
+            {"user": {**AUTHOR, "statuses": 4}},
+            {"results": [POST], "poolPage": "p1." + "a"*64},
+            {"results": [{**POST, "id": "9"}]},
+            {"results": []},
+        ]
+        self.run_lease(self.take())
+        self.run_lease(self.take())
+        self.assertNotIn("with_replies", self.transport.call_args.args[1])
+        self.assertIsNone(jobs.claim(self.db, lane="source"))
+        self.run_lease(self.take())
+        media = self.take()
+        self.assertEqual(media["payload"]["headRoute"], "statuses")
+        self.assertEqual(media["payload"]["profileRoute"], "media")
+        self.run_lease(media)
+        self.assertEqual(self.db.execute("SELECT state,last_success IS NOT NULL ok FROM targets").fetchone(),
+                         {"state": "waiting", "ok": True})
+        jobs.schedule(self.db)
+        self.assertEqual(self.db.execute("SELECT count(*) n FROM jobs WHERE job_type='timeline'").fetchone()["n"], 1)
+
+    def test_requested_posts_are_complete_without_replies_even_on_direct_source(self):
+        self.db.execute("""INSERT INTO targets(handle,user_id,source,state,capture_policy)
+                         VALUES ('folio','9','fxembed','syncing','{"reply":false,"scheduled":false}')""")
+        queue(self.db, "timeline", "posts", {
+            "source": "fxembed", "handle": "folio", "anchorUserId": "9", "scope": "posts",
+        })
+        self.transport.side_effect = [{"results": [POST]}, {"results": []}]
+        job = jobs.claim(self.db, lane="source")
+        jobs.process(self.db, job)
+        self.assertNotIn("with_replies", self.transport.call_args.args[1])
+        self.db.execute("UPDATE jobs SET run_after=now()")
+        jobs.process(self.db, jobs.claim(self.db, lane="source"))
+        self.assertEqual(self.db.execute("SELECT state,last_success IS NOT NULL ok FROM targets").fetchone(),
+                         {"state": "waiting", "ok": True})
+        self.assertEqual(self.db.execute("SELECT state FROM source_progress").fetchone()["state"], "endpoint_exhausted")
+
+    def stalled_unrequested_replies(self):
+        self.db.execute("""INSERT INTO targets(handle,user_id,source,state,capture_policy)
+                         VALUES ('folio','9','fxembed','waiting','{"scheduled":false,"reply":false}')""")
+        queue(self.db, "timeline", "prior", {
+            "source": "fxembed", "handle": "folio", "anchorUserId": "9", "scope": "prior",
+            "backlog": True, "headRoute": "replies", "profileRoute": "replies", "deferredRoute": "replies",
+            "mediaSweepQueued": True, "reportedStatuses": 11, "listedStatuses": True,
+            "recent": False, "emptyPages": 1, "pageHistory": ["history"],
+            "pool": {"uid": "9", "route": "replies", "listing": True, "pages": 2, "paged": True, "added": 2},
+        })
+        self.db.execute("""INSERT INTO source_progress(scope,state,pages,cursor,updated_at,endpoint)
+                    VALUES ('prior:fxembed','in_progress',2,'never-export',now()-interval '20 minutes',
+                            'fxembed-v2-profile-replies')""")
+        self.db.execute("""INSERT INTO timeline_health(source,route,pagination,level,retry_at)
+                            VALUES ('official','replies',true,3,now()+interval '3 minutes'),
+                                   ('official','statuses',false,3,now()+interval '3 minutes')""")
+        return self.db.execute("SELECT job_id FROM jobs WHERE dedupe_key='prior'").fetchone()["job_id"]
+
+    def test_only_posts_can_leave_an_outage_once_without_consuming_the_replies_cursor(self):
+        jid = self.stalled_unrequested_replies()
+        jobs.schedule(self.db)
+        jobs.schedule(self.db)
+        self.assertIsNone(jobs.claim(self.db, lane="source"))
+        task = self.take()
+        self.assertEqual(task["job_id"], jid)
+        self.assertEqual(task["payload"]["profileRoute"], "statuses")
+        self.assertNotIn("pageHistory", task["payload"])
+        self.transport.side_effect = [{"results": [POST], "poolPage": "p1." + "f"*65},
+                                      {"results": [{**POST, "id": "9"}]}]
+        self.run_lease(task)
+        self.assertNotIn("with_replies", self.transport.call_args.args[1])
+        self.assertNotIn("pool_page", self.transport.call_args.args[1])
+        self.run_lease(self.take())
+        self.assertIn("pool_page", self.transport.call_args.args[1])
+        self.db.execute("UPDATE targets SET next_sync=now()-interval '2 days'")
+        jobs.schedule(self.db)
+        self.assertEqual(self.db.execute("SELECT job_id,state FROM jobs WHERE job_type='timeline'").fetchall(),
+                         [{"job_id": jid, "state": "succeeded"}])
+        self.assertEqual(self.db.execute("SELECT state,last_success IS NOT NULL ok FROM targets").fetchone(),
+                         {"state": "waiting", "ok": True})
+        self.assertEqual(self.db.execute("SELECT cursor,pages FROM source_progress WHERE scope='prior:fxembed'")
+                         .fetchone(), {"cursor": "never-export", "pages": 2})
+        self.assertEqual(self.db.execute("SELECT pages,state FROM source_progress WHERE scope<>'prior:fxembed'")
+                         .fetchone(), {"pages": 2, "state": "endpoint_exhausted"})
+
+    def test_direct_source_can_finish_the_post_scope_without_reusing_an_old_cursor(self):
+        jid = self.stalled_unrequested_replies()
+        jobs.schedule(self.db)
+        self.db.execute("DELETE FROM timeline_health")
+        task = jobs.claim(self.db, lane="source")
+        self.assertEqual(task["job_id"], jid)
+        self.transport.return_value = {"results": [POST]}
+        jobs.process(self.db, task)
+        self.assertNotIn("with_replies", self.transport.call_args.args[1])
+        self.assertIsNone(self.transport.call_args.args[1].get("cursor"))
+        self.assertEqual(self.db.execute("SELECT state,last_success IS NOT NULL ok FROM targets").fetchone(),
+                         {"state": "waiting", "ok": True})
+        self.assertEqual(self.db.execute("SELECT cursor FROM source_progress WHERE scope='prior:fxembed'")
+                         .fetchone()["cursor"], "never-export")
+
+    def test_keep_a_requested_or_unsafe_old_listing_in_place(self):
+        self.stalled_unrequested_replies()
+        for change in (
+            "UPDATE targets SET capture_policy='{}'",
+            """UPDATE targets SET capture_policy='{"reply":false,"original":false,"repost":false}'""",
+            "UPDATE targets SET user_id='88'",
+            "UPDATE targets SET state='disabled'",
+            "UPDATE jobs SET state='paused',last_error_code='manual_pause'",
+            """UPDATE jobs SET payload=payload||'{"publicReview":{}}'::jsonb""",
+            """UPDATE jobs SET payload=payload||'{"privateUid":"9"}'::jsonb""",
+            """UPDATE jobs SET payload=jsonb_set(payload,'{pool,next}','"token"')""",
+            "UPDATE source_progress SET updated_at=now()",
+            "DELETE FROM timeline_health",
+            ("INSERT INTO provider_cooldowns VALUES ('fxembed_pool',now()+interval '5 minutes'); "
+             "INSERT INTO public_target_holds VALUES ('fxembed_pool','uid:9',now()+interval '5 minutes')"),
+        ):
+            with self.subTest(change=change), self.db.transaction(force_rollback=True):
+                self.db.execute(change)
+                jobs.schedule(self.db)
+                self.assertEqual(self.db.execute("SELECT payload->>'scope' AS scope FROM jobs WHERE dedupe_key='prior'")
+                                 .fetchone()["scope"], "prior")
+
     def independent_listing(self, route="media"):
         self.db.execute("""INSERT INTO targets(handle,user_id,source,state,capture_policy)
                          VALUES ('folio','9','fxembed','waiting','{"scheduled":false}')""")

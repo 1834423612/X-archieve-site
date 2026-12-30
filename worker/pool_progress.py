@@ -63,7 +63,10 @@ JOINS = sql.SQL(""" LEFT JOIN targets pt ON jobs.job_type='timeline' AND pt.hand
              AND ((jobs.payload->'pool'->>'route'='replies' AND jobs.payload->>'profileRoute'='statuses')
                   OR (jobs.payload->'pool'->>'route' IN ('replies','statuses') AND jobs.payload->>'profileRoute'='media'))
              THEN NULL ELSE jobs.payload->'pool' END AS saved,
-        coalesce(jobs.payload->>'profileRoute','replies') AS route,
+        coalesce(jobs.payload->>'profileRoute',
+                 CASE WHEN jobs.payload->'pool' ? 'next' AND jobs.payload->'pool'->>'route' IN ('replies','statuses')
+                      THEN jobs.payload->'pool'->>'route' END,
+                 CASE WHEN pt.capture_policy->>'reply'='false' THEN 'statuses' ELSE 'replies' END) AS route,
         CASE WHEN jobs.job_type='status' THEN 'status'
              WHEN pt.user_id IS NULL THEN 'profile' ELSE 'listing' END AS stage,
         CASE WHEN jobs.job_type='timeline' THEN pt.user_id

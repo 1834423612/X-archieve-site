@@ -196,6 +196,28 @@ class TimelineConvergence(TestCase):
                 jobs.schedule(self.db)
                 self.assertNotIn("backlog", self.row("held")["payload"])
 
+    def test_outage_media_dedup_uses_known_owner_across_handles_and_treats_unknowns_as_unrelated(self):
+        self.outage()
+        self.db.execute("UPDATE jobs SET payload=payload-'mediaSweepQueued'")
+        self.timeline("anonymous", handle="old", anchorUserId=None, profileRoute="media")
+        self.timeline("other", anchorUserId="18", profileRoute="media")
+        for state, code, hours, duplicate in (
+            ("succeeded", None, 7, False),
+            ("succeeded", None, 5, True),
+            ("ready", None, 7, True),
+            ("paused", "manual_pause", 7, True),
+        ):
+            with self.subTest(state=state, hours=hours), self.db.transaction(force_rollback=True):
+                self.timeline("prior", handle="previous", anchorUserId=None, userId="9", profileRoute="media")
+                self.db.execute("""UPDATE jobs SET state=%s,last_error_code=%s,
+                                 updated_at=now()-make_interval(hours=>%s) WHERE dedupe_key='prior'""",
+                                (state, code, hours))
+                jobs.schedule_healthy_media(self.db)
+                jobs.schedule_healthy_media(self.db)
+                self.assertEqual(self.row("held")["payload"].get("mediaSweepQueued", False), not duplicate)
+                self.assertEqual(self.db.execute("SELECT count(*) n FROM jobs WHERE parent_job_id IS NOT NULL")
+                                 .fetchone()["n"], int(not duplicate))
+
     def test_no_new_media_sweep_during_an_explicit_hold_or_login_review(self):
         self.outage()
         self.db.execute("UPDATE jobs SET payload=payload-'mediaSweepQueued'")

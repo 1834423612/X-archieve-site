@@ -12,7 +12,9 @@ from .pool_client import PoolPage, articles_enabled, valid_ticket
 _HELD = sql.SQL("""(
     jobs.payload->'pool' ? 'next'
     AND ((jobs.job_type='timeline'
-           AND coalesce(jobs.payload->>'profileRoute','replies')=jobs.payload->'pool'->>'route')
+           AND coalesce(jobs.payload->>'profileRoute',
+               CASE WHEN jobs.payload->'pool'->>'route'='statuses' THEN 'statuses' ELSE 'replies' END)
+               =jobs.payload->'pool'->>'route')
          OR (jobs.job_type='status' AND jobs.payload->>'id'=jobs.payload->'pool'->>'post'
              AND coalesce(jobs.payload->>'ranking','likes')=jobs.payload->'pool'->>'ranking'))
     AND CASE WHEN jobs.payload->'pool'->>'holdUntil' ~ '^[0-9]{1,12}$'

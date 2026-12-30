@@ -332,7 +332,7 @@ def release(db, j, state, delay=0, error=None, reset=False, *, partial=False, up
     if (update_target and handle and j["job_type"] == "timeline" and state == "succeeded"
             and not partial and payload.get("source") == "fxembed" and payload.get("listedStatuses")
             and payload.get("backlog") and not payload.get("recoveryRoute")
-            and payload.get("headRoute") == "replies" and payload.get("anchorUserId")):
+            and payload.get("headRoute") in ("replies", "statuses") and payload.get("anchorUserId")):
         # A detached first scan can be the only run the owner requested.
         # Report completion only for the latest full head. Never re-arm the
         # timer, overwrite a pause, or mark a side listing as a full sync.
@@ -340,11 +340,12 @@ def release(db, j, state, delay=0, error=None, reset=False, *, partial=False, up
             """UPDATE targets t SET last_success=now()
                WHERE t.handle=%s AND t.user_id=%s AND t.source='fxembed'
                  AND t.state='waiting' AND t.capture_policy->>'scheduled'='false'
+                 AND (%s='replies' OR t.capture_policy->'reply'='false'::jsonb)
                  AND NOT EXISTS (SELECT FROM jobs n WHERE n.job_id>%s AND n.job_type='timeline'
                        AND n.payload->>'source'=t.source AND n.payload->>'handle'=t.handle
                        AND NOT n.payload ?| ARRAY['recoveryRoute','mark','privateUid']
                        AND NOT starts_with(n.dedupe_key,'enrich:'))""",
-            (handle, payload["anchorUserId"], j["job_id"]),
+            (handle, payload["anchorUserId"], payload["headRoute"], j["job_id"]),
         )
     if update_target and handle and j["job_type"] == "timeline" and not payload.get("backlog"):
         target_state = {"ready": "syncing", "succeeded": "waiting"}.get(state, state)
@@ -524,6 +525,7 @@ def schedule(db, *, maintenance=True):
     if maintenance:
         schedule_healthy_media(db)
         public_recovery.release_stalled_heads(db, max(60, int(os.getenv("ARCHIVE_SYNC_SECONDS", "3600"))))
+        public_recovery.resume_posts_only(db)
         public_recovery.resume_checkpoints(db)
     return reply_queue.dispatch(db)
 
@@ -555,11 +557,20 @@ def schedule_healthy_media(db):
                AND NOT EXISTS (SELECT FROM protected_authors WHERE user_id=t.user_id OR handle=t.handle)
                AND NOT EXISTS (SELECT FROM remote_accounts WHERE resolved_at IS NULL
                                AND (user_id=t.user_id OR handle=t.handle))
-               AND NOT EXISTS (SELECT FROM jobs a WHERE a.job_type='timeline'
-                    AND a.payload->>'source'='fxembed' AND a.payload->>'profileRoute'='media'
-                    AND coalesce(a.payload->>'anchorUserId',a.payload->>'userId')=t.user_id
-                    AND (a.state IN ('ready','leased') OR a.last_error_code='manual_pause'
-                         OR a.updated_at>now()-interval '6 hours'))
+               -- Exclude one set of non-null owner IDs across all candidates.
+               -- A correlated anti-join rescans historical payloads for each
+               -- blocked author while holding the writer lock. Prune by
+               -- state and age before reading the JSON in those rows.
+               AND t.user_id NOT IN (
+                   WITH live AS MATERIALIZED (
+                       SELECT payload FROM jobs
+                       WHERE job_type='timeline' AND (state IN ('ready','leased')
+                           OR last_error_code='manual_pause' OR updated_at>now()-interval '6 hours')
+                   )
+                   SELECT coalesce(payload->>'anchorUserId',payload->>'userId')
+                   FROM live
+                   WHERE payload->>'source'='fxembed' AND payload->>'profileRoute'='media'
+                     AND coalesce(payload->>'anchorUserId',payload->>'userId') IS NOT NULL)
              ORDER BY j.run_after, j.job_id LIMIT 1 FOR UPDATE OF j SKIP LOCKED
         ), queued AS (
             INSERT INTO jobs(job_type,dedupe_key,payload,priority,parent_job_id)
@@ -1175,6 +1186,7 @@ def collect_page(db, j, *, early_profile=False):
         if mode == "status" and p["source"] == "fxembed" and not policy.get("comments", True):
             items, cursor = sources.single_public_status(target), None
         elif anchored or verify_owner:
+            posts_only = policy.get("reply") is False
             review = coverage_review.prepare(db, j, p, progress, uid)
             items, cursor, route = anchored_page(
                 uid,
@@ -1183,6 +1195,7 @@ def collect_page(db, j, *, early_profile=False):
                 by_handle=p["handle"] if p.get("byHandle") else None,
                 expect_items=bool(p.get("reportedStatuses") or p.get("anchors")),
                 **({"review": review} if review else {}),
+                **({"posts_first": True} if posts_only and not p.get("profileRoute") and not progress.get("cursor") else {}),
             )
         else:
             items, cursor = fetch_page(
@@ -1323,7 +1336,8 @@ def collect_page(db, j, *, early_profile=False):
     if anchored:
         if not p.get("profileRoute"):
             # A media head cannot bound a newly recovered status history (or vice versa).
-            p["recheckPartial"] = route in ("statuses", "media") and p.get("headRoute") not in (
+            incomplete = route == "media" or (route == "statuses" and policy.get("reply", True))
+            p["recheckPartial"] = incomplete and p.get("headRoute") not in (
                 "statuses",
                 "media",
             )
@@ -1504,7 +1518,7 @@ def collect_page(db, j, *, early_profile=False):
             state = "media_only"
             # Articles get their own cursor and never establish full coverage.
             schedule_sweeps(db, j, p, articles_only=True)
-        elif p.get("headRoute") == "statuses":
+        elif p.get("headRoute") == "statuses" and policy.get("reply", True):
             state = "posts_only"
     if pool_read and supplement:
         # Resume this issuer's saved position on failure without replaying
@@ -1526,7 +1540,10 @@ def collect_page(db, j, *, early_profile=False):
     elif stalled or at_limit:
         release(db, j, "paused", error=state)
     elif not more or recent_end:
-        release(db, j, "succeeded", partial=state in ("media_only", "posts_only"))
+        # The first and last page can be the same. Use this page's coverage
+        # flags when recording completion of a deferred one-time head.
+        finished = {**j, "payload": p} if anchored else j
+        release(db, finished, "succeeded", partial=state in ("media_only", "posts_only"))
         if anchored and p.get("recheckPartial") and not p.get("backlog") and not p.get("coverageReview"):
             # One early retry per degraded period. Schedule relative to completion,
             # preserving shorter custom intervals and all provider cooldowns.
@@ -1560,7 +1577,7 @@ def _finish_pool_listing(db, job, payload, route, items, pages):
     return True
 
 
-def _first_pool_listing(db, job, payload, uid, route, items, token, saved, previous, verified):
+def _first_pool_listing(db, job, payload, uid, route, items, token, saved, previous, verified, policy):
     """Finish a verified first walk or independent sweep. Never close another walk."""
     # A failed head without an official checkpoint may finish on a verified
     # pool walk. Admission still owns the target hold and the retry deadline.
@@ -1575,28 +1592,38 @@ def _first_pool_listing(db, job, payload, uid, route, items, token, saved, previ
     if not verified or payload.get("publicReview") or payload.get("anchorPostId"):
         return False
     terminal = pool_transfer.verified_tail(previous, saved, items, token)
+    if (route == "statuses" and payload.get("backlog") and payload.get("repliesScope")
+            and payload.get("mediaSweepQueued") and not payload.get("recoveryRoute")
+            and payload.get("anchorUserId") == uid and policy.get("reply") is False):
+        if terminal:
+            payload["listedStatuses"] = True
+            return _finish_pool_listing(db, job, payload, route, items, saved["pages"])
+        return False
     if payload.get("backlog") and payload.get("recoveryRoute") == route and route in ("media", "statuses"):
         # The caller checked for an existing source_progress under the
         # writer fence. This side job has no other cursor or account timer.
         if terminal and not payload.get("recent") and payload.get("anchorUserId") == uid:
             return _finish_pool_listing(db, job, payload, route, items, saved["pages"])
         return False
-    if (route not in ("replies", "media")
+    head = payload.get("headRoute", "replies") if route == "media" else route
+    if head == "statuses" and policy.get("reply", True):
+        return False
+    if (route not in ("replies", "statuses", "media")
             or payload.get("recent") or payload.get("backlog") or payload.get("recoveryRoute")
             or (job["priority"] != FIRST_CAPTURE and not previous.get("primary"))):
         return False
     events = [row.get("eventId") or row["id"] for row in items if not row.get("_context")]
-    if not terminal and not token and route == "replies" and payload.get("reportedStatuses") != 0:
+    if not terminal and not token and route != "media" and payload.get("reportedStatuses") != 0:
         return False
     if token and not saved.get("next") and not terminal:
         return False  # duplicate, invalid, or stalled page
-    if route == "replies" and events and "replies" not in payload.get("listingHeads", {}):
+    if route != "media" and events and route not in payload.get("listingHeads", {}):
         remember_head(db, payload, route, events)
-    payload.update(anchorUserId=uid, userId=uid, headRoute="replies", listedStatuses=True)
+    payload.update(anchorUserId=uid, userId=uid, headRoute=head, listedStatuses=True)
     saved["primary"] = True
     if saved.get("next"):
         return False
-    if route == "replies":
+    if route != "media":
         # Media is a separate listing. Both lanes may pick up this stage.
         payload.update(profileRoute="media", pool={"primary": True, "priorPages": saved["pages"],
                                                    "added": saved["added"]})
@@ -1611,7 +1638,7 @@ def process_mirror(db, j, *, pool=False):
     p = j["payload"]
     name = p["handle"]
     target_read = db.execute(
-        """SELECT user_id, EXISTS(SELECT FROM protected_authors a WHERE a.user_id=t.user_id OR a.handle=t.handle) AS protected
+        """SELECT user_id, capture_policy, EXISTS(SELECT FROM protected_authors a WHERE a.user_id=t.user_id OR a.handle=t.handle) AS protected
            FROM targets t WHERE handle=%s""", (name,)
     )
     if checkpoint_stopped(db, j):
@@ -1638,7 +1665,11 @@ def process_mirror(db, j, *, pool=False):
             not uid or not pool_client.articles_enabled() or p.get("recoveryRoute", "articles") != "articles"
         ):
             raise SourceError("Ineligible article scope", "pool_unavailable")
-        if not route or route == "replies":
+        if not route:
+            variant = previous.get("route") if previous.get("next") else None
+            if variant not in ("statuses", "replies"):
+                variant = "statuses" if target["capture_policy"].get("reply") is False else "replies"
+        elif route == "replies":
             variant = "replies"
         if previous.get("route") and previous["route"] != variant:
             # Official finished the prior listing. Drop its ticket and cycle
@@ -1807,7 +1838,8 @@ def process_mirror(db, j, *, pool=False):
             if previous.get("priorPages"):
                 p["pool"]["priorPages"] = previous["priorPages"]
             if not current["has_progress"] and _first_pool_listing(
-                db, j, p, uid, variant, items, next_token, p["pool"], previous, listing_info.get("verified")
+                db, j, p, uid, variant, items, next_token, p["pool"], previous, listing_info.get("verified"),
+                current["capture_policy"],
             ):
                 return
         else:

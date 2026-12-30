@@ -607,7 +607,8 @@ def dashboard(db, args, *, private=None):
         """ + pending.COVERAGE_HISTORY + """
         CROSS JOIN LATERAL (SELECT coalesce(%s AND j.state='ready' AND t.provider='fxembed'
             AND j.payload->'pool' ? 'next'
-            AND ((t.mode='timeline' AND j.payload->'pool'->>'route'=coalesce(j.payload->>'profileRoute','replies'))
+            AND ((t.mode='timeline' AND j.payload->'pool'->>'route'=coalesce(j.payload->>'profileRoute',
+                CASE WHEN j.payload->'pool'->>'route'='statuses' THEN 'statuses' ELSE 'replies' END))
               OR (t.mode='status' AND j.payload->'pool'->>'post'=t.target
                   AND j.payload->'pool'->>'ranking'=coalesce(j.payload->>'ranking','likes')))
             AND CASE WHEN j.payload->'pool'->>'holdUntil' ~ '^[0-9]{1,12}$'

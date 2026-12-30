@@ -208,6 +208,56 @@ def release_stalled_heads(db, sync_seconds):
     return db.execute(_STALLED, (FIRST_CAPTURE, sync_seconds))
 
 
+def resume_posts_only(db):
+    """Keep the job but park an old replies checkpoint if replies aren't requested."""
+    # A detached head already has its own media sweep. A persistent outage
+    # must not pin it to the with_replies endpoint. Keep the old scope in
+    # source_progress for audit; neither reader may send that cursor to the
+    # posts-only endpoint. A new listing is eligible at most once per job.
+    db.execute("""
+        WITH eligible AS (
+            SELECT j.job_id,j.payload->>'scope' AS prior
+            FROM jobs j JOIN targets t ON t.handle=j.payload->>'handle'
+                AND t.user_id=j.payload->>'anchorUserId'
+            JOIN source_progress p ON p.scope=(j.payload->>'scope')||':fxembed'
+                AND p.endpoint='fxembed-v2-profile-replies' AND p.cursor IS NOT NULL
+                AND p.state='in_progress' AND p.pages>0 AND p.updated_at<now()-interval '15 minutes'
+            WHERE EXISTS (SELECT FROM timeline_health WHERE source='official' AND route='replies'
+                          AND pagination AND level>=2 AND retry_at>now() AND NOT probing)
+              AND t.source='fxembed' AND t.state='waiting' AND t.capture_policy->'reply'='false'::jsonb
+              AND (t.capture_policy->'original' IS DISTINCT FROM 'false'::jsonb
+                   OR t.capture_policy->'repost' IS DISTINCT FROM 'false'::jsonb)
+              AND j.job_type='timeline' AND j.state='ready' AND j.run_after<=now()
+              AND j.attempts<j.max_attempts AND (j.last_error_code IS NULL OR j.last_error_code ~ '^http_5[0-9][0-9]$')
+              AND j.payload @> '{"source":"fxembed","headRoute":"replies","profileRoute":"replies",
+                               "deferredRoute":"replies","backlog":true,"mediaSweepQueued":true,"recent":false}'
+              AND coalesce(j.payload->>'userId',t.user_id)=t.user_id
+              AND coalesce(j.payload->>'checkpointOwner',t.user_id)=t.user_id
+              AND NOT j.payload ?| ARRAY['repliesScope','recoveryRoute','privateUid','anchorPostId','mark','byHandle',
+                  'sweepsQueued','loginRequired','requiresLogin','publicReview','reviewParked','forceNext',
+                  'coverageReview','coverageFollowup','sourceRefused','retiredReason']
+              AND NOT starts_with(j.dedupe_key,'enrich:') AND (j.payload->'pool' ? 'next') IS NOT TRUE
+              AND public_hold_until(j.payload) IS NULL
+              AND NOT EXISTS (SELECT FROM protected_authors WHERE user_id=t.user_id OR handle=t.handle)
+              AND NOT EXISTS (SELECT FROM remote_accounts WHERE resolved_at IS NULL
+                              AND (user_id=t.user_id OR handle=t.handle))
+              AND NOT EXISTS (SELECT FROM source_progress WHERE scope=(j.payload->>'scope')||':posts:fxembed')
+              AND NOT EXISTS (SELECT FROM jobs n WHERE n.job_type='timeline' AND n.job_id<>j.job_id
+                    AND n.payload->>'source'='fxembed' AND n.payload->>'handle'=t.handle
+                    AND ((n.job_id>j.job_id AND NOT n.payload ? 'recoveryRoute')
+                         OR (n.payload->>'profileRoute'='statuses' AND
+                            (n.state IN ('ready','leased') OR n.last_error_code='manual_pause'
+                             OR n.created_at>=j.created_at))))
+            ORDER BY p.updated_at,j.job_id LIMIT 4 FOR UPDATE OF j,t SKIP LOCKED
+        )
+        UPDATE jobs j SET updated_at=clock_timestamp(),
+          payload=(j.payload-ARRAY['pageHistory','emptyPages','matchedAnchors','listedStatuses','recheckPartial'])
+            ||jsonb_build_object('scope',e.prior||':posts','repliesScope',e.prior,'profileRoute','statuses',
+                                 'headRoute','statuses','deferredRoute','statuses','anchors',jsonb_build_array())
+        FROM eligible e WHERE j.job_id=e.job_id
+    """)
+
+
 def resume_checkpoints(db):
     """Restore old page limits and give a stalled cursor one delayed probe."""
     db.execute(
