@@ -91,8 +91,8 @@ POST_FIELDS = (
       'views',sr.body->'views','likes',sr.body->'likes',
       'reposts',coalesce(sr.body->'reposts',sr.body->'retweets'),
       'replies',sr.body->'replies','bookmarks',sr.body->'bookmarks')
-    FROM source_records sr WHERE sr.post_id=p.post_id
-    ORDER BY sr.response_id DESC,sr.ordinal LIMIT 1) metrics,
+    FROM (SELECT body FROM source_records WHERE post_id=p.post_id
+          ORDER BY response_id DESC,ordinal LIMIT 1) sr) metrics,
   coalesce(m.liked,false) liked,coalesce(m.bookmarked,false) bookmarked,
   (SELECT target_post_id FROM post_relations WHERE source_post_id=p.post_id AND relation_type='quote_of' LIMIT 1) AS "quoteId",
   (SELECT target_post_id FROM post_relations WHERE source_post_id=p.post_id AND relation_type='reply_to' LIMIT 1) AS "replyTo",
@@ -233,7 +233,51 @@ def _attach_context(db, rows):
         row["parentAuthor"] = parent["author"] if parent else None
 
 
+def _identity(alias, value, *, historical=False):
+    # Only interpolate internal SQL aliases. UID links are canonical; an
+    # explicit @ still searches a numeric handle. A handle can be recycled:
+    # use the history index for candidates, then recheck the current name on
+    # the scoped author. Never expand one UID to a namesake's timeline.
+    if re.fullmatch(r"[0-9]+", value):
+        return f"{alias}.id=%s", [value]
+    handle = value.lstrip("@")
+    current = """SELECT h.user_id FROM handle_history h JOIN current_authors c ON c.id=h.user_id
+        WHERE h.normalized_handle=lower(%s) AND lower(c.handle)=lower(%s)
+        ORDER BY h.last_observed_at DESC,h.history_id DESC LIMIT 1"""
+    if historical:
+        # Direct profile links can refer to old names. An active holder
+        # takes precedence; an old UID must still pass current_authors.
+        return f"""{alias}.id=coalesce(({current}),(
+            SELECT user_id FROM handle_history WHERE normalized_handle=lower(%s)
+            ORDER BY last_observed_at DESC,history_id DESC LIMIT 1))""", [handle, handle, handle]
+    return f"{alias}.id=({current})", [handle, handle]
+
+
+def _read_cursor(cursor, sort, pin_feed):
+    # Legacy cursors carry just the last event. A profile can also carry
+    # the already displayed pin (or None for no pin). That fourth field
+    # may only EXCLUDE a row, never grant or promote one.
+    try:
+        values = json.loads(base64.urlsafe_b64decode(cursor))
+        if not isinstance(values, list) or len(values) not in (3, 4):
+            raise ValueError
+        point, uid, order, *pinned = values
+        if order != sort or (pinned and not pin_feed):
+            raise ValueError
+        if pinned and pinned[0] is not None:
+            identifier(pinned[0])
+        if uid is None and point is None and pinned and pinned[0]:
+            return None, None, pinned  # First page contained just the pin.
+        return point, int(identifier(uid)), pinned
+    except (ValueError, TypeError) as exc:
+        raise ValueError("Invalid feed cursor") from exc
+
+
 def feed(db, args, *, viewer=None):
+    limit = args.get("limit", "40")
+    if not isinstance(limit, str) or not re.fullmatch(r"(?:[1-9]|[1-3][0-9]|40)", limit):
+        raise ValueError("Feed limit must be between 1 and 40")
+    limit = int(limit)
     # Keep both scoped relations in the page and count queries. The selected
     # version FK guarantees a matching version for each non-null selection.
     selection = " FROM timeline_events e" + POST_JOIN
@@ -258,32 +302,41 @@ def feed(db, args, *, viewer=None):
     if query or args.get("author"):
         selection += AUTHOR_JOIN
     if author := args.get("author"):
-        clause("(a.id=%s OR lower(a.handle)=lower(%s))", author, author.lstrip("@"))
+        match, values = _identity("a", author)
+        clause(match, *values)
     if args.get("owner") or args.get("following") == "1":
         selection += OWNER_JOIN
     if owner := args.get("owner"):
-        clause("(o.id=%s OR lower(o.handle)=lower(%s))", owner, owner.lstrip("@"))
+        match, values = _identity("o", owner)
+        clause(match, *values)
     if args.get("remote") == "unavailable":
         clause("EXISTS(SELECT FROM displayed_post_issues rp WHERE rp.post_id=p.post_id)")
     if args.get("following") == "1":
         clause("""EXISTS(SELECT 1 FROM targets t WHERE t.state<>'disabled' AND
           (t.user_id=e.owner_user_id OR (t.user_id IS NULL AND lower(t.handle)=lower(o.handle))))""")
     kind = args.get("kind")
-    pin = None
-    if (owner and kind == "original" and args.get("sort", "latest") == "latest"
-            and not any(args.get(k) for k in ("q", "since", "until", "remote", "collection", "author", "following"))):
-        known = db.execute(
-            """SELECT pp.post_id FROM profile_pins pp JOIN current_authors a ON a.id=pp.user_id
-               JOIN posts p ON p.post_id=pp.post_id AND p.author_user_id=pp.user_id
-               WHERE (a.id=%s OR lower(a.handle)=lower(%s)) AND NOT p.is_stub
-               AND p.selected_version_id IS NOT NULL AND NOT EXISTS (
-                   SELECT FROM exclusions x WHERE x.post_id=p.post_id)
-               ORDER BY (a.id=%s) DESC,pp.observed_at DESC LIMIT 1""",
-            (owner, owner.lstrip("@"), owner),
-        ).fetchone()
-        pin = known["post_id"] if known else None
-    if pin:
-        clause("(e.event_kind='original' OR (e.event_kind='reply' AND p.post_id=%s))", pin)
+    # Resolve the pin, visible page keys and filtered count in one snapshot.
+    # No extra round trip per page, even when the author has no pin.
+    prefix = ""
+    pin = "(p.post_id=(SELECT post_id FROM pinned))"
+    pin_feed = (owner and kind == "original" and args.get("sort", "latest") == "latest"
+                and not any(args.get(k) for k in ("q", "since", "until", "remote", "collection", "author", "following")))
+    cursor = args.get("cursor")
+    sort = args.get("sort", "latest")
+    pin_seen = []
+    if cursor:
+        point, uid, pin_seen = _read_cursor(cursor, sort, pin_feed)
+    if pin_feed and (not pin_seen or args.get("includeTotal") != "0"):
+        match, pin_params = _identity("a", owner)
+        prefix = f"""WITH pinned AS (
+            SELECT pp.post_id FROM profile_pins pp JOIN current_authors a ON a.id=pp.user_id
+            JOIN posts p ON p.post_id=pp.post_id AND p.author_user_id=pp.user_id
+            WHERE {match} AND NOT p.is_stub AND p.selected_version_id IS NOT NULL
+              AND NOT EXISTS (SELECT FROM exclusions x WHERE x.post_id=p.post_id)
+            ORDER BY pp.observed_at DESC LIMIT 1
+        ) """
+        params[:0] = pin_params
+        clause(f"(e.event_kind='original' OR (e.event_kind='reply' AND {pin}))")
     elif kind in ("original", "reply", "repost"):
         clause("e.event_kind=%s", kind)
     elif kind == "media":
@@ -307,7 +360,6 @@ def feed(db, args, *, viewer=None):
                 + (" + interval '1 day'" if key == "until" else ""),
                 day,
             )
-    sort = args.get("sort", "latest")
     if sort not in ("oldest", "latest", "archived"):
         raise ValueError("Unknown feed order")
     ascending = sort == "oldest"
@@ -316,32 +368,41 @@ def feed(db, args, *, viewer=None):
              else f" ORDER BY {FEED_TIME} DESC,e.event_id DESC")
     if sort == "archived":
         order = " ORDER BY e.first_observed_at DESC,e.event_id DESC"
-    cursor = args.get("cursor")
+    promote = bool(prefix and not cursor)
+    if promote:
+        order = f" ORDER BY {pin} DESC NULLS LAST," + order.removeprefix(" ORDER BY ")
     if not cursor and "checkHead" in args and args.get("countOnly") != "1":
         # Reapply the same visibility, filters and pin before comparing. Never
         # count or hydrate a timeline simply to check for new events.
-        head_order = (" ORDER BY (p.post_id=%s) DESC," + order.removeprefix(" ORDER BY ")) if pin else order
         head = db.execute(
-            "SELECT e.event_id " + selection + " WHERE " + " AND ".join(clauses)
-            + head_order + " LIMIT 40", [*params, pin] if pin else params,
+            prefix + "SELECT e.event_id " + selection + " WHERE " + " AND ".join(clauses)
+            + order + " LIMIT %s", [*params, limit],
         ).fetchall()
         if args["checkHead"] == ",".join(str(row["event_id"]) for row in head):
             return {"unchanged": True}
     total = None
-    if not cursor or args.get("includeTotal") != "0":
+    # Keep the global feed's index seek. Only bounded owner selections need
+    # the window, and never run it again for ordinary cursor continuations.
+    count_only = not cursor and args.get("countOnly") == "1"
+    needs_count = count_only or args.get("includeTotal") != "0"
+    counted = bool(owner and not cursor and needs_count and not count_only)
+    if needs_count and not counted:
         total = db.execute(
-            "SELECT count(*) AS n " + selection + " WHERE " + " AND ".join(clauses), params
+            prefix + "SELECT count(*) AS n " + selection + " WHERE " + " AND ".join(clauses), params
         ).fetchone()["n"]
-        if not cursor and args.get("countOnly") == "1":
+        if count_only:
             return {"total": total}
-    if cursor:
-        if pin:
-            clause("p.post_id<>%s", pin)
+    if cursor and pin_seen:
+        # Keep the original seek order even if a different post was pinned
+        # after page one. A pinned reply appeared only on that first page.
+        if prefix:
+            clause("e.event_kind='original'")
+        if pin_seen[0]:
+            clause("p.post_id<>%s", pin_seen[0])
+    elif cursor and prefix:
+        clause("p.post_id IS DISTINCT FROM (SELECT post_id FROM pinned)")
+    if cursor and uid is not None:
         try:
-            point, uid, cursor_sort = json.loads(base64.urlsafe_b64decode(cursor))
-            if cursor_sort != sort:
-                raise ValueError("Cursor sort mismatch")
-            identifier(uid)
             if sort == "archived":
                 clause(
                     "(e.first_observed_at,e.event_id)<(%s::timestamptz,%s)",
@@ -366,36 +427,32 @@ def feed(db, args, *, viewer=None):
                 )
         except Exception as exc:
             raise ValueError("Invalid feed cursor") from exc
-    elif pin:
-        order = " ORDER BY (p.post_id=%s) DESC," + order.removeprefix(" ORDER BY ")
-        params.extend((pin, pin))
     # Sort narrow event keys before hydrating the page. Repeat the order
     # outside the limit since joins do not preserve subquery order.
     page = (
         "SELECT e.event_id,e.displayed_post_id,e.owner_user_id,e.event_kind,e.event_at,e.first_observed_at"
-        + selection + " WHERE " + " AND ".join(clauses) + order + " LIMIT 41"
+        + (",count(*) OVER () AS _total" if counted else "")
+        + selection + " WHERE " + " AND ".join(clauses) + order + " LIMIT %s"
     )
-    rows = [
+    fields = POST_FIELDS + (",e._total" if counted else "") + (f",{pin} AS _pinned" if promote else "")
+    rows = db.execute(prefix + fields + " FROM (" + page + ") e" + POST_JOINS + order, [*params, limit + 1]).fetchall()
+    if counted:
+        total = rows[0]["_total"] if rows else 0
+    for row in rows:
+        row.pop("_total", None)
+        if row.pop("_pinned", False):
+            row["pinned"] = True
         iso(row)
-        for row in db.execute(
-            POST_FIELDS + " FROM (" + page + ") e" + POST_JOINS + order,
-            params,
-        ).fetchall()
-    ]
-    if pin and not cursor and rows and rows[0]["id"] == pin:
-        rows[0]["pinned"] = True
     cursor = None
-    if len(rows) > 40:
+    if len(rows) > limit:
         rows.pop()
-        cursor = base64.urlsafe_b64encode(
-            json.dumps(
-                [
-                    rows[-1]["archivedAt" if sort == "archived" else "eventAt"],
-                    rows[-1]["eventId"],
-                    sort,
-                ]
-            ).encode()
-        ).decode()
+        if promote:
+            pin_seen = [rows[0]["id"] if rows[0].get("pinned") else None]
+        last = rows[-1]
+        anchor = [None, None] if last.get("pinned") else [
+            last["archivedAt" if sort == "archived" else "eventAt"], last["eventId"]
+        ]
+        cursor = base64.urlsafe_b64encode(json.dumps([*anchor, sort, *pin_seen]).encode()).decode()
     _attach_context(db, rows)
     return {"posts": rows, "nextCursor": cursor, "total": total}
 
@@ -597,6 +654,11 @@ ACCOUNT_SELECT = f"""SELECT {_SUSPECTED},a.id,a.handle,coalesce(a.name,a.handle,
 def accounts(db, uid=None, *, limit=None):
     if uid is None:
         query = ARCHIVE_SUBJECTS + f"""
+            , unavailable AS MATERIALIZED (
+                SELECT te.owner_user_id,count(*)::int AS n
+                FROM displayed_post_issues rp JOIN timeline_events te ON te.displayed_post_id=rp.post_id
+                GROUP BY te.owner_user_id
+            )
             SELECT {_SUSPECTED},a.id,coalesce(a.handle,s.handle) AS handle,
                    coalesce(a.name,a.handle,'@'||s.handle,a.id) AS name,
                    a.bio,a.profile,profile_media(a.id,'avatar') AS avatar,profile_media(a.id,'banner') AS banner,
@@ -607,12 +669,12 @@ def accounts(db, uid=None, *, limit=None):
                      (ra.user_id=s.user_id OR (s.user_id IS NULL AND ra.handle=lower(s.handle)
                       AND (ra.user_id IS NULL OR s.state='disabled')))
                      ORDER BY observed_at DESC LIMIT 1) AS "remoteState",
-                   (SELECT count(*)::int FROM displayed_post_issues rp JOIN timeline_events te ON te.displayed_post_id=rp.post_id
-                      WHERE te.owner_user_id=a.id) AS "unavailablePosts",
+                   coalesce(u.n,0) AS "unavailablePosts",
                    (SELECT count(DISTINCT displayed_post_id)::int FROM timeline_events
                     WHERE owner_user_id=a.id) AS count,
                    s.tracked AS "isTarget",s.state
             FROM subjects s LEFT JOIN current_authors a ON a.id=s.user_id
+            LEFT JOIN unavailable u ON u.owner_user_id=a.id
         """
         if limit is not None:
             rows = db.execute(query + " ORDER BY count DESC,a.id,lower(s.handle) LIMIT %s", (limit,))
@@ -623,11 +685,9 @@ def accounts(db, uid=None, *, limit=None):
     # account, not for every post in the feed. Pre-079 captures kept the
     # profile inside their source record. Accept only the same visible post
     # and author from that response, never a quoted author or another UID.
+    match, params = _identity("a", uid, historical=True)
     row = db.execute(
-        "WITH matched_author AS (" + ACCOUNT_SELECT
-        + """ WHERE a.id=%s OR lower(a.handle)=lower(%s) OR a.id=(
-        SELECT user_id FROM handle_history WHERE normalized_handle=lower(%s) ORDER BY last_observed_at DESC LIMIT 1)
-        ORDER BY (a.id=%s) DESC,(lower(a.handle)=lower(%s)) DESC NULLS LAST LIMIT 1)
+        "WITH matched_author AS (" + ACCOUNT_SELECT + " WHERE " + match + """ LIMIT 1)
         SELECT a.*,b.biography AS _biography, CASE WHEN b.raw_profile='{}'::jsonb THEN (
             SELECT sr.body->'author'
             FROM xarchive.source_records sr JOIN posts p ON p.post_id=sr.post_id
@@ -637,6 +697,6 @@ def accounts(db, uid=None, *, limit=None):
             ORDER BY sr.ordinal LIMIT 1
         ) ELSE b.raw_profile END AS _snapshot
         FROM matched_author a LEFT JOIN LATERAL (""" + VISIBLE_BIO + ") b ON true",
-        (uid, uid, uid, uid, uid),
+        params,
     ).fetchone()
     return enrich_account(account_status(row)) if row else None

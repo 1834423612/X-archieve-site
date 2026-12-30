@@ -444,7 +444,15 @@ def attach_author(row, requested_handle):
     )
 
 
-def targets(db, *, include_history=False):
+def targets(db, *, include_history=False, owner=None, preview=False):
+    # A profile needs its own control only. Prefer the stable UID; match a
+    # handle only while a target is unresolved, never across a reassignment.
+    where = ""
+    params = [include_history]
+    if owner is not None:
+        where = """WHERE t.user_id=%s OR (t.user_id IS NULL AND t.handle=(
+            SELECT lower(handle) FROM current_authors WHERE id=%s))"""
+        params.extend((owner, owner))
     rows = db.execute(
         """SELECT t.handle,t.source,t.state,t.capture_policy AS "capturePolicy",t.last_success AS "lastSuccess",
                   CASE WHEN t.capture_policy->>'scheduled' IS DISTINCT FROM 'false' THEN t.next_sync END AS "nextSync",
@@ -475,8 +483,8 @@ def targets(db, *, include_history=False):
                  AND NOT starts_with(dedupe_key,'enrich:')
                GROUP BY 1,2
            ) history ON t.source='fxembed' AND history.handle=t.handle AND history.uid=t.user_id
-           ORDER BY t.handle""",
-        (include_history,),
+        """ + where + " ORDER BY t.handle" + (" LIMIT 3" if preview else ""),
+        params,
     ).fetchall()
     for row in rows:
         if not include_history:

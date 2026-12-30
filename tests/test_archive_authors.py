@@ -50,6 +50,28 @@ class ArchiveAuthorsTest(unittest.TestCase):
         self.enterContext(patch("worker.api.connect", return_value=nullcontext(self.db)))
         self.client = app.test_client()
 
+    def test_compact_status_does_not_send_the_entire_directory_for_profile_controls(self):
+        author = {"id": "88", "handle": "Renamed"}
+        ingest.ingest_page(self.db, {"posts": [{"id": "6789", "author": author}]})
+        self.db.execute("""INSERT INTO targets(handle,user_id,source) VALUES
+            ('aaa',NULL,'fxembed'),('bbb',NULL,'fxembed'),('ccc',NULL,'fxembed'),('writer','88','fxembed')""")
+        with patch.object(self.db, "execute", wraps=self.db.execute) as query:
+            data = self.client.get("/api/status?summary=target&owner=88").json
+            self.assertEqual(set(data), {"targets"})
+            self.assertEqual([r["handle"] for r in data["targets"]], ["writer"])
+            self.assertEqual(query.call_count, 1)
+            self.assertNotIn("media_slot_completion", query.call_args[0][0])
+        self.assertEqual(self.client.get("/api/status?summary=target&owner=999").json, {"targets": []})
+        self.assertEqual(self.client.get("/api/status?summary=target&owner=alpha").status_code, 400)
+        self.db.execute("UPDATE targets SET handle='renamed',user_id=NULL WHERE handle='writer'")
+        self.assertEqual(self.client.get("/api/status?summary=target&owner=88").json["targets"][0]["handle"], "renamed")
+        full = self.client.get("/api/status?summary=1").json
+        panel = self.client.get("/api/status?summary=sidebar").json
+        self.assertEqual(panel["targets"], full["targets"][:3])
+        self.assertEqual(panel["targetCount"], len(full["targets"]))
+        for field in ("pending", "posts", "accounts", "discoveredMedia", "verifiedMedia"):
+            self.assertEqual(panel[field], full[field])
+
     def test_queue_before_and_after_profile_without_any_posts(self):
         self.client.post("/api/crawl", json={"text": "@writer"})
         ingest.queue(self.db, "timeline", "initial", {"handle": "writer", "source": "fxembed"})

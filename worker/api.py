@@ -643,19 +643,29 @@ def status():
     with reader_connection() as db:
         if g.member:
             return membership.status(db)
+        summary = request.args.get("summary")
+        if summary == "target":
+            return {"targets": crawl.targets(db, owner=identifier(request.args.get("owner")))}
         totals = db.execute(reader.ARCHIVE_SUBJECTS + """
             SELECT (SELECT count(*) FROM posts WHERE NOT is_stub) posts,(SELECT count(*) FROM subjects) accounts,
             count(*) AS "discoveredMedia",count(*) FILTER(WHERE is_complete) AS "verifiedMedia" FROM media_slot_completion""").fetchone()
-        targets = crawl.targets(db)
-        if request.args.get("summary") == "1":
-            # The sidebar only needs a pending count and per-target controls.
-            # Do not send the job history, error details or coverage windows.
-            return {
-                **totals, "targets": targets,
-                "pending": db.execute(
-                    "SELECT count(*) AS n FROM jobs WHERE state IN ('ready','leased')"
-                ).fetchone()["n"],
-            }
+        sidebar = summary == "sidebar"
+        targets = crawl.targets(db, preview=sidebar)
+        if summary in ("1", "sidebar"):
+            if sidebar:
+                # Keep the true total and newest sync across all targets,
+                # even though the sidebar displays just the first three.
+                summary_row = db.execute(
+                    """SELECT count(*) AS "targetCount",max(last_success) AS latest,
+                       (SELECT count(*) FROM jobs WHERE state IN ('ready','leased')) AS pending FROM targets"""
+                ).fetchone()
+                if summary_row["latest"]:
+                    summary_row["latest"] = summary_row["latest"].isoformat()
+            else:
+                summary_row = db.execute(
+                    "SELECT count(*) AS pending FROM jobs WHERE state IN ('ready','leased')"
+                ).fetchone()
+            return {**totals, "targets": targets, **summary_row}
         jobs = db.execute(
             """SELECT job_id::text id,job_type type,state,last_error_code error FROM jobs
                WHERE NOT payload ? 'retiredReason' ORDER BY updated_at DESC,job_id DESC LIMIT 100"""

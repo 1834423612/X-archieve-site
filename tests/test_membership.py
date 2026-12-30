@@ -223,6 +223,30 @@ class Membership(TestCase):
         self.use("alice")
         self.assertEqual(self.client.post("/api/targets/alpha/policy", json={"strategy": {}}).status_code, 403)
 
+    def test_owner_pages_keep_grant_scope_for_pin_and_handle_after_revocation(self):
+        self.db.execute("INSERT INTO profile_pins(user_id,post_id) VALUES ('88','7081')")
+        self.use("alice", canCapturePost=True)
+        self.assertEqual(self.submit("https://x.com/alpha/status/7082").json["linked"], 1)
+        for key in ("88", "@ALPHA"):
+            self.assertEqual(self.client.get("/api/accounts/" + key).json["account"]["count"], 1)
+            page = self.client.get(f"/api/feed?owner={key}&kind=original&limit=1").json
+            self.assertEqual((page["total"], page["posts"][0]["id"]), (1, "7082"))
+            self.assertNotIn("pinned", page["posts"][0])
+            self.assertIsNone(page["nextCursor"])
+        self.use("bob", canCaptureAccount=True)
+        self.assertEqual(self.submit("@alpha").json["linked"], 1)
+        args = {"owner": "@alpha", "kind": "original", "limit": "1"}
+        first = self.client.get("/api/feed", query_string=args).json
+        self.assertEqual(first["total"], 2)
+        self.assertTrue(first["posts"][0]["pinned"])
+        args.update(cursor=first["nextCursor"], includeTotal="0")
+        second = self.client.get("/api/feed", query_string=args).json
+        self.assertEqual([p["id"] for p in second["posts"]], ["7082"])
+        self.db.execute("INSERT INTO xarchive.protected_authors(user_id,handle) VALUES ('88','alpha')")
+        self.assertEqual(self.client.get("/api/accounts/@alpha").status_code, 404)
+        self.assertEqual(self.client.get("/api/feed", query_string=args).json["posts"], [])
+        self.assertEqual(self.client.get("/api/feed?kind=original&owner=88").json["total"], 0)
+
     def test_default_deny_and_capture_permissions(self):
         self.use(None)
         self.assertEqual(self.client.get("/api/feed").status_code, 401)
