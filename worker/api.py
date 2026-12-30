@@ -409,7 +409,7 @@ def crawl_status():
         # counts, rows and source assignments on the same read-only snapshot.
         if db.info.transaction_status == TransactionStatus.IDLE:
             db.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
-        session = private_fx.dashboard(db)
+        session = private_fx.dashboard(db, defer_totals=request.args.get("privateTotals") == "defer")
         return {
             **crawl.dashboard(db, request.args, private=session.get("targets", [])),
             "privateFx": session,

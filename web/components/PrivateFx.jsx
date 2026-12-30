@@ -53,7 +53,9 @@ const skipsReposts = (item) =>
   item.kind === "timeline" && item.capturePolicy?.repost === false;
 const skipsRepostsLabel = "按账号抓取设置跳过转帖";
 const savedLabel = (item) =>
-  (item.kind === "timeline" ? "累计已存 " : "已存 ") + item.saved + " 条";
+  item.saved == null
+    ? "正在统计…"
+    : (item.kind === "timeline" ? "累计已存 " : "已存 ") + item.saved + " 条";
 
 // A refresh may be older than the POST response. Keep the acknowledgement
 // until the dashboard sees that run, including jobs which finish in one tick.

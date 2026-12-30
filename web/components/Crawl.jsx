@@ -319,6 +319,7 @@ export function Crawl({ onChange }) {
   );
   const { filter, page } = view;
   const privateOnly = filter === "private";
+  const [privateId, setPrivateId] = useState(null);
   const [pins, setPins, pinsReady] = useViewState(
     "crawl-pins." + scope,
     emptyPins,
@@ -334,7 +335,7 @@ export function Crawl({ onChange }) {
     updated,
     refresh,
     refreshing,
-  } = useQueueData(filter, page, ready && pinsReady, pins, scope);
+  } = useQueueData(filter, page, ready && pinsReady, pins, scope, privateOnly || !!privateId);
   function track(job) {
     const id = String(job.id);
     const pinned = pins.includes(id);
@@ -365,7 +366,6 @@ export function Crawl({ onChange }) {
     if (data?.page > 0 && data.page < page)
       setView({ ...view, page: data.page });
   }, [data, page, view, setView]);
-  const [privateId, setPrivateId] = useState(null);
   const session = data?.privateFx;
   const selected = session?.targets.find((item) => item.id === privateId);
   const privateActions = usePrivateActions(session, refresh);

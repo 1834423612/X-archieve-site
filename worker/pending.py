@@ -72,7 +72,11 @@ COVERAGE_HISTORY = """LEFT JOIN (
             h.payload->>'source'='fxembed' AND h.payload ? 'anchorUserId' AS bound,
             h.payload ? 'headRoute' AND h.state='succeeded'
             AND h.payload->>'backlog' IS DISTINCT FROM 'true' AS head
-        FROM jobs h WHERE h.job_type='timeline'
+        -- Keep repeated identity tests on a single decoded document.
+        FROM (
+            SELECT job_id,state,payload #> ARRAY[]::text[] AS payload
+            FROM jobs WHERE job_type='timeline' OFFSET 0
+        ) h
     )
     SELECT h.handle,h.uid,max(q.last_at) AS checked,max(h.job_id) FILTER (WHERE h.head) AS latest_head
     FROM owners h LEFT JOIN queue_job_sources q ON q.job_id=h.job_id

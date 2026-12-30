@@ -536,7 +536,7 @@ def no_growth_pages(db, job_id, pages, saved, *, recorded):
     ).fetchone()["streak"]
 
 
-def dashboard(db):
+def dashboard(db, *, defer_totals=False):
     items = list_targets(db)
     info = _budget(db, session_tag())
     runs = {
@@ -565,6 +565,13 @@ def dashboard(db):
             r["nextAt"] = r["nextAt"].isoformat()
     if not items:
         return {**info, "targets": []}
+    # The collapsed filter only shows access and session state. Count a
+    # running timeline even there: no_growth_pages needs an exact total.
+    deferred = [
+        defer_totals and t["kind"] == "timeline"
+        and runs.get(t["id"], {}).get("state") not in ("queued", "running", "waiting", "retry")
+        for t in items
+    ]
     last = {
         str(r["job_id"]): r
         for r in db.execute(
@@ -572,20 +579,24 @@ def dashboard(db):
            {private_reposts.PENDING} AS "repostsToRepair",
            nullif(p.cursor,'') IS NOT NULL AS more,
            req.started_at<clock_timestamp()-interval '2 minutes' AS expired,
-           (SELECT count(*) FROM private_fx_items i JOIN posts USING(post_id)
-             WHERE i.job_id=j.job_id AND NOT is_stub)
-             + (SELECT count(*) FROM private_fx_reposts r WHERE r.job_id=j.job_id) AS saved,
-           (SELECT count(DISTINCT i.post_id) FROM private_fx_items i
-             JOIN post_relations rel ON rel.source_post_id=i.post_id AND rel.relation_type='reply_to'
-             WHERE i.job_id=j.job_id) AS "savedReplies"
-           FROM unnest(%s::bigint[]) AS j(job_id)
+           CASE WHEN NOT j.deferred THEN
+             (SELECT count(*) FROM private_fx_items i JOIN posts USING(post_id)
+              WHERE i.job_id=j.job_id AND NOT is_stub)
+             + (SELECT count(*) FROM private_fx_reposts r WHERE r.job_id=j.job_id)
+           END AS saved,
+           CASE WHEN NOT j.deferred THEN
+             (SELECT count(DISTINCT i.post_id) FROM private_fx_items i
+              JOIN post_relations rel ON rel.source_post_id=i.post_id AND rel.relation_type='reply_to'
+              WHERE i.job_id=j.job_id)
+           END AS "savedReplies"
+           FROM unnest(%s::bigint[], %s::boolean[]) AS j(job_id,deferred)
            LEFT JOIN LATERAL (
              SELECT started_at,result FROM private_fx_requests q
              WHERE q.job_id=j.job_id ORDER BY seq DESC LIMIT 1
            ) req ON true
            LEFT JOIN private_fx_progress p ON p.job_id=j.job_id
            WHERE req.started_at IS NOT NULL OR p.job_id IS NOT NULL""",
-            ([int(t["id"]) for t in items],),
+            ([int(t["id"]) for t in items], deferred),
         )
     }
     bound = _bound_handles(

@@ -32,6 +32,30 @@ class DashboardReadTests(TestCase):
             # for every completed conversation not shown on the current page.
             self.assertNotIn("LEFT JOIN source_progress sp ON sp.scope=t.scope", query)
 
+    def test_cooling_sources_and_routes_share_one_read_with_long_walks(self):
+        from psycopg.types.json import Jsonb
+
+        db = connect()
+        self.addCleanup(db.close)
+        self.addCleanup(db.rollback)
+        db.execute("""INSERT INTO provider_cooldowns VALUES ('fxembed_pool',now()+interval '15 minutes'),
+                       ('fxembed_mirror',now()-interval '1 hour')""")
+        db.execute("""INSERT INTO timeline_health(source,route,pagination,level,retry_at,last_error_code)
+                      VALUES ('official','replies',true,2,now()+interval '1 minute','http_500')""")
+        queue(db, "timeline", "walk", {"source": "fxembed", "handle": "folio", "scope": "walk"})
+        db.execute("""UPDATE jobs SET payload=payload||%s,state='succeeded' WHERE dedupe_key='walk'""",
+                   (Jsonb({"anchorUserId": "42", "headRoute": "replies",
+                           "pageHistory": [str(i) * 64 for i in range(1200)]}),))
+        observed = Mock(wraps=db)
+        data = crawl.dashboard(observed, {}, private=[])
+        self.assertIsNotNone(data["poolCoolingUntil"])
+        self.assertIsNone(data["mirrorCoolingUntil"])
+        self.assertIsNone(data["providerCoolingUntil"])
+        self.assertEqual([r["route"] for r in data["routeCooldowns"]], ["replies"])
+        self.assertNotIn("provider", data["routeCooldowns"][0])
+        self.assertEqual([(j["target"], j["state"]) for j in data["jobs"]], [("folio", "succeeded")])
+        self.assertLessEqual(observed.execute.call_count, 4)
+
     def test_alternate_sources_share_one_read_without_double_counting(self):
         db = connect()
         self.addCleanup(db.close)

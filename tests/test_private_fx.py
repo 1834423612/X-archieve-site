@@ -814,6 +814,26 @@ class PrivateFxTest(TestCase):
         self.assertEqual(self.request().status_code, 409)
         self.assertEqual(self.summary()["targets"][0]["saved"], 0)
 
+    def test_hidden_private_list_defers_counts_without_skipping_running_progress(self):
+        def deferred():
+            return self.client.get("/api/crawl?privateTotals=defer").json["privateFx"]["targets"][0]
+
+        self.assertEqual(self.request().status_code, 200)
+        before = self.summary()["targets"][0]
+        self.assertEqual(before["saved"], 1)
+        compact = deferred()
+        self.assertIsNone(compact["saved"])
+        self.assertIsNone(compact["savedReplies"])
+        self.assertEqual(compact["authorId"], before["authorId"])
+        self.assertEqual(compact["id"], before["id"])
+        self.assertEqual(self.summary()["targets"][0]["saved"], 1)
+        self.due()
+        self.run_reposts(False)
+        live = deferred()
+        self.assertEqual(live["saved"], 1)
+        self.assertEqual(live["run"]["noGrowthPages"], 0)
+        self.assertEqual(live["savedReplies"], before["savedReplies"])
+
     def test_queued_page_cannot_return_excluded_posts(self):
         self.launch.return_value = {"code": 200, "results": [post(), post("13")]}
         exclude(self.db, "11")

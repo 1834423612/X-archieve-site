@@ -87,7 +87,7 @@ function nextPoll(data) {
   return delay;
 }
 
-export function useQueueData(filter, page, ready, pins, scope) {
+export function useQueueData(filter, page, ready, pins, scope, privateTotals) {
   // Share a bounded set of successful pages between visits to this section.
   // No validator means useViewState never puts queue contents into storage.
   const [initial] = useState(() => new Map());
@@ -153,7 +153,8 @@ export function useQueueData(filter, page, ready, pins, scope) {
         queryFilter +
         "&page=" +
         page +
-        (watch.length ? "&watch=" + watch.join(",") : "");
+        (watch.length ? "&watch=" + watch.join(",") : "") +
+        (privateTotals ? "" : "&privateTotals=defer");
       try {
         const data = await api(path, { signal });
         if (signal.aborted) return;
@@ -256,7 +257,9 @@ export function useQueueData(filter, page, ready, pins, scope) {
     // On a quick return, keep the original polling deadline. Never delay
     // explicit refreshes, mutations, watch-list changes or a stale page.
     const cached = cachedPage(pages, key);
-    const remaining = cached && filter !== "tracked"
+    const needTotals = privateTotals &&
+      cached?.data?.privateFx?.targets?.some((item) => item.saved === null);
+    const remaining = cached && filter !== "tracked" && !needTotals
       ? cached.refreshAt - Date.now()
       : 0;
     // A synchronous remount or a superseding filter can cancel before
@@ -271,7 +274,7 @@ export function useQueueData(filter, page, ready, pins, scope) {
       for (const [event, handler] of Object.entries(events))
         window.removeEventListener(event, handler);
     };
-  }, [key, revision, ready, page, filter, pinKey, pages]);
+  }, [key, revision, ready, page, filter, pinKey, pages, privateTotals]);
   const refresh = (latest = false) => {
     if (latest === true) jumpToLatest.current = true;
     // A write may move jobs between filters. Keep rows visible, but expire

@@ -58,7 +58,7 @@ async function visit(page, user = admin) {
         page,
         pages: 2,
         counts: { all: 24, done: 24 },
-        privateFx: state.privateFx,
+        privateFx: state.privateStats?.(searchParams) ?? state.privateFx,
         targets: [
           {
             handle: author.handle,
@@ -194,6 +194,39 @@ test("直达抓取管理后查看作者，再用主导航进入抓取管理仍�
   await expect(tab(page, "已完成")).toHaveAttribute("aria-pressed", "true");
   await expect(row(page, 1100)).toBeVisible({ timeout: 1700 });
   state.read.resolve();
+});
+
+test("普通队列暂缓私密统计，展开后只补读一次且不显示假零值", async ({ page }) => {
+  const state = await visit(page);
+  const item = { id: "9", kind: "timeline", target: "sample", action: "timeline", reason: "protected" };
+  const reads = [];
+  state.privateStats = (query) => {
+    const defer = query.get("privateTotals") === "defer";
+    reads.push(defer);
+    return {
+      enabled: true, interval: 3, used: 0, limit: 20,
+      targets: [{ ...item, saved: defer ? null : 36, savedReplies: defer ? null : 7 }],
+    };
+  };
+  await page.getByRole("button", { name: "刷新抓取状态" }).click();
+  const button = page.getByRole("button", { name: /需登录 1 项/ });
+  await expect(button).toBeVisible();
+  expect(reads).toEqual([true]);
+  state.read = Promise.withResolvers();
+  const account = page.locator('[data-reading-item="crawl-private-9"]');
+  try {
+    await button.click();
+    await expect(account).toContainText("正在统计");
+    await expect(account).not.toContainText(/null|已存 0 条/);
+    await expect.poll(() => state.queries.length).toBe(3);
+  } finally {
+    state.read.resolve();
+  }
+  await expect(account).toContainText("累计已存 36 条");
+  await button.click();
+  await button.click();
+  await expect(account).toContainText("累计已存 36 条");
+  expect(reads).toEqual([true, false]);
 });
 
 test("会话信息暂时缺失时留在需登录分类，重试后原位恢复", async ({ page }) => {

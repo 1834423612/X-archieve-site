@@ -547,19 +547,22 @@ def dashboard(db, args, *, private=None):
     # pagination. Ambiguous/disabled subjects still need a public control.
     private_handles = {i["target"].lower() for i in private if i["kind"] == "timeline"}
     hidden = ([int(i["id"]) for i in private], list(private_handles))
-    limits = {
-        row["provider"]: row["retry_at"].isoformat()
-        for row in db.execute(
-            """SELECT provider,retry_at FROM provider_cooldowns
-               WHERE provider IN ('fxembed','fxembed_mirror','fxembed_pool')
-                 AND retry_at>now()"""
-        )
-    }
-    route_cooldowns = db.execute(
-        """SELECT source,route,pagination,retry_at AS "until",level,
-                  last_error_code AS "lastError",probing FROM timeline_health
-           WHERE retry_at>now() ORDER BY retry_at,source,route,pagination"""
-    ).fetchall()
+    limits, route_cooldowns = {}, []
+    for row in db.execute(
+        """SELECT provider,retry_at AS "until",NULL AS source,NULL AS route,NULL AS pagination,
+                  NULL AS level,NULL AS "lastError",NULL AS probing
+           FROM provider_cooldowns
+           WHERE provider IN ('fxembed','fxembed_mirror','fxembed_pool') AND retry_at>now()
+           UNION ALL
+           SELECT NULL,retry_at,source,route,pagination,level,last_error_code,probing
+           FROM timeline_health WHERE retry_at>now()
+           ORDER BY "until",source,route"""
+    ):
+        provider = row.pop("provider")
+        if provider is not None:
+            limits[provider] = row["until"].isoformat()
+        else:
+            route_cooldowns.append(row)
     selected = args.get("filter", "all")
     watch = _watch_ids(args)
     if selected not in ("all", "retry", "running", "queued", "first") and selected not in STATES:
@@ -600,7 +603,16 @@ def dashboard(db, args, *, private=None):
             CASE WHEN j.state='succeeded' AND (""" + pending.needs_coverage() + """)
                  THEN 'partial' ELSE j.state END AS bucket,
             coalesce(j.payload->>'backlog'='true',false) OR t.mode='window' AS independent
-        FROM jobs j
+        -- Long pagination histories live out of line. Extract the document
+        -- once per task before applying the many visibility predicates.
+        -- OFFSET 0 keeps the planner from inlining each JSON access again.
+        FROM (
+            SELECT job_id,job_type,state,priority,attempts,lease_owner,updated_at,created_at,last_error_code,
+                   payload #> ARRAY[]::text[] AS payload
+            FROM jobs
+            WHERE job_type IN ('timeline','window','status') AND last_error_code IS DISTINCT FROM 'merged_sweep'
+            OFFSET 0
+        ) j
         CROSS JOIN LATERAL (SELECT j.job_type AS mode,j.payload->>'source' AS provider,
             coalesce(j.payload->>'handle',j.payload->>'id') AS target,
             coalesce(j.payload->>'scope',j.job_id::text)||':'||(j.payload->>'source') AS scope) t
@@ -616,9 +628,7 @@ def dashboard(db, args, *, private=None):
                      ELSE false END
             AND NOT EXISTS (SELECT FROM provider_cooldowns WHERE provider='fxembed_pool' AND retry_at>now())
             AND j.last_error_code IS DISTINCT FROM 'http_403',false) AS preferred) gate
-        WHERE j.job_type IN ('timeline','window','status')
-          AND j.last_error_code IS DISTINCT FROM 'merged_sweep'
-          AND NOT (""" + pending.HIDDEN + """)
+        WHERE NOT (""" + pending.HIDDEN + """)
           AND NOT j.job_id=ANY(%s::bigint[])
           AND NOT (t.mode='timeline' AND lower(t.target)=ANY(%s::text[]))
           AND NOT (t.mode='status' AND EXISTS (SELECT FROM exclusions e WHERE e.post_id=t.target))
