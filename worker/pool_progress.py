@@ -108,6 +108,10 @@ ELIGIBLE = sql.SQL(""" AND (jobs.state='ready' OR jobs.lease_until<now())
     -- Prune finished pool walks before joining recent history or looking
     -- up authors. They cannot turn back into first-page candidates.
     AND ((subject.saved ? 'paged') IS NOT TRUE OR subject.saved ? 'next')
+    -- Two duplicate-only peer pages after the issuer matched the old head.
+    -- Keep the standby ticket but don't reacquire it on every outage probe.
+    AND ((subject.saved ? 'matchedOverlap') IS NOT TRUE OR pc.cursor IS NULL OR pc.pages<>1
+         OR jobs.payload ? 'backlog' OR (jobs.payload->'matchedAnchors'='true'::jsonb) IS NOT TRUE)
     AND CASE WHEN jobs.payload->'pool'->>'retryAt' ~ '^[0-9]{1,12}([.][0-9]{1,9})?$'
              THEN (jobs.payload->'pool'->>'retryAt')::numeric<=extract(epoch FROM now()) ELSE true END
     AND NOT coalesce(

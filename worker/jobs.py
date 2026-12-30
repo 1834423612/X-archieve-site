@@ -901,11 +901,15 @@ def _lock_page(db, j, *, conversation_scope=None, listing_items=None, target=Non
         current = db.execute(
             """SELECT t.user_id,t.state,t.capture_policy,t.source,
                sp.cursor IS NOT NULL AS walking,sp.scope IS NOT NULL AS has_progress,
+               sp.cursor IS NOT NULL AND sp.pages=1 AND sp.state='in_progress'
+                   AND sp.provider='fxembed' AND sp.mode='timeline' AND sp.target=t.handle
+                   AND sp.endpoint='fxembed-v2-profile-'||%s AS active_head,
                EXISTS (
                    SELECT FROM protected_authors a WHERE a.user_id=t.user_id OR a.handle=t.handle
                ) AS protected FROM targets t LEFT JOIN source_progress sp ON sp.scope=%s
                WHERE t.handle=%s FOR UPDATE OF t""",
-            (j["payload"].get("scope", str(j["job_id"])) + ":fxembed", j["payload"]["handle"]),
+            (j["payload"].get("profileRoute"), j["payload"].get("scope", str(j["job_id"])) + ":fxembed",
+             j["payload"]["handle"]),
         )
         if listing_items:
             # Prefetch only requested groups in the same round trip as the lease
@@ -1591,18 +1595,41 @@ def collect_page(db, j, *, early_profile=False):
         )
 
 
-def _finish_pool_listing(db, job, payload, route, items, pages, *, state="endpoint_exhausted"):
+def _matched_increment(payload, current, route):
+    # An official first page matched *all* old anchors, then lost its
+    # continuation. A history walk or missing anchor must keep going.
+    return (
+        current["active_head"] and current["state"] == "syncing"
+        and route in ("replies", "statuses") and route == payload.get("profileRoute") == payload.get("headRoute")
+        and payload.get("recent") and payload.get("matchedAnchors") and payload.get("anchors") == []
+        and payload.get("listedStatuses") and payload.get("listingHeads", {}).get(route)
+        and payload.get("userId") == payload.get("anchorUserId") == current["user_id"]
+        and not any(payload.get(k) for k in ("backlog", "recoveryRoute", "publicReview", "anchorPostId",
+                                              "recheckPartial", "coverageReview", "coverageCheck",
+                                              "coverageFollowup", "byHandle", "forceNext"))
+    )
+
+
+def _finish_pool_listing(db, job, payload, route, items, pages, *, state="endpoint_exhausted", matched=False):
     scope = payload["scope"] + ":fxembed"
     dates = payload["pool"].pop("observed", [])
     db.execute("UPDATE jobs SET payload=%s WHERE job_id=%s", (Jsonb(payload), job["job_id"]))
-    record_progress(db, scope, payload, "timeline", items, None, [], state, pages, observed=dates)
-    db.execute("UPDATE source_progress SET endpoint=%s WHERE scope=%s", ("fxembed-v2-profile-" + route, scope))
+    if matched:
+        # The locked first page remains resumable by its issuer. Its cursor,
+        # page count and cycle history must not describe the peer's walk.
+        first, last = dates or (None, None)
+        db.execute("""UPDATE source_progress SET state='recent_scan',updated_at=now(),
+                      observed_from=least(observed_from,%s),observed_until=greatest(observed_until,%s)
+                      WHERE scope=%s""", (first, last, scope))
+    else:
+        record_progress(db, scope, payload, "timeline", items, None, [], state, pages, observed=dates)
+        db.execute("UPDATE source_progress SET endpoint=%s WHERE scope=%s", ("fxembed-v2-profile-" + route, scope))
     release(db, job, "succeeded")
     return True
 
 
-def _first_pool_listing(db, job, payload, uid, route, items, token, saved, previous, verified, policy):
-    """Finish a verified account walk or independent sweep. Never close another walk."""
+def _first_pool_listing(db, job, payload, uid, route, items, token, saved, previous, verified, policy, *, matched=False):
+    """A peer can certify an independent walk or confirm an already matched incremental head."""
     # A failed head without an official checkpoint may finish on a verified
     # pool walk. Admission still owns the target hold and the retry deadline.
     error = job["last_error_code"]
@@ -1633,7 +1660,9 @@ def _first_pool_listing(db, job, payload, uid, route, items, token, saved, previ
     if head == "statuses" and policy.get("reply", True):
         return False
     if payload.get("recent") and not payload.get("backlog"):
-        anchors = payload.get("anchors")
+        anchors = payload.get("listingHeads", {}).get(route) if matched else payload.get("anchors")
+        if matched and previous.get("pages") and previous.get("matchedHead") != anchors:
+            return False
         if (route not in ("replies", "statuses") or route != payload.get("headRoute")
                 or payload.get("userId") != uid or payload.get("anchorUserId") != uid
                 or not anchors or payload.get("listingHeads", {}).get(route) != anchors
@@ -1641,6 +1670,8 @@ def _first_pool_listing(db, job, payload, uid, route, items, token, saved, previ
                                                  "coverageFollowup", "byHandle", "forceNext"))):
             return False
         head_ids = pool_transfer.recent_head(previous, saved, items, token, anchors)
+        if matched and saved.get("recentHead"):
+            saved["matchedHead"] = anchors
         # _lock_page already holds this target. A stale profile still needs
         # the scheduled refresh, even when the listing itself is up to date.
         if not head_ids or db.execute(
@@ -1654,7 +1685,8 @@ def _first_pool_listing(db, job, payload, uid, route, items, token, saved, previ
         payload.update(profileRoute=route, listedStatuses=True, anchors=[])
         payload["pool"] = {k: saved[k] for k in ("uid", "route", "paged", "pages", "added", "observed") if k in saved}
         payload["pool"]["listing"] = True
-        return _finish_pool_listing(db, job, payload, route, items, saved["pages"], state="recent_scan")
+        return _finish_pool_listing(db, job, payload, route, items, saved["pages"], state="recent_scan",
+                                    matched=matched)
     if (route not in ("replies", "statuses", "media")
             or payload.get("recent") or payload.get("backlog") or payload.get("recoveryRoute")
             or (job["priority"] != FIRST_CAPTURE and not previous.get("primary"))):
@@ -1885,6 +1917,7 @@ def process_mirror(db, j, *, pool=False):
                     and not j["last_error_code"] and duplicates and not new_count
                 ),
             )
+            matched = _matched_increment(p, current, variant)
             # An outage can end while two independent walks overlap. After
             # two duplicate-only pages, yield to the recovered cursor. Retain
             # the exact pool ticket for another outage, including its budget.
@@ -1894,17 +1927,23 @@ def process_mirror(db, j, *, pool=False):
                 if previous.get("overlap"):
                     p["pool"]["standby"] = True
                     p["pool"].pop("holdUntil", None)
+                    if matched:
+                        # With incomplete proof leave both continuations in
+                        # place. A route outage is not a reason to replay 50
+                        # more pages of an already anchored incremental scan.
+                        p["pool"]["matchedOverlap"] = True
             if previous.get("priorPages"):
                 p["pool"]["priorPages"] = previous["priorPages"]
-            if not current["has_progress"] and listing_info.get("verified"):
+            can_finish = not current["has_progress"] or matched
+            if can_finish and listing_info.get("verified"):
                 # The pool writes a public checkpoint only at the verified end.
                 # Its last response may be empty. Keep two dates, never the page.
                 dates = _observed_dates(eligible, removed, previous.get("observed", []))
                 if dates:
                     p["pool"]["observed"] = dates
-            if not current["has_progress"] and _first_pool_listing(
+            if can_finish and _first_pool_listing(
                 db, j, p, uid, variant, items, next_token, p["pool"], previous, listing_info.get("verified"),
-                current["capture_policy"],
+                current["capture_policy"], matched=matched,
             ):
                 return
         else:

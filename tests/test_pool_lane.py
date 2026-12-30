@@ -1130,6 +1130,75 @@ class PoolLane(TestCase):
         }
         self.run_lease(self.take())
 
+    def interrupted_recent(self, route="replies", **extra):
+        request = {"profileRoute": route, "anchors": [], "matchedAnchors": True, "listedStatuses": True,
+                   "refreshProfile": False, **extra}
+        self.recent_head(route, **request)
+        if route == "statuses":
+            self.db.execute("""UPDATE targets SET capture_policy='{"reply":false}'""")
+        self.db.execute("""INSERT INTO source_progress(scope,state,cursor,pages,provider,mode,target,endpoint)
+                        VALUES ('head:fxembed','in_progress','issuer-only',1,'fxembed','timeline','folio',%s)""",
+                        ("fxembed-v2-profile-" + route,))
+        self.db.execute("""INSERT INTO timeline_health(source,route,pagination,retry_at)
+                        VALUES ('official',%s,true,now()+interval '1 hour')""", (route,))
+
+    def test_verified_peer_stops_at_an_already_matched_incremental_boundary(self):
+        for route in ("replies", "statuses"):
+            with self.subTest(route=route), self.db.transaction(force_rollback=True):
+                self.interrupted_recent(route)
+                if route == "statuses":
+                    self.db.execute("""UPDATE jobs SET last_error_code='http_500',
+                        payload=payload||jsonb_build_object('publicHandoff',jsonb_build_object(
+                        'job',job_id,'failed','fxembed','error','http_500','lease',lease_token))""")
+                self.recent_page([10, 11], "x")
+                self.assertNotIn("pool_page", self.transport.call_args.args[1])
+                self.assertEqual(self.db.execute("SELECT state FROM jobs").fetchone()["state"], "ready")
+                self.recent_page([12], "y")
+                self.assertEqual(self.transport.call_args.args[1]["pool_page"], "p1."+"x"*66)
+                self.assertIsNone(jobs.claim(self.db, lane="pool"))
+                self.assertEqual(self.db.execute("""SELECT j.state,j.payload->'pool' ? 'next' AS ticket,
+                    p.cursor,p.pages,p.state AS coverage,t.last_success IS NOT NULL AS done,t.head_ids
+                    FROM jobs j CROSS JOIN targets t CROSS JOIN source_progress p
+                    WHERE j.dedupe_key='head'""").fetchone(), {"state": "succeeded", "ticket": False,
+                    "cursor": "issuer-only", "pages": 1, "coverage": "recent_scan", "done": True,
+                    "head_ids": ["10","11"]})
+
+    def test_incremental_takeover_keeps_an_unconfirmed_checkpoint_and_parks_repeated_overlap(self):
+        for case in ("unverified", "missing", "replayed", "moved", "wrong endpoint", "superseded", "partial"):
+            with self.subTest(case=case), self.db.transaction(force_rollback=True):
+                self.interrupted_recent()
+                self.recent_page([10] if case == "missing" else [10, 11], "x",
+                                 **({"partial": True} if case == "unverified" else {}))
+                if case == "moved":
+                    self.db.execute("UPDATE targets SET head_ids=ARRAY['18']")
+                elif case == "wrong endpoint":
+                    self.db.execute("UPDATE source_progress SET endpoint='fxembed-v2-profile-media'")
+                elif case == "superseded":
+                    self.db.execute("UPDATE source_progress SET pages=3")
+                elif case == "partial":
+                    self.db.execute("""UPDATE jobs SET payload=payload||'{"recheckPartial":true}'::jsonb""")
+                self.recent_page([10, 11] if case == "replayed" else [12], "y")
+                self.assertEqual(self.db.execute("SELECT state FROM jobs WHERE dedupe_key='head'").fetchone()["state"],
+                                 "ready")
+                self.assertEqual(self.db.execute("SELECT state,cursor FROM source_progress").fetchone(),
+                                 {"state": "in_progress", "cursor": "issuer-only"})
+                self.assertIsNone(self.db.execute("SELECT last_success FROM targets").fetchone()["last_success"])
+                if case in ("unverified", "missing"):
+                    self.assertIsNone(jobs.claim(self.db, lane="pool"))
+                    self.db.execute("DELETE FROM timeline_health")
+                    self.assertEqual(jobs.claim(self.db, lane="source")["payload"]["pool"]["next"], "p1."+"y"*66)
+
+    def test_incremental_overlap_limit_does_not_truncate_a_history_walk(self):
+        for options in ({"backlog": True}, {"matchedAnchors": False, "anchors": ["21"]}):
+            with self.subTest(options=options), self.db.transaction(force_rollback=True):
+                self.interrupted_recent(**options)
+                self.recent_page([10, 11], "x")
+                self.recent_page([12], "y")
+                self.recent_page([14], "z")
+                self.assertEqual(self.db.execute("SELECT state FROM jobs WHERE dedupe_key='head'").fetchone()["state"],
+                                 "ready")
+                self.assertIsNotNone(self.db.execute("SELECT FROM posts WHERE post_id='14'").fetchone())
+
     def test_verified_recent_walk_matches_only_its_own_head_once(self):
         for route, first, second in (
             ("replies", (15, 10, 11), (12,)), ("replies", (10,), (11,)), ("statuses", (14, 10), (11,)),
