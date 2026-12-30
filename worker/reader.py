@@ -603,31 +603,39 @@ REPLY_PAGE_SIZE = 40
 # Walk only identifiers, the display event and explicit labels. The heavy
 # projection (full text, media, polls, accounts, links) runs once per page.
 # The same scoped posts/relations and visibility gates apply at every depth.
+# A popular root can make PostgreSQL estimate hundreds of thousands of
+# descendants and hash the full source_records JSON history. Keep the
+# visibility test and the preferred event lookup local to one ID at a time.
 THREAD_KEYS = f"""WITH RECURSIVE thread(id, parent) AS (
     SELECT source_post_id,target_post_id FROM post_relations
     WHERE target_post_id=%s AND relation_type='reply_to'
     UNION
     SELECT r.source_post_id,r.target_post_id FROM thread t JOIN post_relations r
       ON r.target_post_id=t.id AND r.relation_type='reply_to'
-), nodes AS (
-    SELECT DISTINCT ON (t.id,t.parent) t.id,t.parent,l.label,e.event_at,e.event_id,
-        CASE WHEN p.is_stub AND p.availability='unavailable' THEN (
-            SELECT c.body->>'_unavailableReason' FROM captured_items c
-            WHERE c.post_id=p.post_id AND c.response_id=p.availability_evidence_response_id
-              AND c.body->>'replyTo'=t.parent AND c.body->'_unavailable'='true'::jsonb
-            LIMIT 1
-        ) END AS unavailable
-    FROM thread t JOIN posts p ON p.post_id=t.id
-    LEFT JOIN timeline_events e ON e.displayed_post_id=p.post_id
-    LEFT JOIN reply_labels l ON l.post_id=t.id AND l.parent_id=t.parent
-    WHERE (e.event_id IS NOT NULL AND {VISIBLE_LINK}) OR
+)
+SELECT t.id,t.parent,l.label,n.unavailable FROM thread t
+CROSS JOIN LATERAL (
+    SELECT e.event_at,e.event_id,CASE WHEN p.is_stub AND p.availability='unavailable' THEN (
+        SELECT c.body->>'_unavailableReason' FROM captured_items c
+        WHERE c.post_id=p.post_id AND c.response_id=p.availability_evidence_response_id
+          AND c.body->>'replyTo'=t.parent AND c.body->'_unavailable'='true'::jsonb
+        LIMIT 1
+    ) END AS unavailable
+    FROM posts p LEFT JOIN LATERAL (
+        SELECT e.event_at,e.event_id FROM timeline_events e
+        WHERE e.displayed_post_id=p.post_id
+        ORDER BY (e.event_kind='repost'),e.event_id LIMIT 1
+    ) e ON true
+    WHERE p.post_id=t.id AND (
+        (e.event_id IS NOT NULL AND {VISIBLE_LINK}) OR
         (p.is_stub AND p.availability='unavailable'
          AND NOT EXISTS (SELECT FROM exclusions x WHERE x.post_id=p.post_id))
-    ORDER BY t.id,t.parent,(e.event_kind='repost'),e.event_id
-)
-SELECT id,parent,label,unavailable FROM nodes
-WHERE event_id IS NOT NULL OR unavailable IS NOT NULL
-ORDER BY event_at DESC NULLS LAST,event_id DESC"""
+    )
+    LIMIT 1
+) n
+LEFT JOIN reply_labels l ON l.post_id=t.id AND l.parent_id=t.parent
+WHERE n.event_id IS NOT NULL OR n.unavailable IS NOT NULL
+ORDER BY n.event_at DESC NULLS LAST,n.event_id DESC"""
 
 
 def _reply_order(db, pid):
