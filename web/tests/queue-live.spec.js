@@ -354,6 +354,50 @@ test("队列读取超时后保留原有任务，自动重试并解除刷新锁",
   await expect(page.getByText(/抓取状态读取超时/)).toHaveCount(0);
 });
 
+test("短暂切换窗口复用新鲜结果和未完成的队列读取，保留原轮询时间", async ({ page }) => {
+  await page.clock.install();
+  const { live, queries } = await setup(page);
+  const before = queries.length;
+  const focus = () => page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await focus();
+  await page.clock.fastForward(250);
+  await page.evaluate(() => {
+    Object.defineProperty(document, "hidden", { configurable: true, value: true });
+    document.dispatchEvent(new Event("visibilitychange"));
+    delete document.hidden;
+    document.dispatchEvent(new Event("visibilitychange"));
+    window.dispatchEvent(new Event("focus"));
+  });
+  await page.clock.fastForward(250);
+  live.jobs = [sample(97)];
+  await page.clock.fastForward(3100);
+  await expect(page.locator('[data-job-id="97"]')).toBeVisible();
+  expect(queries.length).toBe(before + 1);
+
+  let calls = 0, release;
+  const held = new Promise((resolve) => { release = resolve; });
+  await page.route("**/api/crawl?*", async (route) => {
+    calls++;
+    await held;
+    await route.fallback();
+  });
+  try {
+    live.jobs = [sample(98)];
+    await page.getByRole("button", { name: "刷新抓取状态" }).click();
+    await expect.poll(() => calls).toBe(1);
+    await focus();
+    await page.clock.fastForward(500);
+    await focus();
+    await page.clock.fastForward(500);
+  } finally {
+    release();
+  }
+  await expect(page.locator('[data-job-id="98"]')).toBeVisible();
+  await page.clock.fastForward(2500);
+  expect(calls).toBe(1);
+  expect(queries.length).toBe(before + 2);
+});
+
 test("系统唤醒或恢复历史页面时，即使没有可见性变化也重新读取", async ({ page }) => {
   const { live } = await setup(page);
   await stallNextRead(page);

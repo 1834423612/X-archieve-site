@@ -62,8 +62,17 @@ function cachedPage(pages, key) {
   return latest && { ...latest, key };
 }
 
+const idlePollMs = 7500;
+const wakeGraceMs = 3000;
+
+function untilPoll(refreshAt) {
+  const remaining = refreshAt - Date.now();
+  // Treat an unexpected backwards clock change as an expired snapshot.
+  return remaining > 0 && remaining <= idlePollMs ? remaining : 0;
+}
+
 function nextPoll(data) {
-  let delay = data.activity?.running || data.privateFx?.activeId ? 3500 : 7500;
+  let delay = data.activity?.running || data.privateFx?.activeId ? 3500 : idlePollMs;
   if (
     [data.privateFx?.blocked, data.privateFx?.bindingBlocked].some(
       (v) => v === "busy" || v === "interval",
@@ -125,9 +134,12 @@ export function useQueueData(filter, page, ready, pins, scope, privateTotals) {
     const queryFilter = ["targets", "tracked", "private"].includes(filter)
       ? "all"
       : filter;
-    let timer, pending;
+    let timer, pending, wakeTimer;
+    let startedAt = 0;
+    let refreshAt = 0;
     function stop() {
       clearTimeout(timer);
+      clearTimeout(wakeTimer);
       pending?.abort();
       pending = null;
     }
@@ -138,6 +150,8 @@ export function useQueueData(filter, page, ready, pins, scope, privateTotals) {
       const controller = new AbortController();
       const { signal } = controller;
       pending = controller;
+      startedAt = Date.now();
+      refreshAt = 0;
       timer = setTimeout(() => controller.abort(), 25_000);
       let delay = 8000;
       const previous = current.current?.key === key ? current.current : null;
@@ -198,11 +212,12 @@ export function useQueueData(filter, page, ready, pins, scope, privateTotals) {
             total: queued + running + retrying,
           };
         }
+        refreshAt = Date.now() + delay;
         current.current = {
           data,
           key,
           updated: new Date(),
-          refreshAt: Date.now() + delay,
+          refreshAt,
           opening: opening.current,
         };
         // The auxiliary views request the unfiltered first page, so a return
@@ -229,20 +244,43 @@ export function useQueueData(filter, page, ready, pins, scope, privateTotals) {
       } finally {
         if (pending === controller) {
           clearTimeout(timer);
+          clearTimeout(wakeTimer);
           pending = null;
           setRefreshing(false);
           timer = setTimeout(load, delay);
         }
       }
     }
+    function restart() {
+      stop();
+      refreshAt = 0;
+      if (!document.hidden) timer = setTimeout(load, 100);
+    }
     function resume(event) {
       if (event.type === "pageshow" && !event.persisted) return;
-      stop();
-      // Focus, pageshow and visibilitychange often arrive together.
-      if (!document.hidden) timer = setTimeout(load, 100);
+      if (event.type === "online" || event.type === "pageshow") return restart();
+      if (document.hidden) return stop();
+      // Short window switches should neither duplicate a database read nor
+      // postpone the next poll. A restored page or connection always reloads.
+      const remaining = untilPoll(refreshAt);
+      if (remaining) {
+        clearTimeout(timer);
+        timer = setTimeout(load, remaining);
+        return;
+      }
+      // A laptop can wake without a visibility change. Give a recent GET
+      // time to finish, but never extend the grace period on repeated focus.
+      const age = Date.now() - startedAt;
+      if (pending && age >= 0 && age < wakeGraceMs) {
+        clearTimeout(wakeTimer);
+        wakeTimer = setTimeout(restart, wakeGraceMs - age);
+        return;
+      }
+      restart();
     }
     function offline() {
       stop();
+      refreshAt = 0;
       setRefreshing(false);
       const previous = current.current?.key === key ? current.current : null;
       setSnapshot({ ...previous, key, error: "网络已断开，恢复后将自动刷新抓取状态。" });
@@ -261,12 +299,10 @@ export function useQueueData(filter, page, ready, pins, scope, privateTotals) {
     const cached = cachedPage(pages, key);
     const needTotals = privateTotals &&
       cached?.data?.privateFx?.targets?.some((item) => item.saved === null);
-    const remaining = cached && filter !== "tracked" && !needTotals
-      ? cached.refreshAt - Date.now()
-      : 0;
+    if (cached && filter !== "tracked" && !needTotals) refreshAt = cached.refreshAt;
     // A synchronous remount or a superseding filter can cancel before
     // dispatch. Aborting after fetch starts can leave a full DB read running.
-    timer = setTimeout(load, Math.max(0, remaining));
+    timer = setTimeout(load, untilPoll(refreshAt));
     document.addEventListener("visibilitychange", resume);
     for (const [event, handler] of Object.entries(events))
       window.addEventListener(event, handler);
