@@ -268,7 +268,7 @@ def variant_info(db, vid):
     ).fetchone()
 
 
-def _attachment(db, vid, sha):
+def _attachment_read(db, vid, sha):
     # Read selection rules and the previous digest in one snapshot under
     # the publication guard. Rules on posts never apply to profile images.
     return db.execute(
@@ -280,11 +280,11 @@ def _attachment(db, vid, sha):
            LEFT JOIN posts p ON p.post_id=pv.post_id
            WHERE v.variant_id=%s AND NOT EXISTS (SELECT FROM exclusions WHERE post_id=p.post_id)""",
         (sha, vid),
-    ).fetchone()
+    )
 
 
 def attach(db, vid, sha, restore_verified=False):
-    return _attach(db, vid, sha, restore_verified, _attachment(db, vid, sha))
+    return _attach(db, vid, sha, restore_verified, _attachment_read(db, vid, sha).fetchone())
 
 
 def _attach(db, vid, sha, restore_verified, data):
@@ -309,21 +309,33 @@ def _attach(db, vid, sha, restore_verified, data):
     return not blocked
 
 
+def _publication_state(db, vid, sha, *, exclude=None, validate_lease=None):
+    # The caller holds the variant and digest locks (or the archive writer
+    # lock). Queue the two read-only lookups with the lease/URL check. No
+    # metadata may be changed until that check has succeeded.
+    replicas = db.execute(
+        """SELECT * FROM object_replicas WHERE object_sha256=%s AND state='verified'
+           AND NOT retired AND replica_id IS DISTINCT FROM %s LIMIT 1""",
+        (sha, exclude),
+    )
+    attachment = _attachment_read(db, vid, sha)
+    if validate_lease:
+        validate_lease(db)
+    return replicas.fetchone(), attachment.fetchone()
+
+
 def plan_upload(db, vid, sha, size, mime, restore_verified=False):
     guard(db)
-    replica, fresh, _ = _plan_upload(db, vid, sha, size, mime, restore_verified)
+    state = _publication_state(db, vid, sha)
+    replica, fresh, _ = _plan_upload(db, vid, sha, size, mime, restore_verified, state)
     return replica, fresh
 
 
-def _plan_upload(db, vid, sha, size, mime, restore_verified):
-    replicas = db.execute(
-        "SELECT * FROM object_replicas WHERE object_sha256=%s AND state='verified' AND NOT retired LIMIT 1",
-        (sha,),
-    )
-    data = _attachment(db, vid, sha)
+def _plan_upload(db, vid, sha, size, mime, restore_verified, state):
+    existing, data = state
     if not data:
         return None, False, None
-    if existing := replicas.fetchone():
+    if existing:
         return (existing if _attach(db, vid, sha, restore_verified, data) else None), False, None
     backend = os.getenv("ARCHIVE_STORAGE", "local")
     if backend not in ("local", "r2"):
@@ -347,18 +359,13 @@ def _plan_upload(db, vid, sha, size, mime, restore_verified):
 
 def finish_upload(db, vid, r, restore_verified=False):
     guard(db)
-    return _finish_upload(db, vid, r, restore_verified)
+    state = _publication_state(db, vid, r["object_sha256"], exclude=r["replica_id"])
+    return _finish_upload(db, vid, r, restore_verified, state)
 
 
-def _finish_upload(db, vid, r, restore_verified):
-    replicas = db.execute(
-        """SELECT replica_id FROM object_replicas WHERE object_sha256=%s AND state='verified'
-                        AND NOT retired AND replica_id<>%s LIMIT 1""",
-        (r["object_sha256"], r["replica_id"]),
-    )
-    # Never reuse the pre-PUT policy snapshot after the lock was released.
-    keep = attach(db, vid, r["object_sha256"], restore_verified)
-    other = replicas.fetchone()
+def _finish_upload(db, vid, r, restore_verified, state):
+    other, data = state
+    keep = _attach(db, vid, r["object_sha256"], restore_verified, data)
     # put() has already read the bytes back and verified their digest. Even
     # a losing upload consumes storage until GC removes that exact key.
     retire = other is not None or not keep
@@ -442,25 +449,24 @@ def publish_inspected(
     """One reservation, deduplication and recovery protocol for both transports."""
     sha, size, mime, metadata = inspection
 
-    def lock_and_validate():
+    def lock_and_validate(*, exclude=None):
         if durable and validate_lease and not restore_verified:
             _publication_guard(db, vid, sha)
         else:
             guard(db)
-        if validate_lease:
-            validate_lease(db)
+        return _publication_state(db, vid, sha, exclude=exclude, validate_lease=validate_lease)
 
     # Group adjacent writes on a remote database. Keep the two transaction
     # boundaries around the external PUT, with a fresh lease check on each side.
     with db.pipeline() if Pipeline.is_supported() else contextlib.nullcontext():
-        lock_and_validate()
+        state = lock_and_validate()
         width, height, duration, codec = metadata
         db.execute(
             """UPDATE media_variants SET width=%s,height=%s,duration_seconds=%s,video_codec=%s,
                source_content_type=%s WHERE variant_id=%s""",
             (width, height, duration, codec, mime, vid),
         )
-        r, fresh, identity = _plan_upload(db, vid, sha, size, mime, restore_verified)
+        r, fresh, identity = _plan_upload(db, vid, sha, size, mime, restore_verified, state)
         if not fresh:
             if complete_job:
                 complete_job(db)
@@ -473,11 +479,12 @@ def publish_inspected(
     try:
         etag = upload(r)
         with db.pipeline() if Pipeline.is_supported() else contextlib.nullcontext():
-            lock_and_validate()
+            # Re-read after the external PUT, even for a matching digest.
+            state = lock_and_validate(exclude=r["replica_id"])
             if etag:
                 db.execute("UPDATE object_replicas SET provider_etag=%s WHERE replica_id=%s",
                            (etag, r["replica_id"]))
-            result = _finish_upload(db, vid, r, restore_verified)
+            result = _finish_upload(db, vid, r, restore_verified, state)
             if complete_job:
                 complete_job(db)
         if durable:

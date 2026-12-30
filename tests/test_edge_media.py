@@ -88,8 +88,8 @@ class EdgeQueue(TestCase):
         self.assertEqual(self.conn.execute(
             "SELECT count(*) n FROM media_variants WHERE state='verified'"
         ).fetchone()["n"], 3)
-        self.assertLessEqual(samples[0], 11, samples)
-        self.assertLessEqual(max(samples[1:]), 5, samples)
+        self.assertLessEqual(samples[0], 9, samples)
+        self.assertLessEqual(max(samples[1:]), 4, samples)
 
     def test_post_rule_added_during_upload_does_not_block_the_same_profile_bytes(self):
         def moderate(action, body):
@@ -128,13 +128,13 @@ class EdgeQueue(TestCase):
         self.request.side_effect = replace
         with self.assertRaises(jobs.LostLease):
             jobs.process(self.db, self.job)
-        self.assertFalse(self.conn.execute("SELECT FROM object_replicas WHERE state='verified'").fetchone())
+        self.assertIsNone(self.conn.execute("SELECT FROM object_replicas WHERE state='verified'").fetchone())
 
     def test_different_bucket_or_bad_receipt_does_not_publish(self):
         self.s3.head_object.return_value["ETag"] = '"wrong"'
         with self.assertRaises(edge_media.EdgeError):
             jobs.process(self.db, self.job)
-        self.assertFalse(self.conn.execute("SELECT FROM object_replicas WHERE state='verified'").fetchone())
+        self.assertIsNone(self.conn.execute("SELECT FROM object_replicas WHERE state='verified'").fetchone())
         self.assertTrue(list(media.intent_dir(self.conn).iterdir()))
 
     def test_no_transfer_when_token_missing_or_untrusted_url(self):
