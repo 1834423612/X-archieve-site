@@ -288,14 +288,24 @@ def resume_legacy_listings(db):
                 AND q.last_status=200 AND q.last_ok AND q.saved_pages>0 AND q.last_at<now()-interval '10 minutes'
             WHERE j.state='ready' AND j.job_type='timeline' AND j.run_after<=now()
               AND j.attempts<j.max_attempts AND j.payload->>'source'='fxembed'
-              AND h.route IN ('replies','statuses','media') AND j.payload->'backlog'='true'::jsonb
+              AND h.route IN ('replies','statuses','media')
+              AND ((j.payload->'backlog'='true'::jsonb AND NOT j.payload->'pool' ? 'outcome')
+                  -- Early pool-first timers stopped after two known pages
+                  -- without storing their proof. Recheck once only after
+                  -- the direct reader verified the same incremental head.
+                  OR (j.payload->'pool'->>'outcome'='unconfirmed' AND h.route IN ('replies','statuses')
+                      AND p.pages=1 AND q.saved_pages=2 AND j.payload->'pool'->>'pages'='2'
+                      AND j.payload->'recent'='true'::jsonb AND j.payload->'matchedAnchors'='true'::jsonb
+                      AND j.payload->'anchors'='[]'::jsonb AND j.payload->>'headRoute'=h.route
+                      AND j.payload->>'userId'=j.payload->>'anchorUserId'
+                      AND NOT j.payload ? 'recoveryRoute'))
               AND coalesce(j.payload->>'recoveryRoute', j.payload->>'headRoute')=h.route
               AND j.payload->'pageHistory'->>-1 IS NOT NULL
               AND j.payload->'pool'->>'uid'=j.payload->>'anchorUserId'
               AND j.payload->'pool'->>'route'=h.route AND j.payload->'pool'->'paged'='true'::jsonb
               AND j.payload->'pool'->'listing'='true'::jsonb
               AND j.payload->'pool'->>'pages' ~ '^[1-9][0-9]{{0,6}}$'
-              AND NOT j.payload->'pool' ?| ARRAY['outcome','issue','next','retryAt','holdUntil','failures']
+              AND NOT j.payload->'pool' ?| ARRAY['issue','next','retryAt','holdUntil','failures']
               AND (j.last_error_code IS NULL OR j.last_error_code ~ '^http_5[0-9][0-9]$'
                    OR j.last_error_code='route_cooling')
               AND (NOT j.payload ? 'publicHandoff' OR j.payload->'publicHandoff'->>'failed'='fxembed')

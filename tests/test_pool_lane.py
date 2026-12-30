@@ -1610,6 +1610,80 @@ class PoolLane(TestCase):
                 self.assertIsNone(self.db.execute("SELECT last_success FROM targets").fetchone()["last_success"])
                 self.assertIsNone(self.db.execute("SELECT 1 FROM source_progress WHERE state='recent_scan'").fetchone())
 
+    def pool_before_progress(self, first=(10, 11), second=(12,), *, primary=(10, 11), stale=False, partial_tail=False, **kwargs):
+        # The old run only collected media. This timer must still check the
+        # direct head, even if the pool has already read two archived pages.
+        self.transport.reset_mock()
+        self.recent_head(coverageCheck="media_only")
+        self.recent_page(first, "x", **kwargs)
+        self.recent_page(second, "y", partial=partial_tail)
+        if stale:
+            self.db.execute("""UPDATE jobs SET payload=jsonb_set(payload,'{pool,awaitHead}','1')""")
+        self.assertIsNone(jobs.claim(self.db, lane="pool"))
+        self.assertIsNone(self.db.execute("SELECT FROM source_progress").fetchone())
+        self.transport.return_value = {
+            "results": [{**POST, "id": str(i)} for i in primary], "cursor": {"bottom": "direct-only"},
+        }
+        jobs.process(self.db, jobs.claim(self.db, lane="source"))
+        self.assertEqual(self.transport.call_count, 3)
+        return self.db.execute("""SELECT j.state,j.payload->'pool' ? 'next' AS ticket,
+            p.cursor,p.pages,p.state AS coverage,t.last_success IS NOT NULL AS done
+            FROM jobs j CROSS JOIN targets t CROSS JOIN source_progress p
+            WHERE j.dedupe_key='head'""").fetchone()
+
+    def test_stalled_pre_upgrade_pair_gets_one_review_not_automatic_credit(self):
+        self.interrupted_recent(coverageCheck="media_only", recheckPartial=False,
+                                pageHistory=[jobs.digest(["10", "11"])],
+                                pool={"uid": "9", "route": "replies", "pages": 2, "added": 0,
+                                      "listing": True, "paged": True, "outcome": "unconfirmed"})
+        self.db.execute("UPDATE timeline_health SET level=3")
+        self.db.execute("UPDATE source_progress SET updated_at=now()-interval '8 minutes'")
+        self.db.execute("""INSERT INTO queue_job_sources(job_id,source,requests,failed,limited,saved_pages,
+                        added,last_at,last_route,last_status,last_ok)
+            SELECT job_id,'pool',2,0,0,2,0,now()-interval '12 minutes','replies',200,true FROM jobs""")
+        for change in (
+            "UPDATE queue_job_sources SET saved_pages=1",
+            "UPDATE queue_job_sources SET last_ok=false",
+            "UPDATE jobs SET payload=jsonb_set(payload,'{pool,outcome}','\"interrupted\"')",
+            "UPDATE jobs SET payload=jsonb_set(payload,'{pool,outcome}','\"replayed\"')",
+            "UPDATE jobs SET payload=jsonb_set(payload,'{pool,outcome}','\"known\"')",
+            "UPDATE jobs SET payload=payload||'{\"recheckedPool\":true}'::jsonb",
+            "UPDATE jobs SET payload=payload||'{\"matchedAnchors\":false}'::jsonb",
+        ):
+            with self.subTest(change=change), self.db.transaction(force_rollback=True):
+                self.db.execute(change)
+                jobs.public_recovery.resume_legacy_listings(self.db)
+                self.assertIsNone(jobs.claim(self.db, lane="pool"))
+        jobs.public_recovery.resume_legacy_listings(self.db)
+        self.recent_page([10, 11], "x")
+        self.assertIsNone(self.db.execute("SELECT last_success FROM targets").fetchone()["last_success"])
+        self.recent_page([12], "y")
+        self.assertEqual(self.db.execute("SELECT state,cursor FROM source_progress").fetchone(),
+                         {"state": "recent_scan", "cursor": "issuer-only"})
+
+    def test_verified_increment_also_finishes_when_direct_head_arrives_second(self):
+        row = self.pool_before_progress()
+        self.assertEqual(row, {"state": "succeeded", "ticket": False, "cursor": "direct-only",
+                               "pages": 1, "coverage": "recent_scan", "done": True})
+
+    def test_pool_first_proof_cannot_credit_a_gap_replay_or_changed_head(self):
+        for case in ({"partial": True}, {"partial_tail": True}, {"second": [10, 11]}, {"stale": True},
+                     {"primary": [10]}, {"primary": [13, 10, 11]}):
+            with self.subTest(case=case), self.db.transaction(force_rollback=True):
+                row = self.pool_before_progress(**case)
+                self.assertEqual((row["state"], row["coverage"], row["done"]), ("ready", "in_progress", False))
+
+    def test_yielded_known_pages_can_resume_on_their_own_ticket_if_direct_pagination_fails(self):
+        row = self.pool_before_progress(primary=(10,))
+        self.assertFalse(row["done"])
+        self.db.execute("UPDATE jobs SET run_after=now()")
+        self.assertIsNone(jobs.claim(self.db, lane="pool"))
+        self.db.execute("""INSERT INTO timeline_health(source,route,pagination,retry_at)
+                           VALUES ('official','replies',true,now()+interval '1 hour')""")
+        self.recent_page([14], "z")
+        self.assertEqual(self.transport.call_args.args[1]["pool_page"], "p1." + "y" * 66)
+        self.assertEqual(self.db.execute("SELECT cursor FROM source_progress").fetchone()["cursor"], "direct-only")
+
     def test_incremental_supplement_stops_after_two_known_pages_without_ending_main_scan(self):
         from worker.ingest import ingest_page
         ingest_page(self.db, {"posts": [{"id": str(i), "author": {"id": "9"}} for i in (10, 11)]})

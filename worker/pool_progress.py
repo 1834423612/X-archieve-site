@@ -142,6 +142,11 @@ ELIGIBLE = sql.SQL(" AND " + pool_limits.CLAIM) + sql.SQL(""" AND (jobs.state='r
     -- Prune finished pool walks before joining recent history or looking
     -- up authors. They cannot turn back into first-page candidates.
     AND ((subject.saved ? 'paged') IS NOT TRUE OR subject.saved ? 'next')
+    -- Two known pool pages yielded to a fresh head. Do not read page
+    -- three until that head has a real continuation and needs help.
+    AND ((subject.saved ? 'awaitHead') IS NOT TRUE OR (
+        pc.cursor IS NOT NULL AND pc.provider='fxembed' AND pc.mode='timeline'
+        AND pc.target=subject.handle AND pc.endpoint='fxembed-v2-profile-'||subject.route))
     -- Two duplicate-only peer pages after the issuer matched the old head.
     -- Moving a stalled head to history doesn't restore the issuer. Keep
     -- the standby ticket parked until the original checkpoint changes.

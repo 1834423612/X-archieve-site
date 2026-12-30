@@ -80,7 +80,7 @@ def page(saved):
     return PoolPage(saved["uid"], saved["route"], saved["next"])
 
 
-def advance(saved, uid, route, items, token, added, budget, *, known_page=False):
+def advance(saved, uid, route, items, token, added, budget, *, known_page=False, park_known=False):
     # Tickets are randomized. Repeated *content* is the reliable cycle signal.
     state = {"uid": uid, "route": route, "paged": True, "added": added}
     if saved.get("profile"):
@@ -92,13 +92,22 @@ def advance(saved, uid, route, items, token, added, budget, *, known_page=False)
     repeated = signature in prior if events else saved.get("empty")
     # An empty or fully archived article page belongs back on the official
     # route. Other lists may include a pinned item or a filtered first page.
+    overlap = known_page and saved.get("knownPage")
+    # A scheduled peer may finish its two-page check before the direct
+    # reader even starts. Only park a verified, distinct, unbroken pair.
+    park = (overlap and park_known and count == 2 and saved.get("walkData") and events
+            and saved.get("uid") == uid and saved.get("route") == route
+            and valid_ticket(saved.get("next")) and len(prior) == 1)
     if (
         not valid_ticket(token) or repeated or token == saved.get("next")
-        or (known_page and saved.get("knownPage")) or (route == "articles" and (not events or known_page))
+        or (overlap and not park) or (route == "articles" and (not events or known_page))
     ):
-        outcome = "replayed" if repeated or (token and token == saved.get("next")) else (
-            "end" if token is None else "unconfirmed"
-        )
+        if repeated or (token and token == saved.get("next")):
+            outcome = "replayed"
+        elif token is None:
+            outcome = "end"
+        else:
+            outcome = "known" if overlap else "invalid"
         return {**state, "listing": True, "outcome": outcome}
     if known_page:
         state["knownPage"] = True
@@ -106,9 +115,20 @@ def advance(saved, uid, route, items, token, added, budget, *, known_page=False)
     now = int(time())
     if count % budget == 0:
         state["retryAt"] = now + 300
-    else:
+    elif not park:
         state["holdUntil"] = now + 90
+    if park:
+        state.update(standby=True, awaitHead=now + 300)
     return state
+
+
+def confirms_head(saved, uid, route, signature):
+    """Only the first page of a fresh pair can corroborate the direct head."""
+    seen = saved.get("seen", [])
+    return (saved.get("awaitHead", 0) > time() and saved.get("standby")
+            and saved.get("uid") == uid and saved.get("route") == route
+            and saved.get("pages") == 2 and saved.get("walkData") and valid_ticket(saved.get("next"))
+            and len(seen) == 2 and seen[0] == signature and seen[1] != signature)
 
 
 def recent_head(previous, current, items, token, anchors, *, matched=False, terminal=False):

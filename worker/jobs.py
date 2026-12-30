@@ -1566,6 +1566,16 @@ def collect_page(db, j, *, early_profile=False):
         # ending a scan before the next page. Seeing no more anchors is safe
         # once all anchors matched on that first page and a second page was read.
         p = {**p, "anchors": sorted(remaining), "matchedAnchors": not remaining}
+    saved = p.get("pool", {})
+    if (anchored and pages == 1 and signature and not stalled and not joined and not failed
+            and current["state"] == "syncing" and current["source"] == "fxembed" and not current["protected"]
+            and _matched_head(p, route, uid) and pool_transfer.confirms_head(saved, uid, route, signature)):
+        # The direct page matched every anchor. The peer's different
+        # second page is already committed. Keep each issuer's count.
+        p["pool"] = {k: saved[k] for k in ("uid", "route", "pages", "added", "paged", "profile") if k in saved}
+        p["pool"].update(listing=True, outcome="recent_scan")
+        recent_end = True
+        at_limit = False
     if p.get("matchedAnchors") and pages >= 2 and not remaining:
         recent_end = True
         at_limit = False
@@ -1641,10 +1651,16 @@ def _matched_increment(payload, current, route):
     # continuation. A history walk or missing anchor must keep going.
     return (
         current["active_listing"] and current["checkpoint_pages"] == 1 and current["state"] == "syncing"
-        and route in ("replies", "statuses") and route == payload.get("profileRoute") == payload.get("headRoute")
+        and _matched_head(payload, route, current["user_id"])
+    )
+
+
+def _matched_head(payload, route, uid):
+    return (
+        route in ("replies", "statuses") and route == payload.get("profileRoute") == payload.get("headRoute")
         and payload.get("recent") and payload.get("matchedAnchors") and payload.get("anchors") == []
         and payload.get("listedStatuses") and payload.get("listingHeads", {}).get(route)
-        and payload.get("userId") == payload.get("anchorUserId") == current["user_id"]
+        and payload.get("userId") == payload.get("anchorUserId") == uid
         # coverageCheck records the *previous* run. Only a new, complete
         # replies head from the issuer can supersede that reduced coverage.
         and (not payload.get("coverageCheck") or (
@@ -2008,6 +2024,8 @@ def process_mirror(db, j, *, pool=False):
         if uid and state == "supplement":
             p["pool"] = pool_transfer.advance(
                 previous, uid, variant, items, next_token, added, max(1, int(os.getenv("ARCHIVE_PAGES_PER_RUN", "25"))),
+                park_known=bool(listing_info.get("verified") and variant in ("replies", "statuses")
+                                and p.get("refreshProfile") and p.get("userId") == p.get("anchorUserId") == uid),
                 known_page=not new_count if variant == "articles" else bool(
                     p.get("recent") and not current["walking"]
                     and not p.get("backlog") and not p.get("recoveryRoute")
