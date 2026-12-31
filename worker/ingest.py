@@ -667,6 +667,9 @@ def ingest_page(
                                 author["_private"] = endpoint == "fxembed-session" or raw.get("protected") is True
                 if item.get("_context"):
                     p["_context"] = True
+                if (p.get("replyTo") and source == "fxembed" and
+                        item.get("_parentNotice") in ("deleted", "protected", "suspended", "unavailable")):
+                    p["_parentNotice"] = item["_parentNotice"]
                 # A repost is evidence of the event, not a second observation
                 # of a complete original. Keep a replayable reference only.
                 reference = (

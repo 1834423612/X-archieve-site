@@ -286,6 +286,21 @@ class Membership(TestCase):
         self.assertEqual(self.client.get("/api/feed", query_string=args).json["posts"], [])
         self.assertEqual(self.client.get("/api/feed?kind=original&owner=88").json["total"], 0)
 
+    def test_reply_pairs_require_both_grants_on_every_read(self):
+        ingest_page(self.db, {"posts": [
+            {"id": "7086", "author": {"id": "88", "handle": "alpha"}, "kind": "reply",
+             "text": "in reply", "replyTo": "7083"},
+        ]})
+        uid = self.members["alice"]["id"]
+        self.db.execute("""INSERT INTO site_links(owner_id,kind,target,x_uid)
+            VALUES (%s,'handle','alpha','88'),(%s,'handle','omega','89')""", (uid, uid))
+        url = "/api/feed?owner=88&kind=reply&includeParents=1"
+        self.assertEqual(self.client.get(url).json["parents"]["7083"]["author"]["id"], "89")
+        self.db.execute("DELETE FROM xarchive.site_links WHERE x_uid='89'")
+        page = self.client.get(url).json
+        self.assertEqual(page["parents"], {})
+        self.assertIsNone(page["posts"][0]["replyTo"])
+
     def test_member_owner_queries_limit_the_working_set_without_losing_related_grants(self):
         from worker import membership, reader, scoped_reads
 

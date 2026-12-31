@@ -226,3 +226,65 @@ class MediaStatusTest(unittest.TestCase):
             403,
         )
         self.connect.assert_not_called()
+
+    def test_stalled_media_identifies_the_layer_and_visible_post_without_exposing_errors(self):
+        ids = self.save(count=6)
+        for vid, state, code in zip(ids, ("paused", "ready", "dead_letter", "paused", "ready", "paused"),
+                                    ("edge_too_large", "edge_upstream_403", "edge_hash_mismatch",
+                                     "SECRET", None, "edge_resource_limit")):
+            self.db.execute(
+                """UPDATE jobs SET state=%s,last_error_code=%s,last_error_message='SECRET'
+                   WHERE media_variant_id=%s""", (state, code, vid),
+            )
+        summary = self.client.get("/api/status?summary=sidebar")
+        self.assertEqual(summary.status_code, 200)
+        self.assertNotIn(b"SECRET", summary.data)
+        self.assertNotIn(b"pbs.twimg.com", summary.data)
+        progress = summary.json["mediaProgress"]
+        self.assertEqual((progress["queued"], progress["failed"], progress["retrying"]), (1, 4, 1))
+        self.assertEqual(len(progress["issues"]), 5)
+        self.assertEqual({i["postId"] for i in progress["issues"]}, {"70"})
+        self.assertEqual({i["reason"] for i in progress["issues"]},
+                         {"too_large", "upstream_403", "integrity", "unknown", "worker_limit"})
+        statuses = self.check(*ids)
+        self.assertEqual(statuses[1]["issue"], "upstream_403")
+        self.assertEqual(statuses[2]["issue"], "integrity")
+        self.assertEqual(statuses[3]["issue"], "unknown")
+        self.assertNotIn("issue", statuses[4])
+        self.assertEqual(self.client.get("/api/posts/70").json["post"]["media"][0]["issue"], "too_large")
+        self.db.execute("UPDATE jobs SET state='leased',lease_owner='worker',lease_until=now()+interval '1 hour' "
+                        "WHERE media_variant_id=%s", (ids[0],))
+        item, = self.check(ids[0])
+        self.assertEqual(item["status"], "downloading")
+        self.assertNotIn("issue", item)
+
+    def test_worker_protocol_and_local_validation_are_not_misattributed_to_x(self):
+        cases = {
+            "edge_invalid_media": "format", "edge_invalid_object": "integrity",
+            "edge_invalid_limit": "worker_config", "edge_unavailable": "worker_connection",
+            "edge_invalid_json": "worker_connection", "edge_storage_unavailable": "storage",
+            "MediaLimitError": "local_limit", "MediaFormatError": "format", "MediaChecksumError": "integrity",
+        }
+        ids = self.save(count=len(cases))
+        for vid, code in zip(ids, cases):
+            self.db.execute("UPDATE jobs SET state='paused',last_error_code=%s WHERE media_variant_id=%s",
+                            (code, vid))
+        rows = self.check(*ids)
+        self.assertEqual([item["issue"] for item in rows], list(cases.values()))
+        self.assertEqual(rows[6]["status"], "too_large")
+
+    def test_issue_pages_are_bounded_and_skip_hidden_links(self):
+        ids = self.save(count=12)
+        self.db.execute("UPDATE jobs SET state='paused',last_error_code='edge_upstream_404' "
+                        "WHERE media_variant_id=ANY(%s::bigint[])", (ids,))
+        progress = self.client.get("/api/status?summary=1").json["mediaProgress"]
+        self.assertLess(len(progress["issues"]), len(ids))
+        self.assertEqual(progress["failed"], len(ids))
+        page = self.client.get("/api/media-issues?before=" + progress["next"])
+        self.assertEqual(page.status_code, 200)
+        self.assertIsNone(page.json["next"])
+        issues = progress["issues"] + page.json["issues"]
+        self.assertEqual([item["id"] for item in issues], ids[::-1])
+        self.assertEqual(self.client.get("/api/media-issues?before=-2").status_code, 400)
+        self.db.execute("UPDATE posts SET is_stub=true,selected_version_id=NULL WHERE post_id='70'")
+        self.assertFalse(any(item["postId"] for item in self.client.get("/api/media-issues").json["issues"]))

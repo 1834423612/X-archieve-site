@@ -47,13 +47,21 @@ _OWNER = """focus_events AS MATERIALIZED (
 ), wanted AS MATERIALIZED (
     SELECT displayed_post_id AS post_id FROM focus_events
     UNION """
-_FEED = _scope(
-    _OWNER + """SELECT r.target_post_id FROM xarchive.post_relations r
+_FEED_KEYS = _OWNER + """SELECT r.target_post_id FROM xarchive.post_relations r
             JOIN focus_events f ON f.displayed_post_id=r.source_post_id
             WHERE r.relation_type IN ('quote_of','reply_to')
     UNION SELECT post_id FROM xarchive.profile_pins WHERE user_id=%s
-), """,
-    "JOIN wanted USING(post_id)", "focus_events",
+), """
+_FEED = _scope(_FEED_KEYS, "JOIN wanted USING(post_id)", "focus_events")
+# Include granted events for the direct parents and their own linked previews,
+# never an unscoped event or a recursive walk of the archive.
+_REPLY_FEED = _scope(
+    _FEED_KEYS + """context_ids AS MATERIALIZED (
+        SELECT post_id FROM wanted
+        UNION SELECT r.target_post_id FROM xarchive.post_relations r
+          JOIN wanted w ON w.post_id=r.source_post_id WHERE r.relation_type IN ('quote_of','reply_to')
+    ), """,
+    "JOIN context_ids USING(post_id)",
 )
 _ACCOUNT = _scope(
     _OWNER + """SELECT post_id FROM xarchive.posts WHERE author_user_id=%s
@@ -66,12 +74,12 @@ _SCOPE = _scope()
 class Reader:
     """Only for feed, post detail and account projections, never for media delivery."""
 
-    def __init__(self, db, *, owner=None, profile=False):
+    def __init__(self, db, *, owner=None, profile=False, parents=False):
         self.db = db
         self.scope = _SCOPE
         self.params = ()
         if owner and owner.isascii() and owner.isdigit():
-            self.scope = _ACCOUNT if profile else _FEED
+            self.scope = _ACCOUNT if profile else _REPLY_FEED if parents else _FEED
             self.params = (owner,) * (3 if profile else 2)
 
     def execute(self, sql, params=None):

@@ -35,6 +35,19 @@ MEDIA_HOSTS = {"pbs.twimg.com", "video.twimg.com", "abs.twimg.com"}
 _connections = ContextVar("archive_media_connections", default=None)
 
 
+# The scheduler persists exception class names, never these diagnostic messages.
+class MediaLimitError(ValueError):
+    pass
+
+
+class MediaFormatError(ValueError):
+    pass
+
+
+class MediaChecksumError(ValueError):
+    pass
+
+
 @contextlib.contextmanager
 def media_connections():
     """One bounded set of persistent clients per queue lane, drained on exit."""
@@ -165,15 +178,17 @@ def download(url, path, *, expected_scope=None):
                 with output.open("xb") as stream:
                     for part in chunks:
                         if stream.tell() + len(part) > direct_limit:
-                            raise ValueError("Attachment exceeds configured limit")
+                            raise MediaLimitError("Attachment exceeds configured limit")
                         stream.write(part)
         os.replace(output, path)
 
 
 def _inspect(path, kind):
     size = path.stat().st_size
-    if size <= 0 or size > max_media_bytes(kind):
-        raise ValueError("Invalid attachment size")
+    if size <= 0:
+        raise MediaFormatError("Invalid attachment size")
+    if size > max_media_bytes(kind):
+        raise MediaLimitError("Invalid attachment size")
     if kind == "image":
         with Image.open(path) as im:
             mime = {
@@ -184,14 +199,14 @@ def _inspect(path, kind):
                 "AVIF": "image/avif",
             }.get(im.format)
             if not mime:
-                raise ValueError("Unsupported image format")
+                raise MediaFormatError("Unsupported image format")
             metadata = (im.width, im.height, None, None)
             im.verify()
     elif kind in ("video", "animated_gif"):
         metadata = probe_video(path)
         mime = "video/mp4"
     else:
-        raise ValueError("Unsupported playback format")
+        raise MediaFormatError("Unsupported playback format")
     with path.open("rb") as f:
         sha = hashlib.file_digest(f, "sha256").hexdigest()
     return sha, size, mime, metadata
@@ -261,7 +276,7 @@ def put(replica, path, mime):
         for chunk in iter(lambda: f.read(CHUNK), b""):
             checksum.update(chunk)
     if checksum.hexdigest() != replica["object_sha256"]:
-        raise ValueError("Stored object failed checksum")
+        raise MediaChecksumError("Stored object failed checksum")
 
 
 def variant_info(db, vid):

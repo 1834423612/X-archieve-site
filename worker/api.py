@@ -22,6 +22,7 @@ from . import (
     capture_plan,
     crawl,
     force_run,
+    media_progress,
     membership,
     private_fx,
     private_manual,
@@ -201,7 +202,10 @@ def reader_connection(*, owner=None, profile=False):
         if g.member:
             membership.scope(db, g.member)
             if request.endpoint in {"feed", "account", "all_accounts", "detail"}:
-                db = scoped_reads.Reader(db, owner=owner, profile=profile)
+                db = scoped_reads.Reader(
+                    db, owner=owner, profile=profile,
+                    parents=request.args.get("kind") == "reply" and request.args.get("includeParents") == "1",
+                )
         yield db
 
 
@@ -423,15 +427,32 @@ def crawl_status():
 
 @app.post("/api/crawl/preview")
 def crawl_preview():
-    kind, target = crawl.parse_item(body().get("text"))
-    if g.member and not g.member["canCaptureAccount" if kind == "handle" else "canCapturePost"]:
+    data = body()
+    kind, target = crawl.parse_item(data.get("text"))
+    related = data.get("related", [])
+    if not isinstance(related, list) or len(related) > 49 or any(
+        not isinstance(item, str) or not re.fullmatch(r"[1-9][0-9]{0,31}", item) for item in related
+    ):
+        raise ValueError("关联的帖子编号无效。")
+    if g.member and (not g.member["canCaptureAccount" if kind == "handle" else "canCapturePost"]
+                     or (related and not g.member["canCapturePost"])):
         abort(403)
+    known = {}
     with reader_connection() as db:
-        author = capture_plan.existing(db, kind, target)
-        if author:
-            return {"author": author}
-        readers = capture_plan.preview_readers(db, kind, target)
-    return {"author": capture_plan.preview(kind, target, readers)}
+        if related:
+            known = capture_plan.related_authors(db, related + ([target] if kind == "status" else []))
+        author = known.get(target) if related and kind == "status" else capture_plan.existing(db, kind, target)
+        if not author and known:
+            # An arbitrary path prefix is never authoritative. It may avoid a
+            # redundant preview but cannot change a saved author or a job.
+            hint = target if kind == "handle" else crawl.status_hint(data["text"])
+            if hint and any((a["handle"] or "").lower() == hint for a in known.values()):
+                return {"known": known, "author": None}
+        readers = () if author else capture_plan.preview_readers(db, kind, target)
+    result = {"author": author or capture_plan.preview(kind, target, readers)}
+    if known:
+        result["known"] = known
+    return result
 
 
 def _notify_capture(summary):
@@ -651,20 +672,7 @@ def status():
         summary = request.args.get("summary")
         if summary == "target":
             return {"targets": crawl.targets(db, owner=identifier(request.args.get("owner")))}
-        # Count each slot once. Only mandatory variants need an active
-        # replica. Grouping keeps duplicate replicas harmless and avoids
-        # a separate replica existence probe for every media variant.
-        totals = db.execute(reader.ARCHIVE_SUBJECTS + """
-            SELECT (SELECT count(*) FROM posts WHERE NOT is_stub) posts,(SELECT count(*) FROM subjects) accounts,
-                   (SELECT count(*) FROM media_slots) AS "discoveredMedia",count(*) AS "verifiedMedia"
-            FROM (
-                SELECT v.slot_id FROM media_variants v
-                LEFT JOIN object_replicas r ON r.object_sha256=v.object_sha256
-                    AND r.state='verified' AND NOT r.retired
-                WHERE v.required_for_slot
-                GROUP BY v.slot_id
-                HAVING bool_and(v.state='verified' AND r.object_sha256 IS NOT NULL)
-            ) complete""").fetchone()
+        totals = media_progress.totals(db, reader.ARCHIVE_SUBJECTS, reader.VISIBLE_LINK)
         sidebar = summary == "sidebar"
         targets = crawl.targets(db, preview=sidebar)
         if summary in ("1", "sidebar"):
@@ -683,7 +691,8 @@ def status():
                 ).fetchone()
             return {**totals, "targets": targets, **summary_row}
         jobs = db.execute(
-            """SELECT job_id::text id,job_type type,state,last_error_code error FROM jobs
+            """SELECT job_id::text id,job_type type,state,last_error_code error,
+                    media_variant_id::text AS "variantId" FROM jobs
                WHERE NOT payload ? 'retiredReason' ORDER BY updated_at DESC,job_id DESC LIMIT 100"""
         ).fetchall()
         windows = db.execute("""
@@ -791,6 +800,16 @@ def polls():
     ids = sorted(set(values[0].split(",")))
     with reader_connection() as db:
         return {"polls": reader.polls(db, ids)}
+
+
+@app.get("/api/media-issues")
+def media_issues():
+    # Admin-only diagnostic history. Normal readers get only their own visible attachment states.
+    cursor = request.args.get("before", str(2**63 - 1))
+    if not re.fullmatch(r"[1-9][0-9]{0,18}", cursor) or int(cursor) >= 2**63:
+        raise ValueError("无效的媒体进度位置。")
+    with reader_connection() as db:
+        return media_progress.page(db, reader.VISIBLE_LINK, int(cursor))
 
 
 @app.get("/api/media-status")

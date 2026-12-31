@@ -55,7 +55,7 @@ class EdgeBridge(unittest.TestCase):
                 pool.return_value.urlopen.side_effect = request
                 client.return_value.head_object.side_effect = lambda **args: send(head=args["Key"])
                 with edge_media.Client() as worker:
-                    self.assertEqual(worker.probe(), 512 * 1024 * 1024)
+                    self.assertEqual(worker.probe(), 1024 ** 3)
                 self.assertEqual(send(list=True), [])
                 pool.return_value.urlopen.reset_mock()
                 jobs.process(wrapper, job)

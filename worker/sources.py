@@ -735,6 +735,22 @@ def _safe_context(row, *, reply=False, ancestors=()):
     return row
 
 
+def _parent_notices(rows):
+    """Accept only an explicit, unambiguous marker, never a missing result or generic refusal."""
+    notices = {}
+    for row in rows:
+        if not isinstance(row, dict) or not isinstance(pid := row.get("id"), str):
+            continue
+        reason = None
+        if (row.get("type") == "tombstone" and row.get("provider", "twitter") == "twitter"
+                and not row.get("promoted") and not is_recommendation(row)
+                and not is_recommendation(row.get("author"))):
+            reason = _notice(row)
+        if notices.setdefault(pid, reason) != reason:
+            notices[pid] = None
+    return {pid: reason for pid, reason in notices.items() if reason}
+
+
 def _minimize_context(data, path):
     """Keep the public subject, removing all payloads of identifiable denied children."""
     result = dict(data)
@@ -752,6 +768,11 @@ def _minimize_context(data, path):
                     if isinstance(uid, str) and re.fullmatch("[1-9][0-9]{0,31}", uid) and (
                         "/profile/id:" in path and f"/profile/id:{uid}/" not in path
                     ):
+                        # Preserve only a typed ID and reason for a possible
+                        # direct parent. It never becomes a public post.
+                        if (row.get("type") == "tombstone" and _parent_notices([row])
+                                and re.fullmatch(r"[1-9][0-9]{0,31}", row["id"])):
+                            rows.append({"id": row["id"], "type": "tombstone", "_notice": _notice(row)})
                         continue
                 rows.append(_safe_context(row, reply=key != "results"))
             result[key] = rows
@@ -1801,6 +1822,9 @@ def fetch_page(
             raise SourceError("Invalid provider cursor", "invalid_cursor")
         failures.append((digest("invalid_cursor"), None, None, "invalid_cursor"))
         next_cursor = None
+    notices = (_parent_notices(data["results"])
+               if source == "fxembed" and mode == "timeline" and profile == "replies"
+               and isinstance(data.get("results"), list) else {})
     for row in rows:
         if is_recommendation(row):
             continue
@@ -1858,6 +1882,9 @@ def fetch_page(
                 parsed = convert(row, source == "twitterapi")
             for post in parsed:
                 normalize(post)
+            if (notices and parsed and parsed[0].get("kind") == "reply"
+                    and (reason := notices.get(parsed[0].get("replyTo")))):
+                parsed[0]["_parentNotice"] = reason
             if conversation and parsed:
                 reply = parsed[0]
                 if reply["id"] == target or reply["id"] in conversation.replies:

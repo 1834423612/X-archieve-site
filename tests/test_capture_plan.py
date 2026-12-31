@@ -23,6 +23,26 @@ class CapturePlan(TestCase):
             "/api/crawl", json={"text": name, "strategies": [options]}
         )
 
+    def test_related_preview_uses_saved_identity_and_never_attributes_by_url_alone(self):
+        ingest_page(self.db, {"posts": [
+            {"id": "81", "author": {"id": "1", "name": "A", "handle": "alpha"}, "text": "a"},
+            {"id": "83", "author": {"id": "2", "name": "B", "handle": "beta"}, "text": "b"},
+        ]})
+        endpoint = "/api/crawl/preview"
+        with patch("worker.capture_plan.preview", return_value=None) as lookup:
+            result = self.client.post(endpoint, json={"text": "x.com/Alpha/status/82", "related": ["81", "83"]})
+            self.assertEqual(result.status_code, 200)
+            self.assertEqual(result.json["known"]["83"]["id"], "2")
+            self.assertEqual(result.json["known"]["81"]["id"], "1")
+            self.assertNotIn("82", result.json["known"])
+            lookup.assert_not_called()
+            for invalid in (["-1"], ["x"], "12", [2], ["1"] * 50, [True], [[]]):
+                r = self.client.post(endpoint, json={"text": "@alpha", "related": invalid})
+                self.assertEqual(r.status_code, 400)
+            lookup.return_value = None
+            self.client.post(endpoint, json={"text": "x.com/i/status/82", "related": ["81"]})
+            lookup.assert_called_once()
+
     def test_preview_read_only_and_policy_on_new_targets_only(self):
         with patch(
             "worker.sources.public_profile",

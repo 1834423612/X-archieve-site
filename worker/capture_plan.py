@@ -45,7 +45,9 @@ def selected(items, policy):
     result = []
     include = False
     for item in items:
-        if not item.get("_context"):
+        if item.get("_contextKinds"):
+            include = any(policy.get(k, True) for k in item["_contextKinds"])
+        elif not item.get("_context"):
             kind = item.get("kind", "original")
             include = policy.get(kind, True)
         if include:
@@ -68,6 +70,23 @@ def existing(db, kind, target):
         + " LIMIT 1",
         (target,),
     ).fetchone()
+
+
+def related_authors(db, post_ids):
+    """Resolve the visible saved posts in one query, before asking a provider."""
+    return {
+        row.pop("post_id"): row
+        for row in db.execute(
+            """WITH matched AS MATERIALIZED (
+                   SELECT post_id,author_user_id FROM posts WHERE post_id=ANY(%s) AND NOT is_stub
+               ), authors AS MATERIALIZED (
+                   SELECT a.id,a.handle,a.name,a.profile,profile_media(a.id,'avatar') avatar
+                   FROM current_authors a WHERE a.id IN (SELECT author_user_id FROM matched)
+               )
+               SELECT p.post_id,a.* FROM matched p JOIN authors a ON a.id=p.author_user_id""",
+            (post_ids,),
+        )
+    }
 
 
 def preview_readers(db, kind, target):

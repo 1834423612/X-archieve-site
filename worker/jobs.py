@@ -865,21 +865,24 @@ def mark_reply_context(items, uid):
     rows = [item for item in items if not item.get("_context")]
     by_id = {item["id"]: item for item in rows}
     parents = [
-        item["replyTo"]
+        (item["replyTo"], item.get("kind", "reply"))
         for item in rows
         if (item.get("owner") or item["author"])["id"] == uid and item.get("replyTo")
     ]
-    related = set()
+    related = {}
     while parents:
-        pid = parents.pop()
-        if pid in related or pid not in by_id:
+        pid, kind = parents.pop()
+        if pid not in by_id or kind in related.setdefault(pid, set()):
             continue
-        related.add(pid)
+        related[pid].add(kind)
         if parent := by_id[pid].get("replyTo"):
-            parents.append(parent)
+            parents.append((parent, kind))
     for item in rows:
         if item["id"] in related and not item.get("owner") and item["author"]["id"] != uid:
             item["_context"] = True
+            # A flat ancestor can precede its reply or follow an unrelated
+            # event. Keep the switches of its actual children, not its neighbor.
+            item["_contextKinds"] = sorted(related[item["id"]])
 
 
 def owned_timeline(items, uid, *, with_replies):

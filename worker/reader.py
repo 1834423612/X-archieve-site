@@ -5,6 +5,7 @@ from datetime import date, datetime
 
 from .fx_profile import VISIBLE_BIO, enrich_account
 from .ingest import identifier, timestamp
+from .media_progress import MEDIA_STATUS
 
 POST_JOIN = " JOIN posts p ON p.post_id=e.displayed_post_id"
 VERSION_JOIN = " JOIN post_versions v ON v.version_id=p.selected_version_id"
@@ -13,30 +14,6 @@ OWNER_JOIN = " LEFT JOIN current_authors o ON o.id=e.owner_user_id"
 MARK_JOIN = " LEFT JOIN marks m ON m.post_id=p.post_id"
 POST_JOINS = POST_JOIN + VERSION_JOIN + AUTHOR_JOIN + OWNER_JOIN + MARK_JOIN
 POST_FROM = " FROM timeline_events e" + POST_JOINS
-
-# Keep the common verified path free of job lookups. A failed download can
-# already have a retry scheduled, so consult the unique job key on misses.
-MEDIA_STATUS = """jsonb_build_object('id',mv.variant_id::text,
-    'width',mv.width,'height',mv.height,'duration',mv.duration_seconds) ||
-    CASE WHEN mv.state='verified' AND EXISTS(
-        SELECT FROM object_replicas r WHERE r.object_sha256=mv.object_sha256
-            AND r.state='verified' AND NOT r.retired)
-    THEN jsonb_build_object('status','ready','url','/api/media/'||mv.variant_id)
-    ELSE jsonb_build_object('url',NULL,'status',
-        CASE WHEN mv.state='unavailable' THEN 'unavailable'
-        ELSE coalesce((
-            SELECT CASE
-                WHEN j.state IN ('paused','dead_letter') AND j.last_error_code='edge_too_large' THEN 'too_large'
-                WHEN j.state='paused' THEN 'paused'
-                WHEN j.state='leased' AND j.lease_until>now() THEN 'downloading'
-                WHEN j.state IN ('ready','leased') THEN
-                    CASE WHEN j.attempts>0 OR mv.state='failed' THEN 'retrying' ELSE 'queued' END
-            END
-            FROM jobs j WHERE j.job_type='download' AND j.dedupe_key=mv.variant_id::text
-                AND j.media_variant_id=mv.variant_id
-        ), CASE WHEN mv.state IN ('verified','stored') THEN 'missing' ELSE 'failed' END)
-        END)
-    END"""
 
 LOCAL_ATTACHMENTS = f""" v.rich_text->'poll' AS poll, coalesce((SELECT jsonb_agg({MEDIA_STATUS} ||
     CASE WHEN s.role='card_image' THEN jsonb_build_object('pollIndex',s.slot_index) ELSE '{{}}'::jsonb END ||
@@ -207,7 +184,7 @@ def iso(row):
         "updatedAt",
         "lastSuccess",
     ):
-        if row.get(name) is not None:
+        if isinstance(row.get(name), (datetime, date)):
             row[name] = row[name].isoformat()
     return row
 
@@ -246,11 +223,58 @@ def _attach_context(db, rows, previews=None):
         row["parentAuthor"] = parent["author"] if parent else None
 
 
-_FEED_PREVIEWS = _previews(
-    'ARRAY(SELECT "quoteId" FROM feed_keys WHERE "quoteId" IS NOT NULL)',
-    'ARRAY(SELECT "quoteId" FROM feed_keys WHERE "quoteId" IS NOT NULL UNION ALL '
-    'SELECT "replyTo" FROM feed_keys WHERE "replyTo" IS NOT NULL)',
-)
+def _feed_previews(links):
+    return _previews(
+        f'ARRAY(SELECT "quoteId" FROM {links} WHERE "quoteId" IS NOT NULL)',
+        f'ARRAY(SELECT "quoteId" FROM {links} WHERE "quoteId" IS NOT NULL UNION ALL '
+        f'SELECT "replyTo" FROM {links} WHERE "replyTo" IS NOT NULL)',
+    )
+
+
+# An absent parent may just be outside this viewer's archive. Only show
+# explicit evidence for an exact relation; readable local snapshots win.
+_PARENT_NOTICES = """
+SELECT DISTINCT ON (p.post_id) p.post_id id,CASE
+    WHEN p.availability='deleted_confirmed' OR rp.reason='deleted' THEN 'deleted'
+    WHEN EXISTS(SELECT FROM remote_accounts a WHERE a.user_id=p.author_user_id
+        AND a.reason='suspended' AND a.resolved_at IS NULL) THEN 'suspended'
+    WHEN p.availability='restricted' OR rp.reason='restricted' THEN 'protected'
+    WHEN p.is_stub AND p.availability='unavailable' THEN coalesce((
+        SELECT c.body->>'_unavailableReason' FROM captured_items c
+        WHERE c.post_id=p.post_id AND c.response_id=p.availability_evidence_response_id
+          AND c.body->'_unavailable'='true'::jsonb LIMIT 1), 'unavailable')
+    WHEN p.availability='unavailable' OR rp.reason='unavailable' THEN 'unavailable'
+    WHEN p.is_stub THEN evidence.reason
+    END AS unavailable
+FROM parent_keys k JOIN posts p ON p.post_id=k.id
+LEFT JOIN remote_posts rp ON rp.post_id=p.post_id AND rp.resolved_at IS NULL
+LEFT JOIN LATERAL (
+    SELECT c.body->>'_parentNotice' AS reason,c.response_id
+    FROM captured_items c WHERE p.is_stub AND c.post_id=k.child
+        AND c.body->>'replyTo'=p.post_id AND c.body ? '_parentNotice'
+    ORDER BY c.response_id DESC LIMIT 1
+) evidence ON true
+WHERE NOT EXISTS (SELECT FROM exclusions x WHERE x.post_id=p.post_id)
+ORDER BY p.post_id,evidence.response_id DESC NULLS LAST
+"""
+
+_PROFILE_PARENTS = """
+, parent_keys AS MATERIALIZED (
+    SELECT "replyTo" id,displayed_post_id child FROM feed_keys
+    WHERE "replyTo" IS NOT NULL AND "replyTo"<>displayed_post_id
+), parent_posts AS MATERIALIZED (
+""" + RELATED_POSTS.replace("%s", "ARRAY(SELECT id FROM parent_keys)") + """
+), context_links AS (
+    SELECT "quoteId","replyTo" FROM feed_keys UNION ALL SELECT "quoteId","replyTo" FROM parent_posts
+) """
+_PARENT_FIELDS = """, CASE WHEN e.pos=1 THEN (
+    SELECT json_agg(row_data) FROM (
+        SELECT row_to_json(p) row_data FROM parent_posts p
+        UNION ALL SELECT row_to_json(n) FROM (""" + _PARENT_NOTICES + """) n
+        WHERE n.unavailable IN ('deleted','protected','suspended','unavailable')
+           AND NOT EXISTS(SELECT FROM parent_posts a WHERE a.id=n.id)
+    ) pairs
+) END AS _parents"""
 
 
 def _identity(alias, value, *, historical=False):
@@ -551,8 +575,13 @@ def feed(db, args, *, viewer=None, linked_only=False):
         FROM ({page}) e {order} LIMIT %s
     ) """
     fields = POST_COLUMNS + (",e._total" if counted else "") + (f",{pin} AS _pinned" if promote else "")
+    pairs = owner and kind == "reply" and args.get("includeParents") == "1"
+    if pairs:
+        query += _PROFILE_PARENTS
+        fields += _PARENT_FIELDS
+    related = _feed_previews("context_links" if pairs else "feed_keys")
     query += fields + f""",e."quoteId",e."replyTo",e.candidates AS _candidates,
-        CASE WHEN e.pos=1 THEN (SELECT json_agg(c) FROM ({_FEED_PREVIEWS}) c) END AS _previews
+        CASE WHEN e.pos=1 THEN (SELECT json_agg(c) FROM ({related}) c) END AS _previews
         FROM feed_keys e {POST_JOINS} ORDER BY e.pos"""
     rows = db.execute(query, [*params, limit + 1, limit]).fetchall()
     previews = (rows[0]["_previews"] if rows else None) or ()
@@ -561,7 +590,9 @@ def feed(db, args, *, viewer=None, linked_only=False):
         total = rows[0]["_total"] if rows else 0
     elif not cursor and needs_count:
         total = count_events() if more else len(rows)
+    parents = {p["id"]: iso(p) for p in (rows[0].get("_parents") or ())} if rows else {}
     for row in rows:
+        row.pop("_parents", None)
         row.pop("_total", None)
         del row["_candidates"], row["_previews"]
         if row.pop("_pinned", False):
@@ -576,8 +607,11 @@ def feed(db, args, *, viewer=None, linked_only=False):
             last["archivedAt" if sort == "archived" else "eventAt"], last["eventId"]
         ]
         cursor = base64.urlsafe_b64encode(json.dumps([*anchor, sort, *pin_seen]).encode()).decode()
-    _attach_context(db, rows, previews)
-    return {"posts": rows, "nextCursor": cursor, "total": total}
+    _attach_context(db, [*rows, *(p for p in parents.values() if "unavailable" not in p)], previews)
+    result = {"posts": rows, "nextCursor": cursor, "total": total}
+    if pairs:
+        result["parents"] = parents
+    return result
 
 
 def _post(db, pid, event_id=None):
@@ -735,6 +769,14 @@ def detail(db, pid, *, event_id=None, reply_cursor=None):
     if linked:
         full = {r["id"]: iso(r) for r in db.execute(RELATED_POSTS, (linked,))}
     parent = full.get(post["replyTo"])
+    notice = None
+    if not parent and post["replyTo"]:
+        reason = db.execute(
+            "WITH parent_keys AS (SELECT %s::text id, %s::text child) " + _PARENT_NOTICES,
+            (post["replyTo"], post["id"]),
+        ).fetchone()
+        if reason and reason["unavailable"] in ("deleted", "protected", "suspended", "unavailable"):
+            notice = reason["unavailable"]
     visible = [reply for reply in page["replies"] if "unavailable" not in reply]
     _attach_context(db, [parent, *visible] if parent else visible)
     versions = db.execute(
@@ -749,6 +791,7 @@ def detail(db, pid, *, event_id=None, reply_cursor=None):
     return {
         "post": post,
         "parent": parent,
+        **({"parentUnavailable": notice} if notice else {}),
         "quote": full.get(post["quoteId"]),
         **page,
         "versions": list(map(iso, versions)),
@@ -786,8 +829,8 @@ WITH requested AS (
     UNION
     SELECT coalesce(c.body->'owner'->>'id',c.body->'author'->>'id')
     FROM raw_responses r JOIN captured_items c USING(response_id)
-    WHERE (r.endpoint_name IN ('import','restore','gallery-dl')
-           OR (r.endpoint_name='muse-xkit-fxembed' AND c.ordinal=0))
+    WHERE r.endpoint_name IN ('import','restore','gallery-dl','muse-xkit-fxembed')
+      AND (r.endpoint_name<>'muse-xkit-fxembed' OR c.ordinal=0)
       AND c.body->>'kind'<>'reply' AND NOT (c.body ? '_context')
       -- Older imports defaulted a missing kind to original even on replies.
       -- For a repost the explicitly imported subject is its owner.
