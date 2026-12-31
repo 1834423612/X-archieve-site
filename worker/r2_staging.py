@@ -54,8 +54,14 @@ def review(client, bucket, now, objects, uploads, *, apply=False):
                 return {"recent_objects": 1}
             params = {"Bucket": bucket, "Key": key}
             head = client.head_object(**params)
-            if (not head.get("ETag") or head["ETag"] != row.get("ETag")
-                    or head.get("LastModified") != row["LastModified"]
+            # R2's XML listing includes milliseconds while Last-Modified in
+            # the HEAD response can only encode whole seconds. Compare the
+            # latter to the exact truncation, never round the age check.
+            listed = row["LastModified"]
+            checked = head.get("LastModified")
+            if (not old(checked) or checked not in (listed, listed.replace(microsecond=0))
+                    or not head.get("ETag") or head["ETag"] != row.get("ETag")
+                    or type(row.get("Size")) is not int or row["Size"] < 0
                     or head.get("ContentLength") != row["Size"]):
                 return {"changed": 1}
             if apply:

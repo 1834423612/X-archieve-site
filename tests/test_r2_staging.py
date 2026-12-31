@@ -44,6 +44,30 @@ class Cleanup(TestCase):
         self.s3.delete_object.assert_not_called()
         self.s3.abort_multipart_upload.assert_not_called()
 
+    def test_head_can_truncate_list_milliseconds_without_weakening_the_cutoff(self):
+        stamp = self.old.replace(microsecond=372000)
+        self.version["LastModified"] = stamp
+        self.s3.head_object.return_value["LastModified"] = stamp.replace(microsecond=0)
+        self.assertEqual(self.sweep(True)["deleted"], 1)
+        self.s3.delete_object.reset_mock()
+        self.now = stamp + timedelta(days=1)
+        self.assertEqual(self.sweep(True)["recent_objects"], 1)
+        self.now -= timedelta(milliseconds=10)
+        self.assertEqual(self.sweep(True)["recent_objects"], 1)
+        self.s3.delete_object.assert_not_called()
+
+    def test_different_second_fraction_or_missing_metadata_still_blocks_removal(self):
+        stamp = self.old.replace(microsecond=372000)
+        self.version["LastModified"] = stamp
+        for change in ({"LastModified": stamp + timedelta(milliseconds=1)},
+                       {"LastModified": stamp.replace(microsecond=0) - timedelta(seconds=1)},
+                       {"LastModified": None}, {"LastModified": stamp, "ContentLength": 90},
+                       {"LastModified": stamp.replace(microsecond=0), "ETag": "another"}):
+            with self.subTest(change=change):
+                self.s3.head_object.return_value = {"ETag": "abc", "ContentLength": 9, **change}
+                self.assertEqual(self.sweep(True)["changed"], 1)
+        self.s3.delete_object.assert_not_called()
+
     def test_exact_age_or_invalid_prefix_not_eligible(self):
         for key in ("objects/media/file", "offline-packages/abc", self.key + "/a",
                     "__xmedia_tmp/xyz", self.key + "1", "tmp/" + "1" * 32, self.key):
