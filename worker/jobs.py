@@ -2626,7 +2626,7 @@ def handle_failure(db, j, exc):
         until = None if exc.shared or j.get("_mirrorLease") or exc.provider == "fxembed_mirror" else exc.until
         if (
             until and j["payload"].get("source") == "fxembed"
-            and (secondary_origin() or pool_client.enabled())
+            and (secondary_origin() or pool_client.enabled() or source_registry.peers())
             and db.execute(
                 "SELECT 1 FROM provider_cooldowns WHERE provider=%s AND retry_at>clock_timestamp()",
                 (exc.provider,),

@@ -86,6 +86,49 @@ class SourceClaims(TestCase):
             pass
         self.assertEqual(jobs.claim(self.db, lane="source")["_provider"], east.provider)
 
+    def test_late_shared_wait_is_scoped_to_its_node_even_with_no_pool_or_legacy_mirror(self):
+        self.use(replica("north", operations=["statuses"]))
+        self.add(anchorUserId="87", profileRoute="statuses")
+        current = jobs.claim(self.db, lane="source")
+        issuer = current["_provider"]
+        until = self.db.execute("""INSERT INTO provider_cooldowns VALUES (%s,now()+interval '5 minutes')
+                                    RETURNING retry_at""", (issuer,)).fetchone()["retry_at"]
+        # A durable hold can arrive after picking the current reader.
+        jobs.handle_failure(self.db, current, provider_limit.Waiting(until, issuer))
+        other = jobs.claim(self.db, lane="source")
+        self.assertIsNotNone(other)
+        self.assertNotEqual(other["_provider"], issuer)
+        self.assertEqual(other["job_id"], current["job_id"])
+        self.assertEqual(other["attempts"], current["attempts"])
+        self.network.assert_not_called()
+
+    def test_circuit_can_close_between_claim_and_unpinned_head_without_delaying_other_readers(self):
+        from worker import route_health
+        for ready in (True, False):
+            with self.subTest(alternate=ready), self.db.transaction(force_rollback=True):
+                self.use(replica("north", operations=["statuses"]))
+                self.add(anchorUserId="87")
+                self.db.execute("""UPDATE targets SET capture_policy=capture_policy||'{"reply":false}'""")
+                current = jobs.claim(self.db, lane="source")
+                issuer = current["_provider"]
+                for name in (issuer,) if ready else registry.public_labels():
+                    if name in ("fxembed", "fxembed_node:north"):
+                        until = self.db.execute("""INSERT INTO timeline_health(source,route,pagination,retry_at)
+                            VALUES (%s,'statuses',false,now()+interval '5 minutes') RETURNING retry_at""",
+                            (registry.public_labels()[name],)).fetchone()["retry_at"]
+                jobs.handle_failure(self.db, current, route_health.Cooling(until))
+                other = jobs.claim(self.db, lane="source")
+                if ready:
+                    self.assertIsNotNone(other)
+                    self.assertNotEqual(other["_provider"], issuer)
+                    self.assertEqual(other["job_id"], current["job_id"])
+                    self.assertEqual(other["attempts"], current["attempts"])
+                else:
+                    self.assertIsNone(other)
+                    self.assertEqual(self.db.execute("SELECT run_after FROM jobs WHERE job_id=%s",
+                                                     (current["job_id"],)).fetchone()["run_after"], until)
+                self.network.assert_not_called()
+
     def test_named_head_route_cooling_is_consistent_for_manual_and_background_reads(self):
         from worker import route_health, source_manager
 

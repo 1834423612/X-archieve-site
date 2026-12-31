@@ -110,6 +110,13 @@ class _Gate:
 _lock = threading.Lock()
 _gates = {}
 _local = threading.local()
+ADMISSION_TIMEOUT = 12.0
+
+
+def admission_remaining():
+    """Share the local queueing budget with the host pacer, including nested callbacks."""
+    until = getattr(_local, "deadline", None)
+    return ADMISSION_TIMEOUT if until is None else max(0.0, until - monotonic())
 
 
 def _gate(node, ceiling):
@@ -164,7 +171,7 @@ def _outcome(status):
     return True if status in (200, 204) else None
 
 
-def run(node, operation, send, *, scope, timeout=12):
+def run(node, operation, send, *, scope, timeout=None):
     """Acquire per-node and route capacity together, without holding either lock over I/O."""
     if node.scope != scope or not node.permits(operation):
         raise SourceError("Source does not permit this operation", "source_disabled")
@@ -174,12 +181,13 @@ def run(node, operation, send, *, scope, timeout=12):
         if current.id == node.id == "official":
             return send()
         raise SourceError("Nested source request", "pool_scope")
+    deadline = monotonic() + (ADMISSION_TIMEOUT if timeout is None else timeout)
     ceiling = node.limits()[0]
     gate = _gate(node, ceiling)
     with gate.lock:
         route = gate.route(operation, ceiling)
         if not gate.lock.wait_for(
-            lambda: gate.active < ceiling and route.active < route.limit, timeout=timeout
+            lambda: gate.active < ceiling and route.active < route.limit, timeout=max(0, deadline - monotonic())
         ):
             raise Busy(node.provider)
         gate.active += 1
@@ -187,10 +195,14 @@ def run(node, operation, send, *, scope, timeout=12):
         started = route.last = monotonic()
     ok = None
     _local.node = node
+    _local.deadline = deadline
     try:
         result = send()
         ok = _outcome(result.get("code", 200)) if isinstance(result, dict) else True
         return result
+    except Busy:
+        # A local host lock timeout is a TimeoutError but never an upstream sample.
+        raise
     except (OSError, urllib3.exceptions.HTTPError):
         ok = False
         raise
@@ -198,7 +210,7 @@ def run(node, operation, send, *, scope, timeout=12):
         ok = _outcome(getattr(exc, "status", None))
         raise
     finally:
-        _local.node = None
+        _local.node = _local.deadline = None
         with gate.lock:
             gate.active -= 1
             route.active -= 1

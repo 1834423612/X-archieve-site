@@ -199,15 +199,23 @@ def pace(endpoint):
                 provider_limit.OFFICIAL if official else provider_limit.MIRROR)
     with _pace_lock:
         gate = _host_locks.setdefault(host, threading.Lock())
+    # Wait for the host mutex and every moving budget on a single deadline.
     # A waiting fallback must not block the independent host.
-    with gate:
+    budget = source_manager.admission_remaining()
+    expires = time.monotonic() + budget
+    if not gate.acquire(timeout=budget):
+        raise source_manager.Busy(provider)
+    try:
         with _pace_lock:
             deadline = _next_request.get(host, 0)
         while True:
-            delay = deadline - time.monotonic()
-            if delay > 12 and _client.get() is not None:
+            now = time.monotonic()
+            delay = deadline - now
+            if delay > source_manager.ADMISSION_TIMEOUT and _client.get() is not None:
                 # Long waits return an unsent queue lease without spending a retry.
                 raise provider_limit.pacing_wait(delay, provider)
+            if max(now, deadline) > expires:
+                raise source_manager.Busy(provider)
             if delay > 0:
                 time.sleep(delay)
             with _pace_lock:
@@ -220,6 +228,8 @@ def pace(endpoint):
                 now = time.monotonic()
                 _next_request[host] = now + max(interval, provider_limit.recovery_interval(provider, now))
                 return
+    finally:
+        gate.release()
 
 
 def _observe_budget(endpoint, headers):

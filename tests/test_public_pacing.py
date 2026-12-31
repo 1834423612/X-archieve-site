@@ -36,6 +36,61 @@ class PublicPacing(TestCase):
     def wait(self, delay):
         self.now += delay
 
+    def test_a_moving_budget_cannot_chain_indefinite_waits_on_the_host_lock(self):
+        from worker import provider_limit, source_manager, source_registry
+
+        host = "api.fxtwitter.com"
+        sources._next_request[host] = self.now + 8
+        advanced = []
+
+        def reschedule(delay):
+            self.wait(delay)
+            advanced.append(delay)
+            if len(advanced) == 1:
+                sources._next_request[host] = self.now + 8
+
+        official = source_registry.source("official")
+        before = source_manager.snapshot(official, "status")
+        with (patch("worker.sources.time.sleep", side_effect=reschedule),
+              patch.object(sources, "_request_json") as transport,
+              sources.public_client(), self.assertRaises(provider_limit.Waiting) as caught):
+            sources.request_json(self.primary, {}, {})
+        self.assertTrue(caught.exception.shared)
+        self.assertEqual(caught.exception.provider, provider_limit.OFFICIAL)
+        self.assertEqual(advanced, [8])
+        self.assertEqual(sources._next_request[host], 116.0)
+        self.assertFalse(sources._host_locks[host].locked())
+        transport.assert_not_called()
+        after = source_manager.snapshot(official, "status")
+        self.assertEqual(after["active"], 0)
+        self.assertEqual(after["failures"], before["failures"])
+        self.assertEqual(after["limit"], before["limit"])
+
+    def test_admission_waits_have_one_deadline_and_never_charge_an_unsent_attempt(self):
+        from worker import provider_limit, source_manager
+
+        host = "api.fxtwitter.com"
+        occupied = threading.Lock()
+        occupied.acquire()
+        with (patch.object(sources, "_host_locks", {host: occupied}),
+              patch.object(source_manager, "ADMISSION_TIMEOUT", 0.025),
+              patch.object(sources, "_request_json", return_value={"code": 200}) as transport,
+              ThreadPoolExecutor(1) as pool):
+            def blocked():
+                with sources.public_client():
+                    sources.request_json(self.primary, {}, {})
+            future = pool.submit(blocked)
+            try:
+                with self.assertRaises(provider_limit.Waiting):
+                    future.result(timeout=1)
+                transport.assert_not_called()
+                self.assertNotIn(host, sources._next_request)
+                self.assertTrue(occupied.locked())
+            finally:
+                occupied.release()
+            sources.request_json(self.primary, {}, {})
+            transport.assert_called_once()
+
     def test_separate_pacing_and_official_documented_ceiling(self):
         sources.pace(self.primary)
         sources.pace(self.mirror)
