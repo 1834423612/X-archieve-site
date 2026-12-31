@@ -165,9 +165,7 @@ _ELIGIBLE = sql.SQL(""" AND (jobs.state='ready' OR jobs.lease_until<now())
             AND subject.saved->>'route'=subject.route AND subject.saved->'uid'=to_jsonb(pt.user_id))
               OR (subject.stage='status' AND subject.saved->>'post'=jobs.payload->>'id'
                   AND subject.saved->>'ranking'=coalesce(jobs.payload->>'ranking','likes')))
-            AND jsonb_typeof(subject.saved->'next')='string'
-            AND length(subject.saved->>'next') BETWEEN 51 AND 6003
-            AND subject.saved->>'next' ~ '^p1[.][A-Za-z0-9_-]+$'
+            AND {valid_ticket}
         WHEN subject.stage='status' THEN
             -- A healthy issuer owns its next page. During an outage start
             -- an independent walk once, never export an anonymous cursor.
@@ -236,6 +234,7 @@ _ELIGIBLE = sql.SQL(""" AND (jobs.state='ready' OR jobs.lease_until<now())
 
 def eligible():
     conditions = sql.SQL(" AND " + pool_limits.CLAIM) + _ELIGIBLE.format(
+        valid_ticket=sql.SQL(pool_limits.valid_ticket("subject.saved")),
         ticket_due=sql.SQL(pool_limits.ticket_due("jobs")), handoff_ready=sql.SQL(pool_limits.handoff_ready("jobs")),
         issuer=source_admission.issuer_key(), series=source_admission.issuer_key(series=True),
     )

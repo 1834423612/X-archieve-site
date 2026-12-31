@@ -9,6 +9,7 @@ from . import (
     capture_plan,
     handoff,
     pool_client,
+    pool_transfer,
     provider_limit,
     public_sources,
     reply_queue,
@@ -126,6 +127,11 @@ class Review:
         ):
             return
         prior = self.payload.get("pool") or {}
+        if (prior.get("next") and handoff.local_error({}, exc) and pool_client.enabled()
+                and pool_transfer.can_resume(self.db, self.job_id)):
+            # The shared failure handler persists the issuer's real error
+            # and grants a turn to the other reader. No second head fetch.
+            raise exc
         if (
             prior.get("uid", self.uid) == self.uid
             and prior.get("route", "replies") == "replies"

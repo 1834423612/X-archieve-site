@@ -192,6 +192,28 @@ def consume(db, prefix, count, samples=4, slots=None):
     finish(db)
 
 
+def delayed_tickets(db, readers):
+    """A backlog of aged, valid pool tickets with only media available elsewhere."""
+    with db.transaction(force_rollback=True):
+        db.execute("""INSERT INTO targets(handle,source,state,user_id)
+            SELECT 'aged'||i::text,'fxembed','syncing',i::text FROM generate_series(1,2000) i""")
+        db.execute("""INSERT INTO jobs(job_type,dedupe_key,payload)
+            SELECT 'timeline',handle,jsonb_build_object(
+              'source','fxembed','handle',handle,'userId',user_id,'anchorUserId',user_id,
+              'recent',true,'pool',jsonb_build_object('uid',user_id,'paged',true,'route','replies',
+                         'next','p1.'||repeat('a',64),'holdUntil',1))
+            FROM targets WHERE handle LIKE 'aged%'""")
+        db.execute("""INSERT INTO timeline_health(source,route,pagination,retry_at)
+            SELECT unnest(%s::text[]),'replies',false,now()+interval '1 minute'""", (readers,))
+        scan = sql.SQL("SELECT count(*) n FROM jobs WHERE state='ready' ") + jobs.pool_transfer.available()
+        times = []
+        for _ in range(5):
+            count, elapsed = timed(lambda: db.execute(scan).fetchone()["n"])
+            check(not count, "A weak reader superseded an active, valid next page")
+            times.append(elapsed)
+        report("aged-tickets", times, ready=2000, readers=len(readers))
+
+
 def saturated_catalogue(db):
     """At the maximum directory size, only one compatible reader is ready."""
     entries = [{"id": f"peer{i}", "driver": "fxembed", "origin": f"https://peer{i}.example.org",
@@ -215,6 +237,30 @@ def saturated_catalogue(db):
         report("all-cold", [cold], peers=64, leased=0)
         report("single-ready-peer", [warm], peers=64, leased=len(picked))
     finish(db)
+    with patch.object(source_registry, "installed", return_value=settings):
+        delayed_tickets(db, [node.series for node in source_registry.direct()])
+
+
+def sweep_pressure(db):
+    """A just-finished media head must not read every historical account job."""
+    db.execute("""INSERT INTO jobs (job_type,dedupe_key,state,payload,updated_at)
+               SELECT 'timeline','archived-'||i,'succeeded',jsonb_build_object(
+                     'source','fxembed','scope','archived-'||i,'handle','old'||i,
+                     'profileRoute','media','anchorUserId',i::text),
+                     CASE WHEN i>22000 THEN now() ELSE now()-interval '1 day' END
+               FROM generate_series(1,24000) i""")
+    db.execute("ANALYZE jobs")
+    db.commit()
+    times = []
+    for i in range(20):
+        with db.transaction(force_rollback=True):
+            payload = {"handle": "sweep", "source": "fxembed", "anchorUserId": "99999",
+                       "profileRoute": "media", "scope": f"example-{i}"}
+            _, elapsed = timed(lambda payload=payload: jobs.schedule_sweeps(db, {"job_id": 0}, payload))
+            times.append(elapsed)
+            check(db.execute("SELECT count(*) n FROM jobs WHERE state='ready'").fetchone()["n"] == 2,
+                  "Independent routes not scheduled")
+    report("sweep-lookup", times, timelines=24000, recent=2000)
 
 
 def run():
@@ -294,6 +340,7 @@ def run():
         finish(db)
         check(not db.execute("SELECT FROM jobs WHERE state<>'succeeded' LIMIT 1").fetchone(), "Run unfinished")
         report("rollback-expiry-skip-locked", [elapsed])
+        sweep_pressure(db)
 
 
 if __name__ == "__main__":

@@ -9,7 +9,7 @@ from datetime import datetime
 from psycopg import Pipeline
 from psycopg.types.json import Jsonb
 
-from . import polls
+from . import page_writes, polls
 from .evidence import EVIDENCE_SOURCES, is_recommendation
 from .fx_profile import biography, projection, snapshot_profile
 
@@ -19,6 +19,7 @@ FIRST_CAPTURE = 40
 
 
 def guard(db):
+    page_writes.before_guard(db)
     db.execute("SELECT pg_advisory_xact_lock(%s)", (LOCK,))
 
 

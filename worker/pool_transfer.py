@@ -8,27 +8,70 @@ from . import listing_boundary, pool_limits, source_admission, source_schedule
 from .ingest import digest
 from .pool_client import PoolPage, articles_enabled, valid_ticket
 
-# The row lease fences writers during I/O. Between pages give the new owner
-# priority only while it can actually work, even if the previous host recovers.
+_TICKET = sql.SQL(pool_limits.valid_ticket("jobs.payload->'pool'"))
+
+# A busy reader can outlive its brief affinity window. An unpinned
+# anonymous fallback may save a different head (media instead of replies)
+# and discard that reader's active walk. Match the live owner and policy,
+# never reserve a job for an invalid, parked or cooling continuation.
+_ACTIVE_HEAD = sql.SQL("""
+    jobs.job_type='timeline' AND jobs.payload->>'source'='fxembed'
+    AND NOT jobs.payload ?| ARRAY['profileRoute','recoveryRoute','byHandle','anchorPostId','publicReview',
+                                  'privateUid','mark','requiresLogin','loginRequired','reviewParked','sourceRefused']
+    AND (jobs.payload->'recent'='true'::jsonb OR jobs.payload->'pool'->'primary'='true'::jsonb)
+    AND jobs.payload->'pool'->'paged'='true'::jsonb
+    AND jobs.payload->'pool'->>'route' IN ('replies','statuses')
+    AND NOT jobs.payload->'pool' ?| ARRAY['listing','standby','failures','issue','outcome','awaitHead']
+    AND {valid_ticket}
+    AND coalesce({due}<=extract(epoch FROM clock_timestamp()),true)
+    AND NOT EXISTS (SELECT FROM source_progress p
+        WHERE p.scope=coalesce(jobs.payload->>'scope',jobs.job_id::text)||':fxembed')
+    AND EXISTS (SELECT FROM targets live
+        WHERE live.handle=jobs.payload->>'handle' AND live.source='fxembed' AND live.state='syncing'
+        AND live.user_id=jobs.payload->>'anchorUserId' AND live.user_id=jobs.payload->'pool'->>'uid'
+        AND coalesce(jobs.payload->>'userId',live.user_id)=live.user_id
+        AND coalesce(jobs.payload->>'checkpointOwner',live.user_id)=live.user_id
+        AND jobs.payload->'pool'->>'route'={expected})
+""").format(valid_ticket=_TICKET, due=sql.SQL(pool_limits.ticket_due("jobs")),
+            expected=source_admission.initial_listing_sql("live"))
+
+_CAPACITY = sql.SQL("""NOT EXISTS (SELECT FROM provider_cooldowns
+    WHERE provider='fxembed_pool' AND retry_at>clock_timestamp()) AND """ + pool_limits.ticket("jobs", wall=True))
+
+
+def can_resume(db, job_id):
+    """Check again after a head failed between claim and the actual read."""
+    live = source_admission.pool_held(sql.SQL("({}) AND {}").format(_ACTIVE_HEAD, _CAPACITY))
+    return db.execute(sql.SQL("SELECT FROM jobs WHERE job_id=%s AND {}").format(live), (job_id,)).fetchone() is not None
+
+
 _HELD = sql.SQL("""(
     jobs.payload->'pool' ? 'next'
+    AND {valid_ticket}
     AND ((jobs.job_type='timeline'
+           AND coalesce(jobs.payload->>'checkpointOwner'=jobs.payload->'pool'->>'uid',true)
            AND coalesce(jobs.payload->>'profileRoute',
                CASE WHEN jobs.payload->'pool'->>'route'='statuses' THEN 'statuses' ELSE 'replies' END)
                =jobs.payload->'pool'->>'route')
          OR (jobs.job_type='status' AND jobs.payload->>'id'=jobs.payload->'pool'->>'post'
              AND coalesce(jobs.payload->>'ranking','likes')=jobs.payload->'pool'->>'ranking'))
-    AND CASE WHEN jobs.payload->'pool'->>'holdUntil' ~ '^[0-9]{1,12}$'
+    AND {capacity}
+    AND (CASE WHEN jobs.payload->'pool'->>'holdUntil' ~ '^[0-9]{{1,12}}$'
              THEN (jobs.payload->'pool'->>'holdUntil')::bigint>extract(epoch FROM clock_timestamp())
              ELSE false END
-    AND NOT EXISTS (SELECT FROM provider_cooldowns
-                     WHERE provider='fxembed_pool' AND retry_at>clock_timestamp())
-    AND """ + pool_limits.ticket("jobs", wall=True) + ")")
+         OR ({blocked} AND {active}) IS TRUE))""")
 
 
 def available():
     # Disabling the rollout must immediately release outstanding article holds.
-    held = source_admission.pool_held(_HELD)
+    # Compute availability once per operation, not once per waiting job.
+    blocked = sql.SQL("""jobs.payload->'pool'->>'route' IN (
+        SELECT op.name FROM (VALUES ('replies'),('statuses')) AS op(name) WHERE {}
+    )""").format(source_admission.direct_blocked(sql.SQL("op.name")))
+    held = source_admission.pool_held(_HELD.format(
+        capacity=_CAPACITY, active=_ACTIVE_HEAD, valid_ticket=_TICKET,
+        blocked=blocked,
+    ))
     if not articles_enabled():
         held = sql.SQL("({} AND jobs.payload->>'profileRoute' IS DISTINCT FROM 'articles')").format(held)
     return sql.SQL(" AND NOT {}").format(held)

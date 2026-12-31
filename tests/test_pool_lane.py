@@ -1,5 +1,6 @@
 """Pool leases share public jobs, never their continuations or failed-attempt counters."""
 
+import tempfile
 from unittest import TestCase
 from unittest.mock import patch
 
@@ -339,6 +340,88 @@ class PoolLane(TestCase):
         next_job = jobs.claim(self.db, lane="source")
         self.assertEqual((next_job["job_id"], next_job["attempts"]), (first["job_id"], 1))
         self.assertEqual(next_job["payload"]["pool"]["added"], 1)
+
+    def delayed_head(self, route="replies"):
+        self.recent_head(route)
+        if route == "statuses":
+            self.db.execute("""UPDATE targets SET capture_policy='{"reply":false}'""")
+        self.recent_page([10, 11], "v")
+        self.db.execute("""UPDATE jobs SET updated_at=now()-interval '100 seconds',
+            payload=jsonb_set(payload,'{pool,holdUntil}','1')""")
+
+    def test_busy_pool_keeps_active_coverage_if_the_only_direct_alternative_is_a_weaker_head(self):
+        for route in ("replies", "statuses"):
+            with self.subTest(route=route), self.db.transaction(force_rollback=True):
+                self.delayed_head(route)
+                self.db.execute("""INSERT INTO timeline_health(source,route,pagination,retry_at)
+                    VALUES ('official',%s,false,now()+interval '2 minutes')""", (route,))
+                self.assertIsNone(jobs.claim(self.db, lane="source"))
+                self.recent_page([12], "w")
+                self.assertEqual(self.transport.call_args.args[1]["pool_page"], "p1." + "v"*66)
+                self.assertEqual(self.db.execute("SELECT state,pages FROM source_progress").fetchone(),
+                                 {"state": "recent_scan", "pages": 2})
+
+    def test_unusable_or_unrelated_pool_walk_must_not_reserve_a_cooling_head(self):
+        self.delayed_head()
+        self.db.execute("""INSERT INTO timeline_health(source,route,pagination,retry_at)
+            VALUES ('official','replies',false,now()+interval '2 minutes')""")
+        for sql in (
+            "INSERT INTO provider_cooldowns VALUES ('fxembed_pool',now()+interval '1 hour')",
+            "INSERT INTO provider_cooldowns VALUES ('fxembed_pool:replies',now()+interval '1 hour')",
+            "UPDATE jobs SET payload=jsonb_set(payload,'{pool,next}','\"unusable\"')",
+            "UPDATE jobs SET payload=jsonb_set(payload,'{pool,uid}','\"1\"')",
+            "UPDATE jobs SET payload=jsonb_set(payload,'{pool,issue}','\"network\"')",
+            "UPDATE jobs SET payload=jsonb_set(payload,'{pool,standby}','true')",
+            "UPDATE jobs SET payload=jsonb_set(payload,'{pool,retryAt}',to_jsonb(extract(epoch FROM now())+60))",
+            "UPDATE targets SET capture_policy='{\"reply\":false}'",
+            "DELETE FROM timeline_health",
+        ):
+            with self.subTest(sql=sql), self.db.transaction(force_rollback=True):
+                self.db.execute(sql)
+                self.assertIsNotNone(jobs.claim(self.db, lane="source"))
+
+    def test_a_malformed_or_wrong_owner_ticket_cannot_keep_a_live_affinity_lock(self):
+        self.delayed_head()
+        self.db.execute("""UPDATE jobs SET payload=jsonb_set(payload,'{pool,holdUntil}',
+                            to_jsonb(extract(epoch FROM clock_timestamp())::bigint+90))""")
+        self.assertIsNone(jobs.claim(self.db, lane="source"))
+        for sql in (
+            """UPDATE jobs SET payload=jsonb_set(payload,'{pool,next}','"p1.bad"')""",
+            """UPDATE jobs SET payload=jsonb_set(payload,'{pool,next}',to_jsonb('p1.' || repeat('a',6001)))""",
+            """UPDATE jobs SET payload=jsonb_set(payload,'{checkpointOwner}','"35"')""",
+        ):
+            with self.subTest(sql=sql), self.db.transaction(force_rollback=True):
+                self.db.execute(sql)
+                self.assertIsNone(jobs.claim(self.db, lane="pool"))
+                self.assertIsNotNone(jobs.claim(self.db, lane="source"))
+
+    def test_transient_after_claim_hands_an_open_walk_back_instead_of_superseding_it_with_media(self):
+        self.delayed_head()
+        job = jobs.claim(self.db, lane="source")
+        self.transport.reset_mock()
+        self.transport.side_effect = [UpstreamError(502), {"results": [POST]}]
+        with self.assertRaises(UpstreamError) as cause, jobs.pool_scope(job, self.db):
+            jobs.process(self.db, job)
+        self.assertEqual(self.transport.call_count, 1)
+        jobs.handle_failure(self.db, job, cause.exception)
+        self.transport.side_effect = None
+        self.recent_page([12], "w")
+        self.assertEqual(self.transport.call_args.args[1]["pool_page"], "p1." + "v"*66)
+        self.assertEqual(self.db.execute("SELECT state,pages FROM source_progress").fetchone(),
+                         {"state": "recent_scan", "pages": 2})
+
+    def test_delayed_incremental_second_page_can_finish_a_pair_behind_first_captures(self):
+        self.delayed_head()
+        self.db.execute("UPDATE jobs SET updated_at=now()-interval '32 seconds'")
+        for handle, uid in [("old", "500"), ("new", "600")]:
+            self.db.execute("INSERT INTO targets(handle,user_id,source,state) VALUES (%s,%s,'fxembed','syncing')",
+                            (handle, uid))
+            queue(self.db, "timeline", handle, {"handle": handle, "source": "fxembed", "scope": handle},
+                  priority=jobs.FIRST_CAPTURE if handle=="new" else 100)
+        self.db.execute("UPDATE jobs SET run_after=now()-interval '15 minutes' WHERE dedupe_key='old'")
+        self.assertEqual(self.take()["dedupe_key"], "new")
+        self.assertEqual(self.take()["dedupe_key"], "head")
+        self.assertEqual(self.take()["dedupe_key"], "old")
 
     def test_legacy_unpaged_reply_marker_does_not_block_a_different_public_tab(self):
         self.db.execute("INSERT INTO targets(handle,user_id,source,state) VALUES ('folio','9','fxembed','syncing')")
@@ -2220,6 +2303,25 @@ class PoolLane(TestCase):
                     result = self.gap_scan(pool, **options)
                     self.assertNotEqual(result["state"], "succeeded")
                     self.assertNotIn("skippedAnchor", result["payload"])
+
+    def test_verified_pool_head_combines_the_final_identity_check_with_the_writer_fence(self):
+        if not jobs.Pipeline.is_supported():
+            self.skipTest("libpq lacks pipelines")
+        self.recent_head()
+        self.recent_page([10, 11], "u")
+        self.transport.return_value = {"results": [{**POST, "id": "12"}], "poolPage": "p1." + "y" * 66}
+        task = self.take()
+        with tempfile.TemporaryFile() as trace:
+            self.db.pgconn.trace(trace.fileno())
+            try:
+                with self.db.pipeline():
+                    self.run_lease(task)
+            finally:
+                self.db.pgconn.untrace()
+            trace.seek(0)
+            barriers = sum(b"\tReadyForQuery" in line or b"\tFlush" in line for line in trace)
+        self.assertEqual(self.db.execute("SELECT state FROM jobs").fetchone()["state"], "succeeded")
+        self.assertLessEqual(barriers, 5)
 
     def test_verified_recent_walk_matches_only_its_own_head_once(self):
         for route, first, second in (

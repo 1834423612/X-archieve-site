@@ -378,6 +378,20 @@ class TimelineConvergence(TestCase):
         )
         self.assertEqual(sweeps("d"), 2)
 
+    def test_sweeps_share_one_history_read_and_keep_identity_across_handle_changes(self):
+        job = self.timeline("request", profileRoute="replies")
+        self.timeline("previous", profileRoute="statuses", recoveryRoute="statuses", backlog=True)
+        self.db.execute("""UPDATE jobs SET payload=jsonb_set(payload,'{handle}','"renamed"'),state='succeeded'
+                        WHERE dedupe_key='previous'""")
+        self.timeline("other", anchorUserId="19", profileRoute="media")
+        with patch.object(self.db, "execute", wraps=self.db.execute) as sql:
+            jobs.schedule_sweeps(self.db, job, job["payload"])
+        queries = [call.args[0] for call in sql.call_args_list
+                   if str(call.args[0]).lstrip().upper().startswith(("SELECT", "WITH"))]
+        self.assertLessEqual(len(queries), 1)
+        self.assertEqual(self.db.execute("""SELECT dedupe_key FROM jobs
+            WHERE dedupe_key LIKE 'request:sweep:%'""").fetchall(), [{"dedupe_key": "request:sweep:media"}])
+
     def test_limited_mirror_yields_to_primary_after_global_cooldown(self):
         self.enterContext(
             patch.dict("os.environ", {"FXEMBED_SECONDARY_ORIGIN": "https://mirror.example.org"})

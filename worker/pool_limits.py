@@ -39,6 +39,17 @@ def handoff_ready(alias):
             'ProtocolError','URLError'))"""
 
 
+def valid_ticket(saved):
+    """Use the same p1 envelope for claiming and reserving the next page.
+
+    Both arguments passed here and to ticket_due are static SQL fragments.
+    PostgreSQL caps regexp repetition bounds at 255, so bound size separately.
+    """
+    return f"""(jsonb_typeof({saved}->'next')='string'
+          AND length({saved}->>'next') BETWEEN 51 AND 6003
+          AND {saved}->>'next' COLLATE "C" ~ '^p1[.][A-Za-z0-9_-]+$')"""
+
+
 def ticket_due(alias):
     return f"""CASE WHEN {alias}.payload->'pool'->>'retryAt' ~ '^[0-9]{{1,12}}([.][0-9]{{1,9}})?$'
               THEN ({alias}.payload->'pool'->>'retryAt')::numeric END"""

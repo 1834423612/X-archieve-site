@@ -27,6 +27,7 @@ from . import (
     media,
     media_fallback,
     mirror_progress,
+    page_writes,
     pending,
     personal_imports,
     polls,
@@ -256,7 +257,11 @@ def claim(db, *, lane="all", allow_recovery=True, shared_claim=False, prefer_art
         # 90s handoff window. New heads and explicit retries still win.
         aging_rank += sql.SQL("""
             WHEN jobs.job_type='status' AND jobs.payload->'pool' ? 'next'
-            AND jobs.run_after<=now()-interval '30 seconds' THEN least(priority,99)""")
+            AND jobs.run_after<=now()-interval '30 seconds' THEN least(priority,99)
+            WHEN jobs.job_type='timeline' AND jobs.payload->'recent'='true'::jsonb
+            AND jobs.payload->'pool' ? 'next' AND jobs.payload->'pool'->>'pages'='1'
+            AND NOT jobs.payload ?| ARRAY['backlog','profileRoute']
+            AND jobs.updated_at<=now()-interval '30 seconds' THEN least(priority,99)""")
     if lane in ("pool", "mirror", "source", "archive", "all"):
         health_rank = reply_queue.OWNER_RANK + health_rank
     # Keep the partial-index predicate outside route-dependent ORs. If
@@ -667,23 +672,29 @@ def schedule_sweeps(db, job, payload, *, articles_only=False):
     )
     if not alternatives:
         return
-    preference = db.execute(
-        "SELECT capture_policy FROM targets WHERE handle=%s", (payload["handle"],)
+    # Resolve all alternatives and the live policy in one round trip. The
+    # partial open-collection and recent-history indexes cover different sets.
+    # A single OR over both makes even an empty check visit every timeline.
+    uid = payload["anchorUserId"]
+    check = db.execute(
+        """SELECT (SELECT capture_policy FROM targets WHERE handle=%s) AS policy,
+                  ARRAY(
+                    SELECT coalesce(payload->>'recoveryRoute',payload->>'profileRoute')
+                    FROM jobs WHERE job_type='timeline' AND state<>'succeeded'
+                      AND (state IN ('ready','leased') OR last_error_code='manual_pause')
+                      AND payload->>'source'='fxembed' AND payload->>'anchorUserId'=%s
+                    UNION ALL
+                    SELECT coalesce(payload->>'recoveryRoute',payload->>'profileRoute')
+                    FROM jobs WHERE job_type='timeline' AND updated_at>now()-interval '6 hours'
+                      AND payload ? 'recoveryRoute'
+                      AND payload->>'source'='fxembed' AND payload->>'anchorUserId'=%s
+                  ) AS covered""",
+        (payload["handle"], uid, uid),
     ).fetchone()
     for alternative in alternatives:
-        if not public_sources.can_finish_listing(alternative):
+        if alternative in check["covered"] or not public_sources.can_finish_listing(alternative):
             continue
-        if preference and not capture_plan.listing_allowed(preference["capture_policy"], alternative):
-            continue
-        if db.execute(
-            """SELECT 1 FROM jobs WHERE job_type='timeline' AND payload->>'source'='fxembed'
-               AND payload->>'anchorUserId'=%s
-               AND coalesce(payload->>'recoveryRoute',payload->>'profileRoute')=%s
-               AND (state IN ('ready','leased') OR last_error_code='manual_pause'
-                    OR (payload ? 'recoveryRoute' AND updated_at>now()-interval '6 hours'))
-               LIMIT 1""",
-            (payload["anchorUserId"], alternative),
-        ).fetchone():
+        if check["policy"] is not None and not capture_plan.listing_allowed(check["policy"], alternative):
             continue
         scope = f"{payload.get('scope', job['job_id'])}:sweep:{alternative}"
         queue(
@@ -951,6 +962,7 @@ def checkpoint_identity(db, j, payload):
     # operation. Callers which manage their own transaction retain full rollback.
     db.execute("UPDATE jobs SET payload=%s WHERE job_id=%s", (Jsonb(payload), j["job_id"]))
     db.commit()
+    page_writes.release(db)
     bound_queue_transaction(db)
     j["payload"] = payload.copy()
 
@@ -992,7 +1004,9 @@ def _lock_page(db, j, *, conversation_scope=None, listing_items=None, target=Non
             progress = db.execute("SELECT * FROM source_progress WHERE scope=%s", (conversation_scope,))
     elif j["job_type"] == "timeline":
         current = db.execute(
-            """SELECT t.user_id,t.state,t.capture_policy,t.source,
+            """SELECT t.user_id,t.state,t.capture_policy,t.source,t.head_ids,
+               CASE WHEN %s THEN (SELECT NOT %s OR u.fx_profile_checked_at>=now()-interval '1 day'
+                                  FROM users u WHERE u.user_id=t.user_id) END AS identity_fresh,
                sp.cursor IS NOT NULL AS walking,sp.scope IS NOT NULL AS has_progress,
                sp.pages AS checkpoint_pages,
                CASE WHEN %s AND sp.cursor IS NOT NULL AND sp.observed_from < sp.observed_until THEN
@@ -1009,7 +1023,8 @@ def _lock_page(db, j, *, conversation_scope=None, listing_items=None, target=Non
                    SELECT FROM protected_authors a WHERE a.user_id=t.user_id OR a.handle=t.handle
                ) AS protected FROM targets t LEFT JOIN source_progress sp ON sp.scope=%s
                WHERE t.handle=%s FOR UPDATE OF t""",
-            (listing_items is not None and bool(j["payload"].get("pageHistory")),
+            (listing_items is not None and bool(j["payload"].get("recent")), bool(j["payload"].get("refreshProfile")),
+             listing_items is not None and bool(j["payload"].get("pageHistory")),
              bool(j["payload"].get("backlog")), j["payload"].get("profileRoute"),
              j["payload"].get("scope", str(j["job_id"])) + ":fxembed",
              j["payload"]["handle"]),
@@ -1886,8 +1901,9 @@ def _checkpoint_listing(db, job, payload, current, previous, items, token):
     return _finish_pool_listing(db, job, payload, route, items, saved["pages"], state=proof, matched=True)
 
 
-def _first_pool_listing(db, job, payload, uid, route, items, token, saved, previous, verified, policy, *, matched=False):
+def _first_pool_listing(db, job, payload, uid, route, items, token, saved, previous, verified, current, *, matched=False):
     """A peer can certify an independent walk or confirm an already matched incremental head."""
+    policy = current["capture_policy"]
     # A failed head without an official checkpoint may finish on a verified
     # pool walk. Admission still owns the target hold and the retry deadline.
     error = job["last_error_code"]
@@ -1970,14 +1986,11 @@ def _first_pool_listing(db, job, payload, uid, route, items, token, saved, previ
                 payload["boundaryPair"] = pair
         if matched and saved.get("recentHead"):
             saved["matchedHead"] = anchors
-        # _lock_page already holds this target. A stale profile still needs
-        # the scheduled refresh, even when the listing itself is up to date.
-        if not head_ids or db.execute(
-            """SELECT FROM targets t JOIN users u USING(user_id)
-               WHERE t.handle=%s AND t.user_id=%s AND t.state='syncing' AND t.head_ids=%s
-                 AND (NOT %s OR u.fx_profile_checked_at>=now()-interval '1 day')""",
-            (payload["handle"], uid, payload["anchors"] if restored else anchors, bool(payload.get("refreshProfile"))),
-        ).fetchone() is None:
+        # The locked target and profile freshness were read in _lock_page,
+        # before ingestion of the listing. A post is not a profile refresh.
+        expected = payload["anchors"] if restored else anchors
+        if (not head_ids or current["state"] != "syncing" or current["user_id"] != uid
+                or current["head_ids"] != expected or not current["identity_fresh"]):
             return False
         if gap:
             payload["skippedAnchor"] = gap
@@ -2273,7 +2286,7 @@ def process_mirror(db, j, *, pool=False, reviewed=None):
                     return
             if can_finish and _first_pool_listing(
                 db, j, p, uid, variant, items, next_token, p["pool"], previous, verified,
-                current["capture_policy"], matched=matched,
+                current, matched=matched,
             ):
                 return
         else:
@@ -3156,11 +3169,7 @@ def _claim_job(lane, stopped, edge, allow_recovery, *, wave=None):
 
 @contextmanager
 def _page_pipeline(db):
-    if not Pipeline.is_supported():
-        bound_queue_transaction(db)
-        yield
-        return
-    with db.pipeline():
+    with page_writes.page(db), db.pipeline() if Pipeline.is_supported() else nullcontext():
         bound_queue_transaction(db)
         yield
         # Include COMMIT with the pending writes. Otherwise the archive-wide
