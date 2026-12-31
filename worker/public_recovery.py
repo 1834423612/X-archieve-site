@@ -277,6 +277,8 @@ def reconcile_failed_listings(db):
             SELECT j.job_id,j.xmin AS revision,j.state,j.payload,j.created_at,j.attempts,j.max_attempts,
                    j.payload->>'profileRoute' AS route,j.payload->'pool' AS saved,
                    p.scope IS NULL AS untouched,
+                   (p.pages=1 AND cardinality(t.head_ids)>0 AND
+                      to_jsonb(t.head_ids)=j.payload->'listingHeads'->(j.payload->>'profileRoute')) AS same_head,
                    p.scope IS NOT NULL AND j.payload->'pageHistory'->>-1 IS NULL AS empty_head,
                    -- A posts-only timer can fall back to the richer listing
                    -- when statuses is unavailable. A complete independent
@@ -395,6 +397,15 @@ def reconcile_failed_listings(db):
                 -- A bare legacy marker and two known pages lack a terminal proof.
                 -- A sanitized nested quote also merits a single independent recheck.
                 AND ((q.last_ok AND NOT f.saved ? 'issue' AND (NOT f.saved ? 'outcome'
+                      -- Older readers dropped the first page fingerprint on
+                      -- a final empty page. Reopen that peer exactly once;
+                      -- only a new walk can prove the original checkpoint.
+                      OR (f.same_head AND f.saved->>'outcome'='end' AND f.saved->>'pages'='2'
+                          AND f.route IN ('replies','statuses') AND NOT f.saved ? 'priorPages'
+                          AND f.payload @> '{{"recent":true,"anchors":[],"matchedAnchors":true}}'::jsonb
+                          AND NOT f.payload ?| ARRAY['publicReview','recoveryRoute','coverageReview']
+                          AND q.requests=2 AND q.measured_pages=2 AND q.saved_pages=2 AND q.empty_pages=1
+                          AND q.failed=0 AND q.limited=0 AND q.added=0 AND q.duplicate_posts>0 AND q.excluded_posts=0)
                       OR (NOT f.untouched AND f.saved->>'outcome'='known' AND f.saved->>'pages'='2'
                           AND (f.payload->>'recent' IS DISTINCT FROM 'true' OR
                                (f.payload->>'matchedAnchors'='true' AND f.payload->'anchors'='[]'::jsonb

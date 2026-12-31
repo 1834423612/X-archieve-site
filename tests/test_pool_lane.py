@@ -2027,7 +2027,11 @@ class PoolLane(TestCase):
         self.transport.reset_mock()
         self.recent_head(coverageCheck="media_only")
         self.recent_page(first, "x", **kwargs)
-        self.recent_page(second, "y", partial=partial_tail)
+        if second is None:
+            self.transport.return_value = {"results": [],"partial":partial_tail}
+            self.run_lease(self.take())
+        else:
+            self.recent_page(second, "y", partial=partial_tail)
         if stale:
             self.db.execute("""UPDATE jobs SET payload=jsonb_set(payload,'{pool,awaitHead}','1')""")
         self.assertIsNone(jobs.claim(self.db, lane="pool"))
@@ -2041,6 +2045,48 @@ class PoolLane(TestCase):
             p.cursor,p.pages,p.state AS coverage,t.last_success IS NOT NULL AS done
             FROM jobs j CROSS JOIN targets t CROSS JOIN source_progress p
             WHERE j.dedupe_key='head'""").fetchone()
+
+    def test_verified_terminal_peer_before_direct_head_requires_exact_same_first_page(self):
+        for case in ({}, {"partial": True}, {"partial_tail": True}, {"stale": True},
+                     {"primary": [13, 10, 11]}, {"first": [10, 12]}):
+            with self.subTest(case=case), self.db.transaction(force_rollback=True):
+                row=self.pool_before_progress(second=None,**case)
+                self.assertEqual(row["done"],not case)
+                self.assertEqual(row["coverage"],"in_progress" if case else "recent_scan")
+                self.assertEqual(row["cursor"],"direct-only")
+                self.assertFalse(row["ticket"])
+
+    def test_failed_anchored_one_page_cursor_gets_one_terminal_peer_review(self):
+        jid = self.failed_handoff(checkpoint=True)
+        self.db.execute("""UPDATE jobs SET payload=(payload || '{"recent":true,"matchedAnchors":true,
+                    "anchors":[],"listingHeads":{"replies":["10","11"]},"coverageCheck":"media_only",
+                    "recheckPartial":false,"pool":{"uid":"9","route":"replies","pages":2,"added":0,
+                         "paged":true,"listing":true,"outcome":"end"}}'::jsonb)
+                    WHERE job_id=%s""",(jid,))
+        self.db.execute("UPDATE source_progress SET pages=1")
+        self.db.execute("UPDATE targets SET head_ids=ARRAY['10','11']")
+        self.db.execute("""UPDATE queue_job_sources SET requests=2,added=0,measured_pages=2,
+                            duplicate_posts=2,empty_pages=1 WHERE job_id=%s""",(jid,))
+        for change in (
+            "UPDATE source_progress SET pages=2",
+            "UPDATE targets SET head_ids=ARRAY['12']",
+            "UPDATE queue_job_sources SET empty_pages=2",
+            "UPDATE queue_job_sources SET last_at=now()",
+            "UPDATE jobs SET payload=payload||'{\"matchedAnchors\":false}'::jsonb",
+            "UPDATE jobs SET payload=payload||'{\"recheckedPool\":true}'::jsonb",
+            "UPDATE jobs SET payload=payload||'{\"privateUid\":\"9\"}'::jsonb",
+        ):
+            with self.subTest(change=change), self.db.transaction(force_rollback=True):
+                self.db.execute(change)
+                self.assertEqual(jobs.public_recovery.reconcile_failed_listings(self.db).rowcount,0)
+        self.assertEqual(jobs.public_recovery.reconcile_failed_listings(self.db).rowcount,1)
+        self.assertEqual(jobs.public_recovery.reconcile_failed_listings(self.db).rowcount,0)
+        self.recent_page([10,11],"a")
+        self.transport.return_value={"results":[]}
+        self.run_lease(self.take())
+        outcome=self.db.execute("""SELECT j.state,p.state coverage,p.pages,p.cursor FROM jobs j
+                 JOIN source_progress p ON p.scope='side:fxembed' WHERE j.job_id=%s""",(jid,)).fetchone()
+        self.assertEqual(outcome,{"state":"succeeded","coverage":"recent_scan","pages":1,"cursor":"issuer-only"})
 
     def test_stalled_pre_upgrade_pair_gets_one_review_not_automatic_credit(self):
         self.interrupted_recent(coverageCheck="media_only", recheckPartial=False,

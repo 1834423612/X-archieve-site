@@ -122,12 +122,29 @@ def advance(saved, uid, route, items, token, added, budget, *, known_page=False,
     return state
 
 
+def save_terminal_head(previous, saved, items, terminal):
+    """A verified first page and an empty final page can arrive before the issuer.
+
+    advance() discards the ticket at a terminal page. Keep the exact event
+    digest briefly so ordering alone cannot force another pagination request.
+    """
+    if (terminal and not items and saved.get("outcome") == "end" and saved.get("pages") == 2
+            and previous.get("walkData") and not previous.get("empty") and valid_ticket(previous.get("next"))
+            and previous.get("uid") == saved["uid"] and previous.get("route") == saved["route"]
+            and not previous.get("priorPages") and len(previous.get("seen", [])) == 1):
+        saved.update(terminalHead=previous["seen"][0], awaitHead=int(time()) + 300)
+
+
 def confirms_head(saved, uid, route, signature):
     """Only the first page of a fresh pair can corroborate the direct head."""
+    if not (signature and saved.get("awaitHead", 0) > time()
+            and saved.get("uid") == uid and saved.get("route") == route and saved.get("pages") == 2):
+        return False
+    if saved.get("terminalHead"):
+        return (saved.get("outcome") == "end" and saved.get("listing") and not saved.get("next")
+                and saved["terminalHead"] == signature)
     seen = saved.get("seen", [])
-    return (saved.get("awaitHead", 0) > time() and saved.get("standby")
-            and saved.get("uid") == uid and saved.get("route") == route
-            and saved.get("pages") == 2 and saved.get("walkData") and valid_ticket(saved.get("next"))
+    return (saved.get("standby") and saved.get("walkData") and valid_ticket(saved.get("next"))
             and len(seen) == 2 and seen[0] == signature and seen[1] != signature)
 
 

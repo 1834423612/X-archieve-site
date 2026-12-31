@@ -1883,6 +1883,7 @@ def _first_pool_listing(db, job, payload, uid, route, items, token, saved, previ
     if head == "statuses" and policy.get("reply", True):
         return False
     if payload.get("recent") and not payload.get("backlog"):
+        pool_transfer.save_terminal_head(previous, saved, items, terminal)
         heads = payload.get("listingHeads", {})
         prior = payload.get("headRoute")
         # A scheduled run can restore replies after the last official scan
@@ -1896,7 +1897,10 @@ def _first_pool_listing(db, job, payload, uid, route, items, token, saved, previ
             and payload.get("anchors") and payload["anchors"] == heads.get(prior)
         )
         anchors = heads.get(route) if matched or restored else payload.get("anchors")
-        if matched and previous.get("pages") and previous.get("matchedHead") != anchors:
+        history = payload.get("pageHistory", [])
+        witnessed = (matched and len(history) == 1 and saved.get("terminalHead")
+                     and pool_transfer.confirms_head(saved, uid, route, history[0]))
+        if matched and not witnessed and previous.get("pages") and previous.get("matchedHead") != anchors:
             return False
         if (route not in ("replies", "statuses") or (route != prior and not restored)
                 or payload.get("userId") != uid or payload.get("anchorUserId") != uid
@@ -1905,7 +1909,7 @@ def _first_pool_listing(db, job, payload, uid, route, items, token, saved, previ
                 or any(payload.get(k) for k in ("recoveryRoute", "coverageReview",
                                                  "coverageFollowup", "byHandle", "forceNext"))):
             return False
-        head_ids = pool_transfer.recent_head(
+        head_ids = anchors if witnessed else pool_transfer.recent_head(
             previous, saved, items, token, anchors, matched=matched, terminal=terminal,
         )
         gap = None
