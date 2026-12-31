@@ -117,6 +117,10 @@ def advance(saved, uid, route, items, token, added, budget, *, known_page=False,
         state["retryAt"] = now + 300
     elif not park:
         state["holdUntil"] = now + 90
+    if count == 1 and park_known and events and not saved.get("priorPages"):
+        # No standby yet. The other reader may acquire its first page
+        # before we have fetched this ticket's continuation.
+        state["headUntil"] = now + 300
     if park:
         state.update(standby=True, awaitHead=now + 300)
     return state
@@ -154,6 +158,19 @@ def confirms_head(saved, uid, route, signature):
                 and saved["terminalHead"] == signature)
     seen = saved.get("seen", [])
     return (saved["pages"] == 2 and saved.get("standby") and saved.get("walkData") and valid_ticket(saved.get("next"))
+            and len(seen) == 2 and seen[0] == signature and seen[1] != signature)
+
+
+def confirms_between_pages(previous, saved, signature):
+    """The issuer matched its anchors between two verified, distinct peer pages."""
+    seen = saved.get("seen", [])
+    return (signature and previous.get("headUntil", 0) > time() and previous.get("pages") == 1
+            and previous.get("uid") == saved["uid"] and previous.get("route") == saved["route"]
+            and previous.get("walkData") and previous.get("seen") == [signature]
+            and not previous.get("priorPages") and not previous.get("failures")
+            and valid_ticket(previous.get("next")) and valid_ticket(saved.get("next"))
+            and previous["next"] != saved["next"] and saved["pages"] == 2
+            and saved.get("walkData") and not saved.get("empty")
             and len(seen) == 2 and seen[0] == signature and seen[1] != signature)
 
 

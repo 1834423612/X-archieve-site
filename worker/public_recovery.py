@@ -275,7 +275,7 @@ def reconcile_failed_listings(db):
     return db.execute(sql.SQL("""
         WITH failed AS (
             SELECT j.job_id,j.xmin AS revision,j.state,j.payload,j.created_at,j.attempts,j.max_attempts,
-                   j.payload->>'profileRoute' AS route,j.payload->'pool' AS saved,
+                   j.last_error_code,j.payload->>'profileRoute' AS route,j.payload->'pool' AS saved,
                    p.scope IS NULL AS untouched,
                    (p.pages=1 AND cardinality(t.head_ids)>0 AND
                       to_jsonb(t.head_ids)=j.payload->'listingHeads'->(j.payload->>'profileRoute')) AS same_head,
@@ -393,7 +393,24 @@ def reconcile_failed_listings(db):
                 AND f.saved->>'pages' ~ '^[1-9][0-9]{{0,6}}$'
                 AND coalesce(f.saved->>'priorPages','0') ~ '^[0-9]{{1,8}}$'
                 AND coalesce(f.saved->>'added','0') ~ '^[0-9]{{1,16}}$'
-                AND q.last_at<now()-interval '10 minutes' AND q.last_status=200 AND q.saved_pages>0
+                AND q.last_status=200 AND q.saved_pages>0
+                -- A timer can exhaust all five retries before the ten-minute
+                -- legacy delay. Two failed issuer reads on this same listing
+                -- justify ONE fresh peer walk, never credit from row counts.
+                AND (q.last_at<now()-interval '10 minutes' OR (
+                    f.same_head AND f.attempts>=2 AND f.route IN ('replies','statuses')
+                    AND f.payload @> '{{"recent":true,"anchors":[],"matchedAnchors":true}}'::jsonb
+                    AND NOT f.payload ?| ARRAY['backlog','publicReview','recoveryRoute','coverageReview']
+                    AND f.saved @> '{{"pages":2,"outcome":"known","added":0}}'::jsonb
+                    AND NOT f.saved ?| ARRAY['issue','priorPages']
+                    AND q.last_ok AND q.requests=2 AND q.measured_pages=2 AND q.saved_pages=2
+                    AND q.failed=0 AND q.limited=0 AND q.empty_pages=0 AND q.added=0
+                    AND q.excluded_posts=0 AND q.duplicate_posts>0 AND q.last_at<now()-interval '45 seconds'
+                    AND EXISTS (SELECT FROM queue_job_sources issuer
+                        WHERE issuer.job_id=f.job_id AND issuer.source='official' AND issuer.last_route=f.route
+                          AND issuer.failed>=2 AND NOT issuer.last_ok AND issuer.last_status BETWEEN 500 AND 599
+                          AND 'http_'||issuer.last_status=f.last_error_code AND issuer.last_at>=q.last_at)
+                ))
                 -- A bare legacy marker and two known pages lack a terminal proof.
                 -- A sanitized nested quote also merits a single independent recheck.
                 AND ((q.last_ok AND NOT f.saved ? 'issue' AND (NOT f.saved ? 'outcome'

@@ -2132,6 +2132,51 @@ class PoolLane(TestCase):
                  JOIN source_progress p ON p.scope='side:fxembed' WHERE j.job_id=%s""",(jid,)).fetchone()
         self.assertEqual(outcome,{"state":"succeeded","coverage":"recent_scan","pages":1,"cursor":"issuer-only"})
 
+    def test_recent_pair_can_verify_an_anchored_issuer_after_two_failures_before_retry_escalation(self):
+        jid = self.failed_handoff(checkpoint=True)
+        self.db.execute("""UPDATE jobs SET attempts=2,max_attempts=5,payload=(payload-'backlog') ||
+                     '{"recent":true,"matchedAnchors":true,"anchors":[],"listingHeads":{"replies":["10","11"]},
+                       "coverageCheck":"media_only","recheckPartial":false,
+                       "pool":{"uid":"9","route":"replies","pages":2,"added":0,
+                            "paged":true,"listing":true,"outcome":"known"}}'::jsonb WHERE job_id=%s""", (jid,))
+        self.db.execute("UPDATE targets SET state='syncing',head_ids=ARRAY['10','11']")
+        self.db.execute("UPDATE source_progress SET state='in_progress',pages=1")
+        self.db.execute("""UPDATE queue_job_sources SET requests=2,added=0,measured_pages=2,
+                          duplicate_posts=3,last_at=now()-interval '90 seconds' WHERE job_id=%s""", (jid,))
+        self.db.execute("""INSERT INTO queue_job_sources(job_id,source,requests,failed,limited,saved_pages,
+                          added,last_at,last_route,last_status,last_ok)
+                      VALUES (%s,'official',3,2,0,1,0,now()-interval '4 seconds','replies',500,false)""", (jid,))
+        for change in (
+            "UPDATE jobs SET attempts=1",
+            "UPDATE source_progress SET pages=2",
+            "UPDATE targets SET head_ids=ARRAY['12']",
+            "UPDATE queue_job_sources SET failed=1 WHERE source='official'",
+            "UPDATE queue_job_sources SET last_status=429 WHERE source='official'",
+            "UPDATE queue_job_sources SET last_at=now()-interval '2 minutes' WHERE source='official'",
+            "UPDATE queue_job_sources SET last_route='media' WHERE source='official'",
+            "UPDATE queue_job_sources SET last_at=now()-interval '5 seconds' WHERE source='pool'",
+            "UPDATE queue_job_sources SET excluded_posts=1 WHERE source='pool'",
+            "UPDATE queue_job_sources SET measured_pages=1 WHERE source='pool'",
+            "UPDATE jobs SET payload=payload||'{\"recheckedPool\":true}'::jsonb",
+            "UPDATE jobs SET payload=payload||'{\"privateUid\":\"9\"}'::jsonb",
+            "UPDATE jobs SET payload=payload||'{\"matchedAnchors\":false}'::jsonb",
+            "UPDATE jobs SET payload=payload||'{\"backlog\":true}'::jsonb",
+            "INSERT INTO provider_cooldowns VALUES ('fxembed_pool',now()+interval '5 minutes')",
+        ):
+            with self.subTest(change=change), self.db.transaction(force_rollback=True):
+                self.db.execute(change)
+                self.assertEqual(jobs.public_recovery.reconcile_failed_listings(self.db).rowcount, 0)
+        before = self.db.execute("SELECT attempts,run_after FROM jobs WHERE job_id=%s", (jid,)).fetchone()
+        self.assertEqual(jobs.public_recovery.reconcile_failed_listings(self.db).rowcount, 1)
+        self.assertEqual(jobs.public_recovery.reconcile_failed_listings(self.db).rowcount, 0)
+        self.assertEqual(self.db.execute("SELECT attempts,run_after FROM jobs WHERE job_id=%s", (jid,)).fetchone(), before)
+        self.assertEqual(self.db.execute("SELECT state FROM source_progress").fetchone()["state"], "in_progress")
+        self.recent_page([10, 11], "a")
+        self.recent_page([12], "b")
+        outcome = self.db.execute("""SELECT j.state,p.state coverage,p.pages,p.cursor FROM jobs j
+                    JOIN source_progress p ON p.scope='side:fxembed' WHERE j.job_id=%s""", (jid,)).fetchone()
+        self.assertEqual(outcome, {"state": "succeeded", "coverage": "recent_scan", "pages": 1, "cursor": "issuer-only"})
+
     def test_stalled_pre_upgrade_pair_gets_one_review_not_automatic_credit(self):
         self.interrupted_recent(coverageCheck="media_only", recheckPartial=False,
                                 pageHistory=[jobs.digest(["10", "11"])],
@@ -2161,6 +2206,33 @@ class PoolLane(TestCase):
         self.recent_page([12], "y")
         self.assertEqual(self.db.execute("SELECT state,cursor FROM source_progress").fetchone(),
                          {"state": "recent_scan", "cursor": "issuer-only"})
+
+    def test_increment_can_use_a_fresh_identical_peer_head_if_issuer_arrives_between_pages(self):
+        for case in ("exact", "other event", "partial", "replay", "same ticket", "expired", "unverified first"):
+            with self.subTest(case=case), self.db.transaction(force_rollback=True):
+                self.transport.reset_mock()
+                self.recent_head(coverageCheck="media_only")
+                self.recent_page([10, 11], "x", partial=case == "unverified first")
+                self.db.execute("""UPDATE jobs SET payload=payload#-'{pool,holdUntil}'""")
+                if case == "expired":
+                    self.db.execute("""UPDATE jobs SET payload=jsonb_set(payload,'{pool,headUntil}','1')""")
+                self.transport.return_value = {
+                    "results": [{**POST, "id": str(i)} for i in ([10, 11, 13] if case == "other event" else [10, 11])],
+                    "cursor": {"bottom": "direct-only"},
+                }
+                jobs.process(self.db, jobs.claim(self.db, lane="source"))
+                self.assertIsNone(self.db.execute("SELECT last_success FROM targets").fetchone()["last_success"])
+                self.db.execute("UPDATE jobs SET run_after=now()")
+                self.db.execute("""INSERT INTO timeline_health(source,route,pagination,retry_at)
+                           VALUES ('official','replies',true,now()+interval '1 hour')""")
+                self.recent_page([10, 11] if case == "replay" else [12],
+                                 "x" if case == "same ticket" else "y", partial=case == "partial")
+                self.assertEqual(self.transport.call_count, 3)
+                row = self.db.execute("""SELECT j.state,p.state coverage,p.pages,p.cursor FROM jobs j
+                      JOIN source_progress p ON p.scope='head:fxembed' WHERE j.dedupe_key='head'""").fetchone()
+                self.assertEqual(row, {"state": "succeeded" if case == "exact" else "ready",
+                                       "coverage": "recent_scan" if case == "exact" else "in_progress",
+                                       "pages": 1, "cursor": "direct-only"})
 
     def test_verified_increment_also_finishes_when_direct_head_arrives_second(self):
         row = self.pool_before_progress()

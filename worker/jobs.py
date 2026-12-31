@@ -1900,8 +1900,10 @@ def _first_pool_listing(db, job, payload, uid, route, items, token, saved, previ
         )
         anchors = heads.get(route) if matched or restored else payload.get("anchors")
         history = payload.get("pageHistory", [])
-        witnessed = (matched and len(history) == 1 and saved.get("terminalHead")
-                     and pool_transfer.confirms_head(saved, uid, route, history[0]))
+        witnessed = matched and len(history) == 1 and (
+            pool_transfer.confirms_head(saved, uid, route, history[0])
+            or pool_transfer.confirms_between_pages(previous, saved, history[0])
+        )
         if matched and not witnessed and previous.get("pages") and previous.get("matchedHead") != anchors:
             return False
         if (route not in ("replies", "statuses") or (route != prior and not restored)
