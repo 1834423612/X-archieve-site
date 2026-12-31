@@ -4,7 +4,7 @@ import urllib3
 from psycopg import sql
 from psycopg.types.json import Jsonb
 
-from . import provider_limit, route_health
+from . import provider_limit, route_health, source_manager, source_registry
 from .media import UpstreamError
 
 _NETWORK = {
@@ -46,7 +46,7 @@ def carry_unused(j, exc):
         and permit.get("job") == j["job_id"]
         and permit.get("lease") == j["lease_token"] - 1
         and permit.get("error") == j["last_error_code"]
-        and permit.get("failed") in (provider_limit.OFFICIAL, provider_limit.MIRROR)
+        and source_registry.anonymous(permit.get("failed"))
         and j["run_after"] > j["updated_at"]
         and not getattr(exc, "retry_after", 0)
         and not getattr(exc, "pool_blocked", False)
@@ -75,11 +75,8 @@ def record(db, j, exc):
         or getattr(exc, "limit_recorded", False)
     ):
         return
-    mirror = j.get("_mirrorLease") or (j.get("lease_owner") or "").startswith("mirror-")
-    failed = getattr(exc, "provider", None) or (
-        provider_limit.MIRROR if mirror else provider_limit.OFFICIAL
-    )
-    if failed not in (provider_limit.OFFICIAL, provider_limit.MIRROR):
+    failed = source_manager.provider_for(j, exc)
+    if not source_registry.anonymous(failed):
         return
     previous = payload.get("publicHandoff")
     if (
@@ -168,8 +165,18 @@ PUBLIC_SUBJECT = sql.SQL("""EXISTS (
     )""")
 
 
-def eligible(lane, due):
+def eligible(lane, due, provider=None):
     """Apply after lane-specific joins; the claim itself consumes the permit atomically."""
+    peers = source_registry.peers() if lane in ("source", "all", "archive", "mirror") else ()
+    if peers and provider is not None:
+        # One independent transport may try early. Compare with the reader
+        # actually selected for this lease, never just the logical service.
+        failed = sql.SQL("""ANY({}::text[])
+             AND jobs.payload->'publicHandoff'->>'failed' <> ({})""").format(
+            sql.Literal([provider_limit.OFFICIAL, provider_limit.MIRROR, *(n.provider for n in peers)]), provider,
+        )
+    else:
+        failed = sql.Literal(provider_limit.OFFICIAL if lane == "mirror" else provider_limit.MIRROR)
     if lane == "mirror":
         # A primary continuation may coexist with a guest head or a separate
         # guest cursor. Use the original eligibility for either traversal.
@@ -182,10 +189,10 @@ def eligible(lane, due):
                     AND NOT EXISTS (SELECT FROM timeline_health h WHERE h.source='mirror'
                         AND h.route=list.variant AND NOT h.pagination AND h.retry_at>now()))))
             ELSE ({due}) END)""").format(
-            early=_EARLY.format(failed=sql.Literal(provider_limit.OFFICIAL), subject=PUBLIC_SUBJECT), due=due
+            early=_EARLY.format(failed=failed, subject=PUBLIC_SUBJECT), due=due
         )
     if lane in ("source", "all", "archive"):
         return sql.SQL("(({due}) OR ({early}))").format(
-            due=due, early=_EARLY.format(failed=sql.Literal(provider_limit.MIRROR), subject=PUBLIC_SUBJECT)
+            due=due, early=_EARLY.format(failed=failed, subject=PUBLIC_SUBJECT)
         )
     return due

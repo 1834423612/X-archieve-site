@@ -10,6 +10,8 @@ from threading import BoundedSemaphore, Lock
 from time import monotonic
 from typing import NamedTuple
 
+from . import source_registry
+
 # Stage requests don't need a database connection. Only allow this many
 # simultaneous claims/publications, even when the Worker window is larger.
 MAX_MEDIA_SESSIONS = 18
@@ -77,13 +79,12 @@ def media_sessions():
 
 
 def source_workers():
-    return max(1, min(28, int(os.getenv("ARCHIVE_SOURCE_WORKERS", "1"))))
+    # All compatible hosts share the existing 28-thread / connection ceiling.
+    return max(1, min(28, sum(s.limits()[0] for s in source_registry.direct())))
 
 
 def pool_workers():
-    raw = os.getenv("ARCHIVE_POOL_WORKERS", "2")
-    workers = pool_ceiling().workers if raw == "auto" else int(raw)
-    return max(1, min(MAX_POOL_WORKERS, workers))
+    return source_registry.source("pool").limits()[0]
 
 
 def lane_count():

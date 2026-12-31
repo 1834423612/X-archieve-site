@@ -16,6 +16,7 @@ from . import (
     pool_limits,
     private_targets,
     public_sources,
+    source_registry,
     queue_metrics,
     retry_scope,
     source_diagnostics,
@@ -706,6 +707,7 @@ def dashboard(db, args, *, private=None):
     official_limited = "fxembed" in limits or any(row["source"] == "official" for row in route_cooldowns)
     if official_limited and (
         (pool_enabled and "fxembed_pool" not in limits) or (mirror_enabled and "fxembed_mirror" not in limits)
+        or source_registry.peers()
     ):
         visible += """, alternates AS MATERIALIZED (
             SELECT job_id,array_agg(DISTINCT provider ORDER BY provider) AS choices

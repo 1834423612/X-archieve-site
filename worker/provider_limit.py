@@ -12,13 +12,12 @@ from threading import Lock
 
 from . import official_gate, pool_limits
 from .database import connect
+from .source_registry import OFFICIAL, MIRROR, POOL
 from .media import UpstreamError
 
 _monitored = ContextVar("monitor_provider_limit", default=False)
 _previous_error = ContextVar("previous_public_request_error", default=None)
-OFFICIAL = "fxembed"
-MIRROR = "fxembed_mirror"
-POOL = pool_limits.POOL
+
 # FxEmbed v2 publishes a per-IP minute window. These delays apply only
 # when the server does not give a usable deadline, one level per probe.
 # https://docs.fxembed.com/api/introduction/
@@ -325,9 +324,9 @@ def _quota_only(data):
 class Request:
     """Admit one HTTP request after pacing, then report only its delay."""
 
-    def __init__(self, official, *, pool=False):
+    def __init__(self, official, *, pool=False, node=None):
         self.official = official
-        self.provider = OFFICIAL if official else POOL if pool else MIRROR
+        self.provider = node.provider if node else OFFICIAL if official else POOL if pool else MIRROR
         self.durable = _monitored.get()
         self.probe = self.status = None
         self.delay = 0

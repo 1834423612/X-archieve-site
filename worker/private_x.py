@@ -20,6 +20,8 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, parse_qsl, quote, urlencode, urlsplit
 
+from . import source_manager, source_registry
+
 ROOT = Path(__file__).resolve().parents[1] / ".state" / "private-x"
 LOOPBACK = ("127.0.0.1", 8766)
 HOST = f"{LOOPBACK[0]}:{LOOPBACK[1]}"
@@ -376,8 +378,9 @@ def execute(args):
             session = None
         quota = quota_state(now)
         times = quota["times"]
+        source = source_registry.source("private_x")
         allowed = max(
-            quota["until"], times[-1] + 300 if times else 0, times[-6] + 86400 if len(times) >= 6 else 0
+            quota["until"], times[-1] + 300 if times else 0, times[-source.daily] + 86400 if len(times) >= source.daily else 0
         )
         if command == "status":
             print("本地授权截止 " + utc(session["expires"]) if session else "未授权。")
@@ -397,12 +400,18 @@ def execute(args):
             raise Refused("未授权或已过期，请先使用 login。")
         if allowed > now:
             raise Refused("已达本地读取限额。最早可读 " + utc(allowed))
+        operation = "status" if command == "post" else "statuses"
+        if not source.permits(operation):
+            raise Refused("当前来源未启用这项查询，未联网。")
         # Reserve before connecting, including failed and interrupted reads.
         times.append(now)
         save("quota.json", quota)
         path = f"/2/tweets/{args.id}" if command == "post" else f"/2/users/{args.id}/tweets"
         fields = FIELDS if command == "post" else {**FIELDS, "max_results": 5}
-        data = request(path + "?" + urlencode(fields), quota, token=session["token"])
+        data = source_manager.run(
+            source, operation, lambda: request(path + "?" + urlencode(fields), quota, token=session["token"]),
+            scope="personal",
+        )
         result = snapshot(command, args.id, data)
         name = f"{command}-{args.id}-{now}-{secrets.token_hex(4)}.json"
         save(name, result)

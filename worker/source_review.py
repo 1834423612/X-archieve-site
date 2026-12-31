@@ -5,7 +5,7 @@ from time import time
 from psycopg import sql
 from psycopg.types.json import Jsonb
 
-from . import handoff, provider_limit, public_sources
+from . import handoff, provider_limit, public_sources, source_manager
 from .ingest import FIRST_CAPTURE
 from .media import UpstreamError
 
@@ -33,15 +33,6 @@ def current(job):
         return review
     return None
 
-
-def _provider(job, exc):
-    if getattr(exc, "provider", None):
-        return exc.provider
-    if job.get("_poolLease"):
-        return provider_limit.POOL
-    if (job.get("lease_owner") or "").startswith("mirror-"):
-        return provider_limit.MIRROR
-    return provider_limit.OFFICIAL
 
 
 def _public(db, job):
@@ -118,8 +109,12 @@ def review_failure(db, job, exc, release):
     subject = _public(db, job)
     if not subject:
         return False
-    issuer = _provider(job, exc)
-    providers = set(public_sources.providers("profile" if missing else p.get("profileRoute", "replies")))
+    issuer = source_manager.provider_for(job, exc)
+    if job["job_type"] == "status":
+        operation = "status" if p.get("capturePolicy", {}).get("comments") is False else "conversation"
+    else:
+        operation = "profile" if missing or not (p.get("anchorUserId") or p.get("userId")) else p.get("profileRoute", "replies")
+    providers = set(public_sources.providers(operation))
     if issuer not in providers or (missing and len(providers) < 2):
         return False
 

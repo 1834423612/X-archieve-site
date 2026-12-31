@@ -78,6 +78,60 @@ class ReplyQueueTest(TestCase):
         self.assertEqual(job["job_type"], "status")
         return job
 
+    def _wave(self):
+        self.publish(row("11"), row("12"), row("13"))
+        for _ in range(3):
+            reply_queue.dispatch(self.db)
+        self.assertEqual(len(self.children()), 3)
+
+    def test_two_distinct_verified_conversations_can_share_idle_readers_only(self):
+        self._wave()
+        first = self.lease()
+        with patch("worker.pool_client.enabled", return_value=True):
+            second = jobs.claim(self.db, lane="pool")
+            self.assertIsNotNone(second)
+            self.assertNotEqual(first["payload"]["id"], second["payload"]["id"])
+            self.assertIsNone(jobs.claim(self.db, lane="source"))
+            self.assertIsNone(jobs.claim(self.db, lane="pool"))
+        jobs.release(self.db, first, "succeeded")
+        third = self.lease()
+        self.assertEqual(len({x["payload"]["id"] for x in (first, second, third)}), 3)
+
+    def test_overlap_is_denied_for_nonpublic_or_nonindependent_jobs(self):
+        self._wave()
+        first = self.lease()
+        for condition in ("replyRechecks", "mark", "replyCheck", "sourceRefused", "privateUid",
+                          "manual", "same_id", "same_scope", "missing_target", "inactive", "expired_policy"):
+            with self.subTest(condition=condition), self.db.transaction(force_rollback=True):
+                if condition == "inactive":
+                    self.db.execute("UPDATE targets SET state='disabled'")
+                elif condition == "expired_policy":
+                    self.db.execute("""UPDATE targets SET capture_policy='{"comments":false}'""")
+                elif condition == "manual":
+                    self.db.execute("UPDATE jobs SET payload=payload-'replyQueue' WHERE job_id=%s",
+                                    (first["job_id"],))
+                elif condition == "missing_target":
+                    self.db.execute("UPDATE jobs SET payload=payload||jsonb_build_object('id','100001') WHERE state='ready'")
+                elif condition in ("same_id", "same_scope"):
+                    key = condition.split("_")[1]
+                    self.db.execute("""UPDATE jobs SET payload=payload||jsonb_build_object(%s::text,%s::text)
+                                       WHERE state='ready'""", (key, first["payload"][key]))
+                else:
+                    self.db.execute("""UPDATE jobs SET payload=payload||jsonb_build_object(%s::text,true)
+                                       WHERE state='ready'""", (condition,))
+                self.assertIsNone(jobs.claim(self.db, lane="source"))
+
+    def test_new_foreground_task_drains_borrowed_capacity_without_starving(self):
+        self._wave()
+        first, second = self.lease(), self.lease()
+        self.db.execute("""INSERT INTO jobs(job_type,dedupe_key,priority,payload)
+                           VALUES ('timeline','human',%s,'{"source":"fxembed","handle":"reader","userId":"9"}')""",
+                        (jobs.FIRST_CAPTURE,))
+        jobs.release(self.db, first, "succeeded")
+        self.assertIsNone(jobs.claim(self.db, lane="source"))
+        jobs.release(self.db, second, "succeeded")
+        self.assertEqual(jobs.claim(self.db, lane="source")["dedupe_key"], "human")
+
     def test_dispatch_diversifies_authors_before_queueing_more_serial_work(self):
         from worker.ingest import ingest_page
 

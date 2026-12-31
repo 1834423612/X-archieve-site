@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 import psycopg
 
-from test_private_fx import ORIGIN, post, site_admin
+from test_private_fx import ORIGIN, personal_limit, post, site_admin
 
 from worker import private_fx as fx
 from worker import private_runs as runs
@@ -1113,7 +1113,7 @@ class AccountRuns(TestCase):
         runs.tick()
         empty = {"code": 200, "results": [], "pageState": "end"}
         self.respond(empty)
-        with patch.object(fx, "DAILY", 2):
+        with personal_limit(2):
             self.respond(empty)
         self.assertEqual(self.summary()["run"]["state"], "quota")
         self.advance()
@@ -1137,7 +1137,7 @@ class AccountRuns(TestCase):
 
     def test_recovery_quota_or_stop_never_restarts_and_legacy_done_requires_confirmation(self):
         self.recover_posts()
-        with patch.object(fx, "DAILY", 4):
+        with personal_limit(4):
             self.respond({"code": 503})
         self.assertEqual(self.summary()["run"]["state"], "quota")
         self.advance()
@@ -1211,7 +1211,7 @@ class AccountRuns(TestCase):
     def test_switch_cannot_outlive_quota_or_user_stop(self):
         self.start()
         runs.tick()
-        with patch.object(fx, "DAILY", 1):
+        with personal_limit(1):
             self.respond({"code": 503})
         self.assertEqual(self.summary()["run"]["state"], "quota")
         self.advance()
@@ -1753,7 +1753,7 @@ class AccountRuns(TestCase):
         runs.tick()
         self.advance()
         self.launch.return_value = {"code": 200, "results": [post()], "cursor": {"bottom": "p2"}}
-        with patch.object(fx, "DAILY", 1):
+        with personal_limit(1):
             runs.tick()
             self.assertEqual(self.summary()["run"]["state"], "quota")
             self.assertEqual(self.summary()["action"], "next")
@@ -1792,7 +1792,7 @@ class AccountRuns(TestCase):
         runs.tick()
         self.advance()
         self.launch.return_value = {"code": 200, "results": []}
-        with patch.object(fx, "DAILY", 1):
+        with personal_limit(1):
             runs.tick()
         self.assertEqual(self.summary()["run"]["state"], "quota")
         self.advance()
@@ -1839,7 +1839,7 @@ class AccountRuns(TestCase):
             values (%s,'other','ok',clock_timestamp()-interval '10 seconds')""",
             (self.jid,),
         )
-        with patch.object(fx, "DAILY", 1):
+        with personal_limit(1):
             self.launch.return_value["retryAfter"] = 90000
             runs.tick()
             self.assertEqual(self.summary()["run"]["state"], "quota")

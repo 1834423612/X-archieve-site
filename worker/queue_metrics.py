@@ -14,6 +14,7 @@ from psycopg.types.json import Jsonb
 
 from .database import connect
 from .pool_limits import route_for
+from .source_registry import NODE
 
 _SOURCES = {"fxembed": "official", "fxembed_mirror": "mirror", "fxembed_pool": "pool"}
 _LISTING = {
@@ -101,7 +102,9 @@ def track(job):
 
 def dispatched(attempt, endpoint, params):
     """Only called immediately before transport, after admission and all waits."""
-    if _batch.get() is None or attempt is None or attempt.provider not in _SOURCES:
+    if _batch.get() is None or attempt is None or (
+        attempt.provider not in _SOURCES and not attempt.provider.startswith(NODE)
+    ):
         return
     if route := route_for(endpoint, params):
         attempt.metric_route = route
@@ -124,7 +127,7 @@ def finished(attempt, ok):
         {
             "job_id": job_id,
             "at": datetime.now(UTC).isoformat(),
-            "source": _SOURCES[attempt.provider],
+            "source": _SOURCES.get(attempt.provider, "mirror"),
             "route": route,
             "status": status,
             "ok": ok,

@@ -148,27 +148,34 @@ class PublicReaderTests(TestCase):
         self.assertEqual(len(seen), 1)
 
     def test_preview_explicit_wait_survives_submitting_the_same_target(self):
-        with patch("worker.database.connect", return_value=nullcontext(self.db)):
+        # The selected route must match the simulated upstream, independent
+        # of the last round-robin read in another preview.
+        for index, provider in enumerate((provider_limit.OFFICIAL, provider_limit.POOL)):
+            with self.subTest(provider=provider), self.db.transaction(force_rollback=True), (
+                patch("worker.public_sources._turn", iter([index]))
+            ), patch("worker.database.connect", return_value=nullcontext(self.db)):
 
-            def limited(*args, **kwargs):
-                self.cool(provider_limit.OFFICIAL)
-                error = sources.UpstreamError(429, 900)
-                error.limit_recorded = True
-                error.provider = provider_limit.OFFICIAL
-                raise error
+                def limited(*args, **kwargs):
+                    self.cool(provider)
+                    error = sources.UpstreamError(429, 900)
+                    error.limit_recorded = True
+                    error.provider = provider
+                    raise error
 
-            with patch.object(sources, "public_profile", side_effect=limited) as read:
-                self.assertIsNone(
-                    self.client.post(
-                        "/api/crawl/preview", json={"text": "@alpha"}
-                    ).json["author"]
+                with patch.object(sources, "public_profile", side_effect=limited) as read:
+                    self.assertIsNone(
+                        self.client.post(
+                            "/api/crawl/preview", json={"text": "@alpha"}
+                        ).json["author"]
+                    )
+                    read.assert_called_once()
+                self.assertEqual(
+                    self.client.post("/api/crawl", json={"text": "@alpha"}).status_code, 202
                 )
-                read.assert_called_once()
-            self.assertEqual(
-                self.client.post("/api/crawl", json={"text": "@alpha"}).status_code, 202
-            )
-            jobs.schedule(self.db)
-            self.assertIsNone(jobs.claim(self.db, lane="pool"))
+                jobs.schedule(self.db)
+                self.assertIsNone(jobs.claim(self.db, lane="pool"))
+                self.assertIsNone(jobs.claim(self.db, lane="source"))
+                self.assertIsNotNone(self.db.execute("SELECT 1 FROM public_target_holds WHERE provider=%s", (provider,)).fetchone())
 
     def test_unavailable_pool_before_request_does_not_drop_head(self):
         with (

@@ -5,7 +5,7 @@ from contextvars import ContextVar
 
 import urllib3
 
-from . import provider_limit
+from . import provider_limit, source_manager
 from .database import connect
 from .media import UpstreamError
 
@@ -96,7 +96,9 @@ def _failed(key, owner, exc, lease):
 
 @contextmanager
 def watch(secondary, route, cursor, owner):
-    if not _enabled.get():
+    # Named installations use per-node gates. Never probe, trip or reset
+    # the default site's listing circuit on their behalf.
+    if not _enabled.get() or (not secondary and source_manager.primary().peer):
         yield
         return
     key = ("mirror" if secondary else "official", route, bool(cursor))

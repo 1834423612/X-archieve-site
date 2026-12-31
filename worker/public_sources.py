@@ -16,19 +16,22 @@ from . import (
     provider_limit,
     queue_metrics,
     route_health,
+    source_admission,
+    source_manager,
+    source_registry,
     sources,
 )
 
 
 def providers(route):
-    readers = [provider_limit.OFFICIAL]
-    if pool_client.enabled() and (
-        route in ("profile", "status", "conversation")
-        or pool_client.listing_allowed(route)
-    ):
+    readers = []
+    if source_registry.source("official").permits(route):
+        readers.append(provider_limit.OFFICIAL)
+    if pool_client.enabled() and source_registry.source("pool").permits(route):
         readers.append(provider_limit.POOL)
-    if sources.secondary_origin():
+    if sources.secondary_origin(route):
         readers.append(provider_limit.MIRROR)
+    readers.extend(n.provider for n in source_registry.peers(route))
     return readers
 
 
@@ -39,6 +42,8 @@ _turn = count()
 
 def available(db, route):
     readers = providers(route)
+    if not readers:
+        raise sources.SourceError("No source permits this operation", "source_disabled")
     waits = db.execute(
         """SELECT CASE WHEN starts_with(provider,'fxembed_pool:') THEN 'fxembed_pool' ELSE provider END AS provider,
                   retry_at,false AS listing FROM provider_cooldowns
@@ -66,19 +71,21 @@ def available(db, route):
 
 
 def read_head(readers, read, *, subject=None):
-    """Handle a late cooldown or a transport failure once per eligible public reader."""
+    """Rotate candidates, capping real failures even for a large directory."""
+    readers = tuple(dict.fromkeys(readers))
     if not readers:
         return None
+    failures = 0
     start = next(_turn) % len(readers) if len(readers) > 1 else 0
     for index in range(len(readers)):
         provider = readers[(start + index) % len(readers)]
         try:
-            with (
+            with source_manager.select(provider), (
                 sources.pool_primary()
                 if provider == provider_limit.POOL
                 else sources.pool_already_tried()
             ):
-                return read(provider)
+                return read(provider_limit.OFFICIAL if provider.startswith(source_registry.NODE) else provider)
         except (route_health.Cooling, provider_limit.Waiting) as exc:
             if index + 1 == len(readers) or getattr(exc, "previous", None):
                 raise
@@ -99,7 +106,8 @@ def read_head(readers, read, *, subject=None):
                         getattr(exc, "provider", provider),
                     )
                 raise
-            if index + 1 == len(readers) or not (
+            failures += 1
+            if failures >= 3 or index + 1 == len(readers) or not (
                 quota
                 or pool_client.available(exc)
                 or getattr(exc, "code", None) == "pool_unavailable"
@@ -130,6 +138,7 @@ def alternate(lane):
             due += sql.SQL(""" AND (jobs.job_type<>'status' OR cp.cursor IS NOT NULL
                 OR avail.blocked OR jobs.last_error_code='source_check')""")
         provider = sql.SQL("'fxembed_mirror'")
+    due += source_admission.secondary(lane)
     return history, health_join, health_rank, due, provider, extra
 
 
@@ -155,13 +164,29 @@ def timer_turn(lane):
 def eligible(lane, due, provider):
     from . import source_review
 
-    conditions = handoff.eligible(lane, due)
+    conditions = handoff.eligible(lane, due, provider)
     if lane in ("source", "archive", "all", "mirror", "pool"):
         conditions += source_review.eligible(provider)
     return conditions + sql.SQL(""" AND NOT EXISTS (
         SELECT FROM provider_cooldowns WHERE provider={} AND retry_at>now())""").format(
         provider
     )
+
+
+def primary_plan():
+    """Identical endpoint selection and ticket exclusions for the queue and UI."""
+    extra = mirror_progress.AVAILABLE
+    if pool_client.enabled():
+        extra += pool_transfer.available()
+    provider = sql.SQL("jobs.payload->>'source'")
+    if sources.secondary_origin():
+        provider = sql.SQL("CASE WHEN {} THEN 'fxembed_mirror' ELSE jobs.payload->>'source' END").format(
+            mirror_progress.PINNED
+        )
+    if not source_admission.customized():
+        return sql.SQL(""), sql.SQL(""), provider, extra
+    catalogue, joins, chosen = source_admission.plan(provider)
+    return catalogue, joins, chosen, extra + sql.SQL(" AND dispatch.provider IS NOT NULL")
 
 
 def ready_alternatives():
@@ -182,6 +207,15 @@ def ready_alternatives():
                     provider, joins, candidates, extra, eligible(lane, due, provider)
                 )
             )
+    if source_registry.peers():
+        catalogue, joins, provider, extra = primary_plan()
+        history += catalogue
+        # The API exposes categories, never the private deployment inventory.
+        readers.append(sql.SQL("""SELECT jobs.job_id,'fxembed_mirror' AS provider FROM jobs {}
+            WHERE jobs.state='ready' AND jobs.attempts<jobs.max_attempts
+              AND jobs.job_type IN ('timeline','status','poll_refresh')
+              AND jobs.payload->>'source'='fxembed' AND starts_with({},'fxembed_node:')
+              {} AND {}""").format(joins, provider, extra, eligible("source", sql.SQL("jobs.run_after<=now()"), provider)))
     if not readers:
         return sql.SQL(
             "SELECT NULL::bigint AS job_id,NULL::text AS provider WHERE false"

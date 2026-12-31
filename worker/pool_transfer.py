@@ -4,7 +4,7 @@ from time import time
 
 from psycopg import sql
 
-from . import pool_limits, source_schedule
+from . import pool_limits, source_admission, source_schedule
 from .ingest import digest
 from .pool_client import PoolPage, articles_enabled, valid_ticket
 
@@ -28,7 +28,7 @@ _HELD = sql.SQL("""(
 
 def available():
     # Disabling the rollout must immediately release outstanding article holds.
-    held = _HELD
+    held = source_admission.pool_held(_HELD)
     if not articles_enabled():
         held = sql.SQL("({} AND jobs.payload->>'profileRoute' IS DISTINCT FROM 'articles')").format(held)
     return sql.SQL(" AND NOT {}").format(held)
@@ -111,6 +111,11 @@ def advance(saved, uid, route, items, token, added, budget, *, known_page=False,
         else:
             outcome = "known" if overlap else "invalid"
         return {**state, "listing": True, "outcome": outcome}
+    if "verifyLimit" in saved:
+        limit = saved["verifyLimit"]
+        if type(limit) is not int or not 1 <= count < limit <= 64:
+            return {**state, "listing": True, "outcome": "inconclusive"}
+        state["verifyLimit"] = limit
     if known_page:
         state["knownPage"] = True
     state.update(next=token, seen=[*prior[-63:], signature], empty=not events)
@@ -124,6 +129,31 @@ def advance(saved, uid, route, items, token, added, budget, *, known_page=False,
     if park:
         state.update(standby=True, awaitHead=now + 300)
     return state
+
+
+def restored_head(previous, current, items, token, terminal):
+    """Carry just the first IDs of a richer, unanchored recovery walk.
+
+    Unlike an incremental scan there is no previous boundary to meet. Only
+    an explicit end on the same certified chain can replace a fallback head.
+    """
+    if previous.get("priorPages") or current.get("priorPages"):
+        return None
+    if current["pages"] == 1:
+        head = [x.get("eventId") or x["id"] for x in items if not x.get("_context")][:6]
+    elif (previous.get("walkData") and valid_ticket(previous.get("next"))
+          and previous.get("uid") == current["uid"] and previous.get("route") == current["route"]
+          and previous.get("pages") == current["pages"] - 1):
+        head = previous.get("restoreHead")
+    else:
+        return None
+    if not head:
+        return None
+    if terminal and token is None:
+        return head
+    if current.get("walkData") and valid_ticket(current.get("next")):
+        current["restoreHead"] = head
+    return None
 
 
 def save_terminal_head(previous, saved, items, terminal):

@@ -298,7 +298,7 @@ def _advance(db, run, payload, response, uid, more, saved, *, reposts, restart):
     retries = run["retries"] + 1 if stalled else 0
     if stop := private_retry_stop(failures=retries):
         state, message = "failed", stop
-    delay = fx.INTERVAL
+    delay = fx.interval()
     quota = None
     if restart and state == "queued":
         repeat, page_tag, message = 0, None, POLICY_RESTART
@@ -310,7 +310,7 @@ def _advance(db, run, payload, response, uid, more, saved, *, reposts, restart):
         if source_schedule.yield_turn(dry, 16):
             # A moving cursor with known/filtered records is useful progress.
             # Cycles, actual failures and the session budget have their own gates.
-            state, delay = "waiting", max(fx.INTERVAL, 12)
+            state, delay = "waiting", max(fx.interval(), 12)
             if skipped == "reposts" and not reposts:
                 message = "已跳过转帖并保存断点，稍后继续查找更早的帖子。"
             else:
@@ -324,7 +324,7 @@ def _advance(db, run, payload, response, uid, more, saved, *, reposts, restart):
             state, message = "quota", fx.QUOTA_MESSAGE
         elif state == "retry":
             if response.get("retryAfter"):
-                delay = max(fx.INTERVAL, min(int(response["retryAfter"]), 2147483647))
+                delay = max(fx.interval(), min(int(response["retryAfter"]), 2147483647))
             else:
                 delay = RETRY_DELAYS[min(retries - 1, len(RETRY_DELAYS) - 1)]
     if not db.execute(
@@ -428,7 +428,7 @@ def _request(run, prepared):
     if not reposts and wire.get("includeReposts"):
         wire = {k: v for k, v in wire.items() if k != "includeReposts"}
     try:
-        response = fx.launch(wire)
+        response = fx.read_granted(seq, tag, wire)
     except Exception:
         response = {"code": 502, "reason": "transport"}
 

@@ -7,12 +7,18 @@ from .ingest import FIRST_CAPTURE, guard
 from .sources import secondary_origin
 
 
-def conversation_wait():
-    """Earliest available source for a new public conversation without a cursor."""
-    sources = public_sources.providers("conversation")
-    return sql.SQL("""(SELECT min(retry_at) FROM provider_cooldowns
-        WHERE provider = ANY({}::text[]) AND retry_at>now() HAVING count(*)={})""").format(
-        sql.Literal(sources), sql.Literal(len(sources))
+def conversation_wait(route="conversation"):
+    """Earliest unpinned candidate. A reader needs both global and route capacity."""
+    readers = public_sources.providers(route)
+    if not readers:
+        return sql.SQL("'infinity'::timestamptz")
+    return sql.SQL("""(SELECT min(deadline) FROM (
+        SELECT reader,max(retry_at) AS deadline
+        FROM unnest({}::text[]) AS allowed(reader)
+        JOIN provider_cooldowns c ON c.retry_at>now() AND
+            (c.provider=reader OR (reader='fxembed_pool' AND c.provider=ANY({}::text[])))
+        GROUP BY reader) blocked HAVING count(*)={})""").format(
+        sql.Literal(readers), sql.Literal(list(pool_limits.keys(route))), sql.Literal(len(readers))
     )
 
 
@@ -425,6 +431,22 @@ def reconcile_failed_listings(db):
                           AND NOT f.payload ?| ARRAY['publicReview','recoveryRoute','coverageReview']
                           AND q.measured_pages=q.requests AND q.saved_pages=q.requests AND q.empty_pages=q.requests-1
                           AND q.failed=0 AND q.limited=0 AND q.added=0 AND q.duplicate_posts>0 AND q.excluded_posts=0)
+                      -- On older runs an end marker could outlive all page
+                      -- evidence. This permits ONE bounded recheck, never a
+                      -- success based on counters or age alone.
+                      OR (NOT f.untouched AND f.attempts>=5 AND f.route IN ('replies','statuses')
+                          AND f.saved->>'outcome'='end' AND NOT f.saved ? 'priorPages'
+                          AND f.payload->>'coverageCheck' IN ('media_only','posts_only')
+                          AND f.payload @> '{{"backlog":true,"recent":false,"sweepsQueued":true}}'::jsonb
+                          AND NOT f.payload ?| ARRAY['publicReview','recoveryRoute','coverageReview']
+                          AND f.saved->>'pages'=q.requests::text AND q.requests BETWEEN 3 AND 62
+                          AND f.saved->>'added'=q.added::text AND q.added>0 AND q.duplicate_posts>0
+                          AND q.measured_pages=q.requests AND q.saved_pages=q.requests AND q.empty_pages<=1
+                          AND q.failed=0 AND q.limited=0 AND q.excluded_posts=0
+                          AND EXISTS (SELECT FROM queue_job_sources issuer
+                              WHERE issuer.job_id=f.job_id AND issuer.source='official' AND issuer.last_route=f.route
+                                AND issuer.failed>=5 AND NOT issuer.last_ok AND issuer.last_status BETWEEN 500 AND 599
+                                AND 'http_'||issuer.last_status=f.last_error_code AND issuer.last_at>=q.last_at))
                       OR (NOT f.untouched AND f.saved->>'outcome'='known' AND f.saved->>'pages'='2'
                           AND (f.payload->>'recent' IS DISTINCT FROM 'true' OR
                                (f.payload->>'matchedAnchors'='true' AND f.payload->'anchors'='[]'::jsonb
@@ -454,7 +476,10 @@ def reconcile_failed_listings(db):
                      ELSE (j.payload-'publicReview')||jsonb_build_object(
                         'recheckedPool',true,'pool',jsonb_build_object('uid',r.saved->>'uid','route',r.saved->>'route',
                         'priorPages',coalesce((r.saved->>'priorPages')::int,0)+(r.saved->>'pages')::int,
-                        'added',coalesce((r.saved->>'added')::bigint,0))) END
+                        'added',coalesce((r.saved->>'added')::bigint,0))
+                        || CASE WHEN r.saved->>'outcome'='end' AND (r.saved->>'pages')::int>=3
+                                THEN jsonb_build_object('verifyLimit',least(64,(r.saved->>'pages')::int+2))
+                                ELSE '{{}}'::jsonb END) END
         FROM repair r WHERE r.job_id=j.job_id AND (NOT r.empty_head OR r.job_id IN (SELECT job_id FROM partial))
     """).format(enabled=sql.Literal(pool_client.enabled()), admitted=sql.SQL(pool_limits.admitted("f.route"))))
 
@@ -538,7 +563,7 @@ def resume_checkpoints(db):
                   OR (j.last_error_code='page_budget'
                       AND NOT j.payload ?| ARRAY['anchorPostId','loginRequired','requiresLogin','reviewParked','replyCheck']
                       AND ((j.job_type='timeline' AND j.payload->>'profileRoute' IN ('replies','statuses','media')
-                            AND {all_wait} IS NULL)
+                            AND ({all_wait}))
                         OR ({pool_enabled} AND (j.job_type='status' AND p.endpoint='fxembed-v2-conversation'
                                OR ({pool_articles} AND j.job_type='timeline' AND j.payload->>'profileRoute'='articles'))
                             AND NOT EXISTS (SELECT FROM provider_cooldowns
@@ -568,7 +593,10 @@ def resume_checkpoints(db):
         FROM due WHERE j.job_id=due.job_id
         """).format(
             _PUBLIC_TIMELINE, _PUBLIC_POST, mirror_enabled=sql.Literal(bool(secondary_origin())),
-            all_wait=conversation_wait(), pool_enabled=sql.Literal(pool_client.enabled()),
+            all_wait=sql.SQL(" OR ").join(
+                sql.SQL("(j.payload->>'profileRoute'={} AND {} IS NULL)").format(sql.Literal(route), conversation_wait(route))
+                for route in ("replies", "statuses", "media")
+            ), pool_enabled=sql.Literal(pool_client.enabled()),
             pool_articles=sql.Literal(pool_client.listing_allowed("articles")),
         )
     )

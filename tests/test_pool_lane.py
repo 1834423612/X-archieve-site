@@ -741,6 +741,66 @@ class PoolLane(TestCase):
                         (jid, int(mixed), route, not mixed))
         return jid
 
+    def test_verification_wont_walk_more_than_its_allowance(self):
+        from worker import pool_transfer
+
+        snapshot = {"verifyLimit": 4}
+        for n in range(4):
+            snapshot = pool_transfer.advance(
+                snapshot, "9", "replies", [{"id": str(n+1)}], "p1."+str(n)*66, 0, 25,
+            )
+        self.assertNotIn("next", snapshot)
+        self.assertEqual(snapshot.get("outcome"), "inconclusive")
+
+    def test_terminal_peer_without_old_continuity_can_reprove_once_against_a_stalled_issuer(self):
+        for case in ("verified", "failed", "cooldown", "admission", "wrong_scope", "busy", "giant", "disabled",
+                     "retried", "legacy", "uncorroborated", "empty", "changed", "no_overlap"):
+            with self.subTest(case=case), self.db.transaction(force_rollback=True):
+                jid = self.failed_handoff(checkpoint=True)
+                self.db.execute("""UPDATE jobs SET payload=payload||'{"coverageCheck":"media_only",
+                    "pool":{"uid":"9","route":"replies","pages":42,"outcome":"end","listing":true,
+                            "paged":true,"added":511}}'""")
+                self.db.execute("""UPDATE queue_job_sources SET requests=42, saved_pages=42, measured_pages=42,
+                                      added=511, empty_pages=1,duplicate_posts=321""")
+                self.db.execute("""INSERT INTO queue_job_sources(job_id,source,requests,failed,limited,saved_pages,
+                                      added,last_at,last_route,last_status,last_ok)
+                             VALUES (%s,'official',45,9,0,0,0,now(),'replies',500,false)""", (jid,))
+                changes = {
+                    "failed": "UPDATE queue_job_sources SET failed=1 WHERE source='pool'",
+                    "cooldown": "INSERT INTO provider_cooldowns VALUES ('fxembed_pool',now()+interval '1 hour')",
+                    "admission": "UPDATE jobs SET attempts=1",
+                    "wrong_scope": "UPDATE jobs SET payload=payload||'{\"privateUid\":\"9\"}'",
+                    "busy": "UPDATE jobs SET payload=payload-'backlog'",
+                    "giant": "UPDATE jobs SET payload=jsonb_set(payload,'{pool,pages}','400')",
+                    "disabled": "UPDATE targets SET state='disabled'",
+                    "retried": "UPDATE jobs SET payload=payload||'{\"recheckedPool\":true}'",
+                    "legacy": "UPDATE jobs SET payload=payload-'coverageCheck'",
+                    "uncorroborated": "DELETE FROM queue_job_sources WHERE source='official'",
+                    "empty": "UPDATE queue_job_sources SET added=0 WHERE source='pool'",
+                    "changed": "UPDATE jobs SET lease_token=9",
+                }
+                if case in changes:
+                    self.db.execute(changes[case])
+                jobs.schedule(self.db)
+                task = jobs.claim(self.db, lane="pool")
+                if case in changes:
+                    self.assertIsNone(task)
+                    continue
+                self.assertTrue(task and task["payload"].get("recheckedPool"))
+                self.assertEqual(task["payload"]["pool"]["priorPages"], 42)
+                task["_poolLease"] = True
+                self.transport.return_value = {"results": [POST, {**POST, "id": "11" if case == "verified" else "21"}],
+                                               "poolPage": "p1." + "b"*66}
+                self.run_lease(task)
+                self.transport.return_value = {"results": [{**POST, "id": "3"}]}
+                self.run_lease(self.take())
+                jobs.schedule(self.db)
+                self.assertIsNone(jobs.claim(self.db, lane="pool"))
+                result = self.db.execute("""SELECT j.state,p.cursor,p.pages FROM jobs j JOIN source_progress p
+                    ON p.scope='side:fxembed' WHERE j.job_id=%s""", (jid,)).fetchone()
+                self.assertEqual(result, {"state": "succeeded" if case == "verified" else "ready",
+                                          "cursor": "issuer-only", "pages": 11})
+
     def test_stalled_history_handoff_does_not_need_a_provider_wide_outage(self):
         for case in ("legacy", "expired", "mixed", "partial"):
             with self.subTest(case=case), self.db.transaction(force_rollback=True):
@@ -1895,6 +1955,38 @@ class PoolLane(TestCase):
                 self.assertEqual(self.db.execute("SELECT state FROM jobs WHERE dedupe_key='head'").fetchone()["state"],
                                  "ready")
                 self.assertIsNotNone(self.db.execute("SELECT FROM posts WHERE post_id='14'").fetchone())
+
+    def test_full_verified_replies_walk_can_replace_a_degraded_timer_with_no_replies_anchors(self):
+        # A prior media-only scan has no reply boundary. A certified end is
+        # stronger proof than asking the other reader to replay the whole walk.
+        for case in ("complete", "gap", "partial", "stale", "changed", "replay", "unconfirmed"):
+            with self.subTest(case=case), self.db.transaction(force_rollback=True):
+                self.recent_head("media", coverageCheck="media_only")
+                if case == "stale":
+                    self.db.execute("UPDATE users SET fx_profile_checked_at=NULL")
+                self.recent_page([20, 19, 18], "a")
+                self.recent_page([17, 16], "b", **({"partial": True} if case == "partial" else {}))
+                if case == "changed":
+                    self.db.execute("UPDATE targets SET head_ids=ARRAY['20']")
+                if case == "unconfirmed":
+                    self.db.execute("""UPDATE jobs SET payload=payload #- '{pool,restoreHead}'""")
+                if case == "gap":
+                    self.recent_page([], "c")
+                rows = [20, 19, 18] if case == "replay" else [15]
+                self.transport.return_value = {"results": [{**POST, "id": str(n)} for n in rows]}
+                self.run_lease(self.take())
+                task = self.db.execute("SELECT state,payload FROM jobs WHERE dedupe_key='head'").fetchone()
+                if case in ("complete", "gap"):
+                    self.assertEqual(task["state"], "succeeded")
+                    self.assertEqual(task["payload"]["pool"]["outcome"], "endpoint_exhausted")
+                    self.assertEqual(task["payload"]["listingHeads"]["media"], ["10", "11"])
+                    self.assertEqual(task["payload"]["listingHeads"]["replies"], ["20", "19", "18"])
+                    self.assertEqual(self.db.execute("SELECT head_ids FROM targets").fetchone()["head_ids"],
+                                     ["20", "19", "18"])
+                    self.assertIsNone(jobs.claim(self.db, lane="source"))
+                else:
+                    self.assertEqual(task["state"], "ready")
+                    self.assertIsNone(self.db.execute("SELECT FROM source_progress WHERE scope='head:fxembed'").fetchone())
 
     def test_scheduled_pool_recovers_richer_increment_without_replaying_official_media(self):
         # The latest official run fell back to media; its head is not a

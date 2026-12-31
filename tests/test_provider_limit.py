@@ -885,7 +885,7 @@ class ProviderLimit(TestCase):
         self.assertEqual(self.remaining(), 0)
         self.assertAlmostEqual(self.remaining("fxembed_mirror"), 65, delta=2)
         self.respond()
-        self.send("https://api.twitterapi.io")
+        sources.request_json("https://api.twitterapi.io/twitter/user/info", {"userName": "folio"}, {})
         self.assertEqual(self.gate.enter.call_count, 2)
 
 

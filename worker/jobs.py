@@ -36,6 +36,9 @@ from . import (
     public_sources,
     queue_metrics,
     queue_wakeup,
+    source_admission,
+    source_manager,
+    source_registry,
     source_schedule,
     reply_branches,
     reply_queue,
@@ -158,14 +161,7 @@ def claim(db, *, lane="all", allow_recovery=True, shared_claim=False, prefer_art
             SELECT job_id,job_type,lease_owner,payload,public_job_owner(payload) AS uid FROM jobs
             WHERE state='leased' AND lease_until>clock_timestamp()
               AND job_type IN ('status','timeline','window','poll_refresh')), """)
-        jobs += sql.SQL(""" AND NOT EXISTS (
-            SELECT FROM active busy WHERE busy.job_id<>jobs.job_id AND (
-                coalesce(busy.payload->>'handle',busy.payload->>'replyHandle')=
-                   coalesce(jobs.payload->>'handle',jobs.payload->>'replyHandle')
-                OR busy.payload->>'id'=jobs.payload->>'id'
-                OR busy.payload->>'scope'=jobs.payload->>'scope'
-                OR busy.uid=coalesce(jobs.payload->>'anchorUserId',jobs.payload->>'userId',
-                                    jobs.payload->>'checkpointOwner',public_job_owner(jobs.payload))))""")
+        jobs += reply_queue.owner_fence()
     # Expired-lease cleanup must not wait for a different lane's final commit.
     db.execute(
         sql.SQL("""WITH {}expired AS (
@@ -176,6 +172,7 @@ def claim(db, *, lane="all", allow_recovery=True, shared_claim=False, prefer_art
     )
     health_join = health_rank = sql.SQL("")
     provider = sql.SQL("jobs.payload->>'source'")
+    picked = returning = sql.SQL("")
     due = sql.SQL("((jobs.state='ready' AND run_after<=now()) OR (jobs.state='leased' AND lease_until<now()))")
     if lane in ("pool", "mirror"):
         history, health_join, health_rank, due, provider, extra = public_sources.alternate(lane)
@@ -184,24 +181,23 @@ def claim(db, *, lane="all", allow_recovery=True, shared_claim=False, prefer_art
         if pool_slots is not None:
             jobs += public_sources.timer_turn(lane)
     elif lane in ("source", "archive", "all"):
-        jobs += mirror_progress.AVAILABLE
+        catalogue, health_join, provider, extra = public_sources.primary_plan()
+        jobs += extra
         if share_timers:
             jobs += public_sources.timer_turn(lane)
-        if pool_client.enabled():
-            jobs += pool_transfer.available()
-        if secondary_origin():
-            provider = sql.SQL("CASE WHEN {} THEN 'fxembed_mirror' ELSE jobs.payload->>'source' END").format(
-                mirror_progress.PINNED
-            )
+        if source_admission.customized():
+            active += catalogue
+            picked = sql.SQL(",dispatch.provider AS chosen")
+            returning = sql.SQL(',c.chosen AS "_provider"')
         # Skip an entire failing list before the lease or attempts change.
         # A first page with no fixed route can still use a healthy alternative.
-        health_join = sql.SQL(""" LEFT JOIN timeline_health h ON h.source='official'
+        health_join += sql.SQL(""" LEFT JOIN timeline_health h ON h.source='official' AND ({})='fxembed'
             AND jobs.job_type='timeline' AND jobs.payload->>'source'='fxembed'
             AND h.route=jobs.payload->>'profileRoute'
             AND (h.retry_at IS NOT NULL OR h.last_failure>now()-interval '10 minutes')
             AND h.pagination=EXISTS (SELECT FROM source_progress sp
                 WHERE sp.scope=coalesce(jobs.payload->>'scope',jobs.job_id::text)||':fxembed'
-                AND sp.cursor IS NOT NULL)""")
+                AND sp.cursor IS NOT NULL)""").format(provider)
         # The I/O probe is fenced in route_health, but several readers can
         # win distinct jobs before the first one reaches that fence. Reserve
         # the recovering route with its real lease under the ownership lock.
@@ -254,6 +250,8 @@ def claim(db, *, lane="all", allow_recovery=True, shared_claim=False, prefer_art
         aging_rank += sql.SQL("""
             WHEN jobs.job_type='status' AND jobs.payload->'pool' ? 'next'
             AND jobs.run_after<=now()-interval '30 seconds' THEN least(priority,99)""")
+    if lane in ("pool", "mirror", "source", "archive", "all"):
+        health_rank = reply_queue.OWNER_RANK + health_rank
     eligible = sql.SQL("FROM jobs {} WHERE {} AND attempts<max_attempts AND {}").format(
         health_join, jobs, due
     )
@@ -276,19 +274,19 @@ def claim(db, *, lane="all", allow_recovery=True, shared_claim=False, prefer_art
         owner = sql.SQL("%s || '-' || j.job_id::text")
     else:
         candidate = sql.SQL("""candidate AS (
-            SELECT jobs.job_id {} ORDER BY {} FOR UPDATE OF jobs SKIP LOCKED LIMIT 1)""").format(eligible, order)
+            SELECT jobs.job_id{} {} ORDER BY {} FOR UPDATE OF jobs SKIP LOCKED LIMIT 1)""").format(picked, eligible, order)
     result = db.execute(
         sql.SQL("""WITH {}{}
         UPDATE jobs j SET state='leased',lease_token=lease_token+1,lease_until=now()+interval '15 minutes',
           payload=CASE WHEN j.payload ?| ARRAY['forceNext','timerTurn'] THEN j.payload-'forceNext'-'timerTurn' ELSE j.payload END,
           lease_owner={},attempts=attempts+CASE WHEN %s AND j.job_type='timeline' THEN 0 ELSE 1 END,updated_at=now()
-        FROM candidate c WHERE j.job_id=c.job_id RETURNING j.*""").format(
-            active, candidate, owner
+        FROM candidate c WHERE j.job_id=c.job_id RETURNING j.*{}""").format(
+            active, candidate, owner, returning
         ),
         ((lane + "-" if lane in ("mirror", "pool") else "") + uuid.uuid4().hex, lane in ("mirror", "pool")),
     )
     selected = result.fetchall() if pool_slots is not None else result.fetchone()
-    if lane == "pool" and not selected:
+    if lane == "pool" and not selected and source_registry.source("pool").permits("conversation"):
         expansion = reply_branches.claim(db)
         if expansion:
             return [expansion] if pool_slots is not None else expansion
@@ -717,6 +715,7 @@ def _pending_history(db, job, payload, uid, route, cursor):
              AND j.payload->>'source'='fxembed' AND j.payload->>'backlog'='true'
              AND coalesce(j.payload->>'anchorUserId',j.payload->>'userId')=%s
              AND j.payload->>'profileRoute'=%s AND s.cursor=%s
+             AND j.payload->>'readerIssuer' IS NOT DISTINCT FROM %s
              AND coalesce(j.payload->>'byHandle','false')=%s
              AND (j.payload->>'byHandle' IS DISTINCT FROM 'true' OR j.payload->>'handle'=%s)
            LIMIT 1""",
@@ -725,6 +724,7 @@ def _pending_history(db, job, payload, uid, route, cursor):
             uid,
             route,
             cursor,
+            source_manager.primary().issuer if source_manager.primary().peer else None,
             "true" if payload.get("byHandle") else "false",
             payload["handle"],
         ),
@@ -1103,6 +1103,30 @@ def remember_head(db, payload, route, events):
                (head, payload["handle"], head))
 
 
+def _save_anchor(db, j, p, uid, anchor_items):
+    target, pid = p["handle"], p["anchorPostId"]
+    guard(db)
+    fence(db, j)
+    if db.execute("SELECT 1 FROM exclusions WHERE post_id=%s", (pid,)).fetchone():
+        raise SourceError("Excluded account anchor", "anchor_mismatch")
+    # A policy change during the anchor lookup applies to this
+    # early checkpoint too, before the first timeline request.
+    current = db.execute(
+        """UPDATE targets SET user_id=%s WHERE handle=%s AND state<>'disabled'
+           AND (user_id IS NULL OR user_id=%s) RETURNING capture_policy""",
+        (uid, target, uid),
+    ).fetchone()
+    if not current:
+        raise SourceError("Account identity changed", "profile_mismatch")
+    ingest_page(
+        db,
+        {"posts": capture_plan.selected(anchor_items, current["capture_policy"])},
+        "fxembed",
+        endpoint="fxembed-profile-anchor",
+        profile_ids={uid},
+    )
+
+
 def collect_page(db, j, *, early_profile=False):
     profile = None
     p = j["payload"].copy()
@@ -1152,6 +1176,7 @@ def collect_page(db, j, *, early_profile=False):
         return
     target = p["id"] if mode == "status" else p["handle"]
     uid = p.get("userId")
+    resolved_identity = False
     verify_owner = False
     anchored = (
         mode == "timeline"
@@ -1180,27 +1205,9 @@ def collect_page(db, j, *, early_profile=False):
                     raise SourceError("Excluded account anchor", "anchor_mismatch")
                 uid, anchor_items = resolve_anchor(target, pid, uid)
                 p["anchorUserId"] = uid
+                resolved_identity = True
                 if early_profile:
-                    guard(db)
-                    fence(db, j)
-                    if db.execute("SELECT 1 FROM exclusions WHERE post_id=%s", (pid,)).fetchone():
-                        raise SourceError("Excluded account anchor", "anchor_mismatch")
-                    # A policy change during the anchor lookup applies to this
-                    # early checkpoint too, before the first timeline request.
-                    current = db.execute(
-                        """UPDATE targets SET user_id=%s WHERE handle=%s AND state<>'disabled'
-                           AND (user_id IS NULL OR user_id=%s) RETURNING capture_policy""",
-                        (uid, target, uid),
-                    ).fetchone()
-                    if not current:
-                        raise SourceError("Account identity changed", "profile_mismatch")
-                    ingest_page(
-                        db,
-                        {"posts": capture_plan.selected(anchor_items, current["capture_policy"])},
-                        "fxembed",
-                        endpoint="fxembed-profile-anchor",
-                        profile_ids={uid},
-                    )
+                    _save_anchor(db, j, p, uid, anchor_items)
                     checkpoint_identity(db, j, p)
                     anchor_items = []
         elif tracked:
@@ -1230,6 +1237,7 @@ def collect_page(db, j, *, early_profile=False):
                                 ) from error
                             raise
                         uid = profile["id"]
+                        resolved_identity = True
                         guard(db)
                         fence(db, j)
                         save_public_profile(db, target, profile)
@@ -1266,7 +1274,7 @@ def collect_page(db, j, *, early_profile=False):
                     and not getattr(exc, "pool_blocked", False)
                 )
                 p["byHandle"] = True
-        if uid and account_review.due(j, progress):
+        if uid and source_manager.primary().permits("profile") and account_review.due(j, progress):
             reviewing = j.get("last_error_code") in account_review.CODES or p.get("reviewParked")
             try:
                 profile = account_review.probe(db, target, uid)
@@ -1291,6 +1299,7 @@ def collect_page(db, j, *, early_profile=False):
             p.pop("refreshProfile", False) and uid and uid == p.get("userId")
             and p["source"] == "fxembed" and not progress.get("pages") and not progress.get("cursor")
             and not p.get("backlog") and not p.get("recoveryRoute") and not j.get("_poolLease")
+            and source_manager.primary().permits("profile")
             and db.execute(
                 """SELECT 1 FROM targets t LEFT JOIN users u ON u.user_id=t.user_id
                    WHERE t.handle=%s AND t.user_id=%s AND t.source='fxembed' AND t.state='syncing'
@@ -1318,8 +1327,36 @@ def collect_page(db, j, *, early_profile=False):
                 checkpoint_identity(db, j, p)
         if uid:
             target = "id:" + uid
-    # A disabled issuer's opaque cursor cannot be sent to the official endpoint.
+    # Initial identity and content can require different capabilities. Yield the
+    # same job without using a retry or losing first-capture priority.
+    node = source_manager.primary()
+    if mode == "timeline" and p["source"] == "fxembed" and anchored and uid:
+        operation = p.get("profileRoute") or (
+            "articles" if capture_plan.article_only(policy) else
+            "statuses" if policy.get("reply") is False else "replies"
+        )
+        if not node.permits(operation) and resolved_identity:
+            if anchor_items:
+                _save_anchor(db, j, p, uid, anchor_items)
+            db.execute("UPDATE jobs SET payload=%s WHERE job_id=%s", (Jsonb(p), j["job_id"]))
+            release(db, j, "ready", reset=True, keep_first=True, update_target=False)
+            return
+    # Never forward an opaque cursor across issuers, even if a deployment
+    # reuses a node ID. A removed issuer restarts only its own pagination.
     restart = mode == "status" and p["source"] == "fxembed" and p.get("mirrorCursor") and not secondary_origin()
+    if (p["source"] == "fxembed" and progress.get("cursor") and not j.get("_poolLease")
+            and not p.get("mirrorCursor") and p.get("readerIssuer") != (node.issuer if node.peer else None)):
+        operation = p.get("profileRoute") if mode == "timeline" else "conversation"
+        if any((n.issuer if n.peer else None) == p.get("readerIssuer")
+               and (not operation or n.permits(operation)) for n in source_registry.direct()):
+            raise SourceError("Original reader is unavailable", "profile_origin_invalid")
+        restart = True
+        if mode == "timeline":
+            # Change only the in-memory candidate. The old progress survives
+            # failure; archived posts, listing boundaries and date ranges stay.
+            progress = dict(progress, pages=0, cursor=None, seen=[])
+            for key in ("pageHistory", "emptyPages", "matchedAnchors", "priorHead", "awaitingHead", "readerIssuer"):
+                p.pop(key, None)
     request_cursor = None if restart else progress.get("cursor")
     conversation = (
         Conversation(
@@ -1352,7 +1389,9 @@ def collect_page(db, j, *, early_profile=False):
     failed = []
     try:
         if mode == "status" and p["source"] == "fxembed" and not policy.get("comments", True):
-            items, cursor = sources.single_public_status(target), None
+            items, cursor = sources.single_public_status(
+                target, secondary=(j.get("lease_owner") or "").startswith("mirror-")
+            ), None
         elif anchored or verify_owner:
             if capture_plan.article_only(policy) and not p.get("profileRoute"):
                 if not uid:
@@ -1362,7 +1401,7 @@ def collect_page(db, j, *, early_profile=False):
             review = coverage_review.prepare(db, j, p, progress, uid)
             items, cursor, route = anchored_page(
                 uid,
-                progress.get("cursor"),
+                request_cursor,
                 p.get("profileRoute"),
                 by_handle=p["handle"] if p.get("byHandle") else None,
                 expect_items=bool(p.get("reportedStatuses") or p.get("anchors")),
@@ -1551,13 +1590,18 @@ def collect_page(db, j, *, early_profile=False):
         _pending_history(db, j, p, uid, route, cursor)
         if anchored and cursor and not p.get("backlog") else None
     )
+    if not j.get("_poolLease"):
+        if node.peer and cursor and not (conversation and conversation.mirror):
+            p["readerIssuer"] = node.issuer
+        else:
+            p.pop("readerIssuer", None)
     if conversation:
         if conversation.mirror:
             p["mirror"] = {"state": "handoff", "added": 0}
             p["mirrorIssuer"] = digest([secondary_origin(), target, conversation.ranking])
         else:
             p.pop("mirrorIssuer", None)
-        if conversation.mirror or p.pop("mirrorCursor", None):
+        if conversation.mirror or p.pop("mirrorCursor", None) or node.peer or restart:
             p["mirrorCursor"] = conversation.mirror
             db.execute("UPDATE jobs SET payload=%s WHERE job_id=%s", (Jsonb(p), j["job_id"]))
         db.execute(
@@ -1867,7 +1911,7 @@ def _first_pool_listing(db, job, payload, uid, route, items, token, saved, previ
     permit = payload.get("publicHandoff") or {}
     if error and not (
         (permit.get("job") == job["job_id"] and permit.get("error") == error
-         and permit.get("failed") == provider_limit.OFFICIAL)
+         and source_registry.anonymous(permit.get("failed")))
         or (error == "http_429" and job["attempts"] > 0)
     ):
         return False
@@ -1908,6 +1952,7 @@ def _first_pool_listing(db, job, payload, uid, route, items, token, saved, previ
             and payload.get("anchors") and payload["anchors"] == heads.get(prior)
         )
         anchors = heads.get(route) if matched or restored else payload.get("anchors")
+        full_restore = restored and not anchors
         history = payload.get("pageHistory", [])
         witnessed = matched and len(history) == 1 and (
             pool_transfer.confirms_head(saved, uid, route, history[0])
@@ -1917,14 +1962,17 @@ def _first_pool_listing(db, job, payload, uid, route, items, token, saved, previ
             return False
         if (route not in ("replies", "statuses") or (route != prior and not restored)
                 or payload.get("userId") != uid or payload.get("anchorUserId") != uid
-                or not anchors or payload.get("listingHeads", {}).get(route) != anchors
+                or (not anchors and not full_restore) or heads.get(route) != anchors
                 or (payload.get("coverageCheck") and not (matched or restored))
                 or any(payload.get(k) for k in ("recoveryRoute", "coverageReview",
                                                  "coverageFollowup", "byHandle", "forceNext"))):
             return False
-        head_ids = anchors if witnessed else pool_transfer.recent_head(
-            previous, saved, items, token, anchors, matched=matched, terminal=terminal,
-        )
+        if full_restore:
+            head_ids = pool_transfer.restored_head(previous, saved, items, token, terminal)
+        else:
+            head_ids = anchors if witnessed else pool_transfer.recent_head(
+                previous, saved, items, token, anchors, matched=matched, terminal=terminal,
+            )
         gap = None
         if (not matched and not head_ids and previous.get("walkData") and saved.get("recentHead")
                 and saved.get("remaining") == previous.get("remaining") and saved["pages"] <= 6
@@ -1950,8 +1998,8 @@ def _first_pool_listing(db, job, payload, uid, route, items, token, saved, previ
         payload.update(profileRoute=route, headRoute=route, listedStatuses=True, anchors=[])
         payload["pool"] = {k: saved[k] for k in ("uid", "route", "paged", "pages", "added", "observed") if k in saved}
         payload["pool"]["listing"] = True
-        return _finish_pool_listing(db, job, payload, route, items, saved["pages"], state="recent_scan",
-                                    matched=matched)
+        state = "endpoint_exhausted" if full_restore else "recent_scan"
+        return _finish_pool_listing(db, job, payload, route, items, saved["pages"], state=state, matched=matched)
     if (route not in ("replies", "statuses", "media")
             or payload.get("recent") or payload.get("backlog") or payload.get("recoveryRoute")
             or (job["priority"] != FIRST_CAPTURE and not previous.get("primary"))):
@@ -2398,10 +2446,12 @@ def process(db, j, *, early_profile=False):
         return reply_branches.run(db, j, capture_replies)
     kind = j["job_type"]
     if kind == "poll_refresh":
-        polls.refresh(db, j)
+        with source_manager.select(j.get("_provider")):
+            polls.refresh(db, j)
         return
     if kind in ("timeline", "status", "window"):
-        collect_page(db, j, early_profile=early_profile)
+        with source_manager.select(j.get("_provider")):
+            collect_page(db, j, early_profile=early_profile)
         return
     if kind == "reading_export":
         with heartbeat(j):
@@ -2679,7 +2729,7 @@ def handle_failure(db, j, exc):
             return
     explicit_wait = getattr(exc, "retry_after", 0)
     delay = explicit_wait or min(3600, 15 * 2 ** min(j["attempts"], 8))
-    provider = getattr(exc, "provider", None) or j["payload"].get("source")
+    provider = source_manager.provider_for(j, exc)
     if (
         (status == 429 or getattr(exc, "retry_after", 0))
         and j["payload"].get("source")

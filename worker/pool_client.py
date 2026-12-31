@@ -11,10 +11,10 @@ import urllib3
 
 from .database import ROOT
 from .media import UpstreamError
-from .media_queue import pool_ceiling
+from . import source_registry
 from .source_policy import access_refused
 
-ORIGIN = "https://fxtw-pool.kjch.net"
+ORIGIN = source_registry.POOL_ORIGIN
 _PROFILE = r"/2/profile/(?:[A-Za-z0-9_]{1,15}|id:[1-9][0-9]{0,31})"
 _POST = r"/2/(conversation|status)/[1-9][0-9]{0,31}"
 _REFUSED = {
@@ -27,19 +27,16 @@ _REFUSED = {
 
 
 def articles_enabled():
-    return os.getenv("ARCHIVE_POOL_ARTICLES") == "1"
+    return source_registry.source("pool").permits("articles")
 
 
 def listing_allowed(route):
-    return route in ("replies", "statuses", "media") or (route == "articles" and articles_enabled())
+    return route in ("replies", "statuses", "media", "articles") and source_registry.source("pool").permits(route)
 
 
 def request_rpm():
     # The Worker additionally charges every internal upstream lookup.
-    rpm = os.getenv("ARCHIVE_POOL_RPM", "200")
-    if rpm == "auto":
-        return pool_ceiling().rpm
-    return int(rpm) if re.fullmatch(r"[1-9][0-9]{0,5}", rpm) else 200
+    return source_registry.source("pool").limits()[1]
 
 
 def valid_ticket(value):
@@ -147,6 +144,8 @@ def _secret(directory, name):
 
 def enabled():
     """Scheduler check only. Never open a service credential while polling."""
+    if not source_registry.source("pool").enabled:
+        return False
     configured = os.getenv("FXEMBED_POOL_ORIGIN")
     if configured is not None:
         return configured == ORIGIN
@@ -200,7 +199,8 @@ def _headers():
 def prepare(path, params):
     """Rebuild a small allowlisted query instead of forwarding anonymous options."""
     if (
-        params.get("cursor") is not None
+        not source_registry.source("pool").permits(source_registry.operation(path, params))
+        or params.get("cursor") is not None
         or "pool_page" in params
         or "poolPage" in params
     ):

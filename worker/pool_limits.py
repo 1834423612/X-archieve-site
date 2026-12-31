@@ -1,24 +1,8 @@
 """Public read routes shared by request admission, scheduler and dashboard."""
 
-from urllib.parse import urlsplit
+from .source_registry import OPERATIONS as ROUTES, POOL, operation as route_for
 
 from .source_schedule import TICKET_GRACE
-
-POOL = "fxembed_pool"
-ROUTES = frozenset(("profile", "status", "conversation", "statuses", "replies", "media", "articles"))
-
-
-def route_for(endpoint, params):
-    parts = urlsplit(endpoint).path.strip("/").split("/")
-    if parts[0] == "2":
-        parts = parts[1:]
-    if len(parts) == 2 and parts[0] in ("profile", "status", "conversation", "thread"):
-        return parts[0]
-    if len(parts) == 3 and parts[0] == "profile" and parts[2] in ("statuses", "media", "articles"):
-        if parts[2] == "statuses" and params.get("with_replies") == "true":
-            return "replies"
-        return parts[2]
-    return None
 
 
 def keys(route):

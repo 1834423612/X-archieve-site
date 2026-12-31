@@ -31,13 +31,13 @@ from .ingest import (
 )
 from .private_targets import list_targets, lookup
 from .quality import original_profile
+from . import source_registry, source_manager
 from .source_policy import rate_limited
 from .sources import convert
 
 STATE = ROOT / ".state" / "private-fx"
 FX = ROOT.parent / "FxEmbed"
-MINUTE, HOURLY, DAILY = 25, 1200, 3000
-INTERVAL = 60 / MINUTE
+
 LOCK = 735399442
 QUOTA_MESSAGE = "本期额度已用完，已保存进度并停止。"
 private_fx = Blueprint("private_fx", __name__, url_prefix="/api/private-fx")
@@ -197,6 +197,10 @@ def _payload(target, snapshot, action):
             data["listing"] = snapshot["listing"]
     elif capture_plan.article_only(target.get("capturePolicy", {})):
         data["listing"] = "articles"
+    elif not source_registry.source("private").permits("replies"):
+        from .private_routing import listings
+        variants = listings(target.get("capturePolicy", {}))
+        data["listing"] = snapshot["listing"] if snapshot.get("listing") in variants else variants[0]
     return data
 
 
@@ -433,7 +437,28 @@ def _archive(db, target, snap, payload, data, *, current_policy=None, manual=Non
     return result, uid, count, bool(snap["cursor"])
 
 
+def interval():
+    return source_registry.source("private").interval()
+
+
+def _reader(payload):
+    reader = source_registry.source("private")
+    operation = source_registry.personal_operation(payload)
+    if not reader.permits(operation):
+        raise Refused("当前个人来源未启用这项查询，未发送请求。")
+    return reader, operation
+
+
+def read_granted(seq, tag, payload):
+    """Only after the current actor, target, session and reservation were checked."""
+    if not seq or not tag:
+        raise Refused("尚未获得本次查询授权。")
+    reader, operation = _reader(payload)
+    return source_manager.run(reader, operation, lambda: launch(payload), scope="personal")
+
+
 def _budget(db, tag):
+    reader = source_registry.source("private")
     row = db.execute(
         """
         WITH t AS (SELECT clock_timestamp() AS n),
@@ -453,7 +478,7 @@ def _budget(db, tag):
           EXISTS(SELECT FROM private_fx_requests WHERE result='session' AND session_tag=%s) AS locked,
           (SELECT retry_at FROM provider_cooldowns WHERE provider='fxembed') AS provider
         FROM t""",
-        (MINUTE - 1, HOURLY - 1, DAILY - 1, tag),
+        (reader.rpm - 1, reader.hourly - 1, reader.daily - 1, tag),
     ).fetchone()
     now = row["n"]
     waits = []
@@ -462,7 +487,7 @@ def _budget(db, tag):
     if row["minute_edge"]:
         waits.append((row["minute_edge"] + timedelta(minutes=1), "quota"))
     if row["latest"]:
-        waits.append((row["latest"] + timedelta(seconds=INTERVAL), "interval"))
+        waits.append((row["latest"] + timedelta(seconds=reader.interval()), "interval"))
     for key, hours in (("hourly_edge", 1), ("daily_edge", 24)):
         if row[key]:
             waits.append((row[key] + timedelta(hours=hours), "quota"))
@@ -492,13 +517,13 @@ def _budget(db, tag):
     # allowance into an automatic restart when the pause expires.
     quota_at = max((d for d, why in waits if why == "quota" and d > now), default=None)
     return {
-        "enabled": bool(tag),
+        "enabled": bool(tag) and reader.enabled,
         "quotaAt": quota_at.isoformat() if quota_at else None,
-        "interval": INTERVAL,
-        "minuteLimit": MINUTE,
+        "interval": reader.interval(),
+        "minuteLimit": reader.rpm,
         "minuteUsed": row["minute"],
-        "hourlyLimit": HOURLY,
-        "limit": DAILY,
+        "hourlyLimit": reader.hourly,
+        "limit": reader.daily,
         "used": row["daily"],
         "hourlyUsed": row["hourly"],
         "blocked": block,
@@ -751,7 +776,7 @@ def _exclusive():
         try:
             fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            raise Refused("已有个人会话查询，请等待完成。", 429, math.ceil(INTERVAL)) from None
+            raise Refused("已有个人会话查询，请等待完成。", 429, math.ceil(interval())) from None
         yield
     finally:
         os.close(descriptor)
@@ -806,6 +831,7 @@ def authorize_page(db, data, *, auto=False, preview=False):
 
 
 def _charge(db, data, target, tag, payload, *, auto=False, preview=False):
+    _reader(payload)
     binding = None
     if payload["kind"] == "profile" and not payload["target"].startswith("id:"):
         name = payload["target"].lower()
@@ -845,9 +871,9 @@ def _charge(db, data, target, tag, payload, *, auto=False, preview=False):
     # The budget belongs to the session. A sleeping grant must not miss a
     # short exhausted window and silently restart when its retry becomes due.
     if not binding and (
-        info["minuteUsed"] + 1 >= MINUTE
-        or info["hourlyUsed"] + 1 >= HOURLY
-        or info["used"] + 1 >= DAILY
+        info["minuteUsed"] + 1 >= info["minuteLimit"]
+        or info["hourlyUsed"] + 1 >= info["hourlyLimit"]
+        or info["used"] + 1 >= info["limit"]
     ):
         until = _budget(db, tag)["quotaAt"]
         if until:
@@ -1026,7 +1052,7 @@ def _read_once(reserve, *, manual=None):
         with _exclusive():
             seq, target, tag, payload, actor_id = reserve()
             try:
-                response = launch(payload)
+                response = read_granted(seq, tag, payload)
             except Exception:
                 response = {"code": 502}
             return _finish(seq, target, tag, payload, response, actor_id=actor_id, manual=manual)

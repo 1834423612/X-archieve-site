@@ -2,7 +2,7 @@
 
 from psycopg.types.json import Jsonb
 
-from . import capture_plan, private_reposts
+from . import capture_plan, private_reposts, source_registry
 from . import private_fx as fx
 from .ingest import guard
 from .source_policy import (
@@ -167,7 +167,12 @@ def _select(db, jid, listing):
 
 
 def listings(policy):
-    return tuple(key for key in LISTINGS if capture_plan.listing_allowed(policy, ROUTE_FAMILY[key]))
+    source = source_registry.source("private")
+    allowed = tuple(key for key in LISTINGS if source.permits(ROUTE_FAMILY[key])
+                    and capture_plan.listing_allowed(policy, ROUTE_FAMILY[key]))
+    if not allowed:
+        raise fx.Refused("抓取设置与个人来源没有共同启用的列表，未发送请求。")
+    return allowed
 
 
 def align(db, run, policy):
@@ -248,10 +253,10 @@ def transition(db, run, *, accepted=False, complete=False, blank=False, retry_af
     if single or not check:
         routes = allowed
     elif ROUTE_FAMILY.get(fallback) == "statuses":
-        routes = REPLIES
+        routes = tuple(r for r in REPLIES if r in allowed)
     else:
         # Media and articles still leave text-only posts unaccounted for.
-        routes = WITH_POSTS
+        routes = tuple(r for r in WITH_POSTS if r in allowed)
     index = routes.index(current)
     dest = routes[index + 1] if index + 1 < len(routes) else None
     if complete:
@@ -261,7 +266,7 @@ def transition(db, run, *, accepted=False, complete=False, blank=False, retry_af
         if ROUTE_FAMILY[current] != "media":
             dest = None
     state = "waiting"
-    delay = fx.INTERVAL
+    delay = fx.interval()
     retries = 0
     recovery = run["recovery_round"]
     empty_rounds = run["empty_rounds"]
@@ -270,14 +275,14 @@ def transition(db, run, *, accepted=False, complete=False, blank=False, retry_af
     if blank:
         verified.add(ROUTE_FAMILY[current])
     required = {"replies"} if ROUTE_FAMILY.get(fallback) == "statuses" else {"replies", "statuses"}
-    if not single and REPLIES[0] not in allowed:
-        required = set()
+    if not single:
+        required &= {ROUTE_FAMILY[r] for r in allowed}
     if dest:
         message = f"下一步查询{LABELS[dest]}。"
     elif fallback and required <= verified:
-        dest, check, state, message = fallback, False, "done", PARTIAL_END if required else "文章抓取完成。"
+        dest, check, state, message = fallback, False, "done", PARTIAL_END if required else f"{LABELS[fallback]}抓取完成。"
     elif fallback:
-        dest, check, state = REPLIES[0], True, "retry"
+        dest, check, state = next(r for r in allowed if ROUTE_FAMILY[r] in required), True, "retry"
         gap = "本人回复" if ROUTE_FAMILY[fallback] == "statuses" else "普通帖子和本人回复"
         delay = RECOVERY_DELAYS[min(recovery, len(RECOVERY_DELAYS) - 1)]
         recovery += 1
@@ -307,7 +312,7 @@ def transition(db, run, *, accepted=False, complete=False, blank=False, retry_af
     if state not in ("failed", "done"):
         if retry_after:
             state = "retry"
-            delay = max(fx.INTERVAL, min(retry_after, 2147483647))
+            delay = max(fx.interval(), min(retry_after, 2147483647))
             message = "已保存进度，等待来源解除限流后继续补查。"
         quota = fx._budget(db, run["session_tag"])["quotaAt"]
         if quota:

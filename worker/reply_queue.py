@@ -64,6 +64,59 @@ def observe(db, job, uid, items):
         )
 
 
+# A single extra seat is loaned only to two independent automatic public
+# conversations. Identity changes, manual requests, other job kinds and equal
+# roots/scopes remain exclusive. The caller serializes this test and the lease.
+def _independent(alias):
+    return sql.SQL("""{a}.job_type='status' AND {a}.payload->>'source'='fxembed'
+        AND {a}.payload->'replyQueue'='true'::jsonb
+        AND {a}.payload->>'id' IS NOT NULL AND {a}.payload->>'scope' IS NOT NULL
+        AND NOT {a}.payload ?| ARRAY['mark','handle','replyRechecks','replyCheck','privateUid','loginRequired',
+            'requiresLogin','publicReview','publicHandoff','sourceRefused','forceNext','anchorUserId']
+        AND coalesce({a}.payload->>'checkpointOwner',{a}.payload->>'userId')={a}.payload->>'userId'""").format(
+        a=sql.Identifier(alias)
+    )
+
+
+def _public(alias):
+    # Point lookups only after a potential collision, never a hash of the archive.
+    return sql.SQL("""(SELECT true FROM public_reply_targets r WHERE r.post_id={a}.payload->>'id'
+        AND r.user_id={a}.payload->>'userId' AND r.handle={a}.payload->>'replyHandle' LIMIT 1)""").format(
+        a=sql.Identifier(alias)
+    )
+
+
+def owner_fence():
+    return sql.SQL(""" AND NOT EXISTS (
+        SELECT FROM active busy WHERE busy.job_id<>jobs.job_id AND (
+            busy.payload->>'id'=jobs.payload->>'id' OR busy.payload->>'scope'=jobs.payload->>'scope'
+            OR ((coalesce(busy.payload->>'handle',busy.payload->>'replyHandle')=
+                coalesce(jobs.payload->>'handle',jobs.payload->>'replyHandle')
+              OR busy.uid=coalesce(jobs.payload->>'anchorUserId',jobs.payload->>'userId',
+                                   jobs.payload->>'checkpointOwner',public_job_owner(jobs.payload)))
+              AND CASE WHEN {candidate} AND {active}
+                AND busy.uid=jobs.payload->>'userId'
+                AND busy.payload->>'replyHandle'=jobs.payload->>'replyHandle'
+                AND jobs.payload->>'id'<>busy.payload->>'id'
+                AND jobs.payload->>'scope'<>busy.payload->>'scope'
+              THEN (NOT EXISTS (SELECT FROM active other WHERE other.uid=busy.uid AND other.job_id<>busy.job_id)
+                AND NOT EXISTS (SELECT FROM jobs urgent
+                     WHERE urgent.state='ready' AND urgent.job_type IN ('status','timeline','window','poll_refresh')
+                       AND urgent.priority<jobs.priority AND urgent.run_after<=now() AND urgent.attempts<urgent.max_attempts
+                       AND (urgent.payload->>'handle'=jobs.payload->>'replyHandle'
+                            OR public_job_owner(urgent.payload)=busy.uid))
+                AND {candidate_public} AND {busy_public}) IS NOT TRUE
+              ELSE true END)))""").format(
+        candidate=_independent("jobs"), active=_independent("busy"),
+        candidate_public=_public("jobs"), busy_public=_public("busy"),
+    )
+
+
+# Equal-priority independent owners receive their first seat before a loan.
+OWNER_RANK = sql.SQL("""CASE WHEN jobs.job_type='status' AND jobs.payload ? 'replyQueue'
+    AND EXISTS (SELECT FROM active busy WHERE busy.uid=jobs.payload->>'userId') THEN 1 ELSE 0 END, """)
+
+
 def dispatch(db):
     """Admit one bounded wave of independent owners under the scheduler lock."""
     maximum = limit()
@@ -73,7 +126,7 @@ def dispatch(db):
     # Walk reply_candidates_pending in order. A join followed by a sort
     # evaluated the privacy checks for the whole backlog under the writer
     # lock. The correlated scalar subquery stops after the first match.
-    # Each author can have only one active lease. Prefer a new author before
+    # Each author normally owns one seat. Prefer a new author before
     # filling the bounded buffer with jobs that must all wait for each other.
     # Keep the ordered index scan, and never check one candidate twice.
     probe = sql.SQL("""

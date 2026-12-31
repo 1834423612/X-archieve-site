@@ -22,6 +22,12 @@ from worker.ingest import exclude
 ORIGIN = {"Origin": "http://localhost"}
 
 
+def personal_limit(daily):
+    node = {"id": "private", "daily": daily}
+    settings = fx.source_registry.validate({"version": 1, "sources": [node]})
+    return patch.object(fx.source_registry, "installed", return_value=settings)
+
+
 def site_admin(db, client):
     token = secrets.token_urlsafe(32)
     admin = db.execute(
@@ -447,7 +453,7 @@ class PrivateFxTest(TestCase):
 
     def test_quota_resume_preserves_repost_mode_and_cannot_transfer_routes(self):
         self.run_reposts(True)
-        with patch.object(fx, "DAILY", 1):
+        with personal_limit(1):
             runs.tick()
             self.assertEqual(self.summary()["targets"][0]["run"]["state"], "quota")
             refused = self.request("run", action="next", confirm=True, includeReposts=False)
@@ -456,7 +462,7 @@ class PrivateFxTest(TestCase):
         self.due()
         self.run_reposts(True)
         self.launch.return_value = {"code": 404, "reason": "route_not_found"}
-        with patch.object(fx, "DAILY", 2):
+        with personal_limit(2):
             runs.tick()
         self.launch.assert_called_with({
             "kind": "timeline", "target": "id:42", "cursor": "opaque", "includeReposts": True,

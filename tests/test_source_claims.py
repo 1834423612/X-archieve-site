@@ -1,0 +1,272 @@
+"""Real PostgreSQL leases, synthetic upstream. No credentials or external requests."""
+
+from contextlib import nullcontext
+from unittest import TestCase
+from unittest.mock import patch
+
+from test_source_manager import replica
+from test_timeline_archive import row
+from worker import jobs, public_sources, source_registry as registry, sources, provider_limit
+from worker.database import connect
+from worker.ingest import queue
+
+
+class SourceClaims(TestCase):
+    def setUp(self):
+        self.db = connect()
+        self.addCleanup(self.db.close)
+        self.addCleanup(self.db.rollback)
+        self.enterContext(patch.dict("os.environ", {
+            "FXEMBED_SECONDARY_ORIGIN": "", "FXEMBED_MIRROR_ENABLED": "1",
+            "FXEMBED_PROFILE_ORIGIN": "", "FXEMBED_POOL_ORIGIN": "",
+        }))
+        self.enterContext(patch.object(sources, "_pause_until", {}))
+        self.network = self.enterContext(patch.object(sources, "_request_json"))
+        self.enterContext(patch.object(sources, "pace"))
+
+    def use(self, *sources):
+        settings = registry.validate({"version": 1, "sources": list(sources)})
+        self.enterContext(patch.object(registry, "installed", return_value=settings))
+        return settings
+
+    def add(self, handle="folio", uid="87", **extra):
+        self.db.execute(
+            "INSERT INTO targets(handle,user_id,state,source) VALUES (%s,%s,'syncing','fxembed')",
+            (handle, uid),
+        )
+        queue(self.db, "timeline", handle, {"handle": handle, "scope": handle, "source": "fxembed", **extra})
+
+    def test_named_reader_is_visible_during_cooldown_only_for_matching_public_jobs(self):
+        self.use(replica("north", operations=["media"]), replica("east", operations=["media"]))
+        self.add(anchorUserId="87", profileRoute="media")
+        self.add("hidden", "88", profileRoute="media", privateUid="88")
+        self.add("part", "89", profileRoute="articles")
+        self.add("later", "90", profileRoute="media")
+        self.db.execute("UPDATE jobs SET run_after=now()+interval '1 hour' WHERE payload->>'handle'='later'")
+        self.db.execute("INSERT INTO provider_cooldowns VALUES ('fxembed',now()+interval '5 minutes')")
+        choices = self.db.execute(public_sources.ready_alternatives()).fetchall()
+        self.assertEqual(len(choices), 1)
+        self.assertEqual(choices[0]["provider"], registry.MIRROR)
+        job = jobs.claim(self.db, lane="source")
+        self.assertEqual(job["payload"]["handle"], "folio")
+        self.assertEqual(job["job_id"], choices[0]["job_id"])
+        self.assertFalse(self.db.execute(public_sources.ready_alternatives()).fetchall())
+
+    def test_no_conversation_reader_or_pool_only_soft_wait_is_not_open(self):
+        from worker import public_recovery
+        from psycopg import sql
+
+        def open_for_work():
+            return self.db.execute(sql.SQL("SELECT {} IS NULL AS free").format(
+                public_recovery.conversation_wait(),
+            )).fetchone()["free"]
+
+        self.use({"id": "official", "enabled": False})
+        self.assertFalse(open_for_work())
+        with patch("worker.pool_client.enabled", return_value=True):
+            self.assertTrue(open_for_work())
+            self.db.execute("INSERT INTO provider_cooldowns VALUES ('fxembed_pool:pace:conversation',now()+interval '1 minute')")
+            self.assertFalse(open_for_work())
+            self.use({"id": "official", "enabled": False}, replica("north", operations=["conversation"]))
+            self.assertTrue(open_for_work())
+
+    def test_preview_many_failed_nodes_has_a_single_bounded_budget(self):
+        settings = self.use(*[replica(f"node{i}") for i in range(16)])
+        attempts = []
+
+        def read(provider):
+            from worker import source_manager
+            attempts.append(source_manager.primary().id)
+            raise ConnectionResetError()
+
+        with self.assertRaises(ConnectionResetError):
+            public_sources.read_head([n.provider for n in settings.values() if n.peer], read)
+        self.assertEqual(len(set(attempts)), 3)
+        self.assertEqual(len(attempts), 3)
+
+    def test_pool_filter_before_lease_and_in_dashboard_and_release_disabled_ticket(self):
+        self.use({"id": "pool", "operations": ["profile"]})
+        self.add(anchorUserId="87", profileRoute="media", pool={
+            "uid": "87", "route": "media", "next": "p1." + "a"*70, "holdUntil": 4000000000,
+        })
+        with patch("worker.pool_client.enabled", return_value=True):
+            self.assertIsNone(jobs.claim(self.db, lane="pool"))
+            self.assertFalse(self.db.execute(public_sources.ready_alternatives()).fetchall())
+            self.assertIsNotNone(jobs.claim(self.db, lane="source"))
+
+    def test_no_enabled_reader_for_a_route_does_not_burn_an_attempt(self):
+        self.use({"id": "official", "operations": ["profile"]}, replica("north", operations=["articles"]))
+        self.add(anchorUserId="87", profileRoute="replies")
+        self.assertIsNone(jobs.claim(self.db, lane="source"))
+        self.assertEqual(self.db.execute("SELECT attempts,state FROM jobs").fetchone(),
+                         {"attempts": 0, "state": "ready"})
+        with self.assertRaises(sources.SourceError):
+            public_sources.available(self.db, "replies")
+
+    def test_full_replica_supports_initial_read_and_issuer_bound_timeline(self):
+        self.use({"id": "official", "enabled": False}, replica("north"))
+        self.add(uid=None)
+        self.network.side_effect = [
+            {"user": {"id": "87", "screen_name": "folio", "statuses": 15}},
+            {"results": [row("100")], "cursor": {"bottom": "private-to-north"}},
+            {"results": [row("99")]},
+        ]
+        first = jobs.claim(self.db, lane="source")
+        jobs.process(self.db, first)
+        self.assertEqual([c.args[0] for c in self.network.call_args_list], [
+            "https://north.example.org/2/profile/folio", "https://north.example.org/2/profile/id:87/statuses",
+        ])
+        self.use(replica("west"), replica("north"))
+        self.db.execute("UPDATE jobs SET run_after=now()")
+        second = jobs.claim(self.db, lane="source")
+        jobs.process(self.db, second)
+        self.assertEqual(self.network.call_args.args[0], "https://north.example.org/2/profile/id:87/statuses")
+        self.assertEqual(self.network.call_args.args[1].get("cursor"), "private-to-north")
+        self.assertEqual(self.db.execute("SELECT count(*) n FROM posts").fetchone()["n"], 2)
+
+    def test_name_lookup_can_yield_to_a_different_reader_without_retrying_profile(self):
+        self.use({"id": "official", "enabled": False}, replica("lookup", operations=["profile"]),
+                 replica("lists", operations=["replies"]))
+        self.add(uid=None, userId=None)
+        self.db.execute("UPDATE jobs SET priority=%s", (jobs.FIRST_CAPTURE,))
+        self.network.side_effect = [
+            {"user": {"id": "87", "screen_name": "folio", "statuses": 15}},
+            {"results": [row("100")]},
+        ]
+        jobs.process(self.db, jobs.claim(self.db, lane="source"))
+        self.assertEqual(self.network.call_count, 1)
+        job = self.db.execute("""SELECT state,priority,attempts,run_after<=now() AS due,
+                                       payload->>'anchorUserId' AS uid FROM jobs WHERE dedupe_key='folio'""").fetchone()
+        self.assertEqual(job, {"state": "ready", "priority": jobs.FIRST_CAPTURE, "attempts": 0,
+                               "due": True, "uid": "87"})
+        jobs.process(self.db, jobs.claim(self.db, lane="source"))
+        self.assertEqual([c.args[0] for c in self.network.call_args_list], [
+            "https://lookup.example.org/2/profile/folio", "https://lists.example.org/2/profile/id:87/statuses",
+        ])
+        self.assertTrue(self.network.call_args.args[1].get("with_replies") == "true")
+
+    def test_disabled_peer_falls_back_to_a_fresh_head_without_poisoning_page_history(self):
+        self.use({"id": "official", "enabled": False}, replica("north"))
+        self.add(anchorUserId="87", profileRoute="statuses")
+        self.network.return_value = {"results": [row("100")], "cursor": {"bottom": "own-token"}}
+        jobs.process(self.db, jobs.claim(self.db, lane="source"))
+        self.use()
+        self.db.execute("UPDATE jobs SET run_after=now()")
+        self.network.return_value = {"results": [row("100")], "cursor": {"bottom": "official"}}
+        jobs.process(self.db, jobs.claim(self.db, lane="source"))
+        self.assertIsNone(self.network.call_args.args[1].get("cursor"))
+        self.assertEqual(self.db.execute("SELECT cursor,pages FROM source_progress").fetchone(),
+                         {"cursor": "official", "pages": 1})
+        self.db.execute("UPDATE jobs SET run_after=now()")
+        self.network.return_value = {"results": [row("99")]}
+        jobs.process(self.db, jobs.claim(self.db, lane="source"))
+        self.assertEqual(self.network.call_args.args[1].get("cursor"), "official")
+        self.assertEqual(self.db.execute("SELECT count(*) n FROM posts").fetchone()["n"], 2)
+
+    def test_hot_issuer_stays_pinned_until_it_reopens_even_if_other_nodes_idle(self):
+        self.use({"id": "official", "enabled": False}, replica("north"))
+        self.add(anchorUserId="87", profileRoute="statuses")
+        self.network.return_value = {"results": [row("100")], "cursor": {"bottom": "own-token"}}
+        jobs.process(self.db, jobs.claim(self.db, lane="source"))
+        self.use(replica("north"), replica("south"))
+        self.db.execute("UPDATE jobs SET run_after=now()")
+        self.db.execute("INSERT INTO provider_cooldowns VALUES ('fxembed_node:north',now()+interval '2 minutes')")
+        self.assertIsNone(jobs.claim(self.db, lane="source"))
+        self.assertEqual(self.network.call_count, 1)
+        self.db.execute("DELETE FROM provider_cooldowns")
+        self.assertEqual(jobs.claim(self.db, lane="source")["_provider"], "fxembed_node:north")
+
+    def test_anonymous_handoff_is_symmetric_single_use_and_never_ignores_a_real_wait(self):
+        from worker.media import UpstreamError
+        for provider in ("fxembed", "fxembed_node:north"):
+            for case in ("outage", "reset", "hold", "refusal", "cursor"):
+                with self.subTest(provider=provider, case=case), self.db.transaction(force_rollback=True):
+                    self.use(replica("north", operations=["statuses"]))
+                    self.add(anchorUserId="87", profileRoute="statuses")
+                    first = jobs.claim(self.db, lane="source")
+                    first["_provider"] = provider
+                    error = ConnectionResetError() if case == "reset" else UpstreamError(503, 45 if case == "hold" else 0)
+                    if case == "refusal":
+                        error.pool_blocked = True
+                    if case == "cursor":
+                        self.db.execute("""INSERT INTO source_progress(scope,cursor,state)
+                            VALUES ('folio:fxembed','pinned','in_progress')""")
+                    jobs.handle_failure(self.db, first, error)
+                    second = jobs.claim(self.db, lane="source")
+                    if case in ("outage", "reset"):
+                        self.assertIsNotNone(second)
+                        self.assertEqual({provider, second["_provider"]}, {"fxembed", "fxembed_node:north"})
+                        self.assertEqual(first["job_id"], second["job_id"])
+                        jobs.handle_failure(self.db, second, UpstreamError(503))
+                        # A media sweep is independent work, it must not mask a
+                        # second handoff of the failed listing in either direction.
+                        self.db.execute("""UPDATE jobs SET run_after=now()+interval '1 hour'
+                                           WHERE starts_with(dedupe_key,'folio:sweep:')""")
+                        self.assertIsNone(jobs.claim(self.db, lane="source"))
+                        self.assertTrue(self.db.execute("""SELECT run_after>now() AS held FROM jobs
+                                           WHERE job_id=%s""", (first["job_id"],)).fetchone()["held"])
+                    else:
+                        self.assertIsNone(second)
+
+    def test_held_named_reader_cannot_be_chosen_for_the_early_turn(self):
+        self.use(replica("north"))
+        self.add(anchorUserId="87", profileRoute="statuses")
+        task = jobs.claim(self.db, lane="source")
+        task["_provider"] = "fxembed"
+        jobs.handle_failure(self.db, task, ConnectionResetError())
+        self.db.execute("INSERT INTO provider_cooldowns VALUES ('fxembed_node:north',now()+interval '1 minute')")
+        self.assertIsNone(jobs.claim(self.db, lane="source"))
+
+    def test_new_scheduling_never_duplicates_a_job_with_multiple_matching_replicas(self):
+        self.use(*(replica("region" + str(i)) for i in range(12)))
+        self.add(anchorUserId="87", profileRoute="statuses")
+        self.assertEqual(jobs.claim(self.db, lane="source")["attempts"], 1)
+        self.assertIsNone(jobs.claim(self.db, lane="source"))
+        self.assertEqual(self.db.execute("SELECT count(*) n FROM jobs").fetchone()["n"], 1)
+
+    def test_disabled_issuer_never_sends_its_cursor_to_replacement_with_same_id(self):
+        self.use({"id": "official", "enabled": False}, replica("north"))
+        self.add(anchorUserId="87", profileRoute="statuses")
+        self.network.return_value = {"results": [row("100")], "cursor": {"bottom": "own-token"}}
+        jobs.process(self.db, jobs.claim(self.db, lane="source"))
+        self.use({**replica("north"), "origin": "https://different.example.org"})
+        self.db.execute("UPDATE jobs SET run_after=now()")
+        replacement = jobs.claim(self.db, lane="source")
+        self.assertIsNotNone(replacement)
+        self.network.return_value = {"results": [row("100")]}
+        jobs.process(self.db, replacement)
+        self.assertIsNone(self.network.call_args.args[1].get("cursor"))
+        self.assertTrue(self.network.call_args_list[0].args[0].startswith("https://north."))
+
+    def test_direct_balancing_honors_node_only_wait_and_never_forwards_the_old_cookie(self):
+        self.use({"id": "official", "enabled": False}, replica("north"), replica("south"))
+        self.assertEqual(set(public_sources.providers("profile")), {"fxembed_node:north", "fxembed_node:south"})
+        self.enterContext(patch.object(provider_limit, "connect", return_value=nullcontext(self.db)))
+        self.enterContext(provider_limit.monitor())
+        def response(endpoint, params, headers, attempt):
+            if endpoint.startswith("https://north."):
+                attempt.headers(429, {"Retry-After": "123"})
+                raise sources.UpstreamError(429, 123)
+            attempt.headers(200, {})
+            return {"user": {"id": "87", "screen_name": "folio"}}
+        self.network.side_effect = response
+        with self.assertRaises(sources.UpstreamError):
+            public_sources.read_head(["fxembed_node:north"], lambda _: sources.public_profile("folio"))
+        self.assertEqual(public_sources.available(self.db, "profile"), ["fxembed_node:south"])
+        self.assertEqual(public_sources.read_head(["fxembed_node:south"],
+                                                  lambda _: sources.refresh_profile("folio", None))["id"], "87")
+        self.assertEqual([c.args[2] for c in self.network.call_args_list], [{}, {}])
+        self.assertTrue(self.network.call_args.args[0].startswith("https://south."))
+        self.add(anchorUserId="87", profileRoute="statuses")
+        self.network.side_effect = None
+        self.network.return_value = {"results": [row("100")]}
+        jobs.process(self.db, jobs.claim(self.db, lane="source"))
+        self.assertTrue(self.network.call_args.args[0].startswith("https://south."))
+
+    def test_legacy_mirror_only_claims_its_enabled_operations(self):
+        self.use({"id": "mirror", "operations": ["media"]})
+        self.enterContext(patch.dict("os.environ", FXEMBED_SECONDARY_ORIGIN="https://mirror.example.org"))
+        self.add(anchorUserId="87", profileRoute="statuses")
+        self.assertIsNone(jobs.claim(self.db, lane="mirror"))
+        self.db.execute("""UPDATE jobs SET payload=payload||'{"profileRoute":"media"}'""")
+        self.assertIsNotNone(jobs.claim(self.db, lane="mirror"))

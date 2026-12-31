@@ -1,0 +1,168 @@
+"""PostgreSQL queue stress test, isolated fixtures only. Run scripts/test --queue."""
+
+import json
+import os
+import re
+import socket
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
+from math import ceil
+from threading import Barrier
+from time import perf_counter
+from unittest.mock import patch
+
+from worker import database, jobs, source_registry
+
+
+def check(test, message):
+    if not test:
+        raise RuntimeError(message)
+
+
+def open_db():
+    db = database.connect()
+    if not (re.fullmatch("xarchive_test_[0-9]+_[0-9]+", db.info.dbname)
+            and db.info.host == str(database.ROOT / ".runtime/socket")
+            and db.info.port == 55432 and os.getenv("ARCHIVE_STORAGE") == "local"):
+        db.close()
+        raise RuntimeError("Only for a fresh local scripts/test database")
+    db.execute("SET statement_timeout='12s'")
+    db.execute("SET idle_in_transaction_session_timeout='20s'")
+    db.commit()
+    return db
+
+
+def timed(reader):
+    start = perf_counter()
+    result = reader()
+    return result, round((perf_counter() - start) * 1000, 2)
+
+
+def report(label, times, **info):
+    ordered = sorted(times)
+    print(json.dumps(dict(scenario=label, n=len(times),
+                          p50_ms=ordered[(len(times)-1)//2], p95_ms=ordered[ceil(len(times)*0.95)-1],
+                          max_ms=ordered[-1], **info)), flush=True)
+
+
+def seed(db, prefix, count, owners=None):
+    db.execute("""INSERT INTO jobs (job_type,dedupe_key,payload)
+        SELECT 'status', %s||i::text, jsonb_build_object('source','fxembed','scope',%s||i::text,
+                    'id',(10000000+i)::text,'userId',(i %% %s + 1)::text)
+        FROM generate_series(1,%s) i""", (prefix, prefix, owners or count, count))
+    db.commit()
+
+
+def finish(db):
+    db.execute("""UPDATE jobs SET state='succeeded',lease_until=NULL,lease_owner=NULL
+                  WHERE state IN ('ready','leased')""")
+    db.commit()
+
+
+def claim(db, lane="source", slots=None):
+    with db.transaction():
+        return jobs.claim(db, lane=lane, pool_slots=slots, shared_claim=True)
+
+
+def simultaneous(label, workers, *, mixed=False, expect=None):
+    gate = Barrier(workers, timeout=15)
+
+    def try_once(slot):
+        lane = "pool" if mixed and slot % 3 == 0 else "source"
+        with open_db() as db:
+            gate.wait()
+            return timed(lambda: claim(db, lane))
+
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        results = list(executor.map(try_once, range(workers)))
+    items = [job for job, _ in results if job]
+    check(len({j["job_id"] for j in items}) == len(items), "Duplicate job")
+    check(len({j["payload"]["userId"] for j in items}) == len(items), "Duplicate owner")
+    check(len(items) == (workers if expect is None else expect), f"Lost slot in {label}: {len(items)}")
+    report(label, [ms for _, ms in results], leased=len(items))
+
+
+def consume(db, prefix, count, samples=4, slots=None):
+    seed(db, prefix, count)
+    times = []
+    for _ in range(samples):
+        result, elapsed = timed(lambda: claim(db, "pool" if slots else "source", slots))
+        check(len(result) == slots if slots else bool(result), "Missing job")
+        times.append(elapsed)
+    report(prefix, times, ready=count, slots=slots or 1)
+    finish(db)
+
+
+def run():
+    with ExitStack() as stack:
+        db = stack.enter_context(open_db())
+        check(not db.execute("SELECT FROM site_users LIMIT 1").fetchone()
+              and not db.execute("SELECT FROM jobs LIMIT 1").fetchone(), "Nonempty database")
+        stack.enter_context(patch.object(socket, "getaddrinfo", side_effect=AssertionError("External DNS")))
+        stack.enter_context(patch.object(jobs.pool_client, "enabled", return_value=True))
+        stack.enter_context(patch.dict(os.environ, FXEMBED_SECONDARY_ORIGIN="", FXEMBED_MIRROR_ENABLED="1"))
+        db.execute("""INSERT INTO jobs (job_type,dedupe_key,state,payload)
+            SELECT 'status','done-'||i::text,'succeeded',jsonb_build_object(
+                     'source','fxembed','scope','old-'||i::text,'id',i::text,'userId',(i%1000+1)::text)
+            FROM generate_series(1,60000) i""")
+        db.execute("ANALYZE jobs")
+        db.commit()
+        for lane in ("source", "pool"):
+            report("idle-" + lane, [timed(lambda: claim(db, lane))[1] for _ in range(10)], completed=60000)
+        seed(db, "lone", 1)
+        simultaneous("single", 8, mixed=True, expect=1)
+        finish(db)
+        consume(db, "steady", 48, samples=10)
+        consume(db, "batch", 96, slots=8)
+        seed(db, "burst", 256)
+        simultaneous("mixed", 24, mixed=True)
+        finish(db)
+        seed(db, "same", 96, owners=3)
+        simultaneous("three-owners", 16, mixed=True, expect=3)
+        finish(db)
+        consume(db, "surge", 2000)
+        consume(db, "surge-batch", 2000, slots=8)
+        settings = source_registry.validate({"version": 1, "sources": [
+            {"id": f"test{i}", "driver": "fxembed", "origin": f"https://test{i}.example.org"}
+            for i in range(8)
+        ]})
+        with patch.object(source_registry, "installed", return_value=settings):
+            consume(db, "custom-eight", 256)
+            consume(db, "custom-surge", 2000)
+
+        # An uncommitted worker vanishes, then a committed worker dies. The
+        # stale token must never overwrite the next claimant's progress.
+        seed(db, "crash", 1)
+        with ExitStack() as crash:
+            vanished = open_db()
+            crash.callback(vanished.close)
+            orphan = jobs.claim(vanished, lane="source", shared_claim=True)
+        stale = claim(db)
+        check(stale["job_id"] == orphan["job_id"], "Lost rollback")
+        db.execute("UPDATE jobs SET lease_until=now()-interval '1 minute' WHERE job_id=%s", (stale["job_id"],))
+        db.commit()
+        new = claim(db)
+        check(new["lease_token"] > stale["lease_token"], "Stale lease")
+        try:
+            with db.transaction():
+                jobs.release(db, stale, "succeeded")
+        except jobs.LostLease:
+            pass
+        else:
+            raise RuntimeError("Stale result committed")
+        jobs.release(db, new, "succeeded")
+        db.commit()
+        seed(db, "locked", 2)
+        with open_db() as blocker:
+            locked = blocker.execute("""SELECT job_id FROM jobs WHERE state='ready'
+                        ORDER BY job_id LIMIT 1 FOR UPDATE""").fetchone()
+            chosen, elapsed = timed(lambda: claim(db))
+            check(chosen and chosen["job_id"] != locked["job_id"], "Blocked on a busy row")
+        check(claim(db)["job_id"] == locked["job_id"], "Lost locked work")
+        finish(db)
+        check(not db.execute("SELECT FROM jobs WHERE state<>'succeeded' LIMIT 1").fetchone(), "Run unfinished")
+        report("rollback-expiry-skip-locked", [elapsed])
+
+
+if __name__ == "__main__":
+    run()

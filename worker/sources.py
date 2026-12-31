@@ -17,7 +17,7 @@ from urllib.parse import urlencode, urlsplit
 import urllib3
 
 from . import (
-    media_queue,
+    source_manager,
     polls,
     pool_client,
     pool_limits,
@@ -25,7 +25,7 @@ from . import (
     queue_metrics,
     route_health,
     source_diagnostics,
-    source_schedule,
+    source_registry,
 )
 from .cf_limits import daily_wait
 from .evidence import is_recommendation, sanitize
@@ -33,16 +33,9 @@ from .fx_profile import biography
 from .ingest import digest, handle, identifier, normalize
 from .media import UpstreamError
 from .quality import best_video, original_photo, original_profile
+from .source_manager import SourceError
 from .source_policy import access_refused, can_switch, status_routes, timeline_routes
 
-
-class SourceError(ValueError):
-    def __init__(self, message, code="source_unavailable", *, retryable=False, issue=None):
-        super().__init__(message)
-        self.code = code
-        self.retryable = retryable
-        # Diagnostics only. Retry, access checks and handoff use the original code.
-        self.issue = issue
 
 
 def can_try_alternative(exc):
@@ -103,15 +96,13 @@ PARSE_ERRORS = (ValueError, TypeError, KeyError, AttributeError, OverflowError, 
 _next_request = {}
 _pace_lock = threading.Lock()
 _host_locks = {}
-_dispatch_locks = {}
-_dispatch_state = threading.local()
 _client = ContextVar("public_api_pool", default=None)
 _pause_until = {}
 _attempt = ContextVar("public_provider_attempt", default=None)
 _pool_mode = ContextVar("public_pool_mode", default="optional")
 _pool_recorder = ContextVar("public_pool_recorder", default=None)
 _POOL_SPENT = object()
-OFFICIAL = "https://api.fxtwitter.com"
+OFFICIAL = source_registry.OFFICIAL_ORIGIN
 
 
 @contextmanager
@@ -150,7 +141,8 @@ def track_pool_attempts(callback):
 @contextmanager
 def _public_origin(origin):
     """Carry quota and issuer through validation of a successful HTTP body."""
-    attempt = provider_limit.Request(origin == OFFICIAL, pool=origin == pool_client.ORIGIN)
+    attempt = provider_limit.Request(origin == OFFICIAL, pool=origin == pool_client.ORIGIN,
+                                     node=source_registry.by_origin(origin))
     token = _attempt.set(attempt)
     ok = False
     try:
@@ -171,40 +163,27 @@ def _public_origin(origin):
         queue_metrics.finished(attempt, ok)
 
 
-def secondary_origin():
-    if os.getenv("FXEMBED_MIRROR_ENABLED", "1") != "1":
-        return None
-    origin = os.getenv("FXEMBED_SECONDARY_ORIGIN", "").rstrip("/")
-    if not origin or origin == OFFICIAL:
-        return None
-    if origin == pool_client.ORIGIN or not re.fullmatch(r"https://[a-z0-9-]+(?:\.[a-z0-9-]+)+", origin):
-        raise SourceError("Invalid secondary public origin", "profile_origin_invalid")
-    return origin
+def secondary_origin(route=None, *, fallback=False):
+    try:
+        options = source_registry.mirrors(route, fallback=fallback)
+    except source_registry.ConfigError:
+        raise SourceError("Invalid secondary public origin", "profile_origin_invalid") from None
+    return options[0].origin if options else None
 
 
 def profile_mirror_origin():
-    # Legacy deployments configured the profile-only fallback separately.
-    if os.getenv("FXEMBED_MIRROR_ENABLED", "1") != "1":
-        return None
-    return secondary_origin() or os.getenv("FXEMBED_PROFILE_ORIGIN", "").rstrip("/") or None
+    return secondary_origin("profile", fallback=True)
 
 
 def public_interval(official):
     """A configured rate is a ceiling, never a target or a concurrency grant."""
-    base = source_schedule.page_interval()
-    if not official:
-        return max(1, int(os.getenv("ARCHIVE_MIRROR_INTERVAL", str(base))))
-    rpm = os.getenv("ARCHIVE_FXEMBED_RPM", "")
-    if not rpm.isdecimal() or len(rpm) > 6 or not int(rpm):
-        return base
-    # FxEmbed v2 publishes 1,000 requests/minute/IP, shared across all lanes.
-    return 60 / min(1000, int(rpm))
+    return source_registry.source("official" if official else "mirror").interval()
 
 
 @contextmanager
 def public_client():
     # Public queue only. No cookies, account sessions, uploads or media.
-    with urllib3.PoolManager(timeout=urllib3.Timeout(connect=10, read=35)) as pool:
+    with source_manager.http_client() as pool:
         token = _client.set(pool)
         try:
             yield
@@ -217,6 +196,8 @@ def pace(endpoint):
     pool = endpoint.startswith(pool_client.ORIGIN + "/")
     official = endpoint.startswith(OFFICIAL + "/")
     provider = provider_limit.POOL if pool else provider_limit.OFFICIAL if official else provider_limit.MIRROR
+    if not pool and not official and (node := source_registry.by_origin("https://" + host)):
+        provider = node.provider
     with _pace_lock:
         gate = _host_locks.setdefault(host, threading.Lock())
     # A waiting fallback must not block the independent host.
@@ -236,7 +217,7 @@ def pace(endpoint):
                 if _next_request.get(host, 0) > deadline:
                     deadline = _next_request[host]
                     continue
-                interval = 60 / pool_client.request_rpm() if pool else public_interval(official)
+                interval = source_manager.interval(endpoint) or public_interval(official)
                 now = time.monotonic()
                 _next_request[host] = now + max(interval, provider_limit.recovery_interval(provider, now))
                 return
@@ -379,32 +360,15 @@ def _check_conversation_access(endpoint, data):
 
 
 def request_json(endpoint, params, headers):
-    pool = endpoint.startswith(pool_client.ORIGIN + "/")
-    official = endpoint.startswith(OFFICIAL + "/")
-    host = urlsplit(endpoint).hostname
-    # Load after dev configuration. Primary, preview and fallback reads all
-    # share one admission limit per origin, including during slow responses.
-    limit = media_queue.pool_workers() if pool else media_queue.source_workers() if official else 0
-    key = (host, limit)
-    with _pace_lock:
-        if key not in _dispatch_locks:
-            _dispatch_locks[key] = threading.BoundedSemaphore(limit) if limit else threading.RLock()
-        gate = _dispatch_locks[key]
-    # Synchronous callbacks on the same thread cannot wait on their own
-    # permit. Recheck official cooldowns even when reusing that permit.
-    if pool and getattr(_dispatch_state, "pool", False):
-        raise SourceError("Nested pool request", "pool_scope")
-    if official and getattr(_dispatch_state, "official", False):
-        return _dispatch(endpoint, params, headers)
-    with gate:
-        if not (pool or official):
-            return _dispatch(endpoint, params, headers)
-        name = "pool" if pool else "official"
-        setattr(_dispatch_state, name, True)
-        try:
-            return _dispatch(endpoint, params, headers)
-        finally:
-            setattr(_dispatch_state, name, False)
+    try:
+        return source_manager.read_http(endpoint, params, headers, lambda: _dispatch(endpoint, params, headers))
+    except source_manager.Busy:
+        # Capacity is a local wait, not a remote rate limit. Do not charge a
+        # retry or poison the health of an otherwise available service.
+        provider = (provider_limit.POOL if endpoint.startswith(pool_client.ORIGIN + "/")
+                    else provider_limit.OFFICIAL if endpoint.startswith(OFFICIAL + "/")
+                    else provider_limit.MIRROR)
+        raise provider_limit.Waiting(datetime.now(UTC) + timedelta(seconds=1), provider, shared=True) from None
 
 
 def _dispatch(endpoint, params, headers):
@@ -414,13 +378,11 @@ def _dispatch(endpoint, params, headers):
     if _pool_mode.get() == "primary" and not pool:
         raise SourceError("Unexpected pool request", "pool_scope")
     pace(endpoint)
-    if not pool and not official:
-        mirror = profile_mirror_origin()
-        if not (mirror and endpoint.startswith(mirror + "/")):
-            return _request_json(endpoint, params, headers)
+    if endpoint.startswith(source_registry.PAID_ORIGIN + "/"):
+        return _request_json(endpoint, params, headers)
     attempt = _attempt.get()
     if attempt is None or attempt.official != official or pool != (attempt.provider == provider_limit.POOL):
-        attempt = provider_limit.Request(official, pool=pool)
+        attempt = provider_limit.Request(official, pool=pool, node=source_registry.by_origin("https://" + urlsplit(endpoint).netloc))
     if pool:
         attempt.route = pool_limits.route_for(endpoint, params)
     # Library callers outside the queue have no database transaction or lease.
@@ -484,7 +446,7 @@ def _request_json(endpoint, params, headers, attempt=None):
     client = (
         nullcontext(existing)
         if existing
-        else urllib3.PoolManager(timeout=urllib3.Timeout(connect=10, read=35))
+        else source_manager.http_client()
     )
     with client as pool:
         started = time.perf_counter()
@@ -886,10 +848,10 @@ def _read_profile(origin, name, expected=None, *, by_handle=False):
     return _parse_profile(body, path, name, expected)
 
 
-@_public_origin(OFFICIAL)
 def refresh_profile(name, uid):
     """One official read. Only an unbound target may start with a handle lookup."""
-    return _read_profile(OFFICIAL, handle(name), identifier(uid) if uid is not None else None)
+    with _public_origin(source_manager.primary().origin):
+        return _read_profile(source_manager.primary().origin, handle(name), identifier(uid) if uid is not None else None)
 
 
 def check_bound_profile(name, uid):
@@ -900,8 +862,8 @@ def check_bound_profile(name, uid):
     # IDs supplied by the two responses count, never a requested or hinted ID.
     for by_handle in (False, True):
         try:
-            with _public_origin(OFFICIAL):
-                return _read_profile(OFFICIAL, name, uid, by_handle=by_handle)
+            with _public_origin(source_manager.primary().origin):
+                return _read_profile(source_manager.primary().origin, name, uid, by_handle=by_handle)
         except SourceError as exc:
             if exc.code != "profile_unconfirmed" or getattr(exc, "retry_after", 0):
                 raise
@@ -963,14 +925,14 @@ def _parse_profile(body, path, name, expected=None):
     }
 
 
-@_public_origin(OFFICIAL)
 def _verify_suspension(name, uid, *, reported=False):
     # Anonymous handle responses sometimes label an active account suspended.
     # A numeric lookup must confirm the same UID and handle before binding.
     if not uid:
         raise SourceError("Unconfirmed account status", "profile_unconfirmed")
     try:
-        return _read_profile(OFFICIAL, name, uid)
+        with _public_origin(source_manager.primary().origin):
+            return _read_profile(source_manager.primary().origin, name, uid)
     except SourceError as exc:
         if exc.code != "profile_unconfirmed":
             raise
@@ -997,7 +959,7 @@ def public_profile(name, *, secondary_only=False, official_only=False, prior_uid
         with _public_origin(pool_client.ORIGIN):
             path = "/2/profile/" + name
             return _parse_profile(_read_pool(path, {}), path, name, prior_uid)
-    primary = OFFICIAL
+    primary = source_manager.primary().origin
     mirror = profile_mirror_origin()
     origins = [primary]
     if mirror and mirror != primary and not official_only:
@@ -1005,7 +967,7 @@ def public_profile(name, *, secondary_only=False, official_only=False, prior_uid
             raise SourceError("Invalid configured profile origin", "profile_origin_invalid")
         origins.append(mirror)
     if secondary_only:
-        origins = [secondary_origin()]
+        origins = [secondary_origin("profile")]
         if not origins[0]:
             raise SourceError("Secondary disabled", "profile_origin_invalid")
     primary_failure = None
@@ -1078,7 +1040,7 @@ def resolve_account(source, name):
         if not key:
             raise SourceError("TwitterAPI.io key missing")
         body = request_json(
-            "https://api.twitterapi.io/twitter/user/info",
+            source_registry.PAID_ORIGIN + "/twitter/user/info",
             {"userName": name},
             {"X-API-Key": key},
         )
@@ -1089,9 +1051,9 @@ def resolve_account(source, name):
 def single_public_status(target, *, secondary=False):
     """Read only the requested post and its quote, without conversation pagination."""
     identifier(target)
-    origin = pool_client.ORIGIN if _pool_mode.get() == "primary" else OFFICIAL
+    origin = pool_client.ORIGIN if _pool_mode.get() == "primary" else source_manager.primary().origin
     if secondary:
-        origin = secondary_origin()
+        origin = secondary_origin("status")
         if not origin:
             raise SourceError("Secondary disabled", "profile_origin_invalid")
     with _public_origin(origin):
@@ -1249,7 +1211,9 @@ def public_status(target, cursor, conversation):
     if isinstance(cursor, pool_client.PoolPage) or pool_client.valid_ticket(cursor):
         raise SourceError("Unexpected pool ticket", "invalid_cursor")
     routes = status_routes()
-    mirror = secondary_origin()
+    direct = source_manager.primary()
+    primary = direct.origin
+    mirror = secondary_origin("conversation")
     if cursor and conversation.mirror and not mirror:
         raise SourceError("Original origin disabled", "mirror_disabled")
     if cursor or conversation.ranking == "recency":
@@ -1264,19 +1228,24 @@ def public_status(target, cursor, conversation):
     # cursor, timeout or refusal is not a second observation of the post.
     missed = {}
     for index, (name, path, key) in enumerate(routes):
-        origins = (OFFICIAL, mirror) if mirror else (OFFICIAL,)
+        origins = (primary, mirror) if mirror else (primary,)
         if cursor:
-            origins = (mirror if conversation.mirror else OFFICIAL,)
+            origins = (mirror if conversation.mirror else primary,)
         elif pool_missing and index == 0:
-            origins = (OFFICIAL,)
+            origins = (primary,)
         elif conversation.single_source:
-            origins = (mirror if mirror and conversation.prefer_mirror else OFFICIAL,)
+            origins = (mirror if mirror and conversation.prefer_mirror else primary,)
         elif index == 0 and mirror and conversation.prefer_mirror:
-            origins = (mirror, OFFICIAL)
+            origins = (mirror, primary)
         params = (
             {"ranking_mode": conversation.ranking, "cursor": cursor} if name == routes[0][0] else {}
         )
         for origin in origins:
+            operation = source_registry.operation("/" + path + target, params)
+            if origin == primary and not direct.permits(operation):
+                continue
+            if origin == mirror and not source_registry.source("mirror").permits(operation):
+                continue
             # Reserve one attempt per remaining family before repeating a
             # less informative route on the other host.
             if remaining <= len(routes) - index - 1:
@@ -1286,7 +1255,7 @@ def public_status(target, cursor, conversation):
                 with _public_origin(origin):
                     data, items = _status_request(origin, path, key, target, params)
             except provider_limit.Waiting:
-                if origin == OFFICIAL or cursor or origin == origins[0]:
+                if origin == primary or cursor or origin == origins[0]:
                     raise
                 # A blocked optional mirror neither spent a call nor invalidated
                 # the primary error. Keep trying the remaining official routes.
@@ -1295,7 +1264,7 @@ def public_status(target, cursor, conversation):
                 remaining += 1
                 continue
             except (UpstreamError, SourceError, OSError, urllib3.exceptions.HTTPError) as exc:
-                if origin != OFFICIAL and origin != origins[0] and getattr(exc, "waiting", False):
+                if origin != primary and origin != origins[0] and getattr(exc, "waiting", False):
                     mirror = None
                     pool_candidate = None
                     remaining += 1
@@ -1314,7 +1283,7 @@ def public_status(target, cursor, conversation):
                     # Do not let an anonymous mirror permanently mark a post
                     # deleted when the official service is down.
                     if (
-                        origin != OFFICIAL
+                        origin != primary
                         and not getattr(exc, "retry_after", 0)
                         and isinstance(exc, SourceError)
                         and exc.code in ("post_deleted", "post_suspended", "post_unavailable")
@@ -1336,13 +1305,13 @@ def public_status(target, cursor, conversation):
                 ):
                     # Both independent anonymous hosts agree. Preserve the
                     # official response regardless of the order of the reads.
-                    raise exc if origin == OFFICIAL else failure
+                    raise exc if origin == primary else failure
                 failure = exc
                 if getattr(exc, "pool_blocked", False):
                     pool_candidate = False
                 elif (
                     pool_candidate is None
-                    and pool_client.available(exc, verify_missing=verify_missing and origin == OFFICIAL)
+                    and pool_client.available(exc, verify_missing=verify_missing and origin == primary)
                     and name in ("fxembed-v2-conversation", "fxembed-v2-status")
                 ):
                     pool_candidate = (exc, name, path, key, params)
@@ -1473,7 +1442,7 @@ def resolve_anchor(name, pid, pinned_id=None):
 
 def anchored_page(uid, cursor, route, *, by_handle=None, expect_items=False, review=None, posts_first=False):
     """Each listing owns its cursor. Switch only on an unavailable first page."""
-    candidates = (route,) if route else timeline_routes()
+    candidates = tuple(r for r in ((route,) if route else timeline_routes()) if source_manager.primary().permits(r))
     if posts_first and not route and not cursor:
         # A different listing can fill an unavailable head, never a cursor.
         candidates = tuple(sorted(candidates, key=lambda name: name != "statuses"))
@@ -1726,7 +1695,7 @@ def fetch_page(
         if profile not in (*timeline_routes(), "articles"):
             raise SourceError("Invalid public listing", "profile_origin_invalid")
         path = f"profile/{target}/" + ("statuses" if profile == "replies" else profile)
-        origin = secondary_origin() if secondary else OFFICIAL
+        origin = secondary_origin(profile) if secondary else source_manager.primary().origin
         if not origin or (secondary and cursor and not isinstance(cursor, MirrorPage)):
             raise SourceError("Incompatible timeline origin", "profile_origin_invalid")
         if isinstance(cursor, MirrorPage):
@@ -1799,7 +1768,7 @@ def fetch_page(
             else:
                 params["userName"] = target
             endpoint = "user/last_tweets"
-        data = request_json("https://api.twitterapi.io/twitter/" + endpoint, params, {"X-API-Key": key})
+        data = request_json(source_registry.PAID_ORIGIN + "/twitter/" + endpoint, params, {"X-API-Key": key})
         if data.get("status") in ("error", "failed"):
             raise SourceError("Provider reported an error")
         payload = data.get("data", {}) if mode == "timeline" else data

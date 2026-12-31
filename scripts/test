@@ -17,6 +17,10 @@ export ARCHIVE_INTENT_DIR="$PWD/.runtime/$test_name/transfers"
 export ARCHIVE_MEDIA_ROOT="$PWD/.runtime/$test_name/media"
 export ARCHIVE_JOURNAL_DIR="$PWD/.runtime/$test_name/journal"
 .venv/bin/python -m worker.database
+if [[ "${1:-}" == --queue ]]; then
+  PYTHONPATH=. .venv/bin/python tests/benchmark_queue.py
+  exit
+fi
 if [[ "${1:-}" == --readers ]]; then
   PYTHONPATH=. .venv/bin/python tests/benchmark_readers.py
   exit

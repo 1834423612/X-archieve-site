@@ -55,7 +55,7 @@ def load_dev_ingest(root):
 
 def snapshot(root):
     stamps = {}
-    for pattern in ("worker/*.py", "db/*.sql", ".state/fx-pool/enabled", ".state/fx-pool/capacity.json", ".env"):
+    for pattern in ("worker/*.py", "db/*.sql", ".state/fx-pool/enabled", ".state/fx-pool/capacity.json", ".state/sources.json", ".env"):
         for file in root.glob(pattern):
             with suppress(FileNotFoundError):
                 info = file.stat()

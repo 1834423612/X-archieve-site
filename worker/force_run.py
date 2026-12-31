@@ -11,6 +11,7 @@ from . import (
     pool_client,
     private_targets,
     public_sources,
+    source_registry,
     retry_scope,
 )
 from .ingest import guard
@@ -233,7 +234,7 @@ def force_run(db, data):
     # Recheck only promoted candidates which appeared blocked. The promotion
     # can reset their retry state or create a fresh job with a different ID.
     waiting = {row["actual_id"] for row in promoted if row["waiting"]}
-    if waiting and (pool_client.enabled() or secondary_origin()):
+    if waiting and (pool_client.enabled() or secondary_origin() or source_registry.peers()):
         readers = db.execute(
             sql.SQL("SELECT job_id FROM ({}) available WHERE job_id=ANY(%s::bigint[])").format(
                 public_sources.ready_alternatives()
