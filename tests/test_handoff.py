@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 from psycopg import sql
 
-from worker import handoff, jobs, mirror_progress, provider_limit, route_health
+from worker import handoff, jobs, provider_limit, public_sources, route_health
 from worker.database import connect
 from worker.ingest import queue
 from worker.media import UpstreamError
@@ -40,8 +40,7 @@ class PublicHandoff(TestCase):
         joins = sql.SQL("")
         due = sql.SQL("jobs.state='ready' AND jobs.run_after<=now()")
         if lane == "mirror":
-            joins = mirror_progress.JOINS
-            due = sql.SQL("TRUE") + mirror_progress.ELIGIBLE
+            _, joins, _, due, _, _ = public_sources.alternate(lane)
         query = sql.SQL("SELECT jobs.job_id FROM jobs {} WHERE {}").format(
             joins, handoff.eligible(lane, due)
         )

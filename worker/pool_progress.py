@@ -126,7 +126,7 @@ RECENT += sql.SQL("""recovering AS MATERIALIZED (
 # and target holds are applied by the shared claim query before leasing.
 # Uncorrelated membership checks let PostgreSQL hash the denied IDs and
 # handles once. A first lookup can have only a handle, or just a post ID.
-ELIGIBLE = sql.SQL(" AND " + pool_limits.CLAIM) + sql.SQL(""" AND (jobs.state='ready' OR jobs.lease_until<now())
+_ELIGIBLE = sql.SQL(""" AND (jobs.state='ready' OR jobs.lease_until<now())
     -- Prune finished pool walks before joining recent history or looking
     -- up authors. They cannot turn back into first-page candidates.
     AND ((subject.saved ? 'paged') IS NOT TRUE OR subject.saved ? 'next')
@@ -140,12 +140,12 @@ ELIGIBLE = sql.SQL(" AND " + pool_limits.CLAIM) + sql.SQL(""" AND (jobs.state='r
     -- the standby ticket parked until the original checkpoint changes.
     AND ((subject.saved ? 'matchedOverlap') IS NOT TRUE OR pc.cursor IS NULL OR pc.pages<>1
          OR (jobs.payload->'matchedAnchors'='true'::jsonb) IS NOT TRUE)
-    AND coalesce(""" + pool_limits.ticket_due("jobs") + """<=extract(epoch FROM now()),true)
+    AND coalesce({ticket_due}<=extract(epoch FROM now()),true)
     AND NOT coalesce(
         jobs.payload->'publicHandoff'->>'job'=jobs.job_id::text
         AND jobs.payload->'publicHandoff'->>'lease'=jobs.lease_token::text
         AND jobs.payload->'publicHandoff'->'failed'='null'::jsonb, false)
-    AND (jobs.run_after<=now() OR """ + pool_limits.handoff_ready("jobs") + """)
+    AND (jobs.run_after<=now() OR {handoff_ready})
     -- Do not start a second walk on a healthy listing. Continue a genuine
     -- handoff, or wake its parked ticket if the owner can no longer advance.
     -- Neither a first-page failure on another route nor an ordinary page
@@ -155,8 +155,8 @@ ELIGIBLE = sql.SQL(" AND " + pool_limits.CLAIM) + sql.SQL(""" AND (jobs.state='r
          OR (pc.cursor IS NULL AND (subject.route<>'articles' OR coalesce(pc.pages,0)=0))
          OR jobs.last_error_code IS NOT NULL AND jobs.last_error_code<>'page_budget'
          OR jobs.state='leased'
-         OR EXISTS (SELECT FROM provider_cooldowns WHERE provider='fxembed' AND retry_at>now())
-         OR EXISTS (SELECT FROM timeline_health h WHERE h.source='official'
+         OR EXISTS (SELECT FROM provider_cooldowns WHERE provider={issuer} AND retry_at>now())
+         OR EXISTS (SELECT FROM timeline_health h WHERE h.source={series}
                     AND h.route=subject.route AND h.pagination AND h.retry_at>now())
          OR (jobs.run_after<now()-interval '15 minutes' AND pc.updated_at<now()-interval '15 minutes'))
     AND CASE
@@ -186,15 +186,15 @@ ELIGIBLE = sql.SQL(" AND " + pool_limits.CLAIM) + sql.SQL(""" AND (jobs.state='r
             OR (pc.cursor IS NOT NULL AND pc.endpoint='fxembed-v2-conversation'
                 AND NOT coalesce(subject.saved ? 'paged',false)
                 AND (EXISTS (SELECT FROM provider_cooldowns
-                             WHERE provider='fxembed' AND retry_at>now())
-                     OR jobs.last_error_code ~ '^http_5[0-9]{2}$'
+                             WHERE provider={issuer} AND retry_at>now())
+                     OR jobs.last_error_code ~ '^http_5[0-9]{{2}}$'
                      OR jobs.last_error_code IN ('http_408','http_429','ReadTimeoutError','TimeoutError','ConnectTimeoutError',
                          'ConnectionResetError','ConnectionError','NewConnectionError','NameResolutionError',
                          'ProtocolError','URLError')
                      OR (jobs.state='leased' AND jobs.lease_until<now())))
         WHEN subject.stage='listing' AND subject.saved ? 'listing' THEN
             -- One transition probe for a recent successful pool head on a stalled anonymous job.
-            jobs.last_error_code ~ '^http_5[0-9]{2}$' AND jobs.updated_at>now()-interval '15 minutes'
+            jobs.last_error_code ~ '^http_5[0-9]{{2}}$' AND jobs.updated_at>now()-interval '15 minutes'
             AND subject.saved->'listing'='true'::jsonb AND subject.saved ? 'added'
             AND NOT subject.saved ? 'paged' AND (subject.route=ANY(recent.paged_tabs)) IS NOT TRUE
         WHEN subject.stage='listing' THEN
@@ -211,10 +211,10 @@ ELIGIBLE = sql.SQL(" AND " + pool_limits.CLAIM) + sql.SQL(""" AND (jobs.state='r
     AND (jobs.payload->>'checkpointOwner' IS NULL OR jobs.payload->>'checkpointOwner'=subject.uid)
     AND (
         (jobs.job_type='timeline' AND pt.source='fxembed' AND pt.state IN ('syncing','waiting','ready')
-         AND pt.handle ~ '^[a-z0-9_]{1,15}$'
+         AND pt.handle ~ '^[a-z0-9_]{{1,15}}$'
          AND ((pt.user_id IS NULL AND recent.did_profile IS NOT TRUE)
-              OR pt.user_id ~ '^[1-9][0-9]{0,31}$'))
-        OR (jobs.job_type='status' AND jobs.payload->>'id' ~ '^[1-9][0-9]{0,31}$'
+              OR pt.user_id ~ '^[1-9][0-9]{{0,31}}$'))
+        OR (jobs.job_type='status' AND jobs.payload->>'id' ~ '^[1-9][0-9]{{0,31}}$'
          AND coalesce(jobs.payload->>'ranking','likes') IN ('likes','recency')
          AND jobs.payload->>'mirrorCursor' IS DISTINCT FROM 'true'
          AND NOT jobs.payload ?| ARRAY['cursor','mirrorIssuer','sourceRefused']
@@ -235,9 +235,13 @@ ELIGIBLE = sql.SQL(" AND " + pool_limits.CLAIM) + sql.SQL(""" AND (jobs.state='r
     )""")
 
 def eligible():
+    conditions = sql.SQL(" AND " + pool_limits.CLAIM) + _ELIGIBLE.format(
+        ticket_due=sql.SQL(pool_limits.ticket_due("jobs")), handoff_ready=sql.SQL(pool_limits.handoff_ready("jobs")),
+        issuer=source_admission.issuer_key(), series=source_admission.issuer_key(series=True),
+    )
     if not articles_enabled():
-        return ELIGIBLE + sql.SQL(" AND subject.route<>'articles'")
-    return ELIGIBLE + sql.SQL(""" AND (subject.route<>'articles' OR
+        return conditions + sql.SQL(" AND subject.route<>'articles'")
+    return conditions + sql.SQL(""" AND (subject.route<>'articles' OR
         (subject.stage='listing' AND coalesce(pt.capture_policy->'article',pt.capture_policy->'original') IS DISTINCT FROM 'false'::jsonb))""")
 
 

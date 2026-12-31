@@ -12,7 +12,7 @@ from . import (
     private_targets,
     public_sources,
     retry_scope,
-    source_registry,
+    source_admission,
 )
 from .ingest import guard
 from .sources import secondary_origin
@@ -66,8 +66,8 @@ _DUE = sql.SQL("""
             OR (jobs.last_error_code IS NOT DISTINCT FROM 'http_429' AND jobs.run_after>now())
             OR EXISTS (SELECT FROM provider_cooldowns WHERE retry_at>now()
                 AND provider=CASE WHEN {mirror_enabled} AND jobs.job_type='status' AND sp.cursor IS NOT NULL
-                       AND jobs.payload->>'mirrorCursor'='true' THEN 'fxembed_mirror' ELSE 'fxembed' END)
-            OR EXISTS (SELECT FROM timeline_health h WHERE h.source='official' AND h.retry_at>now()
+                       AND jobs.payload->>'mirrorCursor'='true' THEN 'fxembed_mirror' ELSE {issuer} END)
+            OR EXISTS (SELECT FROM timeline_health h WHERE h.source={series} AND h.retry_at>now()
                 AND jobs.job_type='timeline' AND h.route=jobs.payload->>'profileRoute'
                 AND h.pagination=(sp.cursor IS NOT NULL))) AS waiting
     FROM jobs
@@ -210,7 +210,8 @@ def force_run(db, data):
             promoted.extend(
                 db.execute(
                     _PROMOTE.format(
-                        due=_DUE.format(stage=stage, mirror_enabled=mirror_enabled),
+                        due=_DUE.format(stage=stage, mirror_enabled=mirror_enabled,
+                                        issuer=source_admission.issuer_key(), series=source_admission.issuer_key(series=True)),
                         retry_payload=retry_scope.retry_payload(sql.SQL("j.payload")),
                     ),
                     args,
@@ -231,13 +232,15 @@ def force_run(db, data):
             "http_410": "来源已移除此内容，本站保留原有快照。",
         }.get(matched[0]["last_error_code"])
         return {"error": reason or "目标或权限已变化，或已有相同任务排队。请刷新后核对。"}
-    # Recheck only promoted candidates which appeared blocked. The promotion
-    # can reset their retry state or create a fresh job with a different ID.
-    waiting = {row["actual_id"] for row in promoted if row["waiting"]}
-    if waiting and (pool_client.enabled() or secondary_origin() or source_registry.peers()):
+    # A promotion can create a fresh ID or change the required operation.
+    # With a custom catalogue, even an unpinned head may have only one
+    # capable reader. Re-evaluate the actual promoted IDs in one query.
+    custom = bool(source_admission.customized())
+    waiting = {row["actual_id"] for row in promoted if custom or row["waiting"]}
+    if waiting and (custom or pool_client.enabled() or secondary_origin()):
         readers = db.execute(
             sql.SQL("SELECT job_id FROM ({}) available WHERE job_id=ANY(%s::bigint[])").format(
-                public_sources.ready_alternatives()
+                public_sources.ready_alternatives(include_direct=custom)
             ),
             (list(waiting),),
         )

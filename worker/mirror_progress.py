@@ -26,16 +26,16 @@ PINNED = sql.SQL("""(jobs.job_type='status' AND jobs.payload->>'source'='fxembed
 AVAILABLE = sql.SQL(""" AND (NOT EXISTS (SELECT FROM public_target_holds WHERE retry_at>now())
     OR public_hold_until(jobs.payload) IS NULL)""")
 
-JOINS = sql.SQL(""" LEFT JOIN targets mt ON jobs.job_type='timeline' AND mt.handle=jobs.payload->>'handle'
+JOINS_TEMPLATE = sql.SQL(""" LEFT JOIN targets mt ON jobs.job_type='timeline' AND mt.handle=jobs.payload->>'handle'
     LEFT JOIN source_progress cp ON cp.scope=coalesce(jobs.payload->>'scope',jobs.job_id::text)||':fxembed'
     CROSS JOIN LATERAL (SELECT CASE WHEN jobs.payload->>'profileRoute' IN ('media','articles')
         THEN jobs.payload->>'profileRoute' ELSE 'statuses' END AS variant) list
     LEFT JOIN public_mirror_progress mp ON mp.user_id=mt.user_id AND mp.route=list.variant
     CROSS JOIN LATERAL (SELECT (mp.page IS NOT NULL AND mp.checked_at>now()-interval '24 hours') AS paging,
-         EXISTS (SELECT FROM timeline_health h WHERE h.source='official'
+         EXISTS (SELECT FROM timeline_health h WHERE h.source={series}
                 AND h.route=jobs.payload->>'profileRoute' AND h.pagination=(cp.cursor IS NOT NULL)
                 AND h.retry_at>now())
-         OR EXISTS (SELECT FROM provider_cooldowns WHERE provider='fxembed' AND retry_at>now())
+         OR EXISTS (SELECT FROM provider_cooldowns WHERE provider={issuer} AND retry_at>now())
          OR (jobs.run_after>now() AND jobs.last_error_code IS NOT NULL) AS blocked) avail""")
 
 # Don't convert a primary's local 5xx backoff into a wait for a different

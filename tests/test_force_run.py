@@ -68,6 +68,43 @@ class ForceRunTests(TestCase):
         jobs.fence(self.db, task)
         self.assertEqual(self.db.execute("SELECT count(*) AS n FROM jobs").fetchone()["n"], 35)
 
+    def test_force_run_reports_the_actual_checkpoint_issuer_gate(self):
+        from test_source_manager import replica
+
+        from worker import source_registry
+
+        catalogue = source_registry.validate({"version": 1, "sources": [replica("north")]})
+        self.enterContext(patch.dict("os.environ", FXEMBED_MIRROR_ENABLED="1"))
+        self.enterContext(patch.object(source_registry, "installed", return_value=catalogue))
+        peer = catalogue["north"]
+        for held in (peer.series, "official"):
+            with self.subTest(held=held), self.db.transaction(force_rollback=True):
+                self.seed("book", handle="folio", anchorUserId="7", progress="in_progress",
+                          cursor="held", readerIssuer=peer.issuer, profileRoute="replies", error="http_500")
+                self.db.execute("""INSERT INTO timeline_health(source,route,pagination,retry_at)
+                    VALUES (%s,'replies',true,now()+interval '5 minutes')""", (held,))
+                self.assertEqual(self.request("retry"), {"queued": 1, "waiting": int(held == peer.series), "skipped": 0})
+                self.assertEqual(jobs.claim(self.db, lane="source") is None, held == peer.series)
+
+    def test_new_manual_head_only_waits_when_its_configured_capability_is_cold(self):
+        from test_source_manager import replica
+
+        from worker import source_registry
+
+        settings = source_registry.validate({"version": 1, "sources": [
+            {"id": "official", "operations": ["profile"]}, replica("north", operations=["replies"])
+        ]})
+        self.enterContext(patch.dict("os.environ", FXEMBED_MIRROR_ENABLED="1"))
+        self.enterContext(patch.object(source_registry, "installed", return_value=settings))
+        for held in (settings["north"].series, "official"):
+            with self.subTest(held=held), self.db.transaction(force_rollback=True):
+                self.seed("book", handle="folio", anchorUserId="7", error="http_500")
+                self.db.execute("""INSERT INTO timeline_health(source,route,pagination,retry_at)
+                    VALUES (%s,'replies',false,now()+interval '5 minutes')""", (held,))
+                waiting = held == settings["north"].series
+                self.assertEqual(self.request("retry"), {"queued": 1, "waiting": int(waiting), "skipped": 0})
+                self.assertEqual(jobs.claim(self.db, lane="source") is None, waiting)
+
     def test_limit_and_explicit_wait_survive_promotion(self):
         self.seed("11", error="http_429")
         self.seed("12", error="http_500")

@@ -2,7 +2,7 @@
 
 from psycopg import sql
 
-from . import pool_client, pool_limits, public_sources
+from . import pool_client, pool_limits, public_sources, source_admission
 from .ingest import FIRST_CAPTURE, guard
 from .sources import secondary_origin
 
@@ -154,7 +154,7 @@ def resume_legacy_forbidden(db):
 # of the last committed page. This runs inside the scheduled writer fence.
 _STALLED = sql.SQL("""
     WITH outages AS MATERIALIZED (
-        SELECT route FROM timeline_health WHERE source='official' AND pagination
+        SELECT source,route FROM timeline_health WHERE pagination
             AND level>=2 AND retry_at>now() AND NOT probing
     ), work AS MATERIALIZED (
         SELECT state, payload->>'handle' AS handle,
@@ -168,7 +168,7 @@ _STALLED = sql.SQL("""
     ), candidates AS (
         SELECT jobs.job_id, t.handle, jobs.created_at
         FROM jobs
-        JOIN outages h ON h.route=jobs.payload->>'profileRoute'
+        JOIN outages h ON h.source={series} AND h.route=jobs.payload->>'profileRoute'
         JOIN solo ON solo.handle=jobs.payload->>'handle' AND (h.route=ANY(solo.deferred)) IS NOT TRUE
         JOIN targets t ON t.handle=jobs.payload->>'handle' AND t.state='syncing'
             AND t.user_id=jobs.payload->>'anchorUserId' AND cardinality(t.head_ids)>0
@@ -204,7 +204,7 @@ _STALLED = sql.SQL("""
           AND (t.handle IN (SELECT handle FROM protected_authors
                  UNION ALL SELECT handle FROM remote_accounts WHERE resolved_at IS NULL)) IS NOT TRUE
           AND public_hold_until(jobs.payload) IS NULL
-          AND NOT EXISTS (SELECT FROM provider_cooldowns WHERE provider='fxembed' AND retry_at>now())
+          AND NOT EXISTS (SELECT FROM provider_cooldowns WHERE provider={issuer} AND retry_at>now())
         ORDER BY p.updated_at,jobs.job_id LIMIT 8 FOR UPDATE OF jobs,t SKIP LOCKED
     ), moved AS (
         UPDATE jobs j SET payload=j.payload||jsonb_build_object(
@@ -220,7 +220,9 @@ _STALLED = sql.SQL("""
 
 def release_stalled_heads(db, sync_seconds):
     """Resume normal head checks without marking a partial archive complete."""
-    return db.execute(_STALLED, (FIRST_CAPTURE, sync_seconds))
+    return db.execute(_STALLED.format(
+        issuer=source_admission.issuer_key(), series=source_admission.issuer_key(series=True),
+    ), (FIRST_CAPTURE, sync_seconds))
 
 
 def resume_posts_only(db):
@@ -229,7 +231,7 @@ def resume_posts_only(db):
     # must not pin it to the with_replies endpoint. Keep the old scope in
     # source_progress for audit; neither reader may send that cursor to the
     # posts-only endpoint. A new listing is eligible at most once per job.
-    db.execute("""
+    db.execute(sql.SQL("""
         WITH eligible AS (
             SELECT j.job_id,j.payload->>'scope' AS prior
             FROM jobs j JOIN targets t ON t.handle=j.payload->>'handle'
@@ -237,15 +239,15 @@ def resume_posts_only(db):
             JOIN source_progress p ON p.scope=(j.payload->>'scope')||':fxembed'
                 AND p.endpoint='fxembed-v2-profile-replies' AND p.cursor IS NOT NULL
                 AND p.state='in_progress' AND p.pages>0 AND p.updated_at<now()-interval '15 minutes'
-            WHERE EXISTS (SELECT FROM timeline_health WHERE source='official' AND route='replies'
+            WHERE EXISTS (SELECT FROM timeline_health WHERE source={series} AND route='replies'
                           AND pagination AND level>=2 AND retry_at>now() AND NOT probing)
               AND t.source='fxembed' AND t.state='waiting' AND t.capture_policy->'reply'='false'::jsonb
               AND (t.capture_policy->'original' IS DISTINCT FROM 'false'::jsonb
                    OR t.capture_policy->'repost' IS DISTINCT FROM 'false'::jsonb)
               AND j.job_type='timeline' AND j.state='ready' AND j.run_after<=now()
               AND j.attempts<j.max_attempts AND (j.last_error_code IS NULL OR j.last_error_code ~ '^http_5[0-9][0-9]$')
-              AND j.payload @> '{"source":"fxembed","headRoute":"replies","profileRoute":"replies",
-                               "deferredRoute":"replies","backlog":true,"mediaSweepQueued":true,"recent":false}'
+              AND j.payload @> '{{"source":"fxembed","headRoute":"replies","profileRoute":"replies",
+                               "deferredRoute":"replies","backlog":true,"mediaSweepQueued":true,"recent":false}}'
               AND coalesce(j.payload->>'userId',t.user_id)=t.user_id
               AND coalesce(j.payload->>'checkpointOwner',t.user_id)=t.user_id
               AND NOT j.payload ?| ARRAY['repliesScope','recoveryRoute','privateUid','anchorPostId','mark','byHandle',
@@ -266,11 +268,12 @@ def resume_posts_only(db):
             ORDER BY p.updated_at,j.job_id LIMIT 4 FOR UPDATE OF j,t SKIP LOCKED
         )
         UPDATE jobs j SET updated_at=clock_timestamp(),
-          payload=(j.payload-ARRAY['pageHistory','emptyPages','matchedAnchors','listedStatuses','recheckPartial'])
+          payload=(j.payload-ARRAY['pageHistory','emptyPages','matchedAnchors','listedStatuses','recheckPartial',
+                                    'readerIssuer','boundaryPair','boundaryTail','priorHead'])
             ||jsonb_build_object('scope',e.prior||':posts','repliesScope',e.prior,'profileRoute','statuses',
                                  'headRoute','statuses','deferredRoute','statuses','anchors',jsonb_build_array())
         FROM eligible e WHERE j.job_id=e.job_id
-    """)
+    """).format(series=source_admission.issuer_key("j", series=True)))
 
 
 def reconcile_failed_listings(db):
@@ -282,7 +285,7 @@ def reconcile_failed_listings(db):
         WITH failed AS (
             SELECT j.job_id,j.xmin AS revision,j.state,j.payload,j.created_at,j.attempts,j.max_attempts,
                    j.last_error_code,j.payload->>'profileRoute' AS route,j.payload->'pool' AS saved,
-                   p.scope IS NULL AS untouched,
+                   {failed_series} AS failed_series, p.scope IS NULL AS untouched,
                    (p.pages=1 AND cardinality(t.head_ids)>0 AND
                       to_jsonb(t.head_ids)=j.payload->'listingHeads'->(j.payload->>'profileRoute')) AS same_head,
                    p.scope IS NOT NULL AND j.payload->'pageHistory'->>-1 IS NULL AS empty_head,
@@ -298,8 +301,7 @@ def reconcile_failed_listings(db):
               AND j.parent_job_id IS NULL AND j.payload->>'source'='fxembed'
               AND j.payload->>'scope'=j.dedupe_key AND NOT starts_with(j.dedupe_key,'enrich:')
               AND j.payload->>'profileRoute' IN ('statuses','replies','media')
-              AND j.payload->'publicHandoff' @> jsonb_build_object('job',j.job_id,'lease',j.lease_token,
-                    'failed','fxembed','error',j.last_error_code)
+              AND {fenced_failure}
               AND (j.last_error_code ~ '^http_5[0-9][0-9]$' OR j.last_error_code IN (
                   'http_408','ReadTimeoutError','TimeoutError','ConnectTimeoutError','ConnectionResetError',
                   'ConnectionError','NewConnectionError','NameResolutionError','ProtocolError','URLError'))
@@ -319,8 +321,8 @@ def reconcile_failed_listings(db):
                                   AND (user_id=t.user_id OR handle=t.handle))
               AND (NOT j.payload ? 'publicReview' OR (
                   j.payload->'publicReview'->>'job'=j.job_id::text
-                  AND j.payload->'publicReview'->'tried'=jsonb_build_array('fxembed'::text)
-                  AND j.payload->'publicReview'->'denied'=jsonb_build_array('fxembed'::text)
+                  AND j.payload->'publicReview'->'tried'=jsonb_build_array(j.payload->'publicHandoff'->>'failed')
+                  AND j.payload->'publicReview'->'denied'=jsonb_build_array(j.payload->'publicHandoff'->>'failed')
                   AND jsonb_typeof(j.payload->'publicReview'->'attempt')='number'
                   AND j.payload->'publicReview'->'attempt'<to_jsonb(j.attempts)
                   AND jsonb_typeof(j.payload->'publicReview'->'until')='number'
@@ -354,7 +356,7 @@ def reconcile_failed_listings(db):
                        AND p.state='partial_scan' AND p.pages=1 AND p.observed_from IS NULL AND p.observed_until IS NULL
                    ))))
               AND (j.attempts>=2 OR EXISTS (
-                  SELECT FROM timeline_health h WHERE h.source='official' AND h.route=j.payload->>'profileRoute'
+                  SELECT FROM timeline_health h WHERE h.source={failed_series} AND h.route=j.payload->>'profileRoute'
                     AND h.pagination=(p.cursor IS NOT NULL) AND h.level>=2 AND h.retry_at>now() AND NOT h.probing))
         ), candidates AS (
             SELECT f.job_id,f.revision,f.saved,proof.keeper,f.empty_head,
@@ -413,7 +415,7 @@ def reconcile_failed_listings(db):
                     AND q.failed=0 AND q.limited=0 AND q.empty_pages=0 AND q.added=0
                     AND q.excluded_posts=0 AND q.duplicate_posts>0 AND q.last_at<now()-interval '45 seconds'
                     AND EXISTS (SELECT FROM queue_job_sources issuer
-                        WHERE issuer.job_id=f.job_id AND issuer.source='official' AND issuer.last_route=f.route
+                        WHERE issuer.job_id=f.job_id AND issuer.source=f.failed_series AND issuer.last_route=f.route
                           AND issuer.failed>=2 AND NOT issuer.last_ok AND issuer.last_status BETWEEN 500 AND 599
                           AND 'http_'||issuer.last_status=f.last_error_code AND issuer.last_at>=q.last_at)
                 ))
@@ -444,7 +446,7 @@ def reconcile_failed_listings(db):
                           AND q.measured_pages=q.requests AND q.saved_pages=q.requests AND q.empty_pages<=1
                           AND q.failed=0 AND q.limited=0 AND q.excluded_posts=0
                           AND EXISTS (SELECT FROM queue_job_sources issuer
-                              WHERE issuer.job_id=f.job_id AND issuer.source='official' AND issuer.last_route=f.route
+                              WHERE issuer.job_id=f.job_id AND issuer.source=f.failed_series AND issuer.last_route=f.route
                                 AND issuer.failed>=5 AND NOT issuer.last_ok AND issuer.last_status BETWEEN 500 AND 599
                                 AND 'http_'||issuer.last_status=f.last_error_code AND issuer.last_at>=q.last_at))
                       OR (NOT f.untouched AND f.saved->>'outcome'='known' AND f.saved->>'pages'='2'
@@ -481,7 +483,11 @@ def reconcile_failed_listings(db):
                                 THEN jsonb_build_object('verifyLimit',least(64,(r.saved->>'pages')::int+2))
                                 ELSE '{{}}'::jsonb END) END
         FROM repair r WHERE r.job_id=j.job_id AND (NOT r.empty_head OR r.job_id IN (SELECT job_id FROM partial))
-    """).format(enabled=sql.Literal(pool_client.enabled()), admitted=sql.SQL(pool_limits.admitted("f.route"))))
+    """).format(
+        enabled=sql.Literal(pool_client.enabled()), admitted=sql.SQL(pool_limits.admitted("f.route")),
+        fenced_failure=source_admission.failed_here("j", unpinned=sql.SQL("p.scope IS NULL")),
+        failed_series=source_admission.health_series(sql.SQL("j.payload->'publicHandoff'->>'failed'")),
+    ))
 
 
 def resume_legacy_listings(db):
@@ -495,7 +501,7 @@ def resume_legacy_listings(db):
         WITH repair AS (
             SELECT j.job_id, j.payload->'pool' AS saved
             FROM jobs j
-            JOIN timeline_health h ON h.source='official' AND h.route=j.payload->>'profileRoute'
+            JOIN timeline_health h ON h.source={series} AND h.route=j.payload->>'profileRoute'
                 AND h.pagination AND h.level>=2 AND h.retry_at>now() AND NOT h.probing
             JOIN source_progress p ON p.scope=(j.payload->>'scope')||':fxembed'
                 AND p.provider='fxembed' AND p.mode='timeline' AND p.target=j.payload->>'handle'
@@ -525,7 +531,7 @@ def resume_legacy_listings(db):
               AND NOT j.payload->'pool' ?| ARRAY['issue','next','retryAt','holdUntil','failures']
               AND (j.last_error_code IS NULL OR j.last_error_code ~ '^http_5[0-9][0-9]$'
                    OR j.last_error_code='route_cooling')
-              AND (NOT j.payload ? 'publicHandoff' OR j.payload->'publicHandoff'->>'failed'='fxembed')
+              AND (NOT j.payload ? 'publicHandoff' OR j.payload->'publicHandoff'->>'failed'={issuer})
               AND public_hold_until(j.payload) IS NULL AND NOT starts_with(j.dedupe_key,'enrich:')
               AND NOT j.payload ?| ARRAY['recheckedPool','privateUid','anchorPostId','mark','byHandle','forceNext',
                   'loginRequired','requiresLogin','publicReview','reviewParked','sourceRefused','coverageFollowup']
@@ -539,7 +545,8 @@ def resume_legacy_listings(db):
                 'priorPages', coalesce((r.saved->>'priorPages')::int,0)+(r.saved->>'pages')::int,
                 'added', coalesce((r.saved->>'added')::bigint,0)))
         FROM repair r WHERE r.job_id=j.job_id
-    """).format(_PUBLIC_TIMELINE, sql.SQL(pool_limits.admitted("h.route"))))
+    """).format(_PUBLIC_TIMELINE, sql.SQL(pool_limits.admitted("h.route")),
+                issuer=source_admission.issuer_key("j"), series=source_admission.issuer_key("j", series=True)))
 
 
 def resume_checkpoints(db):

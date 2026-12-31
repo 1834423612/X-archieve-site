@@ -192,6 +192,31 @@ def consume(db, prefix, count, samples=4, slots=None):
     finish(db)
 
 
+def saturated_catalogue(db):
+    """At the maximum directory size, only one compatible reader is ready."""
+    entries = [{"id": f"peer{i}", "driver": "fxembed", "origin": f"https://peer{i}.example.org",
+                "workers": 8} for i in range(64)]
+    settings = source_registry.validate({"version": 1, "sources": entries})
+    seed(db, "max-directory", 128)
+    with patch.object(source_registry, "installed", return_value=settings), db.transaction(force_rollback=True):
+        for lane in ("source", "pool"):
+            check_plan(db, lane)
+        readers = [node.provider for node in source_registry.direct()]
+        last = readers[-1]
+        db.execute("""INSERT INTO provider_cooldowns(provider,retry_at)
+            SELECT unnest(%s::text[]), now()+interval '5 minutes'""", (readers,))
+        idle, cold = timed(lambda: jobs.claim(db, lane="source", source_slots=8, shared_claim=True))
+        check(not idle, "Cold reader leased work")
+        db.execute("DELETE FROM provider_cooldowns WHERE provider=%s", (last,))
+        picked, warm = timed(lambda: jobs.claim(db, lane="source", source_slots=8, shared_claim=True))
+        check(len(picked) == len({job["job_id"] for job in picked}) == 8, "Lost a seat or assigned a duplicate")
+        check(all(job["_provider"] == last and job["attempts"] == 1 for job in picked),
+              "A blocked replica spent an attempt")
+        report("all-cold", [cold], peers=64, leased=0)
+        report("single-ready-peer", [warm], peers=64, leased=len(picked))
+    finish(db)
+
+
 def run():
     with ExitStack() as stack:
         db = stack.enter_context(open_db())
@@ -235,6 +260,7 @@ def run():
                 check_plan(db, lane)
             consume(db, "custom-eight", 256)
             consume(db, "custom-surge", 2000)
+        saturated_catalogue(db)
 
         # An uncommitted worker vanishes, then a committed worker dies. The
         # stale token must never overwrite the next claimant's progress.

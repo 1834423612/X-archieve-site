@@ -221,6 +221,61 @@ class RetryScope(TestCase):
                         added,last_at,last_route,last_status,last_ok)
                         VALUES (%s,'official',31,5,0,0,0,now(),'statuses',500,false)""", (row["job_id"],))
 
+    def test_late_partial_marker_cannot_renew_a_spent_duplicate_walk(self):
+        self.repeated_history()
+        self.db.execute("""UPDATE jobs SET attempts=6, max_attempts=12, payload=payload||'{
+            "sweepsQueued":true,"coverageCheck":"media_only","anchors":["81"]}'""")
+        self.db.execute("""UPDATE source_progress SET state='partial_scan',pages=16,updated_at=now()-interval '16 minutes'""")
+        self.db.execute("""UPDATE queue_job_sources SET failed=13,last_at=now() WHERE source='official'""")
+        self.db.execute("""UPDATE queue_job_sources SET requests=45,measured_pages=45,saved_pages=45,
+                         last_at=now()-interval '30 minutes' WHERE source='pool'""")
+        for change in (
+            "UPDATE source_progress SET state='in_progress'",
+            "UPDATE source_progress SET updated_at=now()",
+            "UPDATE jobs SET attempts=5",
+            "UPDATE targets SET capture_policy=capture_policy||'{\"scheduled\":false}'",
+            "UPDATE jobs SET payload=payload||'{\"forceNext\":\"single\"}'",
+            "UPDATE jobs SET payload=payload-'sweepsQueued'",
+            "UPDATE queue_job_sources SET failed=5 WHERE source='official'",
+            "UPDATE queue_job_sources SET last_at=now()-interval '17 minutes' WHERE source='official'",
+            "UPDATE queue_job_sources SET excluded_posts=1 WHERE source='pool'",
+            "UPDATE queue_job_sources SET added=1 WHERE source='pool'",
+            "UPDATE queue_job_sources SET limited=1 WHERE source='official'",
+            "UPDATE queue_job_sources SET saved_pages=44,measured_pages=44,requests=44 WHERE source='pool'",
+        ):
+            with self.subTest(change=change), self.db.transaction(force_rollback=True):
+                self.db.execute(change)
+                jobs.recover_scheduled_jobs(self.db)
+                self.assertEqual(self.db.execute("SELECT state FROM jobs WHERE dedupe_key='head'").fetchone()["state"], "ready")
+        for _ in range(2):
+            jobs.recover_scheduled_jobs(self.db)
+        row = self.db.execute("""SELECT j.state,j.attempts,j.payload->'checkpointExhausted' closed,p.cursor,p.pages,
+                t.next_sync=now()+interval '20 minutes' stable FROM jobs j CROSS JOIN targets t CROSS JOIN source_progress p
+                WHERE j.dedupe_key='head'""").fetchone()
+        self.assertEqual(row, {"state": "paused", "attempts": 6, "closed": True, "cursor": "same-cursor",
+                              "pages": 16, "stable": True})
+
+    def test_replayed_history_must_use_the_same_issuer_for_hold_and_diagnostics(self):
+        from test_source_manager import replica
+
+        from worker import source_registry
+
+        catalogue = source_registry.validate({"version": 1, "sources": [replica("north")]})
+        self.enterContext(patch.dict("os.environ", FXEMBED_MIRROR_ENABLED="1"))
+        self.enterContext(patch.object(source_registry, "installed", return_value=catalogue))
+        peer = catalogue["north"]
+        self.repeated_history()
+        self.db.execute("UPDATE jobs SET payload=payload||jsonb_build_object('readerIssuer',%s::text)", (peer.issuer,))
+        jobs.recover_scheduled_jobs(self.db)
+        self.assertEqual(self.db.execute("SELECT state FROM jobs").fetchone()["state"], "ready")
+        self.db.execute("""UPDATE jobs SET payload=jsonb_set(payload,'{publicHandoff,failed}',to_jsonb(%s::text))""",
+                        (peer.provider,))
+        jobs.recover_scheduled_jobs(self.db)
+        self.assertEqual(self.db.execute("SELECT state FROM jobs").fetchone()["state"], "ready")
+        self.db.execute("UPDATE queue_job_sources SET source=%s WHERE source='official'", (peer.series,))
+        jobs.recover_scheduled_jobs(self.db)
+        self.assertEqual(self.db.execute("SELECT state FROM jobs").fetchone()["state"], "paused")
+
     def test_five_issuer_failures_and_a_long_replayed_peer_do_not_buy_seven_more_retries(self):
         self.repeated_history()
         self.db.execute("""UPDATE jobs SET state='paused', attempts=5,

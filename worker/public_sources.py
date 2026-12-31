@@ -157,7 +157,10 @@ def alternate(lane):
         provider = sql.SQL("'fxembed_pool'")
     else:
         history = sql.SQL("")
-        health_join, health_rank = mirror_progress.JOINS, mirror_progress.RANK
+        health_join = mirror_progress.JOINS_TEMPLATE.format(
+            issuer=source_admission.issuer_key(), series=source_admission.issuer_key(series=True),
+        )
+        health_rank = mirror_progress.RANK
         due = sql.SQL("TRUE") + mirror_progress.ELIGIBLE
         if queue_metrics.defer_mirror_first_read():
             # Allow pinned pages, explicit reviews and outage handoffs.
@@ -178,9 +181,7 @@ def timer_turn(lane):
     if lane == "pool":
         return sql.SQL(""" AND CASE WHEN jobs.payload->>'timerTurn'='official'
                 AND NOT jobs.payload ? 'forceNext' AND jobs.created_at>clock_timestamp()-interval '1 second' THEN
-            EXISTS (SELECT FROM provider_cooldowns WHERE provider='fxembed' AND retry_at>now())
-            OR EXISTS (SELECT FROM timeline_health WHERE source='official' AND route=subject.route
-                          AND NOT pagination AND retry_at>now()) ELSE true END""")
+            {cold} ELSE true END""").format(cold=source_admission.direct_blocked(sql.SQL("subject.route")))
     return sql.SQL(""" AND CASE WHEN jobs.payload->>'timerTurn' IN ('profile','statuses','replies')
             AND NOT jobs.payload ? 'forceNext' AND jobs.created_at>clock_timestamp()-interval '1 second' THEN
         EXISTS (SELECT FROM provider_cooldowns WHERE provider='fxembed_pool' AND retry_at>now())
@@ -215,7 +216,7 @@ def primary_plan(*, spread=False):
     return catalogue, joins, chosen, extra + sql.SQL(" AND dispatch.provider IS NOT NULL")
 
 
-def ready_alternatives():
+def ready_alternatives(*, include_direct=False):
     """Read-only view of eligible jobs. No leases, counters, or per-job queries."""
     readers = []
     history = sql.SQL("")
@@ -233,15 +234,17 @@ def ready_alternatives():
                     provider, joins, candidates, extra, eligible(lane, due, provider)
                 )
             )
-    if source_registry.peers():
+    if source_registry.peers() or include_direct:
         catalogue, joins, provider, extra = primary_plan()
+        selected = (sql.SQL("({})='fxembed' OR ").format(provider) if include_direct else sql.SQL(""))
         history += catalogue
         # The API translates this internal provider into an opaque series key.
         readers.append(sql.SQL("""SELECT jobs.job_id,{} AS provider FROM jobs {}
             WHERE jobs.state='ready' AND jobs.attempts<jobs.max_attempts
               AND jobs.job_type IN ('timeline','status','poll_refresh')
-              AND jobs.payload->>'source'='fxembed' AND starts_with({},'fxembed_node:')
-              {} AND {}""").format(provider, joins, provider, extra, eligible("source", sql.SQL("jobs.run_after<=now()"), provider)))
+              AND jobs.payload->>'source'='fxembed' AND ({}starts_with({},'fxembed_node:'))
+              {} AND {}""").format(provider, joins, selected, provider, extra,
+                                   eligible("source", sql.SQL("jobs.run_after<=now()"), provider)))
     if not readers:
         return sql.SQL(
             "SELECT NULL::bigint AS job_id,NULL::text AS provider WHERE false"

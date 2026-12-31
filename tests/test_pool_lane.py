@@ -110,6 +110,71 @@ class PoolLane(TestCase):
         self.db.execute("""INSERT INTO source_progress(scope,state,cursor,pages)
                            VALUES ('active:fxembed','in_progress','official-only',8)""")
 
+    def peer_reader(self):
+        from test_source_manager import replica
+
+        from worker import source_registry
+
+        catalogue = source_registry.validate({"version": 1, "sources": [replica("north")]})
+        self.enterContext(patch.dict("os.environ", FXEMBED_MIRROR_ENABLED="1"))
+        self.enterContext(patch.object(source_registry, "installed", return_value=catalogue))
+        return catalogue["north"]
+
+    def test_only_the_cursor_issuer_can_trigger_a_peer_walk_and_media_sweep(self):
+        peer = self.peer_reader()
+        self.overlapping_listing("replies")
+        self.db.execute("UPDATE jobs SET payload=payload||jsonb_build_object('readerIssuer',%s::text)", (peer.issuer,))
+        self.db.execute("""INSERT INTO timeline_health(source,route,pagination,retry_at)
+            VALUES ('official','replies',true,now()+interval '4 minutes')""")
+        jobs.schedule_healthy_media(self.db)
+        self.assertEqual(self.db.execute("SELECT count(*) n FROM jobs").fetchone()["n"], 1)
+        self.assertIsNone(jobs.claim(self.db, lane="pool"))
+        self.db.execute("UPDATE timeline_health SET source=%s", (peer.series,))
+        # The peer's own timeline failed. The primary media route is also down,
+        # but another enabled reader can still capture a separate media listing.
+        with self.db.transaction(force_rollback=True):
+            self.db.execute("""INSERT INTO timeline_health(source,route,pagination,retry_at)
+                VALUES ('official','media',false,now()+interval '5 minutes')""")
+            jobs.schedule_healthy_media(self.db)
+            self.assertEqual(self.db.execute("SELECT count(*) n FROM jobs").fetchone()["n"], 2)
+        self.assertEqual(self.take()["dedupe_key"], "active")
+
+    def test_provider_cooldown_only_affects_the_peer_that_owns_the_live_token(self):
+        peer = self.peer_reader()
+        self.overlapping_listing("replies")
+        self.db.execute("UPDATE jobs SET payload=payload||jsonb_build_object('readerIssuer',%s::text)", (peer.issuer,))
+        self.db.execute("INSERT INTO provider_cooldowns VALUES ('fxembed',now()+interval '4 minutes')")
+        self.assertIsNone(jobs.claim(self.db, lane="pool"))
+        self.db.execute("UPDATE provider_cooldowns SET provider=%s", (peer.provider,))
+        self.assertEqual(self.take()["dedupe_key"], "active")
+
+    def test_a_peer_history_check_needs_the_fenced_issuer_before_it_can_resume(self):
+        from worker import public_recovery
+
+        peer = self.peer_reader()
+        key = self.failed_handoff(checkpoint=True)
+        self.db.execute("UPDATE jobs SET payload=payload||jsonb_build_object('readerIssuer',%s::text)", (peer.issuer,))
+        public_recovery.reconcile_failed_listings(self.db)
+        self.assertFalse(self.db.execute("SELECT payload ? 'recheckedPool' value FROM jobs").fetchone()["value"])
+        self.db.execute("""UPDATE jobs SET payload=jsonb_set(payload,'{publicHandoff,failed}',to_jsonb(%s::text))""",
+                        (peer.provider,))
+        public_recovery.reconcile_failed_listings(self.db)
+        self.assertEqual(self.take()["job_id"], key)
+
+    def test_replies_retirement_matches_the_reader_even_if_other_routes_are_down(self):
+        from worker import public_recovery
+
+        peer = self.peer_reader()
+        self.stalled_unrequested_replies()
+        self.db.execute("UPDATE jobs SET payload=payload||jsonb_build_object('readerIssuer',%s::text)", (peer.issuer,))
+        public_recovery.resume_posts_only(self.db)
+        self.assertEqual(self.db.execute("SELECT payload->>'profileRoute' r FROM jobs").fetchone()["r"], "replies")
+        self.db.execute("UPDATE timeline_health SET source=%s WHERE pagination", (peer.series,))
+        public_recovery.resume_posts_only(self.db)
+        job = self.db.execute("SELECT payload FROM jobs").fetchone()["payload"]
+        self.assertEqual(job["profileRoute"], "statuses")
+        self.assertNotIn("readerIssuer", job)
+
     def test_healthy_walk_is_not_replayed_but_each_cold_listing_can_be_taken_over(self):
         for route in ("statuses", "media", "replies"):
             with self.subTest(route=route), self.db.transaction(force_rollback=True):

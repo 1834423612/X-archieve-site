@@ -72,7 +72,7 @@ def stop_replayed_history(db):
             SELECT jobs.job_id FROM jobs
             JOIN source_progress p ON p.scope=(jobs.payload->>'scope')||':fxembed'
             JOIN queue_job_sources q ON q.job_id=jobs.job_id AND q.source='pool'
-            JOIN queue_job_sources s ON s.job_id=jobs.job_id AND s.source='official'
+            JOIN queue_job_sources s ON s.job_id=jobs.job_id AND s.source={series}
             WHERE (jobs.state='ready' OR (jobs.state IN ('paused','dead_letter')
                      AND jobs.attempts=5 AND jobs.max_attempts=5))
               AND jobs.job_type='timeline' AND jobs.attempts>=4
@@ -80,8 +80,7 @@ def stop_replayed_history(db):
               AND jobs.payload->>'scope'=jobs.dedupe_key AND NOT starts_with(jobs.dedupe_key,'enrich:')
               AND jobs.payload->'backlog'='true'::jsonb AND jobs.payload->'pageHistory'->>-1 IS NOT NULL
               AND jobs.last_error_code ~ '^http_5[0-9][0-9]$'
-              AND jobs.payload->'publicHandoff' @> jsonb_build_object('job',jobs.job_id,
-                    'lease',jobs.lease_token,'failed','fxembed','error',jobs.last_error_code)
+              AND {fenced_failure}
               AND public_hold_until(jobs.payload) IS NULL
               AND NOT jobs.payload ?| ARRAY['privateUid','mark','requiresLogin','loginRequired','byHandle',
                     'sourceRefused','publicReview','anchorPostId','coverageFollowup','mirrorIssuer',
@@ -102,7 +101,23 @@ def stop_replayed_history(db):
                    AND jsonb_typeof(jobs.payload->'pool'->'pages')='number'
                    AND jobs.payload->'pool'->'pages' BETWEEN to_jsonb(greatest(4,p.pages)) AND to_jsonb(q.saved_pages)
                    AND q.last_ok AND q.last_status=200 AND q.failed=0 AND q.requests=q.saved_pages AND q.empty_pages>=2
-                   AND q.last_at BETWEEN p.updated_at AND now()-interval '10 minutes' AND s.last_at>=q.last_at
+                   AND q.last_at<=now()-interval '10 minutes' AND s.last_at>=q.last_at
+                   AND (q.last_at>=p.updated_at OR (
+                     -- Detaching a live timer after five failed reads timestamps
+                     -- its partial marker *after* the independent walk. Require
+                     -- another failed read beyond that marker and a full quiet
+                     -- interval. Never close a foreground or one-shot archive.
+                     p.state='partial_scan' AND p.updated_at<=now()-interval '15 minutes'
+                     AND s.last_at>p.updated_at AND jobs.attempts>=6 AND s.failed>=6 AND s.limited=0
+                     AND q.excluded_posts=0 AND jobs.payload->'pool'->'pages'=to_jsonb(q.saved_pages)
+                     AND jobs.payload @> '{{"sweepsQueued":true,"recent":true}}'::jsonb
+                     AND jobs.payload->>'headRoute'=q.last_route
+                     AND NOT jobs.payload ?| ARRAY['recoveryRoute','recheckedPool','coverageReview','window']
+                     AND EXISTS (SELECT FROM targets t WHERE t.handle=jobs.payload->>'handle'
+                         AND t.user_id=jobs.payload->>'anchorUserId' AND t.state='waiting'
+                         AND t.last_success IS NOT NULL AND t.next_sync IS NOT NULL
+                         AND t.capture_policy->>'scheduled' IS DISTINCT FROM 'false')
+                   ))
               ) OR (
                    -- An interrupted second opinion on two entirely archived
                    -- pages must not buy seven more attempts on the same cursor.
@@ -126,7 +141,7 @@ def stop_replayed_history(db):
                    jobs.attempts=5 AND s.failed>=5 AND p.state='partial_scan' AND p.pages>=2
                    AND jobs.payload->'sweepsQueued'='true'::jsonb
                    AND jobs.payload->>'headRoute'=q.last_route
-                   AND NOT jobs.payload ?| ARRAY['readerIssuer','recoveryRoute','recheckedPool']
+                   AND NOT jobs.payload ?| ARRAY['recoveryRoute','recheckedPool']
                    AND jobs.payload->'pool'->>'outcome'='replayed'
                    AND jobs.payload->'pool'->'pages'=to_jsonb(q.saved_pages)
                    AND jobs.payload->'pool'->'added'=to_jsonb(q.added) AND q.added>0
@@ -144,7 +159,8 @@ def stop_replayed_history(db):
         UPDATE jobs j SET state='paused',updated_at=clock_timestamp(),
                payload=j.payload||jsonb_build_object('checkpointExhausted',true)
         FROM stale WHERE j.job_id=stale.job_id
-    """).format(subject=handoff.PUBLIC_SUBJECT))
+    """).format(subject=handoff.PUBLIC_SUBJECT, series=source_admission.issuer_key(series=True),
+                fenced_failure=source_admission.failed_here("jobs")))
 
 
 def recover_unread(db, sync_seconds):
@@ -167,8 +183,7 @@ def recover_unread(db, sync_seconds):
               AND (jobs.last_error_code ~ '^http_5[0-9][0-9]$' OR jobs.last_error_code IN (
                   'http_408','ReadTimeoutError','TimeoutError','ConnectTimeoutError','ConnectionResetError',
                   'ConnectionError','NewConnectionError','NameResolutionError','ProtocolError','URLError'))
-              AND jobs.payload->'publicHandoff' @> jsonb_build_object('job',jobs.job_id,
-                    'lease',jobs.lease_token,'failed','fxembed','error',jobs.last_error_code)
+              AND {fenced_failure}
               AND NOT jobs.payload ?| ARRAY['privateUid','mark','loginRequired','requiresLogin','byHandle',
                     'sourceRefused','publicReview','anchorPostId','coverageFollowup','mirrorIssuer',
                     'reviewParked','cursor','replyTraversal','forceNext','recheckedPool','supplementPage']
@@ -210,4 +225,5 @@ def recover_unread(db, sync_seconds):
         )
         SELECT count(*) AS changed FROM repaired
     """).format(retry=retry_payload(sql.SQL("jobs.payload"), job_id=sql.SQL("jobs.job_id"), automatic=True),
+                fenced_failure=source_admission.failed_here("jobs", unpinned=sql.SQL("true")),
                 subject=handoff.PUBLIC_SUBJECT), (max(10800, sync_seconds),))

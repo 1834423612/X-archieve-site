@@ -131,6 +131,60 @@ def customized():
             or not paid.enabled or len(paid.operations) < 4)
 
 
+def issuer_key(alias="jobs", *, series=False):
+    """Resolve an existing checkpoint, never a job's chosen *next* reader.
+
+    An old, unnamed cursor was issued by the default anonymous service. A
+    removed/replaced issuer supplies no evidence for a different service.
+    Only the ordinary page reader may start a new walk after such a change.
+    """
+    attr = "series" if series else "provider"
+    labels = {n.issuer: getattr(n, attr) for n in registry.peers()}
+    official = registry.source("official")
+    legacy = getattr(official, attr) if official.enabled else None
+    payload = sql.Identifier(alias, "payload")
+    if not labels:
+        return sql.SQL("(CASE WHEN NOT {} ? 'readerIssuer' THEN {}::text END)").format(payload, sql.Literal(legacy))
+    return sql.SQL("(CASE WHEN {p} ? 'readerIssuer' THEN {labels}::jsonb->>({p}->>'readerIssuer') "
+                   "ELSE {legacy}::text END)").format(
+        p=payload, labels=sql.Literal(Jsonb(labels)), legacy=sql.Literal(legacy),
+    )
+
+
+def failed_here(alias, *, unpinned=None):
+    """Validate the last anonymous failure and fence it to the actual cursor."""
+    # A failed first request may have no committed issuer yet. Permit only
+    # configured anonymous readers. JSON null is an explicit refusal.
+    return sql.SQL("""(
+        {j}.payload->'publicHandoff' @> jsonb_build_object(
+            'job',{j}.job_id,'lease',{j}.lease_token,'error',{j}.last_error_code)
+        AND CASE WHEN ({head}) AND NOT {j}.payload ? 'readerIssuer' THEN
+            {j}.payload->'publicHandoff'->>'failed'=ANY({direct}::text[])
+        ELSE {j}.payload->'publicHandoff'->>'failed'={issuer} END
+    )""").format(j=sql.Identifier(alias), head=unpinned if unpinned is not None else sql.SQL("false"), issuer=issuer_key(alias),
+                 direct=sql.Literal([n.provider for n in registry.direct()]))
+
+
+def direct_blocked(operation, *, any_phase=False):
+    """Check all compatible direct readers with one pair of anti-joins."""
+    rows = [
+        sql.SQL("({},{},{}::text[])").format(
+            sql.Literal(n.provider), sql.Literal(n.series), sql.Literal(sorted(n.operations))
+        )
+        for n in registry.direct() if n.operations
+    ]
+    if not rows:
+        return sql.SQL("true")
+    return sql.SQL("""NOT EXISTS (
+        SELECT FROM (VALUES {catalogue}) AS node(provider,series,operations)
+        WHERE {route}=ANY(node.operations)
+          AND NOT EXISTS (SELECT FROM provider_cooldowns d WHERE d.provider=node.provider AND d.retry_at>now())
+          AND NOT EXISTS (SELECT FROM timeline_health h WHERE h.source=node.series
+                          AND h.route={route} {phase} AND h.retry_at>now())
+    )""").format(catalogue=sql.SQL(",").join(rows), route=operation,
+                 phase=sql.SQL("" if any_phase else "AND NOT h.pagination"))
+
+
 def health_series(provider):
     """Match the exact anonymous reader. Authenticated readers have their own gates."""
     nodes = registry.peers()

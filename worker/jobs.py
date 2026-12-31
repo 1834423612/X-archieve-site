@@ -515,9 +515,7 @@ def schedule(db, *, maintenance=True, timers=None):
         )
         SELECT due.*, prior.route AS previous_route, prior.heads AS listing_heads,
                sp.state AS previous_coverage,
-               EXISTS (SELECT FROM timeline_health h WHERE h.source='official' AND NOT h.pagination
-                        AND h.route={listing}
-                        AND h.retry_at>now()) AS head_cooling
+               {cold} AS head_cooling
         FROM due
         LEFT JOIN LATERAL (
             SELECT payload->>'headRoute' AS route, payload->'listingHeads' AS heads,
@@ -532,7 +530,7 @@ def schedule(db, *, maintenance=True, timers=None):
         ) prior ON true
         LEFT JOIN source_progress sp ON sp.scope=prior.scope
         ORDER BY due.next_sync,due.handle
-    """).format(listing=source_admission.initial_listing_sql("due"))).fetchall():
+    """).format(cold=source_admission.direct_blocked(source_admission.initial_listing_sql("due")))).fetchall():
         run = uuid.uuid4().hex
         p = {
             "handle": target["handle"],
@@ -588,12 +586,12 @@ def schedule_healthy_media(db):
         return
     # Only a verified, active main timeline can initiate a separate media scan.
     # Leave every cursor on its own list, and never race an existing scan.
-    db.execute("""
+    db.execute(sql.SQL("""
         WITH candidate AS (
             SELECT j.job_id, t.handle, t.user_id, j.dedupe_key||':sweep:media' AS scope
               FROM jobs j
               JOIN targets t ON t.handle=j.payload->>'handle' AND t.user_id=j.payload->>'anchorUserId'
-              JOIN timeline_health h ON h.source='official' AND h.retry_at>now()
+              JOIN timeline_health h ON h.source={series} AND h.retry_at>now()
                 AND h.route=j.payload->>'profileRoute' AND h.pagination
               JOIN source_progress p ON p.scope=coalesce(j.payload->>'scope',j.job_id::text)||':fxembed'
                 AND p.cursor IS NOT NULL
@@ -605,9 +603,7 @@ def schedule_healthy_media(db):
                AND public_hold_until(j.payload) IS NULL
                AND coalesce(j.payload->>'userId',t.user_id)=t.user_id
                AND coalesce(j.payload->>'checkpointOwner',t.user_id)=t.user_id
-               AND NOT EXISTS (SELECT FROM provider_cooldowns WHERE provider='fxembed' AND retry_at>now())
-               AND NOT EXISTS (SELECT FROM timeline_health WHERE source='official'
-                               AND route='media' AND retry_at>now())
+               AND NOT ({media_blocked})
                AND NOT EXISTS (SELECT FROM protected_authors WHERE user_id=t.user_id OR handle=t.handle)
                AND NOT EXISTS (SELECT FROM remote_accounts WHERE resolved_at IS NULL
                                AND (user_id=t.user_id OR handle=t.handle))
@@ -634,9 +630,10 @@ def schedule_healthy_media(db):
             ),120,job_id FROM candidate ON CONFLICT(job_type,dedupe_key) DO NOTHING
             RETURNING parent_job_id
         )
-        UPDATE jobs j SET payload=j.payload||'{"mediaSweepQueued":true}'::jsonb
+        UPDATE jobs j SET payload=j.payload||'{{"mediaSweepQueued":true}}'::jsonb
         FROM queued WHERE j.job_id=queued.parent_job_id
-    """)
+    """).format(series=source_admission.issuer_key("j", series=True),
+                media_blocked=source_admission.direct_blocked(sql.Literal("media"), any_phase=True)))
 
 
 def _article_head(payload, uid):
