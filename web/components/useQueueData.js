@@ -109,7 +109,6 @@ export function useQueueData(filter, page, ready, pins, scope, privateTotals) {
   const current = useRef(null);
   const opening = useRef(null);
   const restore = useRef(null);
-  const jumpToLatest = useRef(false);
   const key = filter + "/" + page;
   const pinKey = filter === "tracked" ? pins.join(",") : "";
   useLayoutEffect(() => {
@@ -201,8 +200,7 @@ export function useQueueData(filter, page, ready, pins, scope, privateTotals) {
           });
         }
         delay = nextPoll(data);
-        restore.current = samePage && !jumpToLatest.current ? keepPosition() : null;
-        jumpToLatest.current = false;
+        restore.current = samePage ? keepPosition() : null;
         if (data.activity && !opening.current) {
           const { queued, running, retrying } = data.activity;
           opening.current = {
@@ -313,8 +311,7 @@ export function useQueueData(filter, page, ready, pins, scope, privateTotals) {
         window.removeEventListener(event, handler);
     };
   }, [key, revision, ready, page, filter, pinKey, pages, privateTotals]);
-  const refresh = (latest = false) => {
-    if (latest === true) jumpToLatest.current = true;
+  const refresh = () => {
     // A write may move jobs between filters. Keep rows visible, but expire
     // only snapshots that predate this refresh, not each subsequent visit.
     for (const [id, entry] of pages) pages.set(id, { ...entry, refreshAt: 0 });

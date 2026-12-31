@@ -84,6 +84,49 @@ export function planFor(text) {
   return lines.map(entry);
 }
 
+// A handle in a shared URL is a preview hint only. Every status ID and
+// per-row choice still goes to the server for independent verification.
+function previewGroups(rows) {
+  const groups = new Map();
+  for (const row of new Map(rows.map((r) => [r.key, r])).values()) {
+    const handle = row.handle.toLowerCase();
+    const key = row.post && ["i", "i/web"].includes(handle) ? row.key : "@" + handle;
+    if (!groups.has(key)) groups.set(key, []);
+    const group = groups.get(key);
+    // Prefer a direct account request, even when the account was entered last.
+    if (row.post) group.push(row);
+    else group.unshift(row);
+  }
+  return [...groups.values()];
+}
+
+async function previewGroup(group, signal) {
+  const results = {};
+  const expected = group[0].handle.toLowerCase();
+  let shared = null;
+  for (const [index, row] of group.entries()) {
+    if (signal.aborted || shared) break;
+    if (results[row.key]) continue;
+    try {
+      const related = !index && group.length > 1
+        ? group.slice(1).map((other) => other.post)
+        : undefined;
+      const { author, known } = await api("/crawl/preview", {
+        method: "POST",
+        body: JSON.stringify({ text: row.line.split(/[?#]/)[0], related }),
+        signal: AbortSignal.any([signal, AbortSignal.timeout(8000)]),
+      });
+      for (const [id, saved] of Object.entries(known ?? {}))
+        results["post:" + id] = saved;
+      if (author) results[row.key] = author;
+      shared = Object.values(results).find((a) => a?.handle?.toLowerCase() === expected);
+    } catch {
+      // Another link from this author may be accessible.
+    }
+  }
+  return Object.fromEntries(group.map((row) => [row.key, results[row.key] ?? shared ?? null]));
+}
+
 export function CapturePlan({ rows, busy, onConfirm, cancel }) {
   const [authors, setAuthors] = useState({});
   const [options, setOptions] = useState({});
@@ -93,30 +136,20 @@ export function CapturePlan({ rows, busy, onConfirm, cancel }) {
   const hasAccounts = unique.some((row) => !row.post);
   useEffect(() => {
     const controller = new AbortController();
-    const pending = [...new Map(rows.map((r) => [r.key, r])).values()];
+    const pending = previewGroups(rows);
     async function fetchNext() {
       while (pending.length && !controller.signal.aborted) {
-        const row = pending.shift();
-        let author = null;
-        try {
-          const result = await api("/crawl/preview", {
-            method: "POST",
-            body: JSON.stringify({ text: row.line.split(/[?#]/)[0] }),
-            signal: AbortSignal.any([
-              controller.signal,
-              AbortSignal.timeout(8000),
-            ]),
-          });
-          author = result.author ?? null;
-        } catch {
-          /* An unavailable profile must not prevent submitting the original link. */
-        }
+        const group = pending.shift();
+        const matches = await previewGroup(group, controller.signal);
         if (!controller.signal.aborted)
-          setAuthors((a) => ({ ...a, [row.key]: author }));
+          setAuthors((prev) => ({ ...prev, ...matches }));
       }
     }
-    fetchNext();
-    fetchNext();
+    // A component remount should not spend the two available preview slots.
+    queueMicrotask(() => {
+      fetchNext();
+      fetchNext();
+    });
     return () => controller.abort();
   }, [rows]);
 

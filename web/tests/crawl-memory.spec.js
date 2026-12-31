@@ -341,6 +341,24 @@ test("会话信息暂时缺失时留在需登录分类，重试后原位恢复",
   await expect(button).toHaveAttribute("aria-pressed", "true");
 });
 
+test("在已完成第二页提交帖子和账号，确认后继续浏览同一页", async ({ page }) => {
+  const state = await visit(page);
+  await tab(page, "已完成").click();
+  await expect(row(page, 1100)).toBeVisible();
+  await page.getByRole("button", { name: "下一页" }).click();
+  await expect(row(page, 1200)).toBeVisible();
+  const input = page.getByRole("textbox", { name: "帖子链接或账号" });
+  await input.fill("@sample\nx.com/sample/status/905");
+  await page.getByRole("button", { name: "加入队列", exact: true }).click();
+  const before = state.queries.length;
+  await page.getByRole("button", { name: "确认加入队列" }).click();
+  await expect(input).toHaveValue("");
+  await expect.poll(() => state.queries.length).toBeGreaterThan(before);
+  expect(state.queries.slice(before).every(([name, index]) => name === "done" && index === 2)).toBe(true);
+  await expect(tab(page, "已完成")).toHaveAttribute("aria-pressed", "true");
+  await expect(row(page, 1200)).toBeVisible();
+});
+
 test("添加任务尚未应答时用户手动改选的分类优先", async ({ page }) => {
   const state = await visit(page);
   state.write = Promise.withResolvers();

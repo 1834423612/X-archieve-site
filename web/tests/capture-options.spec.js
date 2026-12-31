@@ -1,5 +1,70 @@
 import { test, expect } from "./reader-fixture";
 
+test("同一作者只预览一次，缺失时接着查，原始链接各自保留策略", async ({ page }) => {
+  const calls = [];
+  let submission;
+  const image = "https://pbs.twimg.com/profile_images/5/small.jpg";
+  await page.route(image, (route) => route.fulfill({
+    contentType: "image/svg+xml", body: '<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" />',
+  }));
+  await page.route("**/api/**", (route) => {
+    const request = route.request();
+    const path = new URL(request.url()).pathname;
+    const ok = (json) => route.fulfill({ json });
+    if (path === "/api/crawl/preview") {
+      const { text } = request.postDataJSON();
+      calls.push(text);
+      if (text.endsWith("/10")) return ok({ author: null });
+      if (text.endsWith("/33")) return ok({ author: { handle: "other", name: "独立作者" } });
+      if (text.endsWith("/34")) return ok({ author: null });
+      return ok({ author: { handle: "Alpha", name: "已识别作者", previewAvatar: image } });
+    }
+    if (path === "/api/crawl" && request.method() === "POST") submission = request.postDataJSON();
+    return ok({ jobs: [], targets: [], counts: {}, page: 1, pages: 1 });
+  });
+  const lines = [
+    "https://x.com/alpha/status/10", "https://twitter.com/Alpha/status/11?s=20",
+    "x.com/ALPHA/status/12", "x.com/i/status/33", "x.com/i/web/status/34",
+  ];
+  await page.goto("/crawl");
+  await page.getByRole("textbox", { name: "帖子链接或账号" }).fill(lines.join("\n"));
+  await page.getByRole("button", { name: "加入队列" }).click();
+  const panel = page.getByRole("region", { name: "抓取选项" });
+  await expect(panel.getByText("正在获取资料…")).toHaveCount(0);
+  expect(calls.sort()).toEqual([lines[0], lines[1].split("?")[0], lines[3], lines[4]].sort());
+  await expect(panel.getByText("已识别作者", { exact: true })).toHaveCount(3);
+  await expect(panel.locator("img")).toHaveCount(3);
+  await expect(panel.getByText("独立作者")).toBeVisible();
+  await expect(panel.getByText("暂无资料，可直接提交")).toHaveCount(1);
+  await panel.getByRole("group", { name: "post:11" }).getByLabel("评论").click();
+  await panel.getByText("确认加入队列").click();
+  await expect.poll(() => submission).toEqual({
+    text: lines.join("\n"), strategies: [{}, { comments: false }, {}, {}, {}],
+  });
+});
+
+test("已存作者优先于链接提示，错误用户名不会污染同批的其他帖子", async ({ page }) => {
+  const calls = [];
+  await page.route("**/api/**", (route) => {
+    if (new URL(route.request().url()).pathname === "/api/crawl/preview") {
+      const body = route.request().postDataJSON();
+      calls.push(body);
+      const known = { "83": { id: "9", handle: "actual", name: "已存作者" } };
+      return route.fulfill({ json: { known, author: { handle: "ivy", name: "常春藤" } } });
+    }
+    return route.fulfill({ json: { jobs: [], targets: [], counts: {}, page: 1, pages: 1 } });
+  });
+  await page.goto("/crawl");
+  await page.getByRole("textbox", { name: "帖子链接或账号" })
+    .fill("x.com/ivy/status/81\n@Ivy\nx.com/ivy/status/82\nx.com/ivy/status/83");
+  await page.getByRole("button", { name: "加入队列" }).click();
+  const panel = page.getByRole("region", { name: "抓取选项" });
+  await expect(panel.getByText("正在获取资料…")).toHaveCount(0);
+  expect(calls).toEqual([{ text: "@Ivy", related: ["81", "82", "83"] }]);
+  await expect(panel.getByRole("group", { name: "post:83" })).toContainText("已存作者");
+  await expect(panel.getByText("常春藤", { exact: true })).toHaveCount(3);
+});
+
 test("窄屏批量设置只改已选条目，保留未选策略并定位缺少帖子类型的账号", async ({ page }) => {
   await page.setViewportSize({ width: 320, height: 690 });
   const previews = [];
