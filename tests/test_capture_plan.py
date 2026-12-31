@@ -307,6 +307,63 @@ class CapturePlan(TestCase):
                 self.client.get("/api/feed").json["posts"][0]["text"], "keep"
             )
 
+    def test_articles_are_separate_even_in_a_mixed_page_or_preview(self):
+        post = {"id": "1", "kind": "original", "text": "ordinary"}
+        article = {"id": "2", "kind": "original", "article": "long form"}
+        preview = {"id": "3", "_evidence": {"article": {"title": "short"}}}
+        context = {"id": "4", "_context": True}
+        rt = {"id": "5", "kind": "repost", "_original": article}
+        rows = [post, article, context, preview, rt]
+        self.assertEqual(capture_plan.selected(rows, {"article": False}), [post])
+        # Legacy opt-out never expands the selected content.
+        self.assertEqual(capture_plan.selected(rows, {"original": False}), [])
+        only = {"original": False, "reply": False, "repost": False, "article": True}
+        self.assertEqual(capture_plan.selected(rows, only), [article, context, preview])
+        self.assertEqual(self.add("@alpha", only).status_code, 202)
+        self.assertEqual(self.db.execute("SELECT capture_policy FROM targets").fetchone()["capture_policy"], only)
+        with self.assertRaises(ValueError):
+            capture_plan.policies([("handle", "alpha")], [{**only, "article": False}])
+        with self.assertRaises(ValueError):
+            capture_plan.policies([("post", "1")], [{"article": True}])
+
+    def test_disabled_articles_prevent_sweeps_even_after_legacy_policy_edit(self):
+        self.assertEqual(self.add("@alpha", {"article": False}).status_code, 202)
+        result = self.client.post("/api/targets/alpha/policy", json={"strategy": {"comments": False}})
+        self.assertEqual(result.json["capturePolicy"], {"comments": False, "article": False})
+        job = jobs.claim(self.db)
+        p = {**job["payload"], "anchorUserId": "42", "profileRoute": "media"}
+        jobs.schedule_sweeps(self.db, job, p)
+        self.assertEqual([row["route"] for row in self.db.execute(
+            "SELECT payload->>'recoveryRoute' AS route FROM jobs WHERE payload ? 'recoveryRoute'"
+        )], ["statuses"])
+
+    def test_article_only_head_requests_only_that_listing_and_does_not_expand(self):
+        only = {"original": False, "reply": False, "repost": False, "article": True}
+        self.assertEqual(self.add("@alpha", only).status_code, 202)
+        job = jobs.claim(self.db)
+        with (
+            patch("worker.jobs.public_profile", return_value={"id": "88", "screen_name": "alpha"}),
+            patch("worker.jobs.anchored_page", return_value=([], None, "articles")) as read,
+            patch("worker.jobs.fetch_page", side_effect=AssertionError("unscoped listing")),
+        ):
+            jobs.process(self.db, job)
+        self.assertEqual(read.call_args.args[:3], ("88", None, "articles"))
+        self.assertFalse(self.db.execute("SELECT 1 FROM jobs WHERE state IN ('leased','ready')").fetchone())
+
+    def test_switch_off_retires_queued_article_and_excludes_stale_claims(self):
+        self.add("@alpha", {})
+        job = jobs.claim(self.db)
+        p = {**job["payload"], "anchorUserId": "42", "profileRoute": "media"}
+        jobs.schedule_sweeps(self.db, job, p, articles_only=True)
+        result = self.client.post("/api/targets/alpha/policy", json={"strategy": {"article": False}})
+        self.assertEqual(result.status_code, 200)
+        self.assertFalse(self.db.execute(
+            "SELECT 1 FROM jobs WHERE payload->>'profileRoute'='articles' AND state IN ('ready','leased')"
+        ).fetchone())
+        self.assertEqual(self.db.execute(
+            "SELECT state FROM jobs WHERE job_id=%s", (job["job_id"],)
+        ).fetchone()["state"], "leased")
+
     def test_status_skips_conversation(self):
         self.assertEqual(
             self.add(

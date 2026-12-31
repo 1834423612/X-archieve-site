@@ -504,7 +504,9 @@ def schedule(db, *, maintenance=True, timers=None):
         SELECT due.*, prior.route AS previous_route, prior.heads AS listing_heads,
                sp.state AS previous_coverage,
                EXISTS (SELECT FROM timeline_health h WHERE h.source='official' AND NOT h.pagination
-                        AND h.route=CASE WHEN due.capture_policy->>'reply'='false' THEN 'statuses' ELSE 'replies' END
+                        AND h.route=CASE WHEN due.capture_policy @>
+                                  '{"original":false,"reply":false,"repost":false,"article":true}'::jsonb THEN 'articles'
+                                   WHEN due.capture_policy->>'reply'='false' THEN 'statuses' ELSE 'replies' END
                         AND h.retry_at>now()) AS head_cooling
         FROM due
         LEFT JOIN LATERAL (
@@ -549,8 +551,11 @@ def schedule(db, *, maintenance=True, timers=None):
                     # Start on the richest available route, keeping the
                     # fallback's anchors for its next independent head.
                     p["coverageCheck"] = target["previous_coverage"]
+        if target["source"] == "fxembed" and target["user_id"] and capture_plan.article_only(target["capture_policy"]):
+            _article_head(p, target["user_id"])
         if timers is not None and target["source"] == "fxembed":
             route = "profile" if not target["user_id"] else (
+                "articles" if p.get("articleHead") else
                 "statuses" if target["capture_policy"].get("reply") is False else "replies"
             )
             turn = queue_wakeup.timer_turn(route, target["head_cooling"] and route != "profile")
@@ -625,6 +630,30 @@ def schedule_healthy_media(db):
     """)
 
 
+def _article_head(payload, uid):
+    # A selected article head owns its timer but no ordinary-post coverage.
+    anchors = (payload.get("listingHeads") or {}).get("articles", [])
+    payload.update(profileRoute="articles", headRoute="articles", articleHead=True,
+                   anchorUserId=uid, anchors=anchors, recent=bool(anchors))
+    payload.pop("coverageCheck", None)
+
+
+def _skip_disabled(db, job, policy):
+    route = job["payload"].get("profileRoute")
+    if (not route or job["payload"].get("source") != "fxembed"
+            or capture_plan.listing_allowed(policy, route)):
+        return False
+    guard(db)
+    fence(db, job)
+    db.execute("""UPDATE jobs SET payload=payload||'{"retiredReason":"capture_scope_changed"}'::jsonb
+                  WHERE job_id=%s""", (job["job_id"],))
+    release(db, job, "succeeded", update_target=False)
+    if not job["payload"].get("backlog"):
+        db.execute("""UPDATE targets SET state='ready',next_sync=now()
+                      WHERE handle=%s AND state='syncing'""", (job["payload"]["handle"],))
+    return True
+
+
 def schedule_sweeps(db, job, payload, *, articles_only=False):
     """Independently page the public listings that can fill gaps in this route."""
     if not payload.get("anchorUserId") or payload.get("recoveryRoute") or payload.get("sweepsQueued"):
@@ -640,7 +669,12 @@ def schedule_sweeps(db, job, payload, *, articles_only=False):
     )
     if not alternatives:
         return
+    preference = db.execute(
+        "SELECT capture_policy FROM targets WHERE handle=%s", (payload["handle"],)
+    ).fetchone()
     for alternative in alternatives:
+        if preference and not capture_plan.listing_allowed(preference["capture_policy"], alternative):
+            continue
         if db.execute(
             """SELECT 1 FROM jobs WHERE job_type='timeline' AND payload->>'source'='fxembed'
                AND payload->>'anchorUserId'=%s
@@ -1128,6 +1162,8 @@ def collect_page(db, j, *, early_profile=False):
         tracked = tracked_read.fetchone()
         if tracked:
             policy = tracked["capture_policy"]
+            if _skip_disabled(db, j, policy):
+                return
         if anchored:
             if not tracked:
                 raise SourceError("Missing tracked account")
@@ -1315,6 +1351,10 @@ def collect_page(db, j, *, early_profile=False):
         if mode == "status" and p["source"] == "fxembed" and not policy.get("comments", True):
             items, cursor = sources.single_public_status(target), None
         elif anchored or verify_owner:
+            if capture_plan.article_only(policy) and not p.get("profileRoute"):
+                if not uid:
+                    raise SourceError("Cannot confirm the article author", "profile_unavailable")
+                _article_head(p, uid)
             posts_only = policy.get("reply") is False
             review = coverage_review.prepare(db, j, p, progress, uid)
             items, cursor, route = anchored_page(
@@ -1578,11 +1618,12 @@ def collect_page(db, j, *, early_profile=False):
         if (
             not cursor
             and not invalid_cursor
-            and route != "media"
+            and route not in ("media", "articles")
             and not (review and review.supplement_only)
             and not p.get("mediaSweepQueued")
             and not p.get("recent")
             and not p.get("recoveryRoute")
+            and not capture_plan.article_only(policy)
             and not p.get("sweepsQueued")
         ):
             supplement = True
@@ -1669,7 +1710,7 @@ def collect_page(db, j, *, early_profile=False):
         state = "page_budget"
     else:
         state = "recent_scan" if recent_end else ("in_progress" if more else "endpoint_exhausted")
-    if anchored and not p.get("recoveryRoute") and state in ("endpoint_exhausted", "recent_scan"):
+    if anchored and not p.get("recoveryRoute") and not p.get("articleHead") and state in ("endpoint_exhausted", "recent_scan"):
         if not p.get("listedStatuses"):
             state = "media_only"
             # Articles get their own cursor and never establish full coverage.
@@ -1822,6 +1863,9 @@ def _first_pool_listing(db, job, payload, uid, route, items, token, saved, previ
     if not verified or payload.get("publicReview") or payload.get("anchorPostId"):
         return False
     terminal = pool_transfer.verified_tail(previous, saved, items, token)
+    if (route == "articles" and payload.get("articleHead") and capture_plan.article_only(policy)
+            and payload.get("anchorUserId") == uid and terminal):
+        return _finish_pool_listing(db, job, payload, route, items, saved["pages"])
     if (route == "statuses" and payload.get("backlog") and payload.get("repliesScope")
             and payload.get("mediaSweepQueued") and not payload.get("recoveryRoute")
             and payload.get("anchorUserId") == uid and policy.get("reply") is False):
@@ -1930,6 +1974,10 @@ def process_mirror(db, j, *, pool=False):
     if not target:
         raise SourceError("Tracked account was removed", "profile_mismatch")
     uid = target["user_id"]
+    if _skip_disabled(db, j, target["capture_policy"]):
+        return
+    if uid and not p.get("profileRoute") and capture_plan.article_only(target["capture_policy"]):
+        _article_head(p, uid)
     expected = p.get("anchorUserId") or p.get("userId")
     profile = items = cooldown = None
     p.pop("supplementPage", None)

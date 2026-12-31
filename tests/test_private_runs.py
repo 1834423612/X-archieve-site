@@ -800,6 +800,39 @@ class AccountRuns(TestCase):
         self.assertEqual(self.summary()["saved"], 3)
         self.assertEqual(self.dashboard()["used"], 5)
 
+    def test_disabling_articles_skips_both_private_fallbacks(self):
+        self.change_policy({"article": False})
+        self.start()
+        runs.tick()
+        missing = {"code": 404, "reason": "route_not_found"}
+        for route in ("replies", "profile_replies", "statuses", "profile_statuses"):
+            self.assertEqual(self.respond(missing).get("listing", "replies"), route)
+        self.assertEqual(self.respond({"code": 200, "results": [post()]})["listing"], "media")
+        self.assertEqual(self.summary()["run"]["state"], "retry")
+        self.assertNotIn("listing", self.respond(missing))
+
+    def test_article_only_private_grant_uses_article_endpoints_and_stops(self):
+        self.change_policy({"original": False, "reply": False, "repost": False, "article": True})
+        self.start()
+        runs.tick()
+        self.assertEqual(self.respond({"code": 500})["listing"], "articles")
+        self.assertEqual(self.respond({"code": 200, "results": [post()]})["listing"], "profile_articles")
+        self.assertEqual(self.summary()["run"]["state"], "done")
+        self.assertEqual(self.summary()["saved"], 0)
+        self.assertFalse(self.summary()["run"]["partial"])
+
+    def test_live_article_toggle_never_sends_a_parked_cursor_to_the_wrong_route(self):
+        self.start()
+        runs.tick()
+        missing = {"code": 404, "reason": "route_not_found"}
+        for _ in range(5):
+            self.respond(missing)
+        self.assertEqual(self.summary()["run"]["listing"], "articles")
+        self.change_policy({"article": False})
+        page = self.respond({"code": 200, "results": [post()]})
+        self.assertEqual(page.get("listing", "replies"), "replies")
+        self.assertFalse(page.get("cursor"))
+
     def test_degraded_media_and_article_scan_recovers_posts_then_only_missing_replies(self):
         self.start()
         runs.tick()

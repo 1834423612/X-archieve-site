@@ -367,11 +367,13 @@ def _revalidate(db, run):
         or (target["uid"] and run["target_uid"] and target["uid"] != run["target_uid"])
     ):
         raise fx.Refused("原任务或账号已改变，请重新确认。")
+    return target
 
 
 def _next(db, run):
     guard(db)
-    _revalidate(db, run)
+    target = _revalidate(db, run)
+    routing.align(db, run, target.get("capturePolicy", {}))
     routing.recover_missing_cursor(db, run)
     if run["state"] == "running":
         _retry(db, run, "上次请求中断，稍后从断点继续。")

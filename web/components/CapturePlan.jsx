@@ -11,8 +11,11 @@ const fields = {
   original: "原创",
   reply: "回复",
   repost: "转帖",
+  article: "文章",
   comments: "评论",
 };
+
+const contentFields = Object.keys(fields).filter((key) => key !== "comments");
 
 function SyncFrequency({ scheduled, disabled, onChange }) {
   return (
@@ -184,7 +187,7 @@ export function CapturePlan({ rows, busy, onConfirm, cancel }) {
   const invalid = selected.find(
     (row) =>
       !row.post &&
-      !["original", "reply", "repost"].some((key) => enabled(row, key)),
+      !contentFields.some((key) => enabled(row, key)),
   );
   function resetSelected() {
     setError("");
@@ -213,8 +216,8 @@ export function CapturePlan({ rows, busy, onConfirm, cancel }) {
           (selection
             ? "min-w-11 justify-end"
             : "justify-center hover:bg-accent/5") +
-          (showHeading ? " @min-[510px]:flex-col @min-[510px]:py-2" : "") +
-          (field === "comments" && hasAccounts ? " col-start-4" : "")
+          (showHeading ? " flex-col py-2" : !selection ? " @max-[509px]:flex-col @max-[509px]:py-2" : "") +
+          (field === "comments" && hasAccounts ? " col-start-5" : "")
         }
       >
         <input
@@ -285,7 +288,7 @@ export function CapturePlan({ rows, busy, onConfirm, cancel }) {
       <div
         className={
           "col-span-full grid @min-[510px]:col-start-2 @min-[510px]:col-end-3 @min-[510px]:row-start-1 " +
-          (hasAccounts ? "grid-cols-4" : "justify-end")
+          (hasAccounts ? "grid-cols-5" : "justify-end")
         }
       >
         {Object.entries(fields).map(([key, label]) => {
@@ -307,8 +310,8 @@ export function CapturePlan({ rows, busy, onConfirm, cancel }) {
     const strategies = chosen.map((row) =>
       Object.fromEntries(
         [...Object.keys(fields), ...(row.post ? [] : ["scheduled"])]
-          .filter((key) => !enabled(row, key))
-          .map((key) => [key, false]),
+          .filter((key) => !enabled(row, key) || (key === "article" && !row.post && !enabled(row, "original")))
+          .map((key) => [key, enabled(row, key)]),
       ),
     );
 
@@ -320,7 +323,7 @@ export function CapturePlan({ rows, busy, onConfirm, cancel }) {
   const rowLayout =
     "grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-2 " +
     (hasAccounts
-      ? "@min-[510px]:grid-cols-[minmax(0,1fr)_16rem_2.75rem]"
+      ? "@min-[510px]:grid-cols-[minmax(0,1fr)_17.5rem_2.75rem]"
       : "@min-[510px]:grid-cols-[minmax(0,1fr)_5rem_2.75rem]");
   return (
     <section aria-label="抓取选项" className="@container min-w-0 flex-1 pb-2">
@@ -424,6 +427,7 @@ const hints = {
   original: "作者发布的帖子及其中的媒体",
   reply: "作者对其他帖子发表的回复",
   repost: "作者转发的帖子，复用已归档的原帖",
+  article: "作者发布的长篇文章，关闭后也会跳过时间线中的文章",
   comments: "自动获取作者帖子下的公开讨论",
 };
 
@@ -445,7 +449,7 @@ export function CaptureSettings({
   const title = "抓取设置 @" + handle;
   async function save() {
     if (busy) return;
-    if (["original", "reply", "repost"].every((key) => draft[key] === false))
+    if (contentFields.every((key) => draft[key] === false))
       return setError(
         "请至少选择一种帖子类型。要停止全部抓取，请使用暂停同步。",
       );
@@ -499,7 +503,8 @@ export function CaptureSettings({
         }
         onClick={() => {
           setOnce(false);
-          setDraft(target?.capturePolicy || {});
+          const prior = target?.capturePolicy || {};
+          setDraft(prior.original === false && prior.article == null ? { ...prior, article: false } : prior);
           setError("");
         }}
       >
@@ -578,7 +583,11 @@ export function CaptureSettings({
                     className="flex min-h-16 w-full items-center justify-between gap-4 py-3 text-left"
                     onClick={() => {
                       setError("");
-                      setDraft({ ...draft, [key]: !enabled });
+                      setDraft({
+                        ...draft,
+                        ...(key === "original" && enabled && draft.article == null ? { article: true } : {}),
+                        [key]: !enabled,
+                      });
                     }}
                   >
                     <span>

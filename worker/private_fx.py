@@ -153,7 +153,7 @@ def _progress(db, target, *, include_reposts=False):
         "new": p is None,
         "cursor": p["cursor"] if p else None,
         "seen": p["seen"] if p else [],
-        "listing": p["listing"] if p else "replies",
+        "listing": p["listing"] if p else ("articles" if capture_plan.article_only(target.get("capturePolicy", {})) else "replies"),
     }
 
 
@@ -195,6 +195,8 @@ def _payload(target, snapshot, action):
         data["cursor"] = snapshot["cursor"]
         if snapshot.get("listing", "replies") != "replies":
             data["listing"] = snapshot["listing"]
+    elif capture_plan.article_only(target.get("capturePolicy", {})):
+        data["listing"] = "articles"
     return data
 
 
@@ -408,10 +410,10 @@ def _archive(db, target, snap, payload, data, *, current_policy=None, manual=Non
     # Existing listing modes, cursors and coverage belong to the regular grant.
     if not manual or snap["new"]:
         db.execute(
-            """INSERT INTO private_fx_progress(job_id,kind,subject,author_uid,cursor,seen)
-                VALUES (%s,%s,%s,%s,%s,%s)
+            """INSERT INTO private_fx_progress(job_id,kind,subject,author_uid,cursor,seen,listing)
+                VALUES (%s,%s,%s,%s,%s,%s,%s)
                 ON CONFLICT(job_id) DO UPDATE SET cursor=excluded.cursor,seen=excluded.seen""",
-            (target["id"], target["kind"], target["target"], uid, snap["cursor"], snap["seen"]),
+            (target["id"], target["kind"], target["target"], uid, snap["cursor"], snap["seen"], snap.get("listing", "replies")),
         )
     if items:
         db.execute(
@@ -635,6 +637,9 @@ def dashboard(db, *, defer_totals=False):
             result = "failed"
         action = _action(t, uid or t["uid"], row.get("more"))
         run = runs.get(t["id"])
+        if (run and run["state"] == "done" and run["listing"] in ("articles", "profile_articles")
+                and capture_plan.article_only(t.get("capturePolicy", {}))):
+            run["partial"] = False
         policy = t.get("capturePolicy", {})
         if run and t["kind"] == "timeline" and run["state"] in ("queued", "waiting", "running"):
             run["noGrowthPages"] = no_growth_pages(
@@ -768,7 +773,7 @@ def authorize_page(db, data, *, auto=False, preview=False):
         policy = target.get("capturePolicy", {})
         if include_reposts and not policy.get("repost", True) and not auto:
             raise Refused("该账号的抓取设置已关闭转帖，请取消包含转帖后再确认。")
-        if not any(policy.get(k, True) and (k != "repost" or include_reposts) for k in capture_plan.KINDS):
+        if not any(capture_plan.enabled(policy, k) and (k != "repost" or include_reposts) for k in capture_plan.KINDS):
             raise Refused("当前抓取设置与本轮授权没有共同的帖子类型。请调整设置后重新确认。")
     # A refreshed public review of the same job must not inherit an older
     # confirmation. Background pages already revalidate the stored observed_at.
@@ -788,6 +793,14 @@ def authorize_page(db, data, *, auto=False, preview=False):
         _switch_mode(db, target, include_reposts)
         snap = _progress(db, target, include_reposts=include_reposts)
         action = _action(target, snap["uid"], snap["cursor"])
+    if target["kind"] == "timeline" and not (auto or preview):
+        from . import private_routing
+        allowed = private_routing.listings(policy)
+        if snap["listing"] not in allowed:
+            _payload(target, snap, action)
+            private_routing._select(db, target["id"], allowed[0])
+            snap = _progress(db, target, include_reposts=include_reposts)
+            action = _action(target, snap["uid"], snap["cursor"])
     payload = _payload(target, snap, action)
     return _charge(db, data, target, tag, payload, auto=auto, preview=preview)
 

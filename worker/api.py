@@ -547,7 +547,6 @@ def target_control(name, action):
             if set(data) != {"strategy"} or not isinstance(data["strategy"], dict):
                 raise ValueError("请提交抓取选项。")
             item = ("handle", name)
-            policy = capture_plan.policies([item], [data["strategy"]])[item]
             # Same lock order as the page scheduler: session, then ingest.
             private_runs._lock(db)
             guard(db)
@@ -557,6 +556,10 @@ def target_control(name, action):
             if not target:
                 abort(404)
             before = target["capture_policy"]
+            strategy = data["strategy"]
+            if "article" not in strategy and "article" in before:
+                strategy = {**strategy, "article": before["article"]}
+            policy = capture_plan.policies([item], [strategy])[item]
             # Older clients submit content switches only. Explicit true
             # re-enables the normal timer, stored as the default (absent).
             if "scheduled" not in data["strategy"] and before.get("scheduled") is False:
@@ -566,6 +569,7 @@ def target_control(name, action):
             changed = capture_plan.content_changed(before, policy)
             wake = changed and private_runs.restart_for_policy(db, name)
             if changed:
+                capture_plan.retire_disabled(db, name, policy)
                 # A leased public page already re-reads the filter on save.
                 # Reclaim only due work, preserving its scope and rate limits.
                 db.execute(

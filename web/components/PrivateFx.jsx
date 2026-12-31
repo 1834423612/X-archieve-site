@@ -774,6 +774,7 @@ export function PrivateDialog({
     item.kind === "timeline" &&
     item.capturePolicy?.original === false &&
     item.capturePolicy?.reply === false &&
+    item.capturePolicy?.article !== true &&
     !includeReposts;
   const response = responses[item.id];
   const waiting = response?.accepted;

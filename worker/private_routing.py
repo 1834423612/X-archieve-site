@@ -2,8 +2,8 @@
 
 from psycopg.types.json import Jsonb
 
+from . import capture_plan, private_reposts
 from . import private_fx as fx
-from . import private_reposts
 from .ingest import guard
 from .source_policy import (
     ROUTE_FAMILY,
@@ -166,10 +166,35 @@ def _select(db, jid, listing):
     )
 
 
+def listings(policy):
+    return tuple(key for key in LISTINGS if capture_plan.listing_allowed(policy, ROUTE_FAMILY[key]))
+
+
+def align(db, run, policy):
+    """Switch before charging the grant. Never mix a parked cursor with another route."""
+    run["_capturePolicy"] = policy
+    if run["kind"] != "timeline":
+        return
+    allowed = listings(policy)
+    if run["listing"] in allowed and (not run["fallback_listing"] or run["fallback_listing"] in allowed):
+        return
+    dest = allowed[0]
+    _select(db, run["job_id"], dest)
+    run.update(listing=dest, rechecking=False, fallback_listing=None, round_empty=True,
+               empty_families=[], retries=0, repeats=0, recovery_round=0, empty_rounds=0, page_tag=None)
+    db.execute(
+        """UPDATE private_fx_runs SET listing=%s,rechecking=false,fallback_listing=NULL,
+             round_empty=true,empty_families='{}',retries=0,repeats=0,recovery_round=0,empty_rounds=0,
+             page_tag=NULL WHERE run_id=%s AND changed_at=%s""",
+        (dest, run["run_id"], run["changed_at"]),
+    )
+
+
 def begin(db, target, tag, payload, *, include_reposts=False):
     jid = int(target["id"])
     single = target["kind"] == "status"
-    first = SINGLE[0] if single else LISTINGS[0]
+    allowed = SINGLE if single else listings(target.get("capturePolicy", {}))
+    first = allowed[0]
     previous = db.execute(
         """SELECT listing,state,include_reposts,rechecking,fallback_listing,alternate_profile,
                   recovery_round,empty_rounds,round_empty,empty_families FROM private_fx_runs
@@ -177,14 +202,16 @@ def begin(db, target, tag, payload, *, include_reposts=False):
         (jid, target["kind"], target["target"], tag, target["observedAt"]),
     ).fetchone()
     switched = previous and previous["include_reposts"] != include_reposts
-    if include_reposts and not single and private_reposts.begin_repair(db, jid):
+    if include_reposts and not single and REPLIES[0] in allowed and private_reposts.begin_repair(db, jid):
         # Only an explicit new grant may revisit the old pages. Retain the
         # owner's previous operation and never send its cursor to another.
         listing = db.execute(
             "SELECT listing FROM private_fx_progress WHERE job_id=%s", (jid,)
         ).fetchone()["listing"]
-        return listing, False, None, False, 0, 0, True, []
-    if previous and not switched and previous["state"] == "quota":
+        if listing in allowed:
+            return listing, False, None, False, 0, 0, True, []
+    if (previous and not switched and previous["state"] == "quota" and previous["listing"] in allowed
+            and (not previous["fallback_listing"] or previous["fallback_listing"] in allowed)):
         return (
             previous["listing"],
             previous["rechecking"],
@@ -200,7 +227,7 @@ def begin(db, target, tag, payload, *, include_reposts=False):
             row = db.execute(
                 "SELECT listing FROM private_fx_progress WHERE job_id=%s", (jid,)
             ).fetchone()
-            if switched or row["listing"] in REPLIES:
+            if row["listing"] in allowed and (switched or row["listing"] in REPLIES or REPLIES[0] not in allowed):
                 first = row["listing"]
         _select(db, jid, first)
     return first, False, None, False, 0, 0, True, []
@@ -217,10 +244,9 @@ def transition(db, run, *, accepted=False, complete=False, blank=False, retry_af
     current = run["listing"]
     check = run["rechecking"]
     fallback = run["fallback_listing"]
-    if single:
-        routes = SINGLE
-    elif not check:
-        routes = LISTINGS
+    allowed = SINGLE if single else listings(run.get("_capturePolicy", {}))
+    if single or not check:
+        routes = allowed
     elif ROUTE_FAMILY.get(fallback) == "statuses":
         routes = REPLIES
     else:
@@ -244,10 +270,12 @@ def transition(db, run, *, accepted=False, complete=False, blank=False, retry_af
     if blank:
         verified.add(ROUTE_FAMILY[current])
     required = {"replies"} if ROUTE_FAMILY.get(fallback) == "statuses" else {"replies", "statuses"}
+    if not single and REPLIES[0] not in allowed:
+        required = set()
     if dest:
         message = f"下一步查询{LABELS[dest]}。"
     elif fallback and required <= verified:
-        dest, check, state, message = fallback, False, "done", PARTIAL_END
+        dest, check, state, message = fallback, False, "done", PARTIAL_END if required else "文章抓取完成。"
     elif fallback:
         dest, check, state = REPLIES[0], True, "retry"
         gap = "本人回复" if ROUTE_FAMILY[fallback] == "statuses" else "普通帖子和本人回复"
@@ -256,7 +284,7 @@ def transition(db, run, *, accepted=False, complete=False, blank=False, retry_af
         empty_rounds = empty_rounds + 1 if empty else 0
         empty = True
         message = f"已保存可见内容，稍后自动补查{gap}。"
-    elif empty or verified >= set(ROUTE_FAMILY.values()):
+    elif empty or (not single and verified >= {ROUTE_FAMILY[r] for r in allowed}):
         # A missing route does not invalidate its working equivalent. Only
         # end an empty scan when every family has yielded a valid blank.
         dest, state = routes[0], "done"

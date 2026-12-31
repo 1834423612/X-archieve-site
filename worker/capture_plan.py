@@ -1,4 +1,4 @@
-"""Capture choices apply only to new jobs. The source cursor always sees the full page."""
+"""Shared scope for account listings. Source cursors always see the complete page."""
 
 import re
 from threading import BoundedSemaphore
@@ -7,9 +7,53 @@ import urllib3
 
 from . import fx_profile, ingest, provider_limit, public_sources, sources
 
-KINDS = ("original", "reply", "repost")
+POST_KINDS = ("original", "reply", "repost")
+KINDS = (*POST_KINDS, "article")
 SECTIONS = ("profile", "statuses", "replies", "articles", "media", "reposts")
 _preview_slots = BoundedSemaphore(2)
+
+
+def enabled(policy, kind):
+    # Before the separate switch, long-form posts inherited the originals switch.
+    return policy.get(kind, policy.get("original", True) if kind == "article" else True)
+
+
+def article_only(policy):
+    return enabled(policy, "article") and not any(enabled(policy, kind) for kind in POST_KINDS)
+
+
+def has_article(item):
+    return bool(item.get("article") or (item.get("_evidence") or {}).get("article"))
+
+
+def listing_allowed(policy, route):
+    return enabled(policy, "article") if route == "articles" else not article_only(policy)
+
+
+def retire_disabled(db, name, policy):
+    """Fence obsolete cursors. A replacement head always gets a new scope."""
+    if not article_only(policy) and enabled(policy, "article"):
+        return
+    db.execute(
+        """WITH retired AS (
+              UPDATE jobs SET state='succeeded',lease_owner=NULL,lease_until=NULL,lease_token=lease_token+1,
+                payload=payload||'{"retiredReason":"capture_scope_changed"}'::jsonb,
+                updated_at=clock_timestamp(),last_error_code=NULL
+              WHERE job_type='timeline' AND payload->>'handle'=%s AND payload->>'source'='fxembed'
+                AND state IN ('ready','leased','paused','dead_letter')
+                AND (state IN ('ready','leased') OR (payload ? 'recoveryRoute'
+                     AND coalesce(last_error_code,'') NOT IN ('manual_pause','profile_protected','sources_forbidden')))
+                AND NOT payload ?| ARRAY['privateUid','mark','loginRequired','requiresLogin','publicReview']
+                AND NOT starts_with(dedupe_key,'enrich:')
+                AND payload ? 'profileRoute'
+                AND (payload->>'profileRoute'='articles')<>%s
+              RETURNING payload
+           )
+           UPDATE targets SET state='ready',next_sync=now()
+             WHERE handle=%s AND state='syncing'
+               AND EXISTS (SELECT FROM retired WHERE NOT payload ? 'backlog')""",
+        (name, article_only(policy), name),
+    )
 
 
 def policies(items, submitted):
@@ -26,9 +70,11 @@ def policies(items, submitted):
             or any(type(value) is not bool for value in options.values())
         ):
             raise ValueError("抓取选项无效。")
-        if item[0] == "handle" and not any(options.get(k, True) for k in KINDS):
+        if item[0] == "handle" and not any(enabled(options, k) for k in KINDS):
             raise ValueError("每个账号至少选择一种帖子类型。")
         policy = {key: False for key, enabled in options.items() if not enabled}
+        if options.get("original") is False and options.get("article") is True:
+            policy["article"] = True
         if choices.setdefault(item, policy) != policy:
             raise ValueError("同一条目不能同时使用不同的抓取选项。")
     return choices
@@ -36,7 +82,7 @@ def policies(items, submitted):
 
 def content_changed(before, after):
     """Changing the timer never invalidates a running page or a session grant."""
-    return any(before.get(k, True) != after.get(k, True) for k in (*KINDS, "comments"))
+    return any(enabled(before, k) != enabled(after, k) for k in (*KINDS, "comments"))
 
 
 def selected(items, policy):
@@ -45,11 +91,14 @@ def selected(items, policy):
     result = []
     include = False
     for item in items:
+        long_form = has_article(item) or has_article(item.get("_original") or {})
         if item.get("_contextKinds"):
-            include = any(policy.get(k, True) for k in item["_contextKinds"])
+            include = any(enabled(policy, k) for k in item["_contextKinds"])
         elif not item.get("_context"):
             kind = item.get("kind", "original")
-            include = policy.get(kind, True)
+            include = enabled(policy, "article" if kind == "original" and long_form else kind)
+        if long_form and not enabled(policy, "article"):
+            include = False
         if include:
             result.append(item)
     return result

@@ -74,7 +74,9 @@ _SUBJECT = sql.SQL(""" LEFT JOIN targets pt ON jobs.job_type='timeline' AND pt.h
         coalesce(jobs.payload->>'profileRoute',
                  CASE WHEN jobs.payload->'pool' ? 'next' AND jobs.payload->'pool'->>'route' IN ('replies','statuses')
                       THEN jobs.payload->'pool'->>'route' END,
-                 CASE WHEN pt.capture_policy->>'reply'='false' THEN 'statuses' ELSE 'replies' END) AS route,
+                 CASE WHEN pt.user_id IS NOT NULL AND pt.capture_policy @>
+                           '{"original":false,"reply":false,"repost":false,"article":true}'::jsonb THEN 'articles'
+                      WHEN pt.capture_policy->>'reply'='false' THEN 'statuses' ELSE 'replies' END) AS route,
         CASE WHEN jobs.job_type='status' THEN 'status'
              WHEN pt.user_id IS NULL THEN 'profile' ELSE 'listing' END AS stage,
         CASE WHEN jobs.job_type='timeline' THEN pt.user_id
@@ -254,7 +256,7 @@ def eligible():
     if not articles_enabled():
         return ELIGIBLE + sql.SQL(" AND subject.route<>'articles'")
     return ELIGIBLE + sql.SQL(""" AND (subject.route<>'articles' OR
-        (subject.stage='listing' AND pt.capture_policy->'original' IS DISTINCT FROM 'false'::jsonb))""")
+        (subject.stage='listing' AND coalesce(pt.capture_policy->'article',pt.capture_policy->'original') IS DISTINCT FROM 'false'::jsonb))""")
 
 
 # Continue an active pool lease first, rotating among leases by the last update.

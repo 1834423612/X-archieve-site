@@ -101,7 +101,7 @@ test("窄屏批量设置只改已选条目，保留未选策略并定位缺少�
   await expect(alpha.getByLabel("转帖")).toBeDisabled();
   expect((await alpha.boundingBox()).height).toBe(height);
   await expect(reset).toBeDisabled();
-  for (const type of ["原创", "回复", "转帖"]) await batch.getByLabel(type).click();
+  for (const type of ["原创", "回复", "转帖", "文章"]) await batch.getByLabel(type).click();
   await panel.getByRole("button", { name: "确认加入队列" }).click();
   await expect(panel.getByRole("alert")).toContainText("@beta");
   await expect(beta.getByLabel("原创")).toBeFocused();
@@ -221,6 +221,8 @@ for (const width of [360, 1360]) {
         .getByRole("group", { name: "@alpha" })
         .getByLabel("转帖")
         .click();
+      await panel.getByRole("group", { name: "@alpha" }).getByLabel("文章").click();
+      await expect(panel.getByRole("group", { name: "post:45" }).getByLabel("文章")).toHaveCount(0);
       await panel
         .getByRole("group", { name: "post:45" })
         .getByLabel("评论")
@@ -231,7 +233,7 @@ for (const width of [360, 1360]) {
         .poll(() => saved)
         .toEqual({
           text: "@alpha\nhttps://x.com/island/status/45",
-          strategies: [{ repost: false }, { comments: false }],
+          strategies: [{ repost: false, article: false }, { comments: false }],
         });
       await page.goto("/authors/41");
       await page.getByRole("button", { name: "抓取设置 @alpha" }).click();
@@ -243,11 +245,14 @@ for (const width of [360, 1360]) {
       await expect(
         dialog.getByRole("switch", { name: "转帖" }),
       ).not.toBeChecked();
+      const articles = dialog.getByRole("switch", { name: "文章" });
+      await expect(articles).not.toBeChecked();
+      await articles.click();
       await dialog.getByRole("switch", { name: "评论" }).click();
       await dialog.getByRole("button", { name: "保存" }).click();
       await expect
         .poll(() => targets[0].capturePolicy)
-        .toEqual({ repost: false, comments: false });
+        .toEqual({ repost: false, article: true, comments: false });
       await expect(dialog).toBeHidden();
       await expect
         .poll(() => page.evaluate(() => document.documentElement.scrollWidth))
