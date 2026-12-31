@@ -973,11 +973,11 @@ def public_profile(name, *, secondary_only=False, official_only=False, prior_uid
                 return _read_profile(origin, name)
         except provider_limit.Waiting:
             if primary_failure:
-                raise primary_failure
+                raise primary_failure from None
             raise
         except (UpstreamError, SourceError, OSError, urllib3.exceptions.HTTPError) as exc:
             if primary_failure and getattr(exc, "waiting", False):
-                raise primary_failure
+                raise primary_failure from None
             if getattr(exc, "retry_after", 0):
                 raise
             if (
@@ -1020,7 +1020,7 @@ def public_profile(name, *, secondary_only=False, official_only=False, prior_uid
                 and exc.status == 404
                 and not exc.retry_after
             ):
-                raise primary_failure
+                raise primary_failure from None
             if origin == origins[-1] or not can_try_alternative(exc):
                 raise
             primary_failure = exc
@@ -1301,7 +1301,9 @@ def public_status(target, cursor, conversation):
                 ):
                     # Both independent anonymous hosts agree. Preserve the
                     # official response regardless of the order of the reads.
-                    raise exc if origin == primary else failure
+                    if origin == primary:
+                        raise
+                    raise failure from None
                 failure = exc
                 if getattr(exc, "pool_blocked", False):
                     pool_candidate = False

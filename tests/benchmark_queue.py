@@ -7,7 +7,7 @@ import socket
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from math import ceil
-from threading import Barrier
+from threading import Barrier, Event
 from time import perf_counter
 from unittest.mock import patch
 
@@ -80,9 +80,12 @@ def check_plan(db, lane):
     """No serialized claim may classify the sixty thousand historical jobs."""
     class Explain:
         checked = False
+        mutations = 0
 
         def execute(self, statement, params=()):
             rendered = statement if isinstance(statement, str) else statement.as_string(db)
+            if "UPDATE jobs" in rendered:
+                self.mutations += 1
             if "FROM candidate c WHERE" in rendered:
                 plan = db.execute(sql.SQL("EXPLAIN (FORMAT JSON) ") + statement, params).fetchone()
                 pending = [plan["QUERY PLAN"][0]["Plan"]]
@@ -98,6 +101,44 @@ def check_plan(db, lane):
     with db.transaction(force_rollback=True):
         jobs.claim(wrapped, lane=lane, shared_claim=True)
     check(wrapped.checked, "Missing job plan")
+    check(wrapped.mutations == 1, f"Repeated cleanup and claim SQL in {lane}: {wrapped.mutations}")
+
+
+def check_batch_locking(db):
+    """A full batch skips locked rows and stops revisiting the queue once full."""
+    seed(db, "skip-batch", 2000)
+    seats = 8
+
+    class Explain:
+        rows = 0
+
+        def execute(self, statement, params=()):
+            rendered = statement if isinstance(statement, str) else statement.as_string(db)
+            if "FROM candidate c WHERE" in rendered:
+                # The mutation is rolled back before the functional probe.
+                with db.transaction(force_rollback=True):
+                    q = sql.SQL("EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) ") + statement
+                    tree = db.execute(q, params).fetchone()["QUERY PLAN"][0]["Plan"]
+                    pending = [tree]
+                    while pending:
+                        node = pending.pop()
+                        if node.get("Index Name") == "jobs_pkey":
+                            self.rows += node["Actual Loops"]
+                        pending.extend(node.get("Plans", []))
+            return db.execute(statement, params)
+
+    with open_db() as blocker, db.transaction():
+        locked = blocker.execute("""SELECT job_id FROM jobs WHERE state='ready'
+                     ORDER BY job_id LIMIT 3 FOR UPDATE""").fetchall()
+        ids = {j["job_id"] for j in locked}
+        wrapped = Explain()
+        claimed = jobs.claim(wrapped, lane="pool", pool_slots=seats, shared_claim=True)
+        check(len(claimed) == seats and ids.isdisjoint(j["job_id"] for j in claimed),
+              "Blocked rows starved a batch")
+        check(0 < wrapped.rows <= 4 * seats, f"Excessive batch primary key lookups: {wrapped.rows}")
+        print(json.dumps({"scenario": "batch-locked-rows", "ready": 2000,
+                          "leased": len(claimed), "skipped": len(ids), "key_lookups": wrapped.rows}))
+    finish(db)
 
 
 def simultaneous(label, workers, *, mixed=False, expect=None):
@@ -116,6 +157,28 @@ def simultaneous(label, workers, *, mixed=False, expect=None):
     check(len({j["payload"]["userId"] for j in items}) == len(items), "Duplicate owner")
     check(len(items) == (workers if expect is None else expect), f"Lost slot in {label}: {len(items)}")
     report(label, [ms for _, ms in results], leased=len(items))
+
+
+def service_wave(count=24):
+    """Same direct + pool worker entry points as production, without upstream I/O."""
+    started = Barrier(count, timeout=15)
+    stopped = Event()
+    def once(n):
+        lane = "pool" if n % 3 == 0 else "source"
+        started.wait()
+        return timed(lambda: jobs._take_job(lane, stopped, False, True)[0])
+
+    with (patch.dict(os.environ, ARCHIVE_SOURCE_WORKERS="16", ARCHIVE_POOL_WORKERS="8"),
+          patch.object(jobs, "_next_schedule", float("inf")),
+          patch.object(jobs, "_pool_idle_until", 0), patch.object(jobs, "_source_idle", None),
+          patch.object(jobs, "connect", side_effect=open_db) as checkout,
+          ThreadPoolExecutor(count) as executor):
+        results = list(executor.map(once, range(count)))
+    rows = [row for row, _ in results if row]
+    check(len({r["job_id"] for r in rows}) == count, "Repeated or empty service lease")
+    check(len({r["payload"]["userId"] for r in rows}) == count, "Repeated service owner")
+    check(sum(bool(r.get("_poolLease")) for r in rows) == count // 3, "Uneven service wave")
+    report("service", [ms for _, ms in results], leased=len(rows), checkouts=checkout.call_count)
 
 
 def consume(db, prefix, count, samples=4, slots=None):
@@ -153,9 +216,14 @@ def run():
         seed(db, "burst", 256)
         simultaneous("mixed", 24, mixed=True)
         finish(db)
+        for i in range(3):
+            seed(db, f"service-{i}-", 256)
+            service_wave()
+            finish(db)
         seed(db, "same", 96, owners=3)
         simultaneous("three-owners", 16, mixed=True, expect=3)
         finish(db)
+        check_batch_locking(db)
         consume(db, "surge", 2000)
         consume(db, "surge-batch", 2000, slots=8)
         settings = source_registry.validate({"version": 1, "sources": [

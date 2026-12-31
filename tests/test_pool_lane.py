@@ -1246,6 +1246,28 @@ class PoolLane(TestCase):
                 jobs.release(self.db, aged, "ready", reset=True)
                 self.assertEqual(jobs.claim(self.db, lane=lane)["dedupe_key"], "normal")
 
+    def test_verified_pool_head_completes_when_no_reader_accepts_media_sweep(self):
+        from worker import source_registry
+
+        settings = source_registry.validate({"version": 1, "sources": [
+            {"id": "pool", "operations": ["profile", "replies"]},
+            {"id": "official", "enabled": False},
+        ]})
+        self.enterContext(patch.object(source_registry, "installed", return_value=settings))
+        enqueue(self.db, [("handle", "folio")])
+        self.transport.side_effect = [
+            {"user": {**AUTHOR, "statuses": 2}},
+            {"results": [POST], "poolPage": "p1." + "x" * 60},
+            {"results": [{**POST, "id": "9"}]},
+        ]
+        for _ in range(3):
+            self.run_lease(self.take())
+        self.assertEqual(self.db.execute("SELECT state,head_ids FROM targets").fetchone(),
+                         {"state": "waiting", "head_ids": ["10"]})
+        self.assertEqual(self.db.execute("SELECT pages,cursor,endpoint FROM source_progress").fetchone(),
+                         {"pages": 2, "cursor": None, "endpoint": "fxembed-v2-profile-replies"})
+        self.assertEqual(self.transport.call_count, 3)
+
     def test_pool_finishes_new_account_without_replaying_entire_list(self):
         enqueue(self.db, [("handle", "folio")])
         self.transport.side_effect = [

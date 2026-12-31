@@ -160,7 +160,7 @@ def _progress(db, target, *, include_reposts=False):
         "new": p is None,
         "cursor": p["cursor"] if p else None,
         "seen": p["seen"] if p else [],
-        "listing": p["listing"] if p else ("articles" if capture_plan.article_only(target.get("capturePolicy", {})) else "replies"),
+        "listing": p["listing"] if p else capture_plan.initial_listing(target.get("capturePolicy", {})),
     }
 
 
@@ -200,14 +200,13 @@ def _payload(target, snapshot, action):
         data["includeReposts"] = True
     if action == "next":
         data["cursor"] = snapshot["cursor"]
-        if snapshot.get("listing", "replies") != "replies":
-            data["listing"] = snapshot["listing"]
-    elif capture_plan.article_only(target.get("capturePolicy", {})):
-        data["listing"] = "articles"
-    elif not source_registry.source("private").permits("replies"):
+        listing = snapshot.get("listing", "replies")
+    else:
         from .private_routing import listings
         variants = listings(target.get("capturePolicy", {}))
-        data["listing"] = snapshot["listing"] if snapshot.get("listing") in variants else variants[0]
+        listing = snapshot["listing"] if snapshot.get("listing") in variants else variants[0]
+    if listing != "replies":
+        data["listing"] = listing
     return data
 
 
@@ -420,11 +419,14 @@ def _archive(db, target, snap, payload, data, *, current_policy=None, manual=Non
     # A first manual read needs the ownership row for private item visibility.
     # Existing listing modes, cursors and coverage belong to the regular grant.
     if not manual or snap["new"]:
+        listing = snap.get("listing", "replies")
+        if not manual and payload["kind"] == "timeline":
+            listing = payload.get("listing", "replies")
         db.execute(
             """INSERT INTO private_fx_progress(job_id,kind,subject,author_uid,cursor,seen,listing)
                 VALUES (%s,%s,%s,%s,%s,%s,%s)
                 ON CONFLICT(job_id) DO UPDATE SET cursor=excluded.cursor,seen=excluded.seen""",
-            (target["id"], target["kind"], target["target"], uid, snap["cursor"], snap["seen"], snap.get("listing", "replies")),
+            (target["id"], target["kind"], target["target"], uid, snap["cursor"], snap["seen"], listing),
         )
     if items:
         db.execute(
@@ -825,7 +827,9 @@ def authorize_page(db, data, *, auto=False, preview=False):
         _switch_mode(db, target, include_reposts)
         snap = _progress(db, target, include_reposts=include_reposts)
         action = _action(target, snap["uid"], snap["cursor"])
-    if target["kind"] == "timeline" and not (auto or preview):
+    # Preview also precedes a resumed grant. Park a newly disabled
+    # operation before validating the reservation, just as for a single read.
+    if target["kind"] == "timeline" and not auto:
         from . import private_routing
         allowed = private_routing.listings(policy)
         if snap["listing"] not in allowed:

@@ -135,9 +135,12 @@ _LANES = {
 
 
 def claim(db, *, lane="all", allow_recovery=True, shared_claim=False, prefer_articles=False,
-          pool_slots=None, share_timers=False):
+          pool_slots=None, share_timers=False, source_slots=None):
     if pool_slots is not None and (lane != "pool" or not 1 <= pool_slots <= MAX_POOL_WORKERS):
         raise ValueError("Invalid pool claim size")
+    if source_slots is not None and (lane != "source" or not 1 <= source_slots <= source_admission.MAX_DIRECT_BATCH):
+        raise ValueError("Invalid direct claim size")
+    slots = pool_slots if lane == "pool" else source_slots
     jobs = _LANES[lane]
     active = sql.SQL("")
     if lane == "mirror" and not secondary_origin():
@@ -162,14 +165,16 @@ def claim(db, *, lane="all", allow_recovery=True, shared_claim=False, prefer_art
             WHERE state='leased' AND lease_until>clock_timestamp()
               AND job_type IN ('status','timeline','window','poll_refresh')), """)
         jobs += reply_queue.owner_fence()
-    # Expired-lease cleanup must not wait for a different lane's final commit.
-    db.execute(
-        sql.SQL("""WITH {}expired AS (
-            SELECT job_id FROM jobs WHERE {} AND state='leased'
-              AND lease_until<now() AND attempts>=max_attempts FOR UPDATE SKIP LOCKED)
+    # Reap and claim share the same ownership snapshot and one round trip.
+    # The sets cannot overlap: exhausted vs attempts < max_attempts. Neither
+    # may wait behind another worker's response commit.
+    active += sql.SQL("""expired AS (
+        SELECT job_id FROM jobs WHERE {} AND state='leased'
+          AND lease_until<now() AND attempts>=max_attempts FOR UPDATE SKIP LOCKED),
+        retired AS (
             UPDATE jobs SET state='dead_letter',lease_owner=NULL,lease_until=NULL,
-                last_error_code='lease_expired' FROM expired WHERE jobs.job_id=expired.job_id""").format(active, jobs)
-    )
+                last_error_code='lease_expired' FROM expired WHERE jobs.job_id=expired.job_id
+        ), """).format(jobs)
     health_join = health_rank = sql.SQL("")
     provider = sql.SQL("jobs.payload->>'source'")
     picked = returning = sql.SQL("")
@@ -181,7 +186,7 @@ def claim(db, *, lane="all", allow_recovery=True, shared_claim=False, prefer_art
         if pool_slots is not None:
             jobs += public_sources.timer_turn(lane)
     elif lane in ("source", "archive", "all"):
-        catalogue, health_join, provider, extra = public_sources.primary_plan()
+        catalogue, health_join, provider, extra = public_sources.primary_plan(spread=bool(source_slots and source_slots > 1))
         jobs += extra
         if share_timers:
             jobs += public_sources.timer_turn(lane)
@@ -272,8 +277,8 @@ def claim(db, *, lane="all", allow_recovery=True, shared_claim=False, prefer_art
             {}
             ELSE priority END,{} run_after,job_id""").format(group_rank, article_rank, aging_rank, health_rank)
     owner = sql.SQL("%s")
-    if pool_slots and pool_slots > 1:
-        candidate = pool_progress.batch_candidates(eligible, order, pool_slots)
+    if slots and slots > 1:
+        candidate = source_admission.batch_candidates(eligible, order, slots, pool=lane == "pool", picked=picked)
         owner = sql.SQL("%s || '-' || j.job_id::text")
     else:
         candidate = sql.SQL("""candidate AS (
@@ -288,7 +293,7 @@ def claim(db, *, lane="all", allow_recovery=True, shared_claim=False, prefer_art
         ),
         ((lane + "-" if lane in ("mirror", "pool") else "") + uuid.uuid4().hex, lane in ("mirror", "pool")),
     )
-    selected = result.fetchall() if pool_slots is not None else result.fetchone()
+    selected = result.fetchall() if slots is not None else result.fetchone()
     if lane == "pool" and not selected and source_registry.source("pool").permits("conversation"):
         expansion = reply_branches.claim(db)
         if expansion:
@@ -486,7 +491,7 @@ def schedule(db, *, maintenance=True, timers=None):
         recover_scheduled_jobs(db)
     # Older workers detached even a failed first page. Let its retry budget
     # finish before launching another scheduled head for the same account.
-    for target in db.execute("""
+    for target in db.execute(sql.SQL("""
         WITH due AS MATERIALIZED (
         SELECT * FROM targets t WHERE t.state IN ('ready','waiting') AND t.next_sync<=now()
         -- A manual sync explicitly sets ready. Only the timer consumes
@@ -508,9 +513,7 @@ def schedule(db, *, maintenance=True, timers=None):
         SELECT due.*, prior.route AS previous_route, prior.heads AS listing_heads,
                sp.state AS previous_coverage,
                EXISTS (SELECT FROM timeline_health h WHERE h.source='official' AND NOT h.pagination
-                        AND h.route=CASE WHEN due.capture_policy @>
-                                  '{"original":false,"reply":false,"repost":false,"article":true}'::jsonb THEN 'articles'
-                                   WHEN due.capture_policy->>'reply'='false' THEN 'statuses' ELSE 'replies' END
+                        AND h.route={listing}
                         AND h.retry_at>now()) AS head_cooling
         FROM due
         LEFT JOIN LATERAL (
@@ -526,7 +529,7 @@ def schedule(db, *, maintenance=True, timers=None):
         ) prior ON true
         LEFT JOIN source_progress sp ON sp.scope=prior.scope
         ORDER BY due.next_sync,due.handle
-    """).fetchall():
+    """).format(listing=source_admission.initial_listing_sql("due"))).fetchall():
         run = uuid.uuid4().hex
         p = {
             "handle": target["handle"],
@@ -558,10 +561,7 @@ def schedule(db, *, maintenance=True, timers=None):
         if target["source"] == "fxembed" and target["user_id"] and capture_plan.article_only(target["capture_policy"]):
             _article_head(p, target["user_id"])
         if timers is not None and target["source"] == "fxembed":
-            route = "profile" if not target["user_id"] else (
-                "articles" if p.get("articleHead") else
-                "statuses" if target["capture_policy"].get("reply") is False else "replies"
-            )
+            route = "profile" if not target["user_id"] else capture_plan.initial_listing(target["capture_policy"])
             turn = queue_wakeup.timer_turn(route, target["head_cooling"] and route != "profile")
             if turn:
                 p["timerTurn"] = turn
@@ -581,6 +581,8 @@ def schedule(db, *, maintenance=True, timers=None):
 
 def schedule_healthy_media(db):
     """Fill one gap during a local outage, even before a blocked page gets a lease."""
+    if not public_sources.can_finish_listing("media"):
+        return
     # Only a verified, active main timeline can initiate a separate media scan.
     # Leave every cursor on its own list, and never race an existing scan.
     db.execute("""
@@ -677,6 +679,8 @@ def schedule_sweeps(db, job, payload, *, articles_only=False):
         "SELECT capture_policy FROM targets WHERE handle=%s", (payload["handle"],)
     ).fetchone()
     for alternative in alternatives:
+        if not public_sources.can_finish_listing(alternative):
+            continue
         if preference and not capture_plan.listing_allowed(preference["capture_policy"], alternative):
             continue
         if db.execute(
@@ -1341,10 +1345,7 @@ def collect_page(db, j, *, early_profile=False):
     # same job without using a retry or losing first-capture priority.
     node = source_manager.primary()
     if mode == "timeline" and p["source"] == "fxembed" and anchored and uid:
-        operation = p.get("profileRoute") or (
-            "articles" if capture_plan.article_only(policy) else
-            "statuses" if policy.get("reply") is False else "replies"
-        )
+        operation = p.get("profileRoute") or capture_plan.initial_listing(policy)
         if not node.permits(operation) and resolved_identity:
             if anchor_items:
                 _save_anchor(db, j, p, uid, anchor_items)
@@ -1682,6 +1683,7 @@ def collect_page(db, j, *, early_profile=False):
             and not p.get("recoveryRoute")
             and not capture_plan.article_only(policy)
             and not p.get("sweepsQueued")
+            and public_sources.can_finish_listing("media")
         ):
             supplement = True
             p.update(profileRoute="media", emptyPages=0, pageHistory=[])
@@ -2025,11 +2027,12 @@ def _first_pool_listing(db, job, payload, uid, route, items, token, saved, previ
     saved["primary"] = True
     if saved.get("next"):
         return False
-    if route != "media":
+    if route != "media" and public_sources.can_finish_listing("media"):
         # Media is a separate listing. Both lanes may pick up this stage.
         payload.update(profileRoute="media", pool={"primary": True, "priorPages": saved["pages"],
                                                    "added": saved["added"], "observed": saved.get("observed", [])})
         return False
+    payload["profileRoute"] = route
     pages = previous.get("priorPages", 0) + saved["pages"]
     saved["pages"] = pages
     return _finish_pool_listing(db, job, payload, route, items, pages)
@@ -2074,7 +2077,7 @@ def process_mirror(db, j, *, pool=False):
         if not route:
             variant = previous.get("route") if previous.get("next") else None
             if variant not in ("statuses", "replies"):
-                variant = "statuses" if target["capture_policy"].get("reply") is False else "replies"
+                variant = capture_plan.initial_listing(target["capture_policy"])
         elif route == "replies":
             variant = "replies"
         if previous.get("route") and previous["route"] != variant:
@@ -2896,6 +2899,8 @@ _source_idle = None
 _source_commits = 0
 _pool_claim = threading.Condition()
 _pool_waiters = []
+_pending_claims = threading.Condition(_maintenance_lock)
+_source_waiters = {}
 _source_claims = threading.BoundedSemaphore(2)
 _shared_source_claim = threading.Lock()
 # Count turns independently for each provider. A preferred turn still
@@ -2923,6 +2928,20 @@ def _deadline_due(lane):
             _source_idle = None
 
 
+def _deliver_claims(waiters, batch, error, *, pool=False):
+    """Publish a committed wave once. An ambiguous commit needs one recovery per lease."""
+    for i, waiting in enumerate(waiters):
+        job = batch[i] if i < len(batch) else None
+        if pool and job:
+            job["_poolLease"] = True
+        if job and isinstance(error, OperationalError):
+            waiting.set_exception(InterruptedLease(job, None))
+        elif error:
+            waiting.set_exception(error)
+        else:
+            waiting.set_result(job)
+
+
 def _take_pool_job(stopped):
     """Only idle workers request leases. Deliver them after commit, never prefetch."""
     global _pool_idle_until, _pool_idle_generation
@@ -2937,17 +2956,16 @@ def _take_pool_job(stopped):
         _pool_claim.wait_for(lambda: ticket.done() or _pool_waiters[0] is ticket)
         if ticket.done():
             return ticket.result()
-        # Decide at leadership, not registration. A new pair should not both
-        # go to the pool, but a busy official source must not slow down a batch.
-        capacity = queue_wakeup.pool_capacity(pool_workers())
-        # The first waiter leads one transaction. Finish gathering the group
-        # during checkout so a burst still needs just one DB connection.
-        _pool_claim.wait_for(lambda: len(_pool_waiters) >= capacity or stopped.is_set(), 0.025)
 
     count = 0
     batch = []
     error = None
     try:
+        # Capacity lookup and checkout can both fail. The leader must
+        # publish either failure to its whole group and release the queue.
+        with _pool_claim:
+            capacity = queue_wakeup.pool_capacity(pool_workers())
+            _pool_claim.wait_for(lambda: len(_pool_waiters) >= capacity or stopped.is_set(), 0.025)
         if not stopped.is_set():
             with connect() as db:
                 with _pool_claim:
@@ -2974,18 +2992,7 @@ def _take_pool_job(stopped):
             _pool_idle_generation = generation
             _pool_idle_until = monotonic() + 2.5
             count = len(_pool_waiters)
-        for i, waiting in enumerate(_pool_waiters[:count]):
-            job = batch[i] if i < len(batch) else None
-            if job:
-                job["_poolLease"] = True
-            if job and isinstance(error, OperationalError):
-                # A missing COMMIT acknowledgement is ambiguous. Let each
-                # worker return just its own fenced lease after reconnect.
-                waiting.set_exception(InterruptedLease(job, None))
-            elif error:
-                waiting.set_exception(error)
-            else:
-                waiting.set_result(job)
+        _deliver_claims(_pool_waiters[:count], batch, error, pool=True)
         del _pool_waiters[:count]
         _pool_claim.notify_all()
     return ticket.result()
@@ -3048,31 +3055,66 @@ def _take_job(lane, stopped, edge, allow_recovery):
         return job, variant
 
 
-def _take_official_job(lane, stopped, edge, allow_recovery):
+def _take_source_wave(stopped, allow_recovery):
+    """Combine only contended direct checkouts. Never wait to fill a wave."""
     global _source_idle
-    # Check again *after* obtaining a slot, before checking out a connection.
-    # Never cache an empty source scan for a media-capable archive reader.
-    # With two ready sources, let one claimant per source enter the database
-    # ownership queue. No lane waits for another lane to become available.
+    ticket = Future()
+    with _pending_claims:
+        _source_waiters[ticket] = stopped
+        _pending_claims.notify_all()
+
+    with _source_claims, _shared_source_claim if queue_wakeup.sharing() else nullcontext():
+        generation = queue_wakeup.generation()
+        with _pending_claims:
+            if _source_waiters.pop(ticket, None) is None:
+                # Another live claimant is responsible for this ticket.
+                group = []
+            elif stopped.is_set() or (_source_idle and _source_idle[:2] == (stopped, generation)
+                                      and monotonic() < _source_idle[2]):
+                return None, None
+            else:
+                revision = _source_commits
+                group = [ticket]
+                limit = queue_wakeup.direct_capacity(source_admission.MAX_DIRECT_BATCH)
+                if len(_source_waiters) >= 2 and limit > 1:
+                    # Do not join threads from an old shutdown generation.
+                    more = [t for t, stop in _source_waiters.items() if stop is stopped][:limit - 1]
+                    for other in more:
+                        del _source_waiters[other]
+                    group.extend(more)
+        if group:
+            rows = []
+            error = None
+            try:
+                if len(group) == 1:
+                    job, _ = _claim_job("source", stopped, False, allow_recovery)
+                    if job:
+                        rows.append(job)
+                else:
+                    _claim_job("source", stopped, False, allow_recovery, wave=(len(group), rows))
+                if not rows and not stopped.is_set():
+                    with _maintenance_lock:
+                        if revision == _source_commits:
+                            _source_idle = (stopped, generation, monotonic() + 0.5)
+            except BaseException as exc:
+                error = exc
+            _deliver_claims(group, rows, error)
+    # A follower must release its checkout slot before awaiting its leader.
+    return ticket.result(), None
+
+
+def _take_official_job(lane, stopped, edge, allow_recovery):
+    if lane == "source" and not edge:
+        return _take_source_wave(stopped, allow_recovery)
+    # Archive lanes may also own local downloads. Never share their result
+    # with a source-only reader or cache it as a source miss.
     with _source_claims, _shared_source_claim if queue_wakeup.sharing() else nullcontext():
         if stopped.is_set():
             return None, None
-        generation = queue_wakeup.generation()
-        if lane == "source":
-            with _maintenance_lock:
-                revision = _source_commits
-                if (_source_idle and _source_idle[:2] == (stopped, generation)
-                        and monotonic() < _source_idle[2]):
-                    return None, None
-        job, variant = _claim_job(lane, stopped, edge, allow_recovery)
-        if lane == "source" and not job and not stopped.is_set():
-            with _maintenance_lock:
-                if revision == _source_commits:
-                    _source_idle = (stopped, generation, monotonic() + 0.5)
-        return job, variant
+        return _claim_job(lane, stopped, edge, allow_recovery)
 
 
-def _claim_job(lane, stopped, edge, allow_recovery):
+def _claim_job(lane, stopped, edge, allow_recovery, *, wave=None):
     job = variant = dispatched = None
     timers = []
     share = stopped is not None and lane in ("source", "archive") and pool_client.enabled()
@@ -3096,9 +3138,14 @@ def _claim_job(lane, stopped, edge, allow_recovery):
                 prefer_articles = False
                 if stopped is not None and lane in ("source", "archive"):
                     prefer_articles = next(_official_turns)
-                job = claim(db, lane=lane, allow_recovery=allow_recovery,
-                            shared_claim=not scan, prefer_articles=prefer_articles,
-                            share_timers=share)
+                if wave is not None:
+                    size, rows = wave
+                    rows.extend(claim(db, lane=lane, shared_claim=not scan, prefer_articles=prefer_articles,
+                                      share_timers=share, source_slots=size) or ())
+                else:
+                    job = claim(db, lane=lane, allow_recovery=allow_recovery,
+                                shared_claim=not scan, prefer_articles=prefer_articles,
+                                share_timers=share)
                 if edge and job:
                     variant = variant_info(db, job["media_variant_id"])
             if job and lane == "pool":
@@ -3108,6 +3155,8 @@ def _claim_job(lane, stopped, edge, allow_recovery):
             if stopped is not None and stopped.is_set():
                 # The stop may have arrived while the claim was waiting on a lock.
                 db.rollback()
+                if wave is not None:
+                    rows.clear()
                 return None, None
     except OperationalError as exc:
         if job:

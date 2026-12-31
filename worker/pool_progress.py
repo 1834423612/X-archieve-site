@@ -2,38 +2,9 @@
 
 from psycopg import sql
 
-from . import pool_limits
+from . import pool_limits, source_admission
 from .ingest import FIRST_CAPTURE
 from .pool_client import articles_enabled
-
-
-def batch_candidates(eligible, order, slots):
-    # The active-lease guard only sees previous transactions. Within this
-    # statement also keep the highest-priority job per *known* identity.
-    # Skip a concurrently edited row instead of leasing its new payload.
-    return sql.SQL("""ranked AS (
-        SELECT jobs.job_id, jobs.xmin AS revision, subject.uid, subject.handle,
-               jobs.payload->>'id' AS pid, jobs.payload->>'scope' AS scope,
-               ({op}) AS operation,
-               row_number() OVER (ORDER BY {}) AS pos {}
-    ), firsts AS (
-        SELECT *, min(pos) OVER (PARTITION BY uid) AS by_uid,
-                  min(pos) OVER (PARTITION BY handle) AS by_handle,
-                  min(pos) OVER (PARTITION BY pid) AS by_post,
-                  min(pos) OVER (PARTITION BY scope) AS by_scope
-        FROM ranked
-    ), independent AS (
-        SELECT job_id,revision,pos,operation,
-               row_number() OVER (PARTITION BY operation ORDER BY pos) AS position
-        FROM firsts
-        WHERE (uid IS NULL OR pos=by_uid) AND (handle IS NULL OR pos=by_handle)
-          AND (pid IS NULL OR pos=by_post) AND (scope IS NULL OR pos=by_scope)
-    ), candidate AS (
-        SELECT jobs.job_id FROM independent f JOIN jobs ON jobs.job_id=f.job_id AND jobs.xmin=f.revision
-        LEFT JOIN recovery_slots r ON r.route=f.operation
-        WHERE r.slots IS NULL OR f.position<=r.slots
-        ORDER BY f.pos FOR UPDATE OF jobs SKIP LOCKED LIMIT {})""").format(order, eligible, sql.Literal(slots), op=sql.SQL(pool_limits.OPERATION))
-
 
 # Also used by expired lease cleanup, where only jobs is in scope.
 CANDIDATES = sql.SQL("""jobs.job_type IN ('timeline','status') AND jobs.payload->>'source'='fxembed'
@@ -74,15 +45,14 @@ _SUBJECT = sql.SQL(""" LEFT JOIN targets pt ON jobs.job_type='timeline' AND pt.h
         coalesce(jobs.payload->>'profileRoute',
                  CASE WHEN jobs.payload->'pool' ? 'next' AND jobs.payload->'pool'->>'route' IN ('replies','statuses')
                       THEN jobs.payload->'pool'->>'route' END,
-                 CASE WHEN pt.user_id IS NOT NULL AND pt.capture_policy @>
-                           '{"original":false,"reply":false,"repost":false,"article":true}'::jsonb THEN 'articles'
-                      WHEN pt.capture_policy->>'reply'='false' THEN 'statuses' ELSE 'replies' END) AS route,
+                 {listing}) AS route,
         CASE WHEN jobs.job_type='status' THEN 'status'
              WHEN pt.user_id IS NULL THEN 'profile' ELSE 'listing' END AS stage,
         CASE WHEN jobs.job_type='timeline' THEN pt.user_id
              ELSE coalesce(pp.author_user_id,jobs.payload->>'userId',jobs.payload->>'checkpointOwner',
                  jobs.payload->>'replyOwnerId') END AS uid,
-        coalesce(jobs.payload->>'handle',jobs.payload->>'replyHandle') AS handle) subject""")
+        coalesce(jobs.payload->>'handle',jobs.payload->>'replyHandle') AS handle) subject""").format(
+        listing=source_admission.initial_listing_sql("pt", verified=True))
 JOINS = _SUBJECT + sql.SQL("""
     LEFT JOIN recent ON recent.kind=jobs.job_type
         AND recent.subject_key=CASE WHEN jobs.job_type='status' THEN jobs.payload->>'id'

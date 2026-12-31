@@ -22,6 +22,13 @@ def article_only(policy):
     return enabled(policy, "article") and not any(enabled(policy, kind) for kind in POST_KINDS)
 
 
+def initial_listing(policy):
+    """Choose the first listing for a verified owner on any reader."""
+    if article_only(policy):
+        return "articles"
+    return "replies" if enabled(policy, "reply") else "statuses"
+
+
 def has_article(item):
     return bool(item.get("article") or (item.get("_evidence") or {}).get("article"))
 
@@ -62,7 +69,7 @@ def policies(items, submitted):
     if not isinstance(submitted, list) or len(submitted) != len(items):
         raise ValueError("抓取选项和提交的条目不匹配。")
     choices = {}
-    for item, options in zip(items, submitted):
+    for item, options in zip(items, submitted, strict=True):
         allowed = {*KINDS, "comments", "scheduled"} if item[0] == "handle" else {"comments"}
         if (
             not isinstance(options, dict)

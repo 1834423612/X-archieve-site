@@ -23,6 +23,17 @@ from . import (
 )
 
 
+def can_finish_listing(route):
+    """Check static capability, never current capacity or a temporary wait.
+
+    The legacy mirror can only supplement a walk. A direct reader or an
+    enabled pool must be able to establish its endpoint.
+    """
+    return any(n.permits(route) for n in source_registry.direct()) or (
+        pool_client.enabled() and pool_client.listing_allowed(route)
+    )
+
+
 def providers(route):
     readers = []
     if source_registry.source("official").permits(route):
@@ -187,7 +198,7 @@ def eligible(lane, due, provider):
     )
 
 
-def primary_plan():
+def primary_plan(*, spread=False):
     """Identical endpoint selection and ticket exclusions for the queue and UI."""
     extra = mirror_progress.AVAILABLE
     if pool_client.enabled():
@@ -199,7 +210,7 @@ def primary_plan():
         )
     if not source_admission.customized():
         return sql.SQL(""), sql.SQL(""), provider, extra
-    catalogue, joins, chosen = source_admission.plan(provider)
+    catalogue, joins, chosen = source_admission.plan(provider, spread=spread)
     return catalogue, joins, chosen, extra + sql.SQL(" AND dispatch.provider IS NOT NULL")
 
 

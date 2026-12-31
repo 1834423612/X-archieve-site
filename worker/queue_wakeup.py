@@ -125,6 +125,14 @@ def sharing():
         return _fresh and _batch_size < 4 and all(_ready)
 
 
+def direct_capacity(workers):
+    """Both lanes lend spare slots only while the other reader is ready."""
+    with _changed:
+        if not _fresh or not all(_ready):
+            return workers
+        return min(workers, max(1, (_batch_size + 1) // 2))
+
+
 def pool_capacity(workers):
     """Share a fresh wave, not a single connection, between idle providers."""
     with _changed:

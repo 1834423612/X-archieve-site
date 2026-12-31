@@ -79,6 +79,31 @@ class PoolClaimTests(TestCase):
         self.assertEqual(handles | {rest[0]["payload"]["handle"]}, {f"reader{i}" for i in (1,2,3,4,5,6,8)})
         self.assertIsNone(self.take())
 
+    def test_source_batch_uses_the_same_lease_owner_and_probe_fences(self):
+        self.db.execute("""INSERT INTO timeline_health(source,route,pagination,retry_at)
+                            VALUES ('official','replies',false,now()-interval '1 second')""")
+        for uid in range(1, 5):
+            self.timeline("test" + str(uid), str(uid), profileRoute="replies", anchorUserId=str(uid))
+        self.timeline("older", "85", profileRoute="media")
+        self.status("888", userId="85")
+        self.status("889", userId="86", replyHandle="older")
+        self.status("890", userId="87", scope="older")
+        self.status("891", userId="88")
+        batch = jobs.claim(self.db, lane="source", source_slots=8, shared_claim=True)
+        self.assertEqual(len(batch), 3)
+        self.assertEqual(len({row["lease_owner"] for row in batch}), 3)
+        self.assertTrue(all(row["attempts"] == 1 for row in batch))
+        self.assertEqual(sum(row["payload"].get("profileRoute") == "replies" for row in batch), 1)
+        self.assertTrue({"older", "891"} <= {row["dedupe_key"] for row in batch})
+        self.assertFalse(jobs.claim(self.db, lane="source", source_slots=8))
+        self.db.execute("DELETE FROM timeline_health")
+        self.assertEqual(len(jobs.claim(self.db, lane="source", source_slots=8)), 3)
+
+    def test_source_batch_requires_source_lane_and_bounded_capacity(self):
+        for lane, count in (("pool", 2), ("all", 2), ("source", 0), ("source", 9)):
+            with self.assertRaises(ValueError):
+                jobs.claim(self.db, lane=lane, source_slots=count)
+
     def test_pool_claim_respects_the_entire_worker_bound(self):
         for pid in range(301, 334):
             self.status(str(pid))

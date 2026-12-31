@@ -810,6 +810,44 @@ class AccountRuns(TestCase):
         self.assertEqual(self.summary()["run"]["state"], "retry")
         self.assertNotIn("listing", self.respond(missing))
 
+    def test_private_without_replies_uses_posts_and_does_not_schedule_five_minute_recheck(self):
+        self.change_policy({"reply": False})
+        self.start()
+        runs.tick()
+        wire = self.respond({"code": 200, "results": [post()]})
+        self.assertEqual(wire.get("listing"), "statuses")
+        self.assertEqual(self.summary()["run"]["state"], "done")
+        self.assertEqual(self.summary()["saved"], 1)
+        self.assertEqual(self.launch.call_count, 2)
+
+    def test_disabled_private_cursor_is_parked_before_resuming_a_grant(self):
+        self.start()
+        runs.tick()
+        self.respond({"code": 200, "results": [post()], "cursor": {"bottom": "replies-token"}})
+        self.assertEqual(self.send("stop", id=self.jid).status_code, 200)
+        settings = fx.source_registry.validate({"version": 1, "sources": [
+            {"id": "private", "operations": ["statuses"]}
+        ]})
+        with patch.object(fx.source_registry, "installed", return_value=settings):
+            result = self.send("run", id=self.jid, action="next", confirm=True)
+            self.assertEqual(result.status_code, 202, result.json)
+            wire = self.respond({"code": 200, "results": [post("22")]})
+            self.assertEqual(wire.get("listing"), "statuses")
+            self.assertNotIn("cursor", wire)
+            self.assertEqual(self.summary()["run"]["state"], "done")
+            parked = self.db.execute("SELECT parked FROM private_fx_progress WHERE job_id=%s", (self.jid,))
+            self.assertEqual(parked.fetchone()["parked"]["replies"]["cursor"], "replies-token")
+
+    def test_disabled_list_only_source_rejects_before_spending_a_profile_read(self):
+        settings = fx.source_registry.validate({"version": 1, "sources": [
+            {"id": "private", "operations": ["profile"]}
+        ]})
+        with patch.object(fx.source_registry, "installed", return_value=settings):
+            response = self.send("run", id=self.jid, action="profile", confirm=True, freeBinding=True)
+            self.assertEqual(response.status_code, 409)
+            self.launch.assert_not_called()
+            self.assertIsNone(self.db.execute("SELECT FROM private_fx_runs").fetchone())
+
     def test_article_only_private_grant_uses_article_endpoints_and_stops(self):
         self.change_policy({"original": False, "reply": False, "repost": False, "article": True})
         self.start()

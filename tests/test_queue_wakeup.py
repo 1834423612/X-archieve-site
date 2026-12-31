@@ -37,7 +37,7 @@ class SourceWakeup(TestCase):
             clock.return_value = 12
             queue_wakeup.after("source", 1.01)
             queue_wakeup.after("source", 1.03)
-            for i in range(2000):
+            for _ in range(2000):
                 queue_wakeup.after("pool", 2)
             self.assertEqual(len(queue_wakeup._deadlines["pool"]), 1)
             clock.return_value = 13
@@ -65,7 +65,7 @@ class SourceWakeup(TestCase):
     def test_sparse_checkpoint_reawakens_before_the_normal_idle_poll(self):
         for lane in ("source", "pool", "archive", "mirror"):
             stopped = threading.Event()
-            def poll(**kwargs):
+            def poll(lane=lane, stopped=stopped, **kwargs):
                 if poll.called:
                     stopped.set()
                     return True
@@ -355,6 +355,91 @@ class SourceWakeup(TestCase):
             with patch.object(jobs, "claim", return_value=None):
                 self.assertIsNone(self.take("source"))
             self.assertFalse(queue_wakeup.sharing())
+
+    def test_capacity_exception_never_strands_the_pool_leader(self):
+        with (patch.object(jobs, "_pool_waiters", []),
+              patch.object(jobs, "pool_workers", side_effect=RuntimeError("capacity"))):
+            with self.assertRaisesRegex(RuntimeError, "capacity"):
+                self.take("pool")
+            self.assertFalse(jobs._pool_waiters)
+
+    def test_direct_burst_has_no_collection_delay_and_claims_only_waiting_threads(self):
+        start = threading.Barrier(3, timeout=6)
+        release = threading.Event()
+        sizes = []
+
+        def claim(*args, source_slots=None, **kwargs):
+            sizes.append(source_slots or 1)
+            if not source_slots:
+                start.wait()
+                self.assertTrue(release.wait(6))
+                return {"job_id": threading.get_ident()}
+            return [{"job_id": i} for i in range(source_slots)]
+
+        with patch.object(jobs, "claim", side_effect=claim), ThreadPoolExecutor(10) as workers:
+            try:
+                first = [workers.submit(self.take, "source") for _ in range(2)]
+                start.wait()
+                rest = [workers.submit(self.take, "source") for _ in range(8)]
+                with jobs._pending_claims:
+                    self.assertTrue(jobs._pending_claims.wait_for(lambda: len(jobs._source_waiters) == 8, 4))
+            finally:
+                release.set()
+            results = [t.result(6) for t in first + rest]
+        self.assertEqual(len({r["job_id"] for r in results}), 10)
+        self.assertEqual(sizes, [1, 1, 8])
+        self.assertFalse(jobs._source_waiters)
+
+    def test_batched_claim_loss_releases_one_lease_per_reader_and_does_not_replay(self):
+        from contextlib import contextmanager
+
+        from worker.database import connect
+
+        @contextmanager
+        def checkout():
+            if mode == "unavailable":
+                raise jobs.OperationalError("unavailable")
+            with connect() as db:
+                yield db
+            if mode == "lost":
+                raise jobs.OperationalError("commit acknowledgment lost")
+
+        def claim(*args, source_slots=None, **kwargs):
+            self.assertEqual(source_slots, 6)
+            if mode == "stop":
+                self.stop.set()
+            return [{"job_id": i, "lease_owner": str(i)} for i in range(source_slots)]
+
+        for mode in ("lost", "unavailable", "stop", "recovered"):
+            self.stop.clear()
+            with (
+                self.subTest(mode=mode), patch.object(jobs, "_source_idle", None),
+                patch.object(jobs, "_source_claims", threading.BoundedSemaphore(1)) as gate,
+                patch.object(jobs, "connect", side_effect=checkout) as connections,
+                patch.object(jobs, "claim", side_effect=claim),
+                ThreadPoolExecutor(6) as workers,
+            ):
+                with gate:
+                    tasks = [workers.submit(self.take, "source") for _ in range(6)]
+                    with jobs._pending_claims:
+                        self.assertTrue(jobs._pending_claims.wait_for(lambda: len(jobs._source_waiters) == 6, 4))
+                ids = []
+                for task in tasks:
+                    if mode == "unavailable":
+                        with self.assertRaisesRegex(jobs.OperationalError, "unavailable"):
+                            task.result(4)
+                    elif mode == "lost":
+                        with self.assertRaises(jobs.InterruptedLease) as lost:
+                            task.result(4)
+                        ids.append(lost.exception.job["job_id"])
+                    elif mode == "stop":
+                        self.assertIsNone(task.result(4))
+                    else:
+                        ids.append(task.result(4)["job_id"])
+                self.assertEqual(connections.call_count, 1)
+                self.assertFalse(jobs._source_waiters)
+                if mode in {"lost", "recovered"}:
+                    self.assertCountEqual(ids, range(6))
 
     def test_two_source_readers_can_check_out_at_once(self):
         entered = threading.Barrier(2, timeout=3)

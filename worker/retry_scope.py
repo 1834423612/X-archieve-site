@@ -2,7 +2,7 @@
 
 from psycopg import sql
 
-from . import handoff
+from . import handoff, source_admission
 
 _JOB_ID = sql.SQL("j.job_id")
 
@@ -34,9 +34,9 @@ def retry_payload(expr, *, job_id=_JOB_ID, automatic=False):
                 WHEN q.last_route IN ('conversation','status') AND probe IN (
                      '{{"status":true}}'::jsonb, '{{"status":true,"paged":true}}'::jsonb)
                     THEN {p}-'pool'
-                WHEN q.last_route=coalesce({p}->>'profileRoute', CASE WHEN EXISTS(
-                    SELECT FROM targets policy WHERE policy.handle={p}->>'handle' AND policy.source='fxembed'
-                    AND policy.capture_policy->>'reply'='false') THEN 'statuses' ELSE 'replies' END)
+                WHEN q.last_route=coalesce({p}->>'profileRoute', (
+                    SELECT {listing} FROM targets policy WHERE policy.handle={p}->>'handle'
+                      AND policy.source='fxembed'), 'replies')
                     AND q.last_route IN ('replies','statuses','media','articles')
                     AND probe-'profile' IN (
                       '{{"listing":true}}'::jsonb, '{{"listing":true,"paged":true}}'::jsonb,
@@ -53,7 +53,8 @@ def retry_payload(expr, *, job_id=_JOB_ID, automatic=False):
               ))
               AND (q.last_status IS NULL OR q.last_status IN (408,425) OR q.last_status BETWEEN 500 AND 599)
         ), {p})
-        ELSE {p} END)""").format(p=expr, job_id=job_id, manual=sql.Literal(not automatic))
+        ELSE {p} END)""").format(p=expr, job_id=job_id, manual=sql.Literal(not automatic),
+                                  listing=source_admission.initial_listing_sql("policy"))
     if automatic:
         return retry
     return sql.SQL("({}-'unreadExhausted'-'poolReprobe'-'checkpointExhausted')").format(retry)

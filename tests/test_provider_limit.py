@@ -409,7 +409,7 @@ class ProviderLimit(TestCase):
 
     def test_private_repeated_explicit_and_scattered_denials_never_close_a_reader(self):
         self.enterContext(patch("worker.provider_limit._denials", provider_limit.DenialWindow()))
-        for uid in range(1, 8):
+        for _ in range(1, 8):
             self._read_for(1)
         for uid in range(2, 9):
             self._read_for(uid, body={"reason": "blocked"})

@@ -156,6 +156,24 @@ class SourceClaims(TestCase):
             jobs.handle_failure(self.db, job, sources.UpstreamError(500))
         self.assertEqual(self.db.execute("SELECT payload->>'source' AS name FROM jobs").fetchone()["name"], "fxembed")
 
+    def test_source_batch_spreads_compatible_heads_without_moving_a_cursor_or_a_cooldown(self):
+        self.use({"id": "official", "enabled": False}, replica("north", workers=4),
+                 replica("south", workers=4), replica("cold"), replica("other", operations=["status"]))
+        self.db.execute("INSERT INTO provider_cooldowns VALUES ('fxembed_node:cold',now()+interval '5 minutes')")
+        for i in range(8):
+            self.add("account" + str(i), str(90 + i), profileRoute="replies")
+        self.add("pinned", "1234", profileRoute="statuses", readerIssuer=registry.source("north").issuer)
+        self.db.execute("""INSERT INTO source_progress(scope, state, cursor, pages)
+                           VALUES ('pinned:fxembed','in_progress','opaque',1)""")
+        batch = jobs.claim(self.db, lane="source", source_slots=8)
+        self.assertEqual(len(batch), 8)
+        self.assertCountEqual([j["_provider"] for j in batch], ["fxembed_node:north", "fxembed_node:south"] * 4)
+        self.db.execute("INSERT INTO provider_cooldowns VALUES ('fxembed_node:north',now()+interval '5 minutes')")
+        self.assertFalse(jobs.claim(self.db, lane="source", source_slots=4))
+        self.db.execute("DELETE FROM provider_cooldowns")
+        [last] = jobs.claim(self.db, lane="source", source_slots=4)
+        self.assertEqual(last["_provider"], "fxembed_node:north")
+
     def test_full_replica_supports_initial_read_and_issuer_bound_timeline(self):
         self.use({"id": "official", "enabled": False}, replica("north"))
         self.add(uid=None)
@@ -177,6 +195,46 @@ class SourceClaims(TestCase):
         self.assertEqual(self.network.call_args.args[1].get("cursor"), "private-to-north")
         self.assertEqual(self.db.execute("SELECT count(*) n FROM posts").fetchone()["n"], 2)
 
+    def test_healthy_walk_crosses_multiple_page_quanta_without_refetch_or_cooldown(self):
+        self.enterContext(patch.dict("os.environ", {"ARCHIVE_PAGE_INTERVAL": "1", "ARCHIVE_PAGES_PER_RUN": "25"}))
+        self.use({"id": "official", "enabled": False}, replica("north", rpm=120))
+        self.add(uid=None)
+        total = 53
+        self.network.side_effect = [
+            {"user": {"id": "87", "screen_name": "folio", "statuses": total}},
+            *[{"results": [row(str(1000 - i))], "cursor": {"bottom": f"page-{i + 1}"}}
+              for i in range(total - 1)],
+            {"results": [row(str(1001 - total))]},
+            {"results": []},  # The independent media sweep must get a clean head.
+        ]
+        turns = []
+        for i in range(total + 1):
+            job = jobs.claim(self.db, lane="source")
+            self.assertIsNotNone(job, i)
+            self.assertEqual(job["dedupe_key"], "folio", i)
+            jobs.process(self.db, job)
+            after = self.db.execute(
+                """SELECT state,attempts,lease_owner,last_error_code,EXTRACT(epoch FROM run_after-now()) AS delay
+                     FROM jobs WHERE job_id=%s""", (job["job_id"],),
+            ).fetchone()
+            self.assertIsNone(after["lease_owner"])
+            if i == total:
+                self.assertEqual(after["state"], "succeeded", after)
+                break
+            self.assertEqual((after["state"], after["attempts"], after["delay"]), ("ready", 0, 1), after)
+            if after["last_error_code"]:
+                self.assertEqual(after["last_error_code"], "page_budget")
+                turns.append(i + 1)
+            # Advance the due time of this row only after verifying its actual delay.
+            self.db.execute("UPDATE jobs SET run_after=now() WHERE job_id=%s", (job["job_id"],))
+        self.assertEqual(turns, [25, 50])
+        self.assertEqual(self.network.call_count, total + 2)
+        self.assertTrue(self.network.call_args.args[0].endswith("/media"))
+        self.assertFalse(self.network.call_args.args[1].get("cursor"))
+        self.assertEqual([c.args[1].get("cursor") for c in self.network.call_args_list[1:-1]],
+                         [None, *[f"page-{i}" for i in range(1, total)]])
+        self.assertEqual(self.db.execute("SELECT count(*) n FROM posts").fetchone()["n"], total)
+
     def test_name_lookup_can_yield_to_a_different_reader_without_retrying_profile(self):
         self.use({"id": "official", "enabled": False}, replica("lookup", operations=["profile"]),
                  replica("lists", operations=["replies"]))
@@ -197,6 +255,33 @@ class SourceClaims(TestCase):
             "https://lookup.example.org/2/profile/folio", "https://lists.example.org/2/profile/id:87/statuses",
         ])
         self.assertTrue(self.network.call_args.args[1].get("with_replies") == "true")
+        self.assertEqual(self.db.execute("SELECT state FROM jobs WHERE dedupe_key='folio'").fetchone()["state"],
+                         "succeeded")
+
+    def test_unconfigured_supplements_do_not_leave_unclaimable_jobs(self):
+        self.use({"id": "official", "operations": ["replies"]})
+        self.add(anchorUserId="87", profileRoute="replies")
+        job = jobs.claim(self.db, lane="source")
+        jobs.schedule_sweeps(self.db, job, job["payload"])
+        self.assertFalse(self.db.execute("SELECT FROM jobs WHERE payload ? 'recoveryRoute'").fetchall())
+
+    def test_media_reader_in_cooldown_is_still_scheduled(self):
+        self.use({"id": "official", "operations": ["replies"]}, replica("images", operations=["media"]))
+        self.add(anchorUserId="87", profileRoute="replies")
+        self.db.execute("""INSERT INTO provider_cooldowns(provider,retry_at)
+                            VALUES ('fxembed_node:images',now()+interval '2 minutes')""")
+        self.network.return_value = {"results": [row("123")]}
+        jobs.process(self.db, jobs.claim(self.db, lane="source"))
+        self.assertEqual(self.db.execute("""SELECT state,payload->>'profileRoute' AS route
+                                              FROM jobs WHERE dedupe_key='folio'""").fetchone(),
+                         {"state": "ready", "route": "media"})
+        self.db.execute("UPDATE jobs SET run_after=now()")
+        self.assertIsNone(jobs.claim(self.db, lane="source"))
+        self.db.execute("DELETE FROM provider_cooldowns WHERE provider='fxembed_node:images'")
+        self.network.return_value = {"results": []}
+        jobs.process(self.db, jobs.claim(self.db, lane="source"))
+        self.assertEqual(self.network.call_args.args[0], "https://images.example.org/2/profile/id:87/media")
+        self.assertIsNone(self.network.call_args.args[1].get("cursor"))
 
     def test_disabled_peer_falls_back_to_a_fresh_head_without_poisoning_page_history(self):
         self.use({"id": "official", "enabled": False}, replica("north"))

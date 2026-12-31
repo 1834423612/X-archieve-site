@@ -5,6 +5,74 @@ from psycopg import sql
 from . import pool_limits, source_manager
 from . import source_registry as registry
 
+# Direct readers share a checkout only when several are already queued.
+# Limit one transaction's share of work, leaving room for other lanes.
+MAX_DIRECT_BATCH = 8
+
+
+def batch_candidates(eligible, order, slots, *, pool, picked):
+    """Rank once, pick independent owners, then lock only the requested rows.
+
+    The active-lease fence covers earlier transactions. A batch must also
+    fence siblings and limit recovery probes within its *own* snapshot.
+    """
+    if pool:
+        fields = sql.SQL("subject.uid, subject.handle, ({}) AS operation").format(sql.SQL(pool_limits.OPERATION))
+        recovery = sql.SQL("""LEFT JOIN recovery_slots r ON r.route=f.operation
+            WHERE r.slots IS NULL OR f.position<=r.slots""")
+    else:
+        fields = sql.SQL("""coalesce(jobs.payload->>'anchorUserId', jobs.payload->>'userId',
+                jobs.payload->>'checkpointOwner', public_job_owner(jobs.payload)) AS uid,
+            coalesce(jobs.payload->>'handle',jobs.payload->>'replyHandle') AS handle,
+            CASE WHEN h.retry_at IS NOT NULL THEN h.route||':'||h.pagination::text END AS operation""")
+        recovery = sql.SQL("WHERE f.operation IS NULL OR f.position=1")
+    chosen = sql.SQL(",chosen") if picked != sql.SQL("") else sql.SQL("")
+    return sql.SQL("""ranked AS (
+        SELECT jobs.job_id, jobs.xmin AS revision, {fields}{picked},
+               jobs.payload->>'id' AS pid, jobs.payload->>'scope' AS scope,
+               row_number() OVER (ORDER BY {order}) AS pos {eligible}
+    ), firsts AS (
+        SELECT *, min(pos) OVER (PARTITION BY uid) AS by_uid,
+                  min(pos) OVER (PARTITION BY handle) AS by_handle,
+                  min(pos) OVER (PARTITION BY pid) AS by_post,
+                  min(pos) OVER (PARTITION BY scope) AS by_scope
+        FROM ranked
+    ), independent AS (
+        SELECT job_id,revision,pos,operation{chosen},
+               row_number() OVER (PARTITION BY operation ORDER BY pos) AS position
+        FROM firsts
+        WHERE (uid IS NULL OR pos=by_uid) AND (handle IS NULL OR pos=by_handle)
+          AND (pid IS NULL OR pos=by_post) AND (scope IS NULL OR pos=by_scope)
+    ), ordered AS (
+        SELECT f.job_id,f.revision{chosen} FROM independent f
+        {recovery}
+        ORDER BY f.pos
+    ), candidate AS (
+        -- Lock inside the lateral so skipped or concurrently edited rows
+        -- leave their seat open. The revision prevents leasing a new payload.
+        SELECT live.job_id{chosen} FROM ordered f CROSS JOIN LATERAL (
+            SELECT jobs.job_id FROM jobs
+            WHERE jobs.job_id=f.job_id AND jobs.xmin=f.revision
+            FOR UPDATE OF jobs SKIP LOCKED
+        ) live LIMIT {slots})""").format(
+            fields=fields, picked=picked, chosen=chosen, eligible=eligible, order=order,
+            recovery=recovery, slots=sql.Literal(slots),
+        )
+
+
+def initial_listing_sql(alias, *, verified=False):
+    """SQL equivalent of capture_plan.initial_listing for a joined targets row.
+
+    A pool profile lookup is admissible even if the verified author's article
+    endpoint is disabled. The later listing has its own admission decision.
+    """
+    return sql.SQL("""CASE WHEN {owner}{policy} @>
+        '{{"original":false,"reply":false,"repost":false,"article":true}}'::jsonb THEN 'articles'
+        WHEN {policy}->'reply'='false'::jsonb THEN 'statuses' ELSE 'replies' END""").format(
+        owner=sql.SQL("{}.user_id IS NOT NULL AND ").format(sql.Identifier(alias)) if verified else sql.SQL(""),
+        policy=sql.Identifier(alias, "capture_policy"),
+    )
+
 
 def supported(node, operation):
     if node.enabled and node.operations == registry.OPERATIONS:
@@ -62,26 +130,29 @@ def customized():
             or not paid.enabled or len(paid.operations) < 4)
 
 
-def _choices():
+def _choices(*, spread):
     # Produce an ordered relation of eligible readers, with no connection
     # checkout or DNS resolution. Active counts are hints. The in-process
     # gate and the durable provider fence revalidate before actual I/O.
     nodes = registry.direct()
     values = []
     for operation in sorted(registry.OPERATIONS):
-        choices = [n for n in nodes if n.permits(operation)]
-        choices.sort(key=lambda n: source_manager.score(n, operation))
-        for rank, node in enumerate(choices):
-            values.append(sql.SQL("({},{},{},{})").format(
+        choices = [(n, source_manager.score(n, operation)) for n in nodes if n.permits(operation)]
+        choices.sort(key=lambda item: item[1])
+        for rank, (node, score) in enumerate(choices):
+            seats = 0
+            if spread and not any(score[:2]):
+                seats = min(MAX_DIRECT_BATCH, source_manager.room(node, operation))
+            values.append(sql.SQL("({},{},{},{},{})").format(
                 sql.Literal(node.provider), sql.Literal(operation),
-                sql.Literal(node.issuer if node.peer else ""), sql.Literal(rank),
+                sql.Literal(node.issuer if node.peer else ""), sql.Literal(rank), sql.Literal(seats),
             ))
     if not values:
-        return sql.SQL("SELECT NULL::text,NULL::text,NULL::text,0 WHERE false")
+        return sql.SQL("SELECT NULL::text,NULL::text,NULL::text,0,0 WHERE false")
     return sql.SQL("VALUES ") + sql.SQL(",").join(values)
 
 
-def plan(default_provider):
+def plan(default_provider, *, spread=False):
     """A lateral choice is only needed with a custom catalogue. Missing permission
     produces no reader and cannot consume a lease. Legacy cursors belong to
     the original official endpoint. Secret pool tickets use their own adapter.
@@ -92,17 +163,31 @@ def plan(default_provider):
     # Materialize one candidate list per operation and page type, including
     # an issuer map for disabled-vs-cooling decisions. The expensive health
     # checks scale with the catalogue, not the size of the job backlog.
+    # Only a burst needs weighted distribution. At most eight copies per
+    # reader, prepared once per operation, never expanded per waiting job.
+    seats = sql.SQL("")
+    expand = sql.SQL("")
+    first = sql.SQL("")
+    unpinned = sql.SQL("routing.available[1]")
+    if spread:
+        expand = sql.SQL("CROSS JOIN LATERAL generate_series(1,greatest(1,route.seats)) AS b(seat)")
+        first = sql.SQL(" AND b.seat=1")
+        seats = sql.SQL(""",array_agg(route.reader ORDER BY b.seat,route.rank)
+            FILTER (WHERE d.provider IS NULL AND t.source IS NULL AND b.seat<=route.seats) AS free""")
+        unpinned = sql.SQL("""coalesce(routing.free[1+mod(jobs.job_id,nullif(cardinality(routing.free),0))::int],
+                                       routing.available[1])""")
     catalogue = sql.SQL("""reader_groups AS MATERIALIZED (
         SELECT route.operation, phase.paged,
                jsonb_object_agg(route.issuer,route.reader) AS issuers,
                array_agg(route.reader ORDER BY route.rank)
-                   FILTER (WHERE d.provider IS NULL AND t.source IS NULL) AS available
-        FROM ({choices}) AS route(reader,operation,issuer,rank)
+                   FILTER (WHERE d.provider IS NULL AND t.source IS NULL{first}) AS available{seats}
+        FROM ({choices}) AS route(reader,operation,issuer,rank,seats)
+        {expand}
         CROSS JOIN (VALUES (false),(true)) phase(paged)
         LEFT JOIN provider_cooldowns d ON d.provider=route.reader AND d.retry_at>now()
         LEFT JOIN timeline_health t ON route.reader='fxembed' AND t.source='official'
             AND t.route=route.operation AND t.pagination=phase.paged AND t.retry_at>now()
-        GROUP BY route.operation,phase.paged), """).format(choices=_choices())
+        GROUP BY route.operation,phase.paged), """).format(choices=_choices(spread=spread), first=first, seats=seats, expand=expand)
     join = sql.SQL("""
     LEFT JOIN targets binding ON jobs.job_type='timeline' AND binding.handle=jobs.payload->>'handle'
     LEFT JOIN source_progress cursor_state ON jobs.job_type IN ('timeline','status')
@@ -118,9 +203,7 @@ def plan(default_provider):
               OR jobs.payload ? 'reviewParked' THEN 'profile'
         WHEN binding.user_id IS NULL AND coalesce(jobs.payload->>'userId',jobs.payload->>'anchorUserId') IS NULL
               AND jobs.payload->>'byHandle' IS DISTINCT FROM 'true' THEN 'profile'
-        ELSE coalesce(jobs.payload->>'profileRoute', CASE
-          WHEN binding.capture_policy @> '{{"original":false,"reply":false,"repost":false,"article":true}}' THEN 'articles'
-          WHEN binding.capture_policy->>'reply'='false' THEN 'statuses' ELSE 'replies' END)
+        ELSE coalesce(jobs.payload->>'profileRoute', {listing})
         END AS operation OFFSET 0) request_shape
     LEFT JOIN reader_groups routing ON routing.operation=request_shape.operation
         AND routing.paged=(cursor_state.cursor IS NOT NULL)
@@ -145,10 +228,11 @@ def plan(default_provider):
              AND (jobs.payload->'publicReview'->>'until')::bigint>extract(epoch FROM now()) THEN (
             SELECT reader FROM unnest(routing.available) WITH ORDINALITY AS node(reader,pos)
             WHERE NOT jobs.payload->'publicReview'->'tried' ? reader ORDER BY pos LIMIT 1)
-        WHEN jobs.run_after>now() AND jobs.payload ? 'publicHandoff'
-          AND routing.available[1]=jobs.payload->'publicHandoff'->>'failed' THEN routing.available[2]
-        ELSE routing.available[1]
+        WHEN jobs.run_after>now() AND jobs.payload ? 'publicHandoff' THEN
+            CASE WHEN routing.available[1]=jobs.payload->'publicHandoff'->>'failed' THEN routing.available[2]
+                 ELSE routing.available[1] END
+        ELSE {unpinned}
         END AS provider OFFSET 0) dispatch
-    """).format(provider=default_provider,
+    """).format(provider=default_provider, listing=initial_listing_sql("binding"), unpinned=unpinned,
                 paid=sql.Literal(sorted(paid.operations) if paid.enabled else []))
     return catalogue, join, sql.SQL("dispatch.provider")

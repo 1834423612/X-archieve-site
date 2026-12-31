@@ -168,7 +168,11 @@ def _select(db, jid, listing):
 
 def listings(policy):
     source = source_registry.source("private")
+    # When replies are disabled, the ordinary list is complete for this
+    # grant. Do not schedule an automatic recovery for unrequested replies.
+    first = capture_plan.initial_listing(policy)
     allowed = tuple(key for key in LISTINGS if source.permits(ROUTE_FAMILY[key])
+                    and (first != "statuses" or key not in REPLIES)
                     and capture_plan.listing_allowed(policy, ROUTE_FAMILY[key]))
     if not allowed:
         raise fx.Refused("抓取设置与个人来源没有共同启用的列表，未发送请求。")

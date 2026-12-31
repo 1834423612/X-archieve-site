@@ -107,6 +107,17 @@ class RetryScope(TestCase):
         post = {"source": "fxembed", "id": "71"}
         self.assertEqual(self.retry({**post, "pool": {"status": True}}), post)
 
+    def test_failed_unpaged_article_probe_uses_same_listing_policy_as_dispatch(self):
+        base = {"source": "fxembed", "handle": "folio"}
+        self.db.execute("""INSERT INTO targets(handle,user_id,state,source,capture_policy)
+                           VALUES ('folio','87','syncing','fxembed',
+                           '{"original":false,"reply":false,"repost":false,"article":true}')""")
+        probe = {**base, "pool": {"listing": True}}
+        self.metric("statuses")
+        self.assertEqual(self.retry(probe), probe)
+        self.metric("articles")
+        self.assertEqual(self.retry(probe), base)
+
     def test_unknown_success_scope_mismatch_or_refusal_remains_unchanged(self):
         payload = {"source": "fxembed", "id": "71", "pool": {"status": True}}
         self.assertEqual(self.retry(payload), payload)

@@ -145,6 +145,12 @@ def score(node, operation):
     return saturated, recovering, load * (1 + min(info["duration"], 10) / 10), info["last"]
 
 
+def room(node, operation):
+    """Free seats for a wave of unpinned heads, rechecked at request time."""
+    state = snapshot(node, operation)
+    return max(0, min(state["capacity"] - state["active"], state["limit"] - state["inFlight"]))
+
+
 def choose(nodes, operation):
     """Choose among equivalent, already authorized, unpinned work only."""
     return min((n for n in nodes if n.permits(operation)), key=lambda n: score(n, operation), default=None)

@@ -2,7 +2,7 @@
 
 import os
 from concurrent.futures import ThreadPoolExecutor
-from threading import Event
+from threading import Barrier, Event
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
@@ -178,6 +178,45 @@ class SourceManager(TestCase):
                 task.result(2)
         self.assertEqual(manager.run(nodes[0], "media", lambda: 21, scope="public"), 21)
         self.assertEqual(manager.snapshot(nodes[0], "media")["active"], 0)
+
+    def test_burst_admits_at_most_configured_slots_and_releases_after_interrupts(self):
+        north = self.install(replica("north", workers=4))["north"]
+        entered, release = Barrier(5), Event()
+
+        def hold(cancel):
+            entered.wait(timeout=10)
+            if not release.wait(10):
+                self.fail("Timed out waiting for test release")
+            if cancel:
+                raise KeyboardInterrupt
+            raise ConnectionResetError
+
+        def denied(i):
+            with self.assertRaises(manager.Busy):
+                manager.run(north, ("profile", "media")[i % 2], self.fail, timeout=0, scope="public")
+
+        with ThreadPoolExecutor(64) as pool:
+            first = [pool.submit(manager.run, north, "media", lambda i=i: hold(i == 0), scope="public")
+                     for i in range(4)]
+            try:
+                entered.wait(timeout=10)
+                for future in [pool.submit(denied, i) for i in range(256)]:
+                    future.result(10)
+                self.assertEqual(manager.snapshot(north, "profile")["active"], 4)
+                self.assertEqual(manager.snapshot(north, "media")["inFlight"], 4)
+                self.assertEqual(manager.snapshot(north, "profile")["failures"], 0)
+            finally:
+                release.set()
+            for i, task in enumerate(first):
+                with self.assertRaises(KeyboardInterrupt if i == 0 else ConnectionResetError):
+                    task.result(10)
+            limited = manager.snapshot(north, "media")
+            self.assertEqual((limited["active"], limited["inFlight"], limited["limit"]), (0, 0, 2))
+            results = [pool.submit(manager.run, north, "media", lambda i=i: i, scope="public")
+                       for i in range(256)]
+            self.assertEqual([result.result(10) for result in results], list(range(256)))
+            self.assertEqual(manager.snapshot(north, "media")["active"], 0)
+            self.assertEqual(manager.snapshot(north, "media")["limit"], 4)
 
     def test_adaptive_limit_is_per_operation_and_recovers_after_success(self):
         node = self.install(replica("north", workers=6))["north"]
