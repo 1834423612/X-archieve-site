@@ -728,6 +728,27 @@ test.describe("手机预览视频手势", () => {
     return { inline, viewer, video, cdp, finger };
   }
 
+  test("浏览器产生的右键菜单只在媒体上被取消，暂停时同样有效", async ({ page }) => {
+    const clip = (await feed(page)).first().locator("video");
+    await expect(clip).toHaveJSProperty("paused", false);
+    await page.evaluate(() => {
+      window.menuChecks = [];
+      // Inspect the trusted native event after the full dispatch, including React capture.
+      document.addEventListener("contextmenu", (e) => {
+        setTimeout(() => window.menuChecks.push([e.isTrusted, e.defaultPrevented]), 0);
+      }, true);
+    });
+    const check = async (target, count, blocked) => {
+      await target.click({ button: "right" });
+      await expect.poll(() => page.evaluate(() => window.menuChecks.length)).toBe(count);
+      expect(await page.evaluate(() => window.menuChecks.at(-1))).toEqual([true, blocked]);
+    };
+    await check(clip, 1, true);
+    await clip.evaluate((v) => v.pause());
+    await check(clip, 2, true);
+    await check(page.getByText("阅读记录 0", { exact: true }), 3, false);
+  });
+
   test("预览和全屏从按下前就拦截原生下载菜单，不影响正文和普通点击", async ({ page }) => {
     const inline = (await feed(page)).first();
     const clip = inline.locator("video");
