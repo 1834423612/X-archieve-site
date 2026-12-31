@@ -155,7 +155,7 @@ class PublicReaderTests(TestCase):
                 patch("worker.public_sources._turn", iter([index]))
             ), patch("worker.database.connect", return_value=nullcontext(self.db)):
 
-                def limited(*args, **kwargs):
+                def limited(*args, provider=provider, **kwargs):
                     self.cool(provider)
                     error = sources.UpstreamError(429, 900)
                     error.limit_recorded = True

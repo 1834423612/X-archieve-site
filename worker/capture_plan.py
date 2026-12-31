@@ -5,7 +5,7 @@ from threading import BoundedSemaphore
 
 import urllib3
 
-from . import fx_profile, ingest, provider_limit, public_sources, sources
+from . import fx_profile, ingest, provider_limit, public_sources, route_health, sources
 
 POST_KINDS = ("original", "reply", "repost")
 KINDS = (*POST_KINDS, "article")
@@ -153,10 +153,7 @@ def preview_readers(db, kind, target):
         (target if kind == "handle" else None, None if kind == "handle" else target),
     ).fetchone():
         return ()
-    try:
-        return public_sources.available(db, "profile" if kind == "handle" else "status")
-    except provider_limit.Waiting:
-        return ()
+    return public_sources.optional_readers(db, "profile" if kind == "handle" else "status")
 
 
 def preview(kind, target, readers):
@@ -191,6 +188,7 @@ def preview(kind, target, readers):
             if key in author
         }
     except (
+        route_health.Cooling,
         provider_limit.Waiting,
         sources.SourceError,
         sources.UpstreamError,

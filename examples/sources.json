@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "sources": [
+    {"id": "official"},
+    {"id": "mirror", "enabled": false},
+    {"id": "pool"},
+    {"id": "private", "workers": 1, "rpm": 25, "hourly": 1200, "daily": 3000},
+    {"id": "private_x", "daily": 6},
+    {
+      "id": "north",
+      "driver": "fxembed",
+      "enabled": false,
+      "origin": "https://north.example.org",
+      "operations": ["profile", "status", "conversation", "statuses", "replies", "media", "articles"],
+      "workers": 2,
+      "rpm": 30
+    }
+  ]
+}

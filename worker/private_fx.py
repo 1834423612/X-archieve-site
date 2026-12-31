@@ -16,7 +16,15 @@ from datetime import datetime, timedelta
 from flask import Blueprint, jsonify, request
 from psycopg.errors import DeadlockDetected, LockNotAvailable, SerializationFailure
 
-from . import capture_plan, private_reposts, remote_state, site_auth, supervisor
+from . import (
+    capture_plan,
+    private_reposts,
+    remote_state,
+    site_auth,
+    source_manager,
+    source_registry,
+    supervisor,
+)
 from .database import ROOT, connect
 from .evidence import is_recommendation
 from .fx_profile import biography, snapshot_profile
@@ -31,7 +39,6 @@ from .ingest import (
 )
 from .private_targets import list_targets, lookup
 from .quality import original_profile
-from . import source_registry, source_manager
 from .source_policy import rate_limited
 from .sources import convert
 

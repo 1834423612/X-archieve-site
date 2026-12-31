@@ -12,8 +12,8 @@ from threading import Lock
 
 from . import official_gate, pool_limits
 from .database import connect
-from .source_registry import OFFICIAL, MIRROR, POOL
 from .media import UpstreamError
+from .source_registry import MIRROR, OFFICIAL, POOL
 
 _monitored = ContextVar("monitor_provider_limit", default=False)
 _previous_error = ContextVar("previous_public_request_error", default=None)

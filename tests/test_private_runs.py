@@ -8,7 +8,6 @@ from unittest import TestCase
 from unittest.mock import patch
 
 import psycopg
-
 from test_private_fx import ORIGIN, personal_limit, post, site_admin
 
 from worker import private_fx as fx

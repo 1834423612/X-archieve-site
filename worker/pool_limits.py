@@ -1,8 +1,10 @@
 """Public read routes shared by request admission, scheduler and dashboard."""
 
-from .source_registry import OPERATIONS as ROUTES, POOL, operation as route_for
-
+from .source_registry import OPERATIONS as ROUTES
+from .source_registry import POOL, operation
 from .source_schedule import TICKET_GRACE
+
+route_for = operation
 
 
 def keys(route):

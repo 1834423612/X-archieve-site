@@ -63,6 +63,10 @@ def select(provider):
 class Busy(TimeoutError):
     """No upstream attempt has taken place."""
 
+    def __init__(self, provider):
+        super().__init__("Source capacity in use")
+        self.provider = provider
+
 
 @dataclass
 class _Route:
@@ -147,6 +151,8 @@ def choose(nodes, operation):
 
 
 def _outcome(status):
+    if isinstance(status, str) and len(status) == 3 and status.isascii() and status.isdecimal():
+        status = int(status)
     if status in (408, 425, 429) or isinstance(status, int) and 500 <= status < 600:
         return False
     return True if status in (200, 204) else None
@@ -169,7 +175,7 @@ def run(node, operation, send, *, scope, timeout=12):
         if not gate.lock.wait_for(
             lambda: gate.active < ceiling and route.active < route.limit, timeout=timeout
         ):
-            raise Busy("Source capacity in use")
+            raise Busy(node.provider)
         gate.active += 1
         route.active += 1
         started = route.last = monotonic()
@@ -210,13 +216,30 @@ class _PublicConnection(urllib3.connection.HTTPSConnection):
         # once per connection, never pass the domain for a second resolution.
         if not addresses or any(not _public(ip) for ip in addresses):
             raise SourceError("Public source resolved to an unsafe address", "profile_origin_invalid")
+        # Prefer the resolver's first address and at most one alternate,
+        # choosing the other family when possible. This only retries TCP
+        # establishment, before TLS or any HTTP bytes, on a shared deadline.
+        first = addresses[0]
+        alternate = next((ip for ip in addresses if ip.version != first.version),
+                         addresses[1] if len(addresses) > 1 else None)
+        timeout = self.timeout
+        deadline = monotonic() + (timeout if isinstance(timeout, (float, int)) else 10)
         try:
-            # The connection is exclusive until connect() returns. Restore
-            # the original name before urllib3 does SNI/certificate checks.
-            self._dns_host = str(addresses[0])
-            return super()._new_conn()
+            self._dns_host = str(first)
+            if alternate is not None:
+                self.timeout = max(0.001, (deadline - monotonic()) / 2)
+            try:
+                return super()._new_conn()
+            except urllib3.exceptions.ConnectTimeoutError:
+                remaining = deadline - monotonic()
+                if alternate is None or remaining <= 0:
+                    raise
+                self._dns_host = str(alternate)
+                self.timeout = remaining
+                return super()._new_conn()
         finally:
-            self._dns_host = hostname
+            # Restore the original name before SNI and certificate checks.
+            self._dns_host, self.timeout = hostname, timeout
 
 
 def _public(ip):
@@ -272,9 +295,15 @@ def read_http(endpoint, params, headers, send):
     return run(node, operation, send, scope=scope)
 
 
-def interval(endpoint):
+def admitted(endpoint):
     node = getattr(_local, "node", None)
     if node and node.origin and endpoint.startswith(node.origin + "/"):
+        return node
+    return None
+
+
+def interval(endpoint):
+    if node := admitted(endpoint):
         return node.interval()
     if endpoint.startswith(registry.POOL_ORIGIN + "/"):
         return registry.source("pool").interval()

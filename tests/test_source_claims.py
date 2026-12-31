@@ -6,7 +6,9 @@ from unittest.mock import patch
 
 from test_source_manager import replica
 from test_timeline_archive import row
-from worker import jobs, public_sources, source_registry as registry, sources, provider_limit
+
+from worker import jobs, provider_limit, public_sources, sources
+from worker import source_registry as registry
 from worker.database import connect
 from worker.ingest import queue
 
@@ -53,8 +55,9 @@ class SourceClaims(TestCase):
         self.assertFalse(self.db.execute(public_sources.ready_alternatives()).fetchall())
 
     def test_no_conversation_reader_or_pool_only_soft_wait_is_not_open(self):
-        from worker import public_recovery
         from psycopg import sql
+
+        from worker import public_recovery
 
         def open_for_work():
             return self.db.execute(sql.SQL("SELECT {} IS NULL AS free").format(
@@ -102,6 +105,56 @@ class SourceClaims(TestCase):
                          {"attempts": 0, "state": "ready"})
         with self.assertRaises(sources.SourceError):
             public_sources.available(self.db, "replies")
+
+    def test_disabled_and_cooling_previews_are_optional(self):
+        from worker import capture_plan, route_health
+
+        self.use({"id": "official", "enabled": False})
+        self.assertEqual(capture_plan.preview_readers(self.db, "handle", "folio"), ())
+        with patch.object(public_sources, "available", side_effect=route_health.Cooling(None)):
+            self.assertEqual(capture_plan.preview_readers(self.db, "handle", "folio"), ())
+        with patch.object(public_sources, "read_head", side_effect=route_health.Cooling(None)):
+            self.assertIsNone(capture_plan.preview("handle", "folio", [registry.OFFICIAL]))
+        self.network.assert_not_called()
+
+    def test_periodic_profile_and_list_are_dispatched_separately_at_most_once(self):
+        self.use({"id": "official", "enabled": False}, replica("lookup", operations=["profile"]),
+                 replica("lists", operations=["replies"]))
+        self.add(userId="87", refreshProfile=True)
+        self.network.side_effect = [
+            {"user": {"id": "87", "screen_name": "folio", "statuses": 15}},
+            {"results": [row("99")]},
+        ]
+        jobs.process(self.db, jobs.claim(self.db, lane="source"))
+        self.assertEqual([c.args[0] for c in self.network.call_args_list], [
+            "https://lookup.example.org/2/profile/id:87", "https://lists.example.org/2/profile/id:87/statuses",
+        ])
+
+    def test_cooling_metadata_does_not_stop_a_permitted_listing(self):
+        self.use({"id": "official", "operations": ["profile"]}, replica("lists", operations=["replies"]))
+        self.add(userId="87", refreshProfile=True)
+        self.db.execute("INSERT INTO provider_cooldowns VALUES ('fxembed',now()+interval '5 minutes')")
+        self.network.return_value = {"results": [row("99")]}
+        jobs.process(self.db, jobs.claim(self.db, lane="source"))
+        self.assertEqual([c.args[0] for c in self.network.call_args_list],
+                         ["https://lists.example.org/2/profile/id:87/statuses"])
+
+    def test_paid_routes_follow_the_real_endpoints_even_when_public_operations_are_split(self):
+        self.use({"id": "official", "operations": ["profile"]}, {"id": "twitterapi", "operations": ["status"]})
+        queue(self.db, "status", "single", {"source": "twitterapi", "id": "98"})
+        self.assertEqual(jobs.claim(self.db, lane="source")["dedupe_key"], "single")
+        queue(self.db, "timeline", "lookup", {"source": "twitterapi", "handle": "later"})
+        self.use({"id": "twitterapi", "operations": ["profile"]})
+        self.assertIsNone(jobs.claim(self.db, lane="source"))
+
+    def test_paid_fallback_cannot_switch_off_a_denied_source_configuration(self):
+        self.use({"id": "twitterapi", "enabled": False})
+        self.add(uid=None)
+        self.db.execute("UPDATE jobs SET attempts=1")
+        job = jobs.claim(self.db, lane="source")
+        with patch.dict("os.environ", TWITTERAPI_IO_KEY="mock", ARCHIVE_ENABLE_PAID_FALLBACK="1"):
+            jobs.handle_failure(self.db, job, sources.UpstreamError(500))
+        self.assertEqual(self.db.execute("SELECT payload->>'source' AS name FROM jobs").fetchone()["name"], "fxembed")
 
     def test_full_replica_supports_initial_read_and_issuer_bound_timeline(self):
         self.use({"id": "official", "enabled": False}, replica("north"))

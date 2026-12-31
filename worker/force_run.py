@@ -11,8 +11,8 @@ from . import (
     pool_client,
     private_targets,
     public_sources,
-    source_registry,
     retry_scope,
+    source_registry,
 )
 from .ingest import guard
 from .sources import secondary_origin

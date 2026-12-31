@@ -2,7 +2,8 @@
 
 from psycopg import sql
 
-from . import pool_limits, source_manager, source_registry as registry
+from . import pool_limits, source_manager
+from . import source_registry as registry
 
 
 def supported(node, operation):
@@ -128,7 +129,11 @@ def plan(default_provider):
     CROSS JOIN LATERAL (SELECT CASE
         WHEN jobs.job_type NOT IN ('status','timeline','window','poll_refresh') THEN ''
         WHEN jobs.payload->>'source'='twitterapi' THEN
-            CASE WHEN request_shape.operation=ANY({paid}::text[]) THEN 'twitterapi' END
+            CASE WHEN (CASE jobs.job_type WHEN 'status' THEN 'status' WHEN 'window' THEN 'window'
+                              WHEN 'timeline' THEN 'statuses' END)=ANY({paid}::text[])
+                       AND (jobs.job_type<>'timeline' OR binding.handle IS NULL OR binding.user_id IS NOT NULL
+                            OR 'profile'=ANY({paid}::text[]))
+                 THEN 'twitterapi' END
         WHEN ({provider}) IS DISTINCT FROM 'fxembed' THEN coalesce(({provider}), '')
         WHEN affinity.pinned IS NOT NULL THEN
             CASE WHEN affinity.pinned=ANY(routing.available)

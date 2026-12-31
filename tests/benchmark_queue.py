@@ -144,7 +144,7 @@ def run():
         db.execute("ANALYZE jobs")
         db.commit()
         for lane in ("source", "pool"):
-            report("idle-" + lane, [timed(lambda: claim(db, lane))[1] for _ in range(10)], completed=60000)
+            report("idle-" + lane, [timed(lambda lane=lane: claim(db, lane))[1] for _ in range(10)], completed=60000)
         seed(db, "lone", 1)
         simultaneous("single", 8, mixed=True, expect=1)
         finish(db)

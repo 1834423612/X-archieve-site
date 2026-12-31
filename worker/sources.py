@@ -17,7 +17,6 @@ from urllib.parse import urlencode, urlsplit
 import urllib3
 
 from . import (
-    source_manager,
     polls,
     pool_client,
     pool_limits,
@@ -25,6 +24,7 @@ from . import (
     queue_metrics,
     route_health,
     source_diagnostics,
+    source_manager,
     source_registry,
 )
 from .cf_limits import daily_wait
@@ -35,7 +35,6 @@ from .media import UpstreamError
 from .quality import best_video, original_photo, original_profile
 from .source_manager import SourceError
 from .source_policy import access_refused, can_switch, status_routes, timeline_routes
-
 
 
 def can_try_alternative(exc):
@@ -195,9 +194,9 @@ def pace(endpoint):
     host = urlsplit(endpoint).hostname
     pool = endpoint.startswith(pool_client.ORIGIN + "/")
     official = endpoint.startswith(OFFICIAL + "/")
-    provider = provider_limit.POOL if pool else provider_limit.OFFICIAL if official else provider_limit.MIRROR
-    if not pool and not official and (node := source_registry.by_origin("https://" + host)):
-        provider = node.provider
+    node = source_manager.admitted(endpoint) or source_registry.by_origin("https://" + host)
+    provider = (node.provider if node else provider_limit.POOL if pool else
+                provider_limit.OFFICIAL if official else provider_limit.MIRROR)
     with _pace_lock:
         gate = _host_locks.setdefault(host, threading.Lock())
     # A waiting fallback must not block the independent host.
@@ -362,13 +361,9 @@ def _check_conversation_access(endpoint, data):
 def request_json(endpoint, params, headers):
     try:
         return source_manager.read_http(endpoint, params, headers, lambda: _dispatch(endpoint, params, headers))
-    except source_manager.Busy:
-        # Capacity is a local wait, not a remote rate limit. Do not charge a
-        # retry or poison the health of an otherwise available service.
-        provider = (provider_limit.POOL if endpoint.startswith(pool_client.ORIGIN + "/")
-                    else provider_limit.OFFICIAL if endpoint.startswith(OFFICIAL + "/")
-                    else provider_limit.MIRROR)
-        raise provider_limit.Waiting(datetime.now(UTC) + timedelta(seconds=1), provider, shared=True) from None
+    except source_manager.Busy as exc:
+        # Local contention is not an upstream rate limit or a failed request.
+        raise provider_limit.Waiting(datetime.now(UTC) + timedelta(seconds=1), exc.provider, shared=True) from None
 
 
 def _dispatch(endpoint, params, headers):
@@ -381,8 +376,9 @@ def _dispatch(endpoint, params, headers):
     if endpoint.startswith(source_registry.PAID_ORIGIN + "/"):
         return _request_json(endpoint, params, headers)
     attempt = _attempt.get()
-    if attempt is None or attempt.official != official or pool != (attempt.provider == provider_limit.POOL):
-        attempt = provider_limit.Request(official, pool=pool, node=source_registry.by_origin("https://" + urlsplit(endpoint).netloc))
+    node = source_manager.admitted(endpoint)
+    if attempt is None or node and attempt.provider != node.provider:
+        attempt = provider_limit.Request(official, pool=pool, node=node)
     if pool:
         attempt.route = pool_limits.route_for(endpoint, params)
     # Library callers outside the queue have no database transaction or lease.
@@ -849,7 +845,7 @@ def _read_profile(origin, name, expected=None, *, by_handle=False):
 
 
 def refresh_profile(name, uid):
-    """One official read. Only an unbound target may start with a handle lookup."""
+    """One direct read. Only an unbound target may start with a handle lookup."""
     with _public_origin(source_manager.primary().origin):
         return _read_profile(source_manager.primary().origin, handle(name), identifier(uid) if uid is not None else None)
 

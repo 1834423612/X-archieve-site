@@ -16,10 +16,10 @@ from . import (
     pool_limits,
     private_targets,
     public_sources,
-    source_registry,
     queue_metrics,
     retry_scope,
     source_diagnostics,
+    source_registry,
     source_schedule,
     sources,
 )

@@ -36,15 +36,15 @@ from . import (
     public_sources,
     queue_metrics,
     queue_wakeup,
-    source_admission,
-    source_manager,
-    source_registry,
-    source_schedule,
     reply_branches,
     reply_queue,
     retry_scope,
     route_health,
+    source_admission,
+    source_manager,
+    source_registry,
     source_review,
+    source_schedule,
     sources,
     supervisor,
 )
@@ -1302,7 +1302,6 @@ def collect_page(db, j, *, early_profile=False):
             p.pop("refreshProfile", False) and uid and uid == p.get("userId")
             and p["source"] == "fxembed" and not progress.get("pages") and not progress.get("cursor")
             and not p.get("backlog") and not p.get("recoveryRoute") and not j.get("_poolLease")
-            and source_manager.primary().permits("profile")
             and db.execute(
                 """SELECT 1 FROM targets t LEFT JOIN users u ON u.user_id=t.user_id
                    WHERE t.handle=%s AND t.user_id=%s AND t.source='fxembed' AND t.state='syncing'
@@ -1312,11 +1311,19 @@ def collect_page(db, j, *, early_profile=False):
                                      AND (a.user_id=t.user_id OR a.handle=t.handle))""",
                 (target, uid),
             ).fetchone()
+            and (readers := public_sources.optional_readers(db, "profile", direct_only=True))
         ):
             # One bounded refresh per ordinary scheduled head. A transient
             # miss should not discard the timeline or overwrite good metadata.
             try:
-                profile = sources.refresh_profile(target, uid)
+                preferred = source_manager.primary().provider
+                with source_manager.select(preferred if preferred in readers else readers[0]):
+                    profile = sources.refresh_profile(target, uid)
+            except (provider_limit.Waiting, route_health.Cooling) as exc:
+                if getattr(exc, "previous", None) is not None:
+                    raise
+                profile = None
+                readers = ()  # No attempt was made, so don't record a check.
             except (UpstreamError, SourceError, OSError, urllib3.exceptions.HTTPError) as exc:
                 if not can_try_alternative(exc) or getattr(exc, "pool_blocked", False):
                     raise
@@ -1324,7 +1331,7 @@ def collect_page(db, j, *, early_profile=False):
             fence(db, j)
             if profile:
                 save_public_profile(db, target, profile)
-            else:
+            elif readers:
                 db.execute("UPDATE users SET fx_profile_checked_at=now() WHERE user_id=%s", (uid,))
             if early_profile:
                 checkpoint_identity(db, j, p)
@@ -2818,6 +2825,8 @@ def handle_failure(db, j, exc):
         and j["payload"].get("source") == "fxembed"
         and os.getenv("TWITTERAPI_IO_KEY")
         and os.getenv("ARCHIVE_ENABLE_PAID_FALLBACK") == "1"
+        and source_registry.permits_fallback(j["job_type"])
+        and not any(flag in j["payload"] for flag in ("privateUid", "requiresLogin", "loginRequired"))
     ):
         p = {**j["payload"], "source": "twitterapi"}
         db.execute("UPDATE jobs SET payload=%s WHERE job_id=%s", (Jsonb(p), j["job_id"]))

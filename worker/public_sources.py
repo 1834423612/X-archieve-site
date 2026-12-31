@@ -40,8 +40,21 @@ def providers(route):
 _turn = count()
 
 
-def available(db, route):
-    readers = providers(route)
+def optional_readers(db, route, *, direct_only=False):
+    """Optional enrichment must not block submissions or unrelated listings."""
+    try:
+        return available(db, route, direct_only=direct_only)
+    except (provider_limit.Waiting, route_health.Cooling):
+        return ()
+    except sources.SourceError as exc:
+        if exc.code != "source_disabled":
+            raise
+        return ()
+
+
+def available(db, route, *, direct_only=False):
+    readers = ([n.provider for n in source_registry.direct() if n.permits(route)]
+               if direct_only else providers(route))
     if not readers:
         raise sources.SourceError("No source permits this operation", "source_disabled")
     waits = db.execute(

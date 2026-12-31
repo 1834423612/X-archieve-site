@@ -50,6 +50,7 @@ class PublicRoutes(unittest.TestCase):
         with (
             patch.dict("os.environ", {"ARCHIVE_PAGE_INTERVAL": "7"}),
             patch("worker.sources.urllib3.PoolManager") as request,
+            patch("worker.sources._pause_until", {}),
             patch("worker.sources.time.monotonic", side_effect=lambda: clock[0]),
             patch(
                 "worker.sources.time.sleep", side_effect=lambda t: clock.__setitem__(0, clock[0] + t)

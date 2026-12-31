@@ -7,7 +7,8 @@ from pathlib import Path
 from unittest import TestCase
 from unittest.mock import patch
 
-from worker import media_queue, pool_client, public_sources, source_registry as registry, sources
+from worker import media_queue, pool_client, public_sources, sources
+from worker import source_registry as registry
 
 
 class SourceRegistry(TestCase):
@@ -91,6 +92,32 @@ class SourceRegistry(TestCase):
                 registry.validate({"version": 1, "sources": nodes})
             self.assertNotIn("redaction-witness", str(caught.exception))
         self.assertEqual(registry.validate({"version": 1, "sources": []})["private"].rpm, 25)
+
+    def test_control_plane_checks_explicit_snapshots_and_only_exports_policy(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        path = root / "sources.json"
+        with self.assertRaises(registry.ConfigError):
+            registry.load(path, required=True)
+        data = {"version": 1, "sources": [
+            {"id": "west", "origin": "https://hidden.example.org", "driver": "fxembed",
+             "rpm": 4, "workers": 2, "operations": ["profile", "status"]},
+            {"id": "private", "hourly": 15, "daily": 20, "operations": ["status"]},
+        ]}
+        path.write_text(json.dumps(data))
+        policy = registry.describe(registry.load(path, required=True))
+        self.assertNotIn("hidden.example.org", json.dumps(policy))
+        self.assertEqual(policy["west"], {
+            "driver": "fxembed", "scope": "public", "enabled": True, "operations": ["profile", "status"],
+            "workers": 2, "rpm": 4,
+        })
+        self.assertEqual(policy["private"]["hourly"], 15)
+        self.assertEqual(policy["private"]["operations"], ["status"])
+        self.assertNotIn("west", registry.installed())
+
+    def test_published_example_is_valid_and_never_activates_extra_origins(self):
+        policy = registry.load(Path("examples/sources.json"), required=True)
+        self.assertTrue(any(n.peer for n in policy.values()))
+        self.assertFalse(any(n.peer and n.enabled for n in policy.values()))
 
     def test_loading_local_snapshot_rejects_duplicate_keys_links_and_writable_files(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))

@@ -1,15 +1,20 @@
 """Transport-independent admission, restricted routes and ownership on failure."""
 
 import os
-from threading import Event
 from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
 from worker import (
-    pool_client, private_fx, private_routing, private_runs, source_manager as manager,
-    source_registry as registry, sources,
+    pool_client,
+    private_fx,
+    private_routing,
+    private_runs,
+    sources,
 )
+from worker import source_manager as manager
+from worker import source_registry as registry
 
 
 def replica(name, **kw):
@@ -118,6 +123,39 @@ class SourceManager(TestCase):
         self.assertEqual([info[k] for k in ("minuteLimit", "hourlyLimit", "limit", "interval")],
                          [5, 7, 11, 12])
 
+    def test_busy_and_nested_observation_are_attributed_to_the_exact_reader(self):
+        self.install(replica("north"), replica("west"))
+        url = "https://north.example.org/2/status/81"
+        with patch("threading.Condition.wait_for", return_value=False), self.assertRaises(sources.provider_limit.Waiting) as error:
+            sources.request_json(url, {}, {})
+        self.assertEqual(error.exception.provider, "fxembed_node:north")
+        with (patch.object(sources, "_request_json", return_value={"code": 200}) as request,
+              patch.object(sources, "pace"), sources._public_origin("https://west.example.org")):
+            sources.request_json(url, {}, {})
+        self.assertEqual(request.call_args.args[3].provider, "fxembed_node:north")
+
+    def test_text_status_is_not_a_success_and_only_overload_cuts_capacity(self):
+        node = self.install(replica("north", workers=6))["north"]
+        for code in ("404", "403", "user", None, "429", "503", "500"):
+            manager.run(node, "media", lambda code=code: {"code": code}, scope="public")
+        info = manager.snapshot(node, "media")
+        self.assertEqual((info["failures"], info["limit"]), (3, 3))
+
+    def test_pin_public_dual_stack_without_reresolving_or_replaying_an_http_request(self):
+        import socket
+
+        conn = manager._PublicConnection("north.example.org", port=443, timeout=10)
+        v4, v6 = "93.184.216.34", "2606:4700:4700::1111"
+        answers = [(socket.AF_INET6, socket.SOCK_STREAM, 6, "", (v6, 443)),
+                   (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("2606:4700:4700::1001", 443)),
+                   (socket.AF_INET, socket.SOCK_STREAM, 6, "", (v4, 443))]
+        with (patch("socket.getaddrinfo", return_value=answers) as resolve,
+              patch("urllib3.util.connection.create_connection", side_effect=[OSError("ipv6 down"), object()]) as connect):
+            conn._new_conn()
+        self.assertEqual(resolve.call_count, 1)
+        self.assertEqual([c.args[0][0] for c in connect.call_args_list], [v6, v4])
+        self.assertEqual((conn.host, conn.timeout), ("north.example.org", 10))
+
     def test_bounded_capacity_and_exit_even_on_cancel(self):
         settings = self.install(replica("north"), replica("west"))
         nodes = [settings["north"], settings["west"]]
@@ -153,6 +191,6 @@ class SourceManager(TestCase):
         self.assertGreaterEqual(limited, 1)
         self.assertEqual(manager.snapshot(node, "profile")["limit"], 6)
         for _ in range(48):
-            manager.run(node, "media", lambda: {}, scope="public")
+            manager.run(node, "media", dict, scope="public")
         self.assertEqual(manager.snapshot(node, "media")["limit"], 6)
         self.assertEqual(manager.snapshot(node, "media")["active"], 0)

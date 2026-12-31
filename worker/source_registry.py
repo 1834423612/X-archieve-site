@@ -173,7 +173,7 @@ def _unique(items):
     return result
 
 
-def load(path):
+def load(path, *, required=False):
     try:
         if path.parent.is_symlink():
             raise ConfigError("禁止从链接读取来源")
@@ -188,6 +188,8 @@ def load(path):
                 raise ConfigError("来源文件太大")
         return validate(json.loads(raw.decode("utf8"), object_pairs_hook=_unique))
     except FileNotFoundError:
+        if required:
+            raise ConfigError("未找到指定的来源配置文件") from None
         return MappingProxyType(dict(_BUILTINS))
     except ConfigError:
         raise
@@ -241,6 +243,13 @@ def direct():
     return ((default,) if default.enabled else ()) + peers()
 
 
+def permits_fallback(mode):
+    """A fallback timeline can require both calls before the first page."""
+    paid = source("twitterapi")
+    return (paid.permits("status") if mode == "status" else
+            mode == "timeline" and paid.permits("profile") and paid.permits("statuses"))
+
+
 def operation(endpoint, params):
     parts = urlsplit(endpoint).path.strip("/").split("/")
     if parts[0] == "2":
@@ -262,3 +271,30 @@ def personal_operation(payload):
     if kind == "timeline":
         return ROUTE_FAMILY.get(payload.get("listing", "replies"))
     return kind if kind in ("profile", "status") else None
+
+
+def describe(catalogue):
+    """Config-only summary for trusted admin tools. Never export URLs or secrets."""
+    return {
+        n.id: {"driver": n.driver, "scope": n.scope, "enabled": n.enabled,
+               "operations": sorted(n.operations), "workers": n.workers, "rpm": n.rpm,
+               **{k: getattr(n, k) for k in ("hourly", "daily") if getattr(n, k) is not None}}
+        for n in catalogue.values()
+    }
+
+
+def main():
+    import argparse
+
+    parser = argparse.ArgumentParser(description="离线校验来源配置并列出声明上限，不发请求，不变更运行配置")
+    parser.add_argument("--check", type=Path, required=True, metavar="FILE")
+    args = parser.parse_args()
+    try:
+        nodes = load(args.check, required=True)
+    except ConfigError as exc:
+        parser.error(str(exc))
+    print(json.dumps(describe(nodes), indent=2, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()

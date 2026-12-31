@@ -75,6 +75,7 @@ class ProviderValidation(unittest.TestCase):
     def test_retry_after_http_date_rounds_up_and_prevents_status_route_switch(self):
         with (
             patch("worker.sources.pace"),
+            patch("worker.sources._pause_until", {}),
             patch("worker.sources.time.time", return_value=0.9),
             patch("worker.sources.urllib3.PoolManager") as factory,
         ):

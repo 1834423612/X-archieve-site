@@ -9,9 +9,9 @@ from dataclasses import dataclass, field
 
 import urllib3
 
+from . import source_registry
 from .database import ROOT
 from .media import UpstreamError
-from . import source_registry
 from .source_policy import access_refused
 
 ORIGIN = source_registry.POOL_ORIGIN
