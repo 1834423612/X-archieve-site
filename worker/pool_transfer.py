@@ -128,23 +128,32 @@ def save_terminal_head(previous, saved, items, terminal):
     advance() discards the ticket at a terminal page. Keep the exact event
     digest briefly so ordering alone cannot force another pagination request.
     """
-    if (terminal and not items and saved.get("outcome") == "end" and saved.get("pages") == 2
-            and previous.get("walkData") and not previous.get("empty") and valid_ticket(previous.get("next"))
+    if not (terminal and not items and previous.get("walkData") and valid_ticket(previous.get("next"))
             and previous.get("uid") == saved["uid"] and previous.get("route") == saved["route"]
-            and not previous.get("priorPages") and len(previous.get("seen", [])) == 1):
-        saved.update(terminalHead=previous["seen"][0], awaitHead=int(time()) + 300)
+            and not previous.get("priorPages")):
+        return
+    seen = previous.get("seen", [])
+    # advance() normally treats two empty pages as a replay. Only a verified
+    # walk, with no reuse of either ticket, may bridge a single empty gap.
+    direct = (saved.get("pages") == 2 and len(seen) == 1 and not previous.get("empty")
+              and saved.get("outcome") == "end")
+    gap = (saved.get("pages") == 3 and len(seen) == 2 and previous.get("empty")
+           and saved.get("outcome") == "replayed" and seen[1] == digest([])
+           and previous.get("gapOrigin") and previous["gapOrigin"] != digest(previous["next"]))
+    if (direct or gap) and seen[0] != digest([]):
+        saved.update(outcome="end", terminalHead=seen[0], awaitHead=int(time()) + 300)
 
 
 def confirms_head(saved, uid, route, signature):
     """Only the first page of a fresh pair can corroborate the direct head."""
     if not (signature and saved.get("awaitHead", 0) > time()
-            and saved.get("uid") == uid and saved.get("route") == route and saved.get("pages") == 2):
+            and saved.get("uid") == uid and saved.get("route") == route and saved.get("pages") in (2, 3)):
         return False
     if saved.get("terminalHead"):
         return (saved.get("outcome") == "end" and saved.get("listing") and not saved.get("next")
                 and saved["terminalHead"] == signature)
     seen = saved.get("seen", [])
-    return (saved.get("standby") and saved.get("walkData") and valid_ticket(saved.get("next"))
+    return (saved["pages"] == 2 and saved.get("standby") and saved.get("walkData") and valid_ticket(saved.get("next"))
             and len(seen) == 2 and seen[0] == signature and seen[1] != signature)
 
 

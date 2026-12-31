@@ -1001,7 +1001,7 @@ def _lock_page(db, j, *, conversation_scope=None, listing_items=None, target=Non
                          ORDER BY e.event_at)
                END AS checkpoint_ends,
                 sp.cursor IS NOT NULL AND sp.pages>0 AND (sp.state='in_progress'
-                   OR (sp.state='partial_scan' AND %s))
+                   OR (sp.state IN ('partial_scan','page_budget') AND %s))
                    AND sp.provider='fxembed' AND sp.mode='timeline' AND sp.target=t.handle
                    AND sp.endpoint='fxembed-v2-profile-'||%s AS active_listing,
                EXISTS (

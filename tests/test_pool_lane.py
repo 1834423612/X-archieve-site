@@ -2021,7 +2021,8 @@ class PoolLane(TestCase):
                 self.assertIsNone(self.db.execute("SELECT last_success FROM targets").fetchone()["last_success"])
                 self.assertIsNone(self.db.execute("SELECT 1 FROM source_progress WHERE state='recent_scan'").fetchone())
 
-    def pool_before_progress(self, first=(10, 11), second=(12,), *, primary=(10, 11), stale=False, partial_tail=False, **kwargs):
+    def pool_before_progress(self, first=(10, 11), second=(12,), *, primary=(10, 11), stale=False,
+                             partial_tail=False, tail_token=None, **kwargs):
         # The old run only collected media. This timer must still check the
         # direct head, even if the pool has already read two archived pages.
         self.transport.reset_mock()
@@ -2032,6 +2033,8 @@ class PoolLane(TestCase):
             self.run_lease(self.take())
         else:
             self.recent_page(second, "y", partial=partial_tail)
+            if tail_token is not None:
+                self.recent_page([], tail_token)
         if stale:
             self.db.execute("""UPDATE jobs SET payload=jsonb_set(payload,'{pool,awaitHead}','1')""")
         self.assertIsNone(jobs.claim(self.db, lane="pool"))
@@ -2040,7 +2043,7 @@ class PoolLane(TestCase):
             "results": [{**POST, "id": str(i)} for i in primary], "cursor": {"bottom": "direct-only"},
         }
         jobs.process(self.db, jobs.claim(self.db, lane="source"))
-        self.assertEqual(self.transport.call_count, 3)
+        self.assertEqual(self.transport.call_count, 3 + int(tail_token is not None))
         return self.db.execute("""SELECT j.state,j.payload->'pool' ? 'next' AS ticket,
             p.cursor,p.pages,p.state AS coverage,t.last_success IS NOT NULL AS done
             FROM jobs j CROSS JOIN targets t CROSS JOIN source_progress p
@@ -2056,7 +2059,42 @@ class PoolLane(TestCase):
                 self.assertEqual(row["cursor"],"direct-only")
                 self.assertFalse(row["ticket"])
 
+    def test_exact_peer_head_survives_a_verified_gap_but_not_a_replayed_ticket(self):
+        for token, options in (("z", {}), ("y", {}), ("x", {}), ("z", {"partial_tail": True}),
+                               ("z", {"stale": True}), ("z", {"primary": [13, 10, 11]})):
+            with self.subTest(token=token, options=options), self.db.transaction(force_rollback=True):
+                row = self.pool_before_progress(second=(), tail_token=token, **options)
+                confirmed = token == "z" and not options
+                self.assertEqual(row["done"], confirmed)
+                self.assertEqual(row["coverage"], "recent_scan" if confirmed else "in_progress")
+                self.assertEqual(row["cursor"], "direct-only")
+                self.assertFalse(row["ticket"])
+
+    def test_peer_can_cover_only_a_matching_page_budget_checkpoint_on_a_history_walk(self):
+        for case in ("matched", "mismatch", "partial", "live"):
+            with self.subTest(case=case), self.db.transaction(force_rollback=True):
+                history = [jobs.digest([str(n)]) for n in range(100, 124)]
+                history.append(jobs.digest(["10", "11" if case != "mismatch" else "13"]))
+                self.interrupted_recent("statuses", recent=False, backlog=case != "live",
+                                        coverageReview={"source": "pool"}, recheckPartial=True,
+                                        pageHistory=history, sweepsQueued=True, mediaSweepQueued=True)
+                self.db.execute("UPDATE source_progress SET state='page_budget',pages=25")
+                self.db.execute("UPDATE targets SET state='waiting',capture_policy='{}',head_ids=ARRAY['23']")
+                self.recent_page([10, 11], "a", partial=case == "partial")
+                self.recent_page([], "b")
+                self.recent_page([], "c")
+                row = self.db.execute("""SELECT j.state,p.state proof,p.cursor,t.head_ids,t.last_success
+                    FROM jobs j CROSS JOIN source_progress p CROSS JOIN targets t WHERE j.dedupe_key='head'""").fetchone()
+                self.assertEqual(row, {"state": "succeeded" if case == "matched" else "ready",
+                                       "proof": "posts_only" if case == "matched" else "page_budget",
+                                       "cursor": "issuer-only", "head_ids": ["23"], "last_success": None})
+
     def test_failed_anchored_one_page_cursor_gets_one_terminal_peer_review(self):
+        for gap in (False, True):
+            with self.subTest(gap=gap), self.db.transaction(force_rollback=True):
+                self.check_terminal_review(gap)
+
+    def check_terminal_review(self, gap):
         jid = self.failed_handoff(checkpoint=True)
         self.db.execute("""UPDATE jobs SET payload=(payload || '{"recent":true,"matchedAnchors":true,
                     "anchors":[],"listingHeads":{"replies":["10","11"]},"coverageCheck":"media_only",
@@ -2067,10 +2105,16 @@ class PoolLane(TestCase):
         self.db.execute("UPDATE targets SET head_ids=ARRAY['10','11']")
         self.db.execute("""UPDATE queue_job_sources SET requests=2,added=0,measured_pages=2,
                             duplicate_posts=2,empty_pages=1 WHERE job_id=%s""",(jid,))
+        if gap:
+            self.db.execute("""UPDATE jobs SET payload=jsonb_set(payload,'{pool}',
+                (payload->'pool')||'{"pages":3,"outcome":"replayed"}'::jsonb)""")
+            self.db.execute("UPDATE queue_job_sources SET requests=3,measured_pages=3,saved_pages=3,empty_pages=2")
         for change in (
             "UPDATE source_progress SET pages=2",
             "UPDATE targets SET head_ids=ARRAY['12']",
-            "UPDATE queue_job_sources SET empty_pages=2",
+            "UPDATE queue_job_sources SET empty_pages=0",
+            "UPDATE queue_job_sources SET measured_pages=1",
+            "UPDATE queue_job_sources SET excluded_posts=1",
             "UPDATE queue_job_sources SET last_at=now()",
             "UPDATE jobs SET payload=payload||'{\"matchedAnchors\":false}'::jsonb",
             "UPDATE jobs SET payload=payload||'{\"recheckedPool\":true}'::jsonb",

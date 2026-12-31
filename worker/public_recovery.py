@@ -400,11 +400,13 @@ def reconcile_failed_listings(db):
                       -- Older readers dropped the first page fingerprint on
                       -- a final empty page. Reopen that peer exactly once;
                       -- only a new walk can prove the original checkpoint.
-                      OR (f.same_head AND f.saved->>'outcome'='end' AND f.saved->>'pages'='2'
+                      OR (f.same_head AND (
+                             (f.saved->>'outcome'='end' AND f.saved->>'pages'='2' AND q.requests=2)
+                             OR (f.saved->>'outcome'='replayed' AND f.saved->>'pages'='3' AND q.requests=3))
                           AND f.route IN ('replies','statuses') AND NOT f.saved ? 'priorPages'
                           AND f.payload @> '{{"recent":true,"anchors":[],"matchedAnchors":true}}'::jsonb
                           AND NOT f.payload ?| ARRAY['publicReview','recoveryRoute','coverageReview']
-                          AND q.requests=2 AND q.measured_pages=2 AND q.saved_pages=2 AND q.empty_pages=1
+                          AND q.measured_pages=q.requests AND q.saved_pages=q.requests AND q.empty_pages=q.requests-1
                           AND q.failed=0 AND q.limited=0 AND q.added=0 AND q.duplicate_posts>0 AND q.excluded_posts=0)
                       OR (NOT f.untouched AND f.saved->>'outcome'='known' AND f.saved->>'pages'='2'
                           AND (f.payload->>'recent' IS DISTINCT FROM 'true' OR
