@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto'
+import { pack } from './pack.mjs'
 import { authenticate, download, Fault, readJson, source } from './common.mjs'
 import { JpegEnd, Movie, PngEnd, checkEnd, picture } from './metadata.mjs'
 
@@ -172,6 +173,19 @@ async function publish({ key, stage, bytes, mime, sha256 }, env) {
 const hex = (buffer) => Array.from(new Uint8Array(buffer), (n) => n.toString(16).padStart(2, '0')).join('')
 const routes = {
   '/v1/probe': ['bucket'],
+  '/v1/pack': [
+    'bucket',
+    'key',
+    'uploadId',
+    'part',
+    'step',
+    'crc',
+    'carry',
+    'stage',
+    'from',
+    'meta',
+    'entries',
+  ],
   '/v1/stage': ['bucket', 'url', 'kind', 'limit'],
   '/v1/publish': ['bucket', 'stage', 'key', 'bytes', 'mime', 'sha256'],
   '/v1/discard': ['bucket', 'stage'],
@@ -194,6 +208,7 @@ async function route(request, env) {
 async function operation(pathname, body, env) {
   if (Object.keys(body).some((k) => !routes[pathname].includes(k))) throw new Fault('INVALID_BODY')
   if (body.bucket !== env.BUCKET_NAME) throw new Fault('WRONG_BUCKET', 409)
+  if (pathname === '/v1/pack') return json(await pack(body, env.MEDIA, maxSize(env)))
   if (pathname === '/v1/probe') {
     const maxBytes = maxSize(env)
     const stage = crypto.randomUUID().replaceAll('-', '')
@@ -219,6 +234,7 @@ function channel(env) {
   server.accept()
   let busy = false,
     seq = 0
+  let packing = null
   const deadline = Date.now() + 180000
   server.addEventListener('message', async ({ data }) => {
     if (
@@ -247,13 +263,28 @@ function channel(env) {
     let result
     try {
       if (
-        !['stage', 'publish', 'discard'].includes(action) ||
+        !['stage', 'publish', 'discard', 'pack'].includes(action) ||
         !body ||
         typeof body !== 'object' ||
         Array.isArray(body) ||
         (action === 'stage' && body.kind !== 'image')
       )
         throw new Fault('INVALID_BODY')
+      // A packing channel may only continue the same upload in order.
+      // Never mix it with the image stage/publish path.
+      if (action === 'pack') {
+        if (
+          seq >= 10 ||
+          (seq > 0 &&
+            (!packing ||
+              packing.key !== body.key ||
+              packing.uploadId !== body.uploadId ||
+              body.step !== packing.step + 1))
+        ) {
+          throw new Fault('INVALID_PACK')
+        }
+        packing = { key: body.key, uploadId: body.uploadId, step: body.step }
+      } else if (packing) throw new Fault('INVALID_PACK')
       result = await operation('/v1/' + action, body, env)
     } catch (e) {
       result = failure(e)

@@ -19,6 +19,7 @@ def main():
         for name in (
             "README.md", "wrangler.jsonc", ".gitignore", "package.json", "package-lock.json",
             "package_worker.py", "src/index.mjs", "src/common.mjs", "src/metadata.mjs",
+            "src/pack.mjs", "test/pack.test.mjs", "test/pack-bridge.mjs",
             "test/ingest.test.mjs", "test/bridge.mjs", "test/runtime.mjs",
         ):
             package.write(ROOT / name, name)

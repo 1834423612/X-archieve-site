@@ -9,7 +9,7 @@ export async function runtime(bucket, token, upstream, config = {}) {
     bundle: true,
     format: 'esm',
     platform: 'neutral',
-    external: ['node:crypto', 'node:buffer'],
+    external: ['node:crypto', 'node:buffer', 'node:zlib'],
     write: false,
   })
   return new Miniflare(
