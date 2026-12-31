@@ -222,10 +222,11 @@ def local_path(key):
     return Path(os.getenv("ARCHIVE_MEDIA_ROOT", ROOT / ".state" / "media")) / key
 
 
-def bucket_client():
+def bucket_client(*, single_attempt=False):
     from botocore.config import Config
 
-    clients = _connections.get()
+    # Reservations for assembling offline packages cover exactly one attempt.
+    clients = None if single_attempt else _connections.get()
     if clients is not None and "r2" in clients:
         return clients["r2"][1]
     account = os.environ["R2_ACCOUNT_ID"]
@@ -238,7 +239,8 @@ def bucket_client():
         aws_access_key_id=os.environ["R2_ACCESS_KEY_ID"],
         aws_secret_access_key=os.environ["R2_SECRET_ACCESS_KEY"],
         config=Config(
-            request_checksum_calculation="when_required", response_checksum_validation="when_required"
+            request_checksum_calculation="when_required", response_checksum_validation="when_required",
+            **({"retries": {"total_max_attempts": 1}} if single_attempt else {}),
         ),
     )
     if clients is not None:

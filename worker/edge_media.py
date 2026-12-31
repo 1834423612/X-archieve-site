@@ -147,6 +147,24 @@ class Client:
         if self.owned:
             self.pool.close()
 
+    def end_group(self):
+        if self.channel is not None:
+            self.channel.close()
+            self.channel = None
+
+    def start_group(self, size):
+        """A dedicated pack client reserves one request per group up front."""
+        self.end_group()
+        if size == 1:
+            return
+        if not 2 <= size <= 10:
+            raise EdgeError("CONFIG")
+        channel = ImageChannel()
+        if not channel.ready(self.host,self.token):
+            # Never turn a failed Upgrade into an unbudgeted HTTP request.
+            raise EdgeError("CHANNEL")
+        self.channel = channel
+
     def call(self, action, body):
         clients = media._connections.get()
         if (clients is not None and action == "stage" and body.get("kind") == "image" and self.allow_channel):
