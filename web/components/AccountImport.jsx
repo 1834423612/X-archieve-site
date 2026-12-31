@@ -8,6 +8,7 @@ import { ProfilePreferences } from "./AccountIdentity";
 import { useArchiveTransfer, useImportedLibrary } from "./ArchiveTransferProvider";
 import { formatBytes } from "./StorageUsage";
 import Icon from "./Icon";
+import { mediaSurface } from "./mediaSurface";
 import { button, field, muted, panel, primary, smallHeading } from "./styles";
 
 function Bindings({ user, onChange, imports }) {
@@ -586,7 +587,10 @@ function Library({ initialUid }) {
                     asset.kind === "video" ? (
                       <video
                         key={asset.url}
-                        className="max-h-[65dvh] w-full self-center bg-black"
+                        {...mediaSurface}
+                        controlsList="nodownload"
+                        draggable={false}
+                        className="max-h-[65dvh] w-full self-center bg-black [-webkit-touch-callout:none]"
                         playsInline
                         controls
                         preload="metadata"
@@ -595,13 +599,15 @@ function Library({ initialUid }) {
                     ) : (
                       <a
                         key={asset.url}
-                        className="grid place-items-center bg-surface"
+                        {...mediaSurface}
+                        className="grid place-items-center bg-surface [-webkit-touch-callout:none]"
                         href={viewerUrl(asset.url)}
                         target="_blank"
                         rel="noreferrer"
                       >
                         <img
-                          className="max-h-[65dvh] w-full object-contain"
+                          className="max-h-[65dvh] w-full object-contain [-webkit-touch-callout:none]"
+                          draggable={false}
                           src={viewerUrl(asset.url)}
                           loading="lazy"
                           alt={"帖子附图 " + (i + 1)}

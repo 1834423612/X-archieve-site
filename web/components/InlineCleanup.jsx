@@ -22,6 +22,45 @@ export function useInlineCleanup() {
   return useContext(Context);
 }
 
+// Handle activation before Next links, gallery buttons, polls, share menus
+// and video surfaces. Portalled dialogs and explicit quote checkboxes keep
+// their own target. Don't cancel pointerdown on touch: vertical scroll is native.
+export function selectionEvents(cleanup, post) {
+  if (!cleanup?.active) return {};
+  function inside(e) {
+    return e.currentTarget.contains(e.target) &&
+      !e.target.closest("dialog,[data-select-post]");
+  }
+  function block(e) {
+    if (!inside(e)) return false;
+    e.stopPropagation();
+    e.preventDefault();
+    return true;
+  }
+  function stopPointer(e) {
+    if (inside(e)) e.stopPropagation();
+  }
+  return {
+    "data-selecting": true,
+    onClickCapture(e) {
+      if (block(e) && e.button === 0) cleanup.toggle(post);
+    },
+    onKeyDownCapture(e) {
+      if (!inside(e)) return;
+      if (e.key === "Enter" || e.key === " ") {
+        if (block(e) && !e.repeat) cleanup.toggle(post);
+      } else if (e.key !== "Tab" && e.key !== "Escape") {
+        e.stopPropagation();
+      }
+    },
+    onPointerDownCapture: stopPointer,
+    onPointerOverCapture: stopPointer,
+    onDragStartCapture: block,
+    onAuxClickCapture: block,
+    onContextMenuCapture: block,
+  };
+}
+
 // If a visible row disappears, put the next surviving post in its place.
 // Ignore tiles in the same row and leave the vertical offset unchanged there.
 function upcomingPosition(ids) {
@@ -236,6 +275,7 @@ export function PostCleanupButton({ post, quoted = false }) {
       type="button"
       aria-label={label}
       title={label}
+      data-select-post=""
       aria-pressed={cleanup.active ? checked : undefined}
       className={
         "inline-flex size-9 shrink-0 items-center justify-center rounded-full motion-safe:transition-colors pointer-coarse:size-10 " +

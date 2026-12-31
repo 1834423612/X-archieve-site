@@ -4,7 +4,8 @@ import { lazy, Suspense, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { dateLabel, localMedia } from "./client";
 import Icon from "./Icon";
-import useMediaAvailability, { mediaStatusLabel } from "./useMediaAvailability";
+import { mediaSurface } from "./mediaSurface";
+import useMediaAvailability, { mediaStatusLabel, previewErrorLabel } from "./useMediaAvailability";
 import usePollResult from "./usePollResult";
 
 // The viewer's desktop side panel can itself display polls. A poll gallery
@@ -16,7 +17,7 @@ function ChoiceImage({ item, src, label, open }) {
   if (!item && !src) return <span className="size-10 shrink-0" />;
   if (!src || src === broken) {
     const waiting = ["queued", "retrying", "downloading"].includes(item?.status);
-    const status = src ? "图片读取失败" : mediaStatusLabel(item);
+    const status = src ? previewErrorLabel() : mediaStatusLabel(item);
     return (
       <span
         role="img"
@@ -31,6 +32,7 @@ function ChoiceImage({ item, src, label, open }) {
   return (
     <button
       type="button"
+      {...mediaSurface}
       aria-label={"查看投票配图，" + label}
       aria-haspopup="dialog"
       onClick={(event) => {
@@ -46,7 +48,7 @@ function ChoiceImage({ item, src, label, open }) {
         loading="lazy"
         decoding="async"
         onError={() => setBroken(src)}
-        className="size-full object-cover"
+        className="size-full object-cover [-webkit-touch-callout:none] [-webkit-user-drag:none]"
       />
     </button>
   );
@@ -127,6 +129,14 @@ function Results({ choices, totalVotes, endsAt, final, postId }) {
           </div>
         );
       })}
+      {images.map((item, i) =>
+        item && !photos[i] && !["queued", "downloading"].includes(item.status) && (
+          <p key={i} className="flex items-center gap-1.5 text-[13px] text-secondary">
+            <Icon icon="lucide:circle-alert" size={14} />
+            选项 {i + 1} 配图 · {mediaStatusLabel(item)}
+          </p>
+        ),
+      )}
       <div className="pt-1.5 text-[13px] leading-5 text-secondary">
         {total !== null && total.toLocaleString("zh-CN") + " 票 · "}
         {status}

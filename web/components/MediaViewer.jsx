@@ -20,10 +20,11 @@ import useClipNavigation from "./useClipNavigation";
 import { useMarkSnapshot } from "./usePostMarks";
 import { useSession } from "./SessionGate";
 import PersonalDelete from "./PersonalDelete";
-import { mediaStatusLabel } from "./useMediaAvailability";
+import { mediaStatusLabel, previewErrorLabel } from "./useMediaAvailability";
 import { useInlineCleanup } from "./InlineCleanup";
 import { menuItem, PostPopover } from "./PostMenus";
 import Icon from "./Icon";
+import { mediaSurface } from "./mediaSurface";
 import styles from "./MediaViewer.module.css";
 
 const control =
@@ -279,6 +280,61 @@ function PanelReply({ reply, close, root }) {
   );
 }
 
+function ReplySheetHandle({ close }) {
+  const drag = useRef(null);
+  const moved = useRef(false);
+  const handle = useRef(null);
+  useEffect(() => {
+    const el = handle.current;
+    // Tell the browser this drag cannot start a fling. Otherwise Chrome
+    // consumes the next tap to stop scrolling, even after the sheet closes.
+    const own = (e) => {
+      if (drag.current && e.cancelable && e.touches.length === 1)
+        e.preventDefault();
+    };
+    el.addEventListener("touchmove", own, { passive: false });
+    return () => el.removeEventListener("touchmove", own);
+  }, []);
+  function finish(event) {
+    const point = drag.current;
+    if (!point || event.pointerId !== point.id) return;
+    drag.current = null;
+    const sheet = event.currentTarget.parentElement;
+    sheet.style.removeProperty("translate");
+    if (event.type === "pointerup" && event.clientY - point.y > 64) close();
+  }
+  return (
+    <button
+      type="button"
+      ref={handle}
+      aria-label="关闭评论"
+      className="sticky top-0 z-20 grid h-8 w-full shrink-0 touch-none cursor-grab place-items-center bg-canvas active:cursor-grabbing"
+      onPointerDown={(event) => {
+        if (!event.isPrimary || event.button !== 0) return;
+        const id = event.pointerId;
+        event.currentTarget.setPointerCapture(id);
+        moved.current = false;
+        drag.current = { id, y: event.clientY };
+      }}
+      onPointerMove={(event) => {
+        const point = drag.current;
+        if (!point || point.id !== event.pointerId) return;
+        if (Math.abs(event.clientY - point.y) > 6) moved.current = true;
+        const dy = Math.max(0, event.clientY - point.y);
+        event.currentTarget.parentElement.style.translate = "0 " + dy + "px";
+      }}
+      onPointerCancel={finish}
+      onLostPointerCapture={finish}
+      onPointerUp={finish}
+      onClick={(e) => {
+        if (!e.detail || !moved.current) close();
+      }}
+    >
+      <span aria-hidden="true" className="h-1 w-9 rounded-full bg-outline" />
+    </button>
+  );
+}
+
 function PostPanelContent({ post, close, actions }) {
   const path = postEventUrl(post);
   const [revision, setRevision] = useState(0);
@@ -431,11 +487,12 @@ function Photograph({ item, zoom, toggle, dismiss, onTap }) {
   if (!url || failed)
     return (
       <span className="grid size-full place-items-center">
-        {url ? "媒体读取失败" : mediaStatusLabel(item)}
+        {url ? previewErrorLabel() : mediaStatusLabel(item)}
       </span>
     );
   return (
     <div
+      {...mediaSurface}
       ref={panel}
       onPointerDown={(e) => {
         if (!zoom || e.pointerType !== "mouse" || e.button !== 0) return;
@@ -468,7 +525,7 @@ function Photograph({ item, zoom, toggle, dismiss, onTap }) {
         draggable={false}
         onError={() => setFailed(true)}
         className={
-          "object-contain select-none " +
+          "object-contain select-none [-webkit-touch-callout:none] [-webkit-user-drag:none] " +
           (zoom ? "h-[200%] w-[200%] max-w-none" : "size-full")
         }
       />
@@ -483,6 +540,7 @@ function MediaTrack({
   step,
   pullToClose,
   vertical,
+  split,
   children,
 }) {
   const touch = useRef(null);
@@ -500,12 +558,22 @@ function MediaTrack({
       if (Math.hypot(finger.clientX - drag.x, finger.clientY - drag.y) >= 8)
         e.preventDefault();
     }
+    function hold() {
+      // The player now owns this movement, including touchend which can
+      // arrive after pointerup. Never translate the track or change clips.
+      suppressClick.current = true;
+      reset(el.firstElementChild);
+    }
     el.addEventListener("touchmove", ownDrag, { passive: false });
-    return () => el.removeEventListener("touchmove", ownDrag);
+    el.addEventListener("archive:hold-speed", hold);
+    return () => {
+      el.removeEventListener("touchmove", ownDrag);
+      el.removeEventListener("archive:hold-speed", hold);
+    };
   }, []);
   function browse(e) {
     if (
-      zoom ||
+      split || zoom ||
       e.ctrlKey ||
       e.metaKey ||
       document.fullscreenElement ||
@@ -558,7 +626,7 @@ function MediaTrack({
     // menus and seek inputs independent of the clip gesture.
     const inDock = vertical && e.target.closest("[data-post-dock]");
     if (
-      zoom ||
+      split || zoom ||
       document.fullscreenElement ||
       (inDock &&
         e.target.closest("dialog") !== e.currentTarget.closest("dialog")) ||
@@ -871,6 +939,9 @@ export default function MediaViewer(view) {
   const [pinched, setPinched] = useState(false);
   const [desktop, setDesktop] = useState(() => matchMedia(wide).matches);
   const [collapsed, setCollapsed] = useState(false);
+  const [thread, setThread] = useState(null);
+  const leavingSheet = useRef(false);
+  const afterSheet = useRef(null);
   const dialog = useRef(null);
   const side = useRef(null);
   const startUrl = useRef(null);
@@ -887,6 +958,20 @@ export default function MediaViewer(view) {
   // Swapping clips replaces the contents, never the panel. Keep its reading
   // position when stepping between attachments of the same post.
   const postKey = clipKey(post);
+  const visited = !!post && thread?.key === postKey;
+  const split = !desktop && video && visited && thread.open;
+  function closeSheet() {
+    if (leavingSheet.current) return;
+    if (history.state?.archiveComments) {
+      leavingSheet.current = true;
+      history.back();
+    } else setThread(null);
+  }
+  useLayoutEffect(() => {
+    if (split) side.current?.querySelector("button")?.focus({ preventScroll: true });
+    else if (visited && !desktop)
+      dialog.current?.querySelector('[data-post-dock] a[href$="#replies"]')?.focus({ preventScroll: true });
+  }, [split, visited, desktop]);
   useLayoutEffect(() => {
     if (side.current) side.current.scrollTop = 0;
   }, [postKey]);
@@ -907,7 +992,10 @@ export default function MediaViewer(view) {
   useEffect(() => {
     const el = dialog.current;
     const media = matchMedia(wide);
-    const resize = () => setDesktop(media.matches);
+    const resize = () => {
+      setDesktop(media.matches);
+      if (media.matches && !pollGallery && history.state?.archiveComments) closeSheet();
+    };
     media.addEventListener("change", resize);
     // A replayed effect (Strict Mode or a resumed tree) still owns its
     // existing entry. Its cleanup restored the URL, not the stack depth.
@@ -915,7 +1003,14 @@ export default function MediaViewer(view) {
     startUrl.current = view.returnUrl || location.href;
     const back = () => {
       // Closing the poll gallery opened from a reply restores this viewer.
-      if (!pollGallery && history.state?.archiveMedia) return;
+      if (!pollGallery && history.state?.archiveMedia) {
+        leavingSheet.current = false;
+        setThread((prev) => prev && { ...prev, open: history.state.archiveComments === prev.key });
+        const navigate = afterSheet.current;
+        afterSheet.current = null;
+        navigate?.();
+        return;
+      }
       el.close();
       startUrl.current = null;
       closeRef.current();
@@ -939,6 +1034,7 @@ export default function MediaViewer(view) {
       ) {
         const state = { ...history.state };
         delete state.archiveMedia;
+        delete state.archiveComments;
         history.replaceState(state, "", startUrl.current);
       }
       el.close();
@@ -1006,7 +1102,7 @@ export default function MediaViewer(view) {
   }
   const dock =
     !desktop && post && actions ? (
-      <PostDock post={post} hidden={controlsHidden} onRemoved={afterRemoval}>
+      <PostDock post={post} hidden={controlsHidden || split} onRemoved={afterRemoval}>
         {sideActions ?? actions}
       </PostDock>
     ) : null;
@@ -1015,6 +1111,9 @@ export default function MediaViewer(view) {
       ref={dialog}
       tabIndex={-1}
       aria-label="媒体查看器"
+      style={split ? { "--video-height": "clamp(min(116px,35dvh), " +
+        (item.width > 0 && item.height > 0 ? 100 * item.height / item.width : 56.25) +
+        "vw, 42dvh)" } : undefined}
       className="archive-viewer fixed inset-0 m-0 h-dvh max-h-dvh w-screen max-w-full cursor-default overflow-hidden overscroll-y-none border-0 bg-black min-[900px]:bg-black/90 p-0 text-[15px] text-white motion-safe:transition-opacity motion-safe:duration-200 open:flex [&::backdrop]:bg-black/40"
       onClickCapture={(event) => {
         if (
@@ -1033,19 +1132,38 @@ export default function MediaViewer(view) {
         // exact list visit, including its page and reading position.
         event.preventDefault();
         event.stopPropagation();
-        if (link.href === startUrl.current) return dismiss();
-        startUrl.current = null;
-        dismiss(true);
-        router.replace(link.getAttribute("href"));
+        if (video && !desktop && link.hash === "#replies" && event.target.closest("[data-post-dock]")) {
+          if (!split && !leavingSheet.current) {
+            setMore(false);
+            setHidden(false);
+            setThread({ key: postKey, open: true });
+            history.pushState({ ...history.state, archiveComments: postKey }, "", location.href);
+          }
+          return;
+        }
+        const navigate = () => {
+          if (link.href === startUrl.current) return dismiss();
+          startUrl.current = null;
+          dismiss(true);
+          router.replace(link.getAttribute("href"));
+        };
+        if (split) {
+          // Remove the drawer entry before replacing the viewer entry.
+          afterSheet.current = navigate;
+          return closeSheet();
+        }
+        navigate();
       }}
       onCancel={(e) => {
         if (e.target !== dialog.current) return;
         e.preventDefault();
         if (cleanup?.reviewing) return;
-        if (more) setMore(false);
+        if (split) closeSheet();
+        else if (more) setMore(false);
         else dismiss();
       }}
       onKeyDown={(e) => {
+        if (split) return;
         if (controlsHidden && e.key === "Tab") setHidden(false);
         if (
           e.defaultPrevented ||
@@ -1068,7 +1186,10 @@ export default function MediaViewer(view) {
         }
       }}
     >
-      <div className={styles.stage + " relative flex min-w-0 flex-1 flex-col"}>
+      <div
+        className={styles.stage + " relative flex min-w-0 flex-1 flex-col" + (split ? " mt-[env(safe-area-inset-top)] overflow-hidden rounded-lg" : "")}
+        style={split ? { height: "var(--video-height)" } : undefined}
+      >
         {markError && !controlsHidden && (
           <p
             role="alert"
@@ -1078,11 +1199,11 @@ export default function MediaViewer(view) {
           </p>
         )}
         <div
-          inert={controlsHidden}
-          aria-hidden={controlsHidden}
+          inert={controlsHidden || split}
+          aria-hidden={controlsHidden || split}
           className={
             "pointer-events-none absolute inset-x-0 top-0 z-20 flex items-center gap-1 p-3 pt-[calc(12px+env(safe-area-inset-top))] max-[899px]:px-5 sm:gap-2 [&>a]:pointer-events-auto [&>button]:pointer-events-auto [&>dialog]:pointer-events-auto motion-safe:transition-opacity motion-safe:duration-150 " +
-            (controlsHidden ? "opacity-0" : "")
+            (controlsHidden || split ? "opacity-0" : "")
           }
         >
           <button
@@ -1176,7 +1297,7 @@ export default function MediaViewer(view) {
           }
         >
           <MediaTrack
-            {...{ index, zoom, step, pullToClose }}
+            {...{ index, zoom, step, pullToClose, split }}
             vertical={vertical && { ...vertical, dismiss }}
             count={items.length}
           >
@@ -1210,6 +1331,7 @@ export default function MediaViewer(view) {
                       playback={playback?.[i]}
                       viewer={{
                         hidden: controlsHidden,
+                        split,
                         setHidden,
                         settings: more,
                         setSettings: setMore,
@@ -1250,7 +1372,7 @@ export default function MediaViewer(view) {
             </div>
           )}
           {vertical &&
-            !controlsHidden &&
+            !controlsHidden && !split &&
             !vertical.next &&
             vertical.hasMore &&
             (vertical.busy || vertical.error) && (
@@ -1264,7 +1386,7 @@ export default function MediaViewer(view) {
             )}
           {[-1, 1].map(
             (d) =>
-              !controlsHidden &&
+              !controlsHidden && !split &&
               items[index + d] && (
                 <button
                   key={d}
@@ -1305,13 +1427,17 @@ export default function MediaViewer(view) {
           )
         )}
       </div>
-      {panel && (
+      {(panel || visited) && (
         <aside
           ref={side}
-          hidden={collapsed}
+          hidden={desktop ? collapsed : !split}
           aria-label="帖子和回复"
-          className="w-[350px] shrink-0 cursor-default overflow-y-auto overscroll-contain border-l border-line bg-canvas text-content [scrollbar-gutter:stable]"
+          className={desktop
+            ? "w-[350px] shrink-0 cursor-default overflow-y-auto overscroll-contain border-l border-line bg-canvas text-content [scrollbar-gutter:stable]"
+            : styles.sheet + " absolute inset-x-0 bottom-0 overflow-y-auto overscroll-contain rounded-t-2xl bg-canvas pb-[env(safe-area-inset-bottom)] text-content"}
+          style={!desktop ? { top: "calc(var(--video-height) + env(safe-area-inset-top) + 10px)" } : undefined}
         >
+          {!desktop && <ReplySheetHandle close={closeSheet} />}
           <PostPanelContent
             key={postKey}
             post={post}

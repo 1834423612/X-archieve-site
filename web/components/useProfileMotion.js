@@ -85,7 +85,7 @@ export function useProfileMotion(active) {
         (!bar.contains(target) &&
           (!feed.contains(target) ||
             target.closest(
-              "a,button,input,select,textarea,dialog,video,[data-count],[role=slider],[contenteditable=true]",
+              "[data-selecting],a,button,input,select,textarea,dialog,video,[data-count],[role=slider],[contenteditable=true]",
             ))) ||
         document.querySelector("dialog[open]") ||
         window.getSelection()?.toString()

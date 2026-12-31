@@ -375,3 +375,58 @@ for (const width of [390, 1280]) {
     },
   );
 }
+
+
+test("资料回复成对呈现，翻页不漏上下文，点开有证据的删除提示", async ({ page }) => {
+  const profile = { id: "31", name: "河岸", handle: "river", count: 2 };
+  const friend = { id: "42", name: "山间", handle: "mountain" };
+  const source = { id: "303", eventId: "8303", kind: "reply", replyTo: "200", parentAuthor: profile,
+    author: friend, text: "@river 一起读书吧", media: [], createdAt: "2026-12-12T03:00:00Z" };
+  const posts = ["303", "304", "305"].map((replyTo, index) => ({
+    id: String(401 + index), eventId: String(501 + index), kind: "reply", author: profile, media: [],
+    replyTo, parentAuthor: index === 0 ? friend : null, createdAt: "2026-12-12T05:00:00Z",
+    text: ["@mountain 已经看完啦", "这是第二条回复", "没有上文"][index],
+  }));
+  const details = [];
+  const reads = [];
+  await page.route("**/api/**", (route) => {
+    const { pathname, searchParams: params } = new URL(route.request().url());
+    const ok = (json) => route.fulfill({ json });
+    if (pathname === "/api/accounts/31") return ok({ account: profile });
+    if (pathname === "/api/feed" && params.get("kind") === "reply") {
+      reads.push(params.get("includeParents"));
+      const next = !!params.get("cursor");
+      return ok({
+        posts: next ? posts.slice(1) : posts.slice(0, 1),
+        parents: next ? { 304: { id: "304", unavailable: "suspended" } } : { 303: source },
+        total: next ? null : 3, nextCursor: next ? null : "next",
+      });
+    }
+    if (pathname.startsWith("/api/posts/")) {
+      details.push(pathname);
+      return ok({ post: source, parent: null, parentUnavailable: "deleted",
+        versions: [], replies: [posts[0]] });
+    }
+    return ok({ accounts: [], posts: [], total: 0, targets: [], jobs: [] });
+  });
+  await page.goto("/authors/31");
+  await tab(page, "回复").click();
+  await expect(row(page, 303)).toBeVisible();
+  await expect(row(page, 303)).toContainText("回复给 @river");
+  await expect(row(page, 401).getByText("已经看完啦", { exact: true })).toBeVisible();
+  const more = page.getByRole("button", { name: "加载更多" });
+  if (await more.isVisible()) await more.click();
+  await expect(row(page, 402)).toBeVisible();
+  await expect(page.getByRole("note").filter({ hasText: "已停用" })).toBeVisible();
+  await expect(page.getByText("上文未归档", { exact: true })).toHaveCount(1);
+  expect(reads).toEqual(["1", "1"]);
+  expect(details).toEqual([]);
+  await row(page, 303).getByText("一起读书吧", { exact: true }).click();
+  await expect(page).toHaveURL(/\/posts\/303$/);
+  await expect(page.getByRole("note").filter({ hasText: "已被其作者删除" })).toBeInViewport();
+  await expect(page.getByText("上文未归档", { exact: true })).toHaveCount(0);
+  expect(details).toEqual(["/api/posts/303"]);
+  await page.goBack();
+  await expect(row(page, 402)).toBeVisible();
+  await expect(tab(page, "回复")).toHaveAttribute("aria-current", "page");
+});

@@ -3,7 +3,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { enterView } from "./reading-position";
 import { localMedia } from "./client";
-import { mediaStatusLabel } from "./useMediaAvailability";
+import { mediaStatusLabel, previewErrorLabel } from "./useMediaAvailability";
 import {
   rememberMuted,
   speeds,
@@ -11,8 +11,10 @@ import {
   viewerSpeed,
 } from "./viewerPreferences";
 import useVideoTap from "./useVideoTap";
+import { useHoldSpeed } from "./useHoldSpeed";
 import VideoSettings from "./VideoSettings";
 import Icon from "./Icon";
+import { mediaSurface } from "./mediaSurface";
 
 const clamp = (n, max = 1) => Math.min(max, Math.max(0, n));
 const percent = (n) => clamp(n) * 100 + "%";
@@ -217,7 +219,7 @@ function Control({
   );
 }
 
-function Progress({ time, duration, buffered, seek, scrub, expanded }) {
+function Progress({ time, duration, buffered, seek, scrub, expanded, scrubbing }) {
   const drag = useRef(null);
   const [preview, setPreview] = useState(null);
   const played = duration ? percent(time / duration) : "0%";
@@ -247,18 +249,21 @@ function Progress({ time, duration, buffered, seek, scrub, expanded }) {
       {preview !== null && duration > 0 && (
         <span
           role="tooltip"
-          className="pointer-events-none absolute bottom-full z-10 -translate-x-1/2 rounded-md bg-black/85 px-2 py-1 text-xs leading-4 font-semibold tabular-nums shadow-sm"
-          style={{ left: "clamp(30px, " + percent(preview) + ", 100% - 30px)" }}
+          className={expanded && scrubbing
+            ? "pointer-events-none absolute bottom-[clamp(32px,9dvh,108px)] left-1/2 z-10 -translate-x-1/2 text-[22px] font-semibold whitespace-nowrap tabular-nums drop-shadow-md"
+            : "pointer-events-none absolute bottom-full z-10 -translate-x-1/2 rounded-md bg-black/85 px-2 py-1 text-xs leading-4 font-semibold tabular-nums shadow-sm"}
+          style={expanded && scrubbing ? undefined : { left: "clamp(30px, " + percent(preview) + ", 100% - 30px)" }}
         >
-          {clock(duration * preview)}
+          {clock(duration * preview)}{expanded && scrubbing && " / " + clock(duration)}
         </span>
       )}
       <div
         className={
-          "relative h-[5px] w-full origin-center scale-y-[.6] rounded-full transition-transform duration-150 motion-reduce:transition-none " +
+          "relative w-full origin-center rounded-full motion-safe:transition-[height,transform] motion-safe:duration-150 " +
+          (expanded && scrubbing ? "h-3 bg-white/25" : "h-[5px] scale-y-[.6] " +
           (expanded
             ? "bg-white/20 pointer-fine:group-hover/seek:scale-y-100 group-has-focus-visible/seek:scale-y-100"
-            : "bg-white/30 group-hover/seek:scale-y-100 group-focus-within/seek:scale-y-100")
+            : "bg-white/30 group-hover/seek:scale-y-100 group-focus-within/seek:scale-y-100"))
         }
       >
         {duration > 0 &&
@@ -352,7 +357,17 @@ export default function ArchiveVideo({
   playback,
 }) {
   const src = localMedia(item.url);
-  if (!src) return <span>{mediaStatusLabel(item)}</span>;
+  if (!src) {
+    const pending = ["queued", "downloading", "retrying"].includes(item.status);
+    return (
+      <span className="flex items-center gap-2 rounded-2xl border border-line bg-surface px-3 py-3 text-sm text-secondary">
+        <span className={pending ? "text-secondary" : "text-danger"}>
+          <Icon icon={pending ? "lucide:clock" : "lucide:circle-alert"} size={18} />
+        </span>
+        {mediaStatusLabel(item)}
+      </span>
+    );
+  }
   return (
     <Player
       key={src}
@@ -410,6 +425,9 @@ function Player({ src, item, viewer, compact, onExpand, suspended, playback }) {
         : setVisible((value) => !value),
     seek,
   );
+  const holdSpeed = useHoldSpeed(video, expanded, cancelTap);
+  const split = !!viewer?.split && !fullscreen;
+  const scrubbing = previewTime !== null && expanded;
   const displayTime = previewTime ?? time;
   const remaining = Math.max(
     playing ? 1 : 0,
@@ -689,12 +707,15 @@ function Player({ src, item, viewer, compact, onExpand, suspended, playback }) {
 
   return (
     <div
+      {...mediaSurface}
       ref={box}
       role="group"
       aria-label="视频播放器"
+      data-scrubbing={scrubbing || undefined}
+      data-video-split={split || undefined}
       tabIndex={0}
       className={
-        "@container relative isolate min-h-0 w-full cursor-default overflow-hidden bg-black text-white select-none focus-visible:-outline-offset-2 " +
+        "@container relative isolate min-h-0 w-full cursor-default overflow-hidden bg-black text-white select-none [-webkit-touch-callout:none] focus-visible:-outline-offset-2 " +
         (expanded
           ? "h-full"
           : compact
@@ -780,15 +801,18 @@ function Player({ src, item, viewer, compact, onExpand, suspended, playback }) {
         src={src}
         muted={muted}
         playsInline
+        controlsList="nodownload"
+        draggable={false}
         preload={full && !suspended ? "metadata" : "none"}
         aria-label={item.alt || "归档视频"}
         className={
-          "absolute inset-0 size-full cursor-pointer object-contain " +
-          (full && !fullscreen && controls
+          "absolute inset-0 size-full cursor-pointer object-contain [-webkit-touch-callout:none] [-webkit-user-drag:none] " +
+          (expanded ? "touch-pinch-zoom " : "") +
+          (full && !fullscreen && controls && !split && !scrubbing
             ? "max-[899px]:portrait:object-[50%_40%]"
             : "")
         }
-        onClick={pressSurface}
+        onClick={split ? toggle : pressSurface}
         onLoadedMetadata={({ currentTarget: v }) => {
           if (v.videoHeight) setRatio(v.videoWidth / v.videoHeight);
         }}
@@ -856,13 +880,13 @@ function Player({ src, item, viewer, compact, onExpand, suspended, playback }) {
         onEnded={() => setEnded(true)}
         onError={() => {
           bufferingState(false);
-          setFailed(true);
+          setFailed(video.current?.error?.code || -1);
           choosePlayer();
         }}
       />
       {failed ? (
         <div className="absolute inset-0 grid place-content-center gap-2 text-center text-sm">
-          媒体读取失败
+          {previewErrorLabel(failed)}
           <button
             type="button"
             className="underline"
@@ -877,6 +901,13 @@ function Player({ src, item, viewer, compact, onExpand, suspended, playback }) {
         </div>
       ) : (
         <>
+          {!split && holdSpeed}
+          {split && (
+            <div data-controls className="absolute right-3 bottom-3 z-10 flex gap-2 [&>button]:size-10 [&>button]:bg-black/70">
+              <Control label={silent ? "取消静音" : "静音"} icon={silent ? "volume-x" : "volume-2"} onClick={mute} />
+              <Control label={playing ? "暂停" : "播放"} icon={playing ? "pause" : "play"} filled onClick={toggle} />
+            </div>
+          )}
           {buffering && !settings && (
             <span
               role="status"
@@ -948,7 +979,8 @@ function Player({ src, item, viewer, compact, onExpand, suspended, playback }) {
           )}
           <div
             data-controls
-            inert={expanded && !controls}
+            hidden={split}
+            inert={expanded && (!controls || split)}
             aria-hidden={expanded && !controls}
             data-video-controls={
               expanded ? (controls ? "open" : "hidden") : undefined
@@ -971,7 +1003,7 @@ function Player({ src, item, viewer, compact, onExpand, suspended, playback }) {
           >
             <Progress
               time={displayTime}
-              {...{ duration, buffered, seek, scrub, expanded }}
+              {...{ duration, buffered, seek, scrub, expanded, scrubbing }}
             />
             <div
               className={
@@ -992,7 +1024,7 @@ function Player({ src, item, viewer, compact, onExpand, suspended, playback }) {
               <span
                 className={
                   "min-w-0 flex-1 truncate pr-1.5 text-right text-sm whitespace-nowrap tabular-nums drop-shadow-sm @max-[234px]:text-xs " +
-                  (expanded ? "font-normal text-white/70" : "font-medium")
+                  (expanded ? (scrubbing ? "invisible" : "font-normal text-white/70") : "font-medium")
                 }
                 aria-hidden="true"
               >

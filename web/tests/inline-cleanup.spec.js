@@ -220,3 +220,40 @@ test("从单条预览切到多选，再复核时重新取得新凭据", async ({
     body: { ids: [first.id, second.id], token: "proof-2" },
   });
 });
+
+
+test("多选时头像、昵称、话题、提及、图片与操作按钮只切换整帖，取消立即恢复", async ({ page }) => {
+  const calls = await connect(page, { series: [first, {
+    ...second, text: "游记 #晴天 @writer1", media: [
+      { id: "18", kind: "image", url: "/api/media/18", width: 400, height: 135 },
+      { id: "19", kind: "image", url: "/api/media/19", width: 400, height: 135 },
+    ],
+  }] });
+  await page.goto("/");
+  await begin(page, 1);
+  const row = post(page, 2);
+  const tag = row.getByText("#晴天", { exact: true });
+  let selected = false;
+  for (const target of [
+    tag, row.getByText("@writer1", { exact: true }),
+    row.locator('a[href="/authors/12"]').first(), row.getByText("作者 2", { exact: true }),
+    row.getByRole("button", { name: "查看图片 1" }),
+    row.getByRole("button", { name: "更多帖子操作" }),
+  ]) {
+    await target.click();
+    selected = !selected;
+    await expect(row).toHaveAttribute("data-selected", String(selected), { timeout: 1500 });
+    await expect(page.locator("dialog[open]")).toHaveCount(0);
+    await expect(page).toHaveURL(/\/$/);
+  }
+  await tag.click({ button: "middle" });
+  await tag.press("Enter");
+  await expect(row).toHaveAttribute("data-selected", "true");
+  await expect(page.getByRole("group", { name: "已选帖子" })).toContainText("已选 2 条");
+  expect(page.context().pages()).toHaveLength(1);
+  await page.keyboard.press("Escape");
+  await expect(row).toHaveAttribute("data-selected", "false");
+  await tag.click();
+  await expect(page).toHaveURL(/\/search\?q=/);
+  expect(calls).toEqual([]);
+});

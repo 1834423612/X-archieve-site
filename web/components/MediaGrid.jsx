@@ -12,13 +12,14 @@ import {
   useState,
 } from "react";
 import Icon from "./Icon";
+import { mediaSurface } from "./mediaSurface";
 import { enterView } from "./reading-position";
 import ArchiveVideo from "./ArchiveVideo";
 import MediaViewer, { MediaPostActions } from "./MediaViewer";
 import { clipKey } from "./Repost";
 import { useInlineCleanup } from "./InlineCleanup";
 import { localMedia } from "./client";
-import useMediaAvailability, { mediaStatusLabel } from "./useMediaAvailability";
+import useMediaAvailability, { mediaIssueLabel, mediaStatusLabel, previewErrorLabel } from "./useMediaAvailability";
 
 function ratio(item) {
   return item.width > 0 && item.height > 0 ? item.width / item.height : 1;
@@ -46,6 +47,8 @@ function ClipPreview({ url, onError }) {
       ref={ref}
       src={visible ? url + "#t=0.1" : undefined}
       preload="metadata"
+      controlsList="nodownload"
+      draggable={false}
       playsInline
       muted
       aria-hidden="true"
@@ -73,12 +76,13 @@ function Thumbnail({
   return (
     <button
       type="button"
+      {...mediaSurface}
       inert={selecting}
       data-rail-photo={!tile && !single && !video ? "" : undefined}
       aria-label={"查看" + (video ? "视频" : "图片") + " " + (index + 1)}
       onClick={() => open(index)}
       className={
-        "relative grid shrink-0 snap-start snap-always place-items-center overflow-hidden bg-surface text-secondary select-none focus-visible:-outline-offset-4 " +
+        "relative grid shrink-0 snap-start snap-always place-items-center overflow-hidden bg-surface text-secondary select-none [-webkit-touch-callout:none] focus-visible:-outline-offset-4 " +
         (tile
           ? "size-full"
           : single
@@ -88,9 +92,9 @@ function Thumbnail({
       style={style}
     >
       {!url || failed === url ? (
-        <span className="flex flex-col items-center gap-1 text-sm">
+        <span className="flex max-w-full flex-col items-center gap-1 px-2 py-3 text-center text-sm leading-5 wrap-anywhere">
           <Icon icon="lucide:image-off" />
-          {url ? "媒体读取失败" : mediaStatusLabel(item)}
+          {url ? previewErrorLabel() : mediaStatusLabel(item)}
         </span>
       ) : video ? (
         <>
@@ -113,8 +117,8 @@ function Thumbnail({
           onError={() => setFailed(url)}
           className={
             single
-              ? "max-h-[510px] w-full object-contain"
-              : "absolute inset-0 size-full object-cover"
+              ? "max-h-[510px] w-full object-contain [-webkit-touch-callout:none] [-webkit-user-drag:none]"
+              : "absolute inset-0 size-full object-cover [-webkit-touch-callout:none] [-webkit-user-drag:none]"
           }
         />
       )}
@@ -246,14 +250,16 @@ function usePhotoDrag(rail) {
 
 function Carousel({ items, open, inset, playback, suspended, rail }) {
   usePhotoDrag(rail);
-  const [edges, setEdges] = useState({ start: true, end: true });
+  const [edges, setEdges] = useState({ start: true, end: true, index: 0 });
+  const photos = items.every((item) => item.kind !== "video");
   const group = items.map((item) => item.id).join(",");
   useLayoutEffect(() => {
     const el = rail.current;
     const key = "gallery-" + group;
     const memory = enterView().fields;
     const index = memory.get(key);
-    if (index > 0) el.scrollTo({ left: stops(el)[index], behavior: "instant" });
+    if (index > 0 && index < el.childElementCount)
+      el.scrollTo({ left: stops(el)[index], behavior: "instant" });
     function save() {
       const points = stops(el);
       memory.set(key, points.indexOf(nearest(points, el.scrollLeft)));
@@ -266,21 +272,36 @@ function Carousel({ items, open, inset, playback, suspended, rail }) {
   }, [rail, group]);
   useEffect(() => {
     const el = rail.current;
-    const update = () => {
-      const start = el.scrollLeft <= 1;
-      const end = el.scrollLeft + el.clientWidth >= el.scrollWidth - 1;
+    let points = [];
+    function update() {
+      const left = el.scrollLeft;
+      const start = left <= 1;
+      const end = left + el.clientWidth >= el.scrollWidth - 1;
+      const index = start ? 0 : end ? points.length - 1 : points.indexOf(nearest(points, left));
       setEdges((prev) =>
-        prev.start === start && prev.end === end ? prev : { start, end },
+        prev.start === start && prev.end === end && prev.index === index
+          ? prev : { start, end, index },
       );
-    };
-    const resize = new ResizeObserver(update);
+    }
+    function measure() {
+      if (!el.clientWidth || !el.childElementCount) return;
+      points = stops(el);
+      update();
+    }
+    measure();
+    const resize = new ResizeObserver(measure);
     resize.observe(el);
-    el.addEventListener("scroll", update, { passive: true });
+    const scroll = () => { if (points.length) update(); };
+    el.addEventListener("scroll", scroll, { passive: true });
     return () => {
       resize.disconnect();
-      el.removeEventListener("scroll", update);
+      el.removeEventListener("scroll", scroll);
     };
-  }, [items]);
+  }, [items, rail]);
+  function position(index) {
+    const el = rail.current;
+    el.scrollTo({ left: stops(el)[index] });
+  }
   function move(dir) {
     const el = rail.current;
     const starts = stops(el);
@@ -291,9 +312,29 @@ function Carousel({ items, open, inset, playback, suspended, rail }) {
     el.scrollTo({ left: target ?? (dir === 1 ? el.scrollWidth : 0) });
   }
   // X aligns the leading image with the text. Scrolling can extend to the column edges.
-  const height = 100 / Math.max(1, ...items.map(ratio));
+  // Leave the next photo visible. Bound the crop for unusual aspect ratios
+  // and give even the final pair distinct snap positions. Mixed rails keep
+  // the full player width so the seek and mute controls remain usable.
+  const widest = Math.max(...items.map(ratio));
+  const height = photos ? Math.min(79, 70 / Math.min(1.8, widest)) : 100 / Math.max(1, widest);
   return (
     <div className="@container">
+      {photos && (
+        <div role="group" aria-label="图片位置" className="-mt-2 -ml-1 flex w-fit max-w-full items-center">
+          {items.map((item, index) => (
+            <button
+              type="button"
+              key={item.id}
+              aria-label={"定位到图片 " + (index + 1)}
+              aria-current={edges.index === index}
+              onClick={() => position(index)}
+              className="group/photo flex h-5 min-w-0 items-center justify-center px-0.5 first:pl-1"
+            >
+              <span className="h-1 w-3 rounded-full bg-secondary/35 group-aria-current/photo:w-[22px] group-aria-current/photo:bg-content/65 group-hover/photo:bg-content/75 motion-safe:transition-[width,background-color]" />
+            </button>
+          ))}
+        </div>
+      )}
       <div
         className={
           "group/rail relative " +
@@ -319,7 +360,7 @@ function Carousel({ items, open, inset, playback, suspended, rail }) {
         >
           {items.map((item, index) => {
             const style = {
-              width: height * ratio(item) + "cqw",
+              width: (photos ? Math.max(55, Math.min(70, height * ratio(item))) : height * ratio(item)) + "cqw",
               height: height + "cqw",
             };
             return item.kind === "video" && localMedia(item.url) ? (
@@ -353,7 +394,7 @@ function Carousel({ items, open, inset, playback, suspended, rail }) {
               onClick={() => move(dir)}
               className={
                 "absolute top-1/2 grid size-9 -translate-y-1/2 place-items-center rounded-full bg-black/75 text-white transition-opacity group-focus-within/rail:opacity-100 group-hover/rail:opacity-100 hover:bg-black/90 pointer-fine:opacity-0 " +
-                (prev ? "left-3" : "right-3")
+                (photos ? "pointer-coarse:hidden " : "") + (prev ? (inset === "feed" ? "left-[66px]" : "left-3") : "right-3")
               }
             >
               <Icon icon={prev ? "lucide:arrow-left" : "lucide:arrow-right"} />
@@ -361,6 +402,21 @@ function Carousel({ items, open, inset, playback, suspended, rail }) {
           );
         })}
       </div>
+      {items.map((item, index) =>
+        !localMedia(item.url) &&
+        ["unavailable", "failed", "too_large", "missing", "paused", "retrying"].includes(item.status) && (
+          <button
+            key={item.id}
+            type="button"
+            onClick={() => position(index)}
+            className={"mt-1 flex min-h-6 items-center gap-1.5 text-left text-[13px] leading-5 hover:underline " +
+              (item.status === "retrying" ? "text-secondary" : "text-danger")}
+          >
+            <Icon icon="lucide:circle-alert" size={15} />
+            第 {index + 1} 项 · {mediaIssueLabel(item.issue) || mediaStatusLabel(item)}
+          </button>
+        ),
+      )}
     </div>
   );
 }

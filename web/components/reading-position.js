@@ -165,7 +165,7 @@ export function openProfile(event, href) {
 // and the event-specific snapshot expires with this bounded view cache.
 export const threadFreshMs = 10000;
 
-export function openPost(path, post, quote, hash = "") {
+export function openPost(path, post, quote, hash = "", preceding) {
   const href = path + hash;
   if (!/^\/posts\/[1-9]\d{0,31}(?:\?eventId=[1-9]\d{0,18})?$/.test(path) ||
       location.pathname + location.search === path) return false;
@@ -177,7 +177,12 @@ export function openPost(path, post, quote, hash = "") {
   const view = enterView();
   view.resources.set(path, usable
     ? { ...previous, replyPages: null, opened: true }
-    : { generation: 0, preview: { post, quote } });
+    : { generation: 0, preview: {
+      post, quote,
+      ...(preceding?.unavailable
+        ? { parent: null, parentUnavailable: preceding.unavailable }
+        : preceding && { parent: preceding }),
+    } });
   publishActivity();
   return true;
 }
@@ -325,6 +330,9 @@ function markedPages(extra, changes) {
   if (!extra || !changes || !Object.keys(changes).length) return extra;
   return {
     ...extra,
+    ...(extra.parents && { parents: Object.fromEntries(Object.entries(extra.parents).map(
+      ([id, p]) => [id, changes[id] && !p.unavailable ? { ...p, ...changes[id] } : p],
+    )) }),
     posts: extra.posts.map((p) =>
       changes[p.id] ? { ...p, ...changes[p.id] } : p,
     ),
@@ -338,7 +346,7 @@ export function saveFeed(endpoint, extra, marks, view = enterView()) {
 
 export function rememberPostMarks(id, values) {
   for (const view of new Set([...views.values(), ...sections.values()])) {
-    if (view.extra?.posts.some((p) => p.id === id))
+    if (view.extra?.parents?.[id] || view.extra?.posts.some((p) => p.id === id))
       view.extra = markedPages(view.extra, { [id]: values });
     const update = (post) => (post?.id === id ? { ...post, ...values } : post);
     for (const resource of view.resources.values()) {
@@ -365,13 +373,17 @@ export function rememberPostMarks(id, values) {
 
 export function prunePages(extra, ids) {
   if (!extra) return extra;
+  function withoutRemovedLinks(p) {
+    if (ids.has(p.quoteId) || ids.has(p.quote?.id)) p = { ...p, quote: null };
+    if (ids.has(p.replyTo)) p = { ...p, parentAuthor: null };
+    return p;
+  }
   return {
     ...extra,
-    posts: extra.posts
-      .filter((p) => !ids.has(p.id))
-      .map((p) =>
-        ids.has(p.quoteId) || ids.has(p.quote?.id) ? { ...p, quote: null } : p,
-      ),
+    ...(extra.parents && { parents: Object.fromEntries(Object.entries(extra.parents)
+      .filter(([id]) => !ids.has(id))
+      .map(([id, p]) => [id, withoutRemovedLinks(p)])) }),
+    posts: extra.posts.filter((p) => !ids.has(p.id)).map(withoutRemovedLinks),
   };
 }
 

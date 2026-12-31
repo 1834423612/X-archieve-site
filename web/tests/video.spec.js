@@ -172,7 +172,9 @@ test.describe("触屏自动播放", () => {
     for (const end of ["touchCancel", "touchEnd"]) {
       await touch("touchStart", 0.12);
       await touch("touchMove", 0.82);
-      await expect(viewer.getByRole("tooltip")).toHaveText(/0:12/);
+      await expect(viewer.getByRole("tooltip")).toHaveText("0:12 / 0:15");
+      await expect(viewer.locator("[data-post-dock]")).toHaveCSS("visibility", "hidden");
+      await expect(viewer.locator("[data-scrubbing]")).toHaveCount(1);
       await expect(slider).toHaveAttribute("aria-valuetext", /0:12 \/ 0+:15/);
       await expect(video).toHaveJSProperty("currentTime", 4);
       await touch(end);
@@ -707,4 +709,160 @@ test("多视频轮播适应窄屏，单次播放一个视频，切换后可以�
   expect(
     await page.evaluate(() => document.documentElement.scrollWidth),
   ).toBeLessThanOrEqual(320);
+});
+
+
+test.describe("手机预览视频手势", () => {
+  test.use({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+  async function open(page) {
+    const inline = (await feed(page)).first();
+    await expect(inline.locator("video")).toHaveJSProperty("paused", false);
+    await inline.locator("video").tap();
+    const viewer = page.getByRole("dialog", { name: "媒体查看器" });
+    const video = viewer.locator("video");
+    await expect(video).toHaveJSProperty("paused", false);
+    const cdp = await page.context().newCDPSession(page);
+    const finger = (type, y, x = 160) => cdp.send("Input.dispatchTouchEvent", {
+      type, touchPoints: y == null ? [] : [{ x, y }],
+    });
+    return { inline, viewer, video, cdp, finger };
+  }
+
+  test("预览和全屏从按下前就拦截原生下载菜单，不影响正文和普通点击", async ({ page }) => {
+    const inline = (await feed(page)).first();
+    const clip = inline.locator("video");
+    const allowed = (target, type = "contextmenu") => target.evaluate((el, eventName) =>
+      el.dispatchEvent(new MouseEvent(eventName, { bubbles: true, cancelable: true, button: 2 })), type);
+    await expect(clip).toHaveJSProperty("paused", false);
+    expect(await allowed(clip)).toBe(false);
+    expect(await allowed(clip, "dragstart")).toBe(false);
+    expect(await allowed(page.locator("article").first())).toBe(true);
+    await clip.tap();
+    const viewer = page.getByRole("dialog", { name: "媒体查看器" });
+    const video = viewer.locator("video");
+    await expect(video).toHaveJSProperty("paused", false);
+    await expect(video).toHaveAttribute("controlslist", /nodownload/);
+    expect(await allowed(video)).toBe(false);
+    const cdp = await page.context().newCDPSession(page);
+    const send = (type) => cdp.send("Input.dispatchTouchEvent", {
+      type, touchPoints: type === "touchStart" ? [{ x: 160, y: 290 }] : [],
+    });
+    await send("touchStart");
+    expect(await allowed(video)).toBe(false);
+    await expect(viewer.getByText("向下滑动锁定")).toBeVisible();
+    expect(await allowed(video)).toBe(false);
+    await send("touchEnd");
+    await expect(video).toHaveJSProperty("playbackRate", 1);
+    await expect(video).toHaveJSProperty("paused", false);
+    await video.evaluate((v) => v.pause());
+    expect(await allowed(video)).toBe(false);
+    await cdp.detach();
+  });
+
+  test("长按临时加速，下滑锁定和解锁，取消不翻片也不覆盖原倍速", async ({ page }) => {
+    const { viewer, video, cdp, finger } = await open(page);
+    const actions = viewer.getByRole("group", { name: "帖子操作" });
+    const comments = await actions.getByLabel("查看已归档回复").boundingBox();
+    const history = await actions.getByLabel("查看帖子历史").boundingBox();
+    expect(Math.abs(comments.width - history.width)).toBeLessThan(1);
+    await video.evaluate((v) => { v.playbackRate = 1.25; });
+    const hold = async (unlock = false) => {
+      await finger("touchStart", 290);
+      await expect(viewer.getByText(unlock ? "向下滑动解锁" : "向下滑动锁定")).toBeVisible({ timeout: 1600 });
+      await expect(video).toHaveJSProperty("playbackRate", 2);
+    };
+    await hold();
+    await finger("touchEnd");
+    await expect(video).toHaveJSProperty("playbackRate", 1.25);
+    await hold();
+    await finger("touchMove", 330);
+    const ring = viewer.locator("[data-hold-ring]");
+    await expect(ring).toHaveAttribute("stroke-width", /^(1\.[6-9]|2|3)/);
+    const arc = Number(await ring.getAttribute("stroke-dashoffset"));
+    expect(arc).toBeGreaterThan(0);
+    expect(arc).toBeLessThan(1);
+    await finger("touchCancel");
+    await expect(video).toHaveJSProperty("playbackRate", 1.25);
+    await hold();
+    await finger("touchMove", 405);
+    await finger("touchEnd");
+    await expect(viewer.getByRole("button", { name: "解除 2 倍速锁定" })).toBeVisible();
+    await expect(video).toHaveJSProperty("playbackRate", 2);
+    await hold(true);
+    await finger("touchMove", 408);
+    await finger("touchEnd");
+    await expect(video).toHaveJSProperty("playbackRate", 1.25);
+    await expect(viewer.getByRole("button", { name: "解除 2 倍速锁定" })).toHaveCount(0);
+    await expect(page).toHaveURL(/#media-101-1$/);
+    await expect(viewer.locator("[data-video-controls]")).toHaveAttribute("data-video-controls", "open");
+    await expect(video).toHaveJSProperty("paused", false);
+    await cdp.detach();
+  });
+
+  test("从评论抽屉进入回复详情只需返回一次即可继续读时间线", async ({ page }) => {
+    const { viewer, cdp } = await open(page);
+    const reply = {
+      id: "350", replyTo: "101", author: { id: "99", name: "北山", handle: "north" },
+      media: [], kind: "reply", text: "@reader 一起看日落",
+    };
+    await page.route("**/api/posts/101*", (r) =>
+      r.fulfill({ json: { post: { id: "101" }, replies: [reply] } }));
+    await page.route("**/api/posts/350*", (r) =>
+      r.fulfill({ json: { post: reply, parent: null, replies: [], versions: [] } }));
+    await viewer.getByRole("link", { name: "查看已归档回复" }).first().tap();
+    await viewer.getByRole("link", { name: "一起看日落" }).tap();
+    await expect(page.locator("#focused-post")).toContainText("一起看日落");
+    await expect(page).toHaveURL(/\/posts\/350$/);
+    await page.goBack();
+    await expect(page).toHaveURL(/\/$/);
+    await expect(viewer).toBeHidden();
+    await expect(page.getByText("阅读记录 0", { exact: true })).toBeVisible();
+    await cdp.detach();
+  });
+
+  test("打开评论只缩小视频，独立滚动、下拉和系统返回都保留同一播放器", async ({ page }) => {
+    const { viewer, video, cdp, finger } = await open(page);
+    const before = await video.elementHandle();
+    let requests = 0;
+    await page.route("**/api/posts/101*", (r) => {
+      requests++;
+      return r.fulfill({ json: { post: { id: "101" }, replies: Array.from({ length: 16 }, (_, i) => ({
+        id: String(1000 + i), replyTo: "101", author: { id: "5", name: "读者", handle: "book" },
+        media: [], kind: "reply", text: "@reader 阅读反馈 " + i,
+      })) } });
+    });
+    const button = viewer.getByRole("link", { name: "查看已归档回复" }).first();
+    const comments = viewer.getByRole("complementary", { name: "帖子和回复" });
+    expect(requests).toBe(0);
+    await button.tap();
+    await expect(comments).toBeVisible({ timeout: 2000 });
+    await expect(comments.getByText("阅读反馈 0", { exact: true })).toBeVisible();
+    const y = (await comments.boundingBox()).y;
+    expect(y).toBeGreaterThan(180);
+    expect(y).toBeLessThan(356);
+    expect((await video.boundingBox()).height).toBeLessThanOrEqual(y);
+    await comments.getByText("阅读反馈 14", { exact: true }).scrollIntoViewIfNeeded();
+    await expect(video).toHaveJSProperty("paused", false);
+    await viewer.getByRole("button", { name: "暂停", exact: true }).tap();
+    await expect(video).toHaveJSProperty("paused", true);
+    await viewer.getByRole("button", { name: "播放", exact: true }).tap();
+    const handle = await comments.getByRole("button", { name: "关闭评论" }).boundingBox();
+    await finger("touchStart", handle.y + 10);
+    await finger("touchMove", handle.y + 125);
+    await finger("touchEnd");
+    await expect(comments).toBeHidden();
+    await expect(viewer).toBeVisible();
+    await button.tap();
+    await expect(comments).toBeVisible();
+    await page.goBack();
+    await expect(comments).toBeHidden();
+    await expect(viewer).toBeVisible();
+    expect(requests).toBe(1);
+    expect(await video.evaluate((v, old) => old === v, before)).toBe(true);
+    await expect(video).toHaveJSProperty("paused", false);
+    await page.goBack();
+    await expect(viewer).toBeHidden();
+    await expect(page).toHaveURL(/\/$/);
+    await cdp.detach();
+  });
 });

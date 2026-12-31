@@ -8,7 +8,22 @@ import { button, primary, textButton } from "./styles";
 import { localMedia } from "./client";
 import { openProfile } from "./reading-position";
 
-export function UnavailableReply({ reason, panel = false }) {
+export function UnavailableReply({ reason, panel = false, above = false }) {
+  if (above) {
+    const message = {
+      deleted: "这个帖子已被其作者删除。",
+      protected: "这个帖子的内容受限。",
+      suspended: "这个帖子的作者账号已停用。",
+    }[reason] || "这个帖子在原站暂不可用。";
+    return (
+      <div className="relative px-3 pt-3 pb-2">
+        <p role="note" className="rounded-lg border border-line bg-hover px-4 py-3 text-center text-[15px] leading-5 text-secondary">
+          {message}
+        </p>
+        <span aria-hidden="true" className="absolute -bottom-3 left-[35px] h-3 w-0.5 bg-outline" />
+      </div>
+    );
+  }
   const label =
     reason === "protected"
       ? "该帖子受保护"

@@ -1,3 +1,16 @@
+.sheet {
+  touch-action: pan-y pinch-zoom;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .sheet:not([hidden]) {
+    transition: transform 180ms cubic-bezier(.2, .8, .2, 1);
+    @starting-style {
+      transform: translateY(28px);
+    }
+  }
+}
+
 .dock {
   position: absolute;
   inset: auto 0 0;
@@ -21,6 +34,7 @@
 }
 
 .dock[aria-hidden="true"],
+.stage:has([data-scrubbing]) .dock,
 .stage:has([data-rates]) .dock {
   opacity: 0;
   visibility: hidden;
@@ -87,6 +101,11 @@
   grid-template-columns: repeat(3, minmax(0, 1fr)) auto;
   gap: 7px;
   color: white;
+}
+.actions > a {
+  /* The history fallback uses a square trigger in the feed. Fill its column here. */
+  width: auto;
+  justify-self: stretch;
 }
 .actions > div {
   gap: inherit;

@@ -163,3 +163,34 @@ test.describe("触屏轮播", () => {
     await expect(rail).toHaveCSS("touch-action", "auto");
   });
 });
+
+
+test("多图进度随拖动、大图关闭和指示条跳转更新，首屏露出下一张", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const { rail, viewer, first, box, left, start } = await album(page);
+  const dots = page.getByRole("group", { name: "图片位置" });
+  const dot = (n) => dots.getByRole("button", { name: "定位到图片 " + n });
+  await expect(dot(1)).toHaveAttribute("aria-current", "true", { timeout: 1800 });
+  const bounds = await rail.boundingBox();
+  expect(box.x - bounds.x).toBeCloseTo(64, 0);
+  expect(box.width).toBeLessThan(245);
+  expect(box.width).toBeGreaterThan(185);
+  const noMenu = (img) => img.evaluate((el) =>
+    !el.dispatchEvent(new MouseEvent("contextmenu", { cancelable: true, bubbles: true })));
+  expect(await noMenu(first.locator("img"))).toBe(true);
+  await dot(2).click();
+  await expect.poll(left).toBe(await start(1));
+  await expect(dot(2)).toHaveAttribute("aria-current", "true");
+  expect((await dot(2).boundingBox()).width).toBeGreaterThan((await dot(3).boundingBox()).width);
+  await rail.getByRole("button", { name: "查看图片 2" }).click();
+  await expect(viewer).toBeVisible();
+  expect(await noMenu(viewer.locator("img").first())).toBe(true);
+  await page.keyboard.press("ArrowRight");
+  await page.keyboard.press("Escape");
+  await expect(viewer).toBeHidden();
+  await expect(dot(3)).toHaveAttribute("aria-current", "true");
+  await expect.poll(left).toBe(await start(2));
+  await dot(1).click();
+  await expect.poll(left).toBe(0);
+  await expect(first).toBeInViewport();
+});

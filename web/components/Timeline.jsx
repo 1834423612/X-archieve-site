@@ -27,7 +27,7 @@ import {
 } from "./reading-position";
 import { useConfirmedMarks, usePostMarks } from "./usePostMarks";
 import { useSession } from "./SessionGate";
-import { PostCleanupButton, useInlineCleanup } from "./InlineCleanup";
+import { PostCleanupButton, selectionEvents, useInlineCleanup } from "./InlineCleanup";
 import { useViewState } from "./useViewMemory";
 import { rememberPostOrigin, revealPost } from "./useReaderMotion";
 import { useReadingResource } from "./useReadingResource";
@@ -761,6 +761,8 @@ function PostCard({
   directReply,
   replyHandle,
   parent = post.parentAuthor,
+  contextFor,
+  preceding,
   replyCount,
 }) {
   const router = useRouter();
@@ -772,7 +774,7 @@ function PostCard({
   const metrics = post.metrics || {};
   function openDetail(card, hash = "") {
     rememberPostOrigin(card, href);
-    return openPost(href, post, quote, hash);
+    return openPost(href, post, quote, hash, preceding);
   }
   const { renderActions, error, bookmark, share, feedViews } = usePostActions({
     post,
@@ -871,7 +873,7 @@ function PostCard({
         >
           {parent?.handle ? (
             <>
-              <span className="text-secondary">回复 </span>
+              <span className="text-secondary">{contextFor ? "回复给 " : "回复 "}</span>
               <AuthorName author={parent}>@{parent.handle}</AuthorName>
             </>
           ) : (
@@ -961,11 +963,11 @@ function PostCard({
       id={detail ? "focused-post" : undefined}
       data-post-id={post.id}
       data-selected={!!selected}
-      data-reading-item={"post-" + (post.eventId || post.id)}
+      data-reading-item={contextFor ? "parent-of-" + contextFor : "post-" + (post.eventId || post.id)}
       className={
         tile
           ? "group/tile relative aspect-square min-w-0 bg-surface"
-          : "relative min-w-0 bg-canvas px-4 pt-3 data-[selected=true]:bg-accent/[.07] data-[selected=true]:shadow-[inset_3px_0_var(--color-accent)] " +
+          : "relative min-w-0 bg-canvas px-4 pt-3 data-selecting:select-none data-selecting:[-webkit-touch-callout:none] data-[selected=true]:bg-accent/[.07] data-[selected=true]:shadow-[inset_3px_0_var(--color-accent)] " +
             (detail
               ? "scroll-mt-[53px] border-b border-line"
               : "cursor-pointer pb-1 transition-colors duration-200 hover:bg-hover")
@@ -993,9 +995,9 @@ function PostCard({
             selection.toString())
         )
           return;
-        if (cleanup?.active) cleanup.toggle(post);
-        else if (!detail && !openDetail(e.currentTarget)) router.push(href);
+        if (!cleanup?.active && !detail && !openDetail(e.currentTarget)) router.push(href);
       }}
+      {...selectionEvents(cleanup, post)}
     >
       {linkedAbove && parent && (
         <Link
@@ -1203,6 +1205,7 @@ function FeedResults({
       setExtra((previous) => ({
         posts: [...(previous?.posts || []), ...response.posts],
         nextCursor: response.nextCursor,
+        ...(response.parents && { parents: { ...previous?.parents, ...response.parents } }),
       }));
     } catch (e) {
       if (!controller.signal.aborted) setMoreError(e.message);
@@ -1274,15 +1277,28 @@ function FeedResults({
         }
       >
         <TimelineMedia.Provider value={videoFeed}>
-          {posts.map((p) => (
-            <FeedCard
-              tile={grid}
-              inFeed
-              quote={byId.get(p.quoteId)}
-              key={p.eventId || p.id}
-              post={p}
-            />
-          ))}
+          {posts.map((p) => {
+            const key = p.eventId || p.id;
+            const parent = !grid && p.replyTo && p.replyTo !== p.id && !removed?.has(p.replyTo) &&
+              (extra?.parents?.[p.replyTo] ?? first.data?.parents?.[p.replyTo]);
+            if (!parent || parent.id !== p.replyTo) return (
+              <FeedCard key={key} tile={grid} inFeed quote={byId.get(p.quoteId)} post={p} />
+            );
+            const above = marks[parent.id] ? { ...parent, ...marks[parent.id] } : parent;
+            const author = above.unavailable ? null : postAuthor(above);
+            return (
+              <div key={key} data-reply-pair="">
+                {above.unavailable ? (
+                  <UnavailableReply reason={above.unavailable} above />
+                ) : (
+                  <FeedCard post={above} contextFor={key} connected
+                    replyHandle={above.parentAuthor?.handle} quote={above.quote} />
+                )}
+                <FeedCard inFeed post={p} preceding={above} parent={author}
+                  replyHandle={author?.handle} quote={byId.get(p.quoteId)} linkedAbove directReply />
+              </div>
+            );
+          })}
         </TimelineMedia.Provider>
       </div>
       {cursor && (
@@ -1299,6 +1315,7 @@ export function useFeedResource({ section, id, filters, revision }) {
   const endpoint = queryPath("/feed", {
     ...filters,
     owner: section === "authors" ? id : undefined,
+    includeParents: section === "authors" && filters.kind === "reply" ? "1" : undefined,
     home: !section ? "1" : undefined,
     author: filters.author?.replace(/^@(?![0-9]+$)/, ""),
     kind:
@@ -1460,12 +1477,13 @@ export function PostDetail({ id, eventId, revision, retry }) {
   const marks = useConfirmedMarks();
   const parentId = data?.post.replyTo;
   const fallback = useReadingResource(
-    original && parentId && data.parent === undefined ? postUrl(parentId) : null,
+    original && parentId && !data.parentUnavailable && data.parent === undefined ? postUrl(parentId) : null,
     revision,
   );
   const parent = cleanup?.isRemoved(parentId)
     ? null
     : (data?.parent ?? fallback.data?.post);
+  const notice = !parent && !cleanup?.isRemoved(parentId) && data?.parentUnavailable;
   const positioned = useRef(false);
   useLayoutEffect(() => {
     if (snapshot && !restored) return revealPost(!!parentId);
@@ -1506,6 +1524,7 @@ export function PostDetail({ id, eventId, revision, retry }) {
       ) : (
         <>
           <ReadingUpdates resource={resource} />
+          {notice && <UnavailableReply reason={notice} above />}
           {parent && (
             <PostCard
               post={{ ...parent, ...marks[parent.id] }}
@@ -1517,6 +1536,7 @@ export function PostDetail({ id, eventId, revision, retry }) {
               detail
               post={{ ...data.post, ...marks[id] }}
               linkedAbove={!!parent}
+              directReply={!!notice}
               parent={
                 postAuthor(parent) ??
                 (data.parent === null || fallback.error ? null : undefined)
