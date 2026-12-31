@@ -57,13 +57,13 @@ def _post(path, action, **headers):
     return body
 
 
-def enter():
-    """Coalesce healthy checks only. Every call still passes local pacing and DB cooldowns."""
+def enter() -> int | None:
+    """None skips the coordinator. A zero is a healthy coordinated admission."""
     global _admission
     _probe.set("")
     path = _path()
     if not path:
-        return 0
+        return None
     try:
         with _lock:
             stamp = path.stat()

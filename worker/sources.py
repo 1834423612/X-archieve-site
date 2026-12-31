@@ -444,7 +444,7 @@ def _request_json(endpoint, params, headers, attempt=None):
                     attempt.pool_blocked = True
             source_diagnostics.observe(
                 attempt.official, endpoint, params, response.status, response.headers,
-                data, (time.perf_counter() - started) * 1000,
+                data, (source_manager.monotonic() - started) * 1000,
             )
 
     url = endpoint + "?" + urlencode({k: v for k, v in params.items() if v is not None})
@@ -455,7 +455,7 @@ def _request_json(endpoint, params, headers, attempt=None):
         else source_manager.http_client()
     )
     with client as pool:
-        started = time.perf_counter()
+        started = source_manager.monotonic()
         queue_metrics.dispatched(attempt, endpoint, params)
         with pool.request(
             "GET",
@@ -490,7 +490,14 @@ def _request_json(endpoint, params, headers, attempt=None):
             if response.status != 200:
                 if attempt:
                     try:
-                        raw_error = response.read(16384)
+                        raw_error = source_manager.read_body(response, 16384, started)
+                    except (OSError, urllib3.exceptions.HTTPError) as exc:
+                        # Do not turn a refusal or a rate limit into a retryable
+                        # network miss if the explanation is cut off in transit.
+                        raise UpstreamError(
+                            response.status, provider_limit.retry_after(response.headers.get("Retry-After", ""))
+                        ) from exc
+                    try:
                         if response.status == 429 and raw_error.strip().lower() in (
                             b"", b"too many requests", b"rate limit exceeded"
                         ):
@@ -518,7 +525,7 @@ def _request_json(endpoint, params, headers, attempt=None):
                     response.status, provider_limit.retry_after(response.headers.get("Retry-After", ""))
                 )
             limit = 16 * 1024 * 1024
-            data = response.read(limit + 1)
+            data = source_manager.read_body(response, limit + 1, started)
             if len(data) > limit:
                 raise SourceError("Provider page exceeded limit")
             try:

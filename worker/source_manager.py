@@ -281,6 +281,29 @@ def http_client():
     return manager
 
 
+def read_body(response, limit, started):
+    """Cap decoded bytes and elapsed time between chunks, including short reads.
+
+    A socket timeout alone can be reset by one byte. read1 returns available
+    data instead of waiting to fill a large read. Single-read transports may
+    not expose that method. Closing the response remains the caller's job.
+    """
+    incremental = callable(getattr(type(response), "read1", None))
+    body = bytearray()
+    while len(body) < limit:
+        if monotonic() - started >= 75:
+            raise TimeoutError("Source response deadline exceeded")
+        chunk = response.read1(min(65536, limit - len(body))) if incremental else response.read(limit)
+        if monotonic() - started >= 75:
+            raise TimeoutError("Source response deadline exceeded")
+        if not incremental:
+            return chunk
+        if not chunk:
+            break
+        body.extend(chunk)
+    return bytes(body)
+
+
 def read_http(endpoint, params, headers, send):
     """Resolve an exact origin *and* operation before inspecting any transport."""
     path = urlsplit(endpoint)

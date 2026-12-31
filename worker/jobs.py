@@ -22,6 +22,7 @@ from . import (
     coverage_review,
     edge_media,
     handoff,
+    job_lease,
     listing_boundary,
     media,
     media_fallback,
@@ -66,6 +67,8 @@ from .ingest import (
     queue,
     save_public_profile,
 )
+from .job_lease import LostLease
+from .job_lease import renew as renew
 from .media import (
     UpstreamError,
     collect_replica,
@@ -100,10 +103,6 @@ from .sources import (
     secondary_origin,
 )
 from .video_recovery import VideoValidationError, alternate_playlist, video_scope
-
-
-class LostLease(Exception):
-    pass
 
 
 def _lease_check(db, j, *, lock=True):
@@ -288,11 +287,13 @@ def claim(db, *, lane="all", allow_recovery=True, shared_claim=False, prefer_art
             SELECT jobs.job_id{} {} ORDER BY {} FOR UPDATE OF jobs SKIP LOCKED LIMIT 1)""").format(picked, eligible, order)
     result = db.execute(
         sql.SQL("""WITH {}{}
-        UPDATE jobs j SET state='leased',lease_token=lease_token+1,lease_until=now()+interval '15 minutes',
+        UPDATE jobs j SET state='leased',lease_token=lease_token+1,lease_until=clock_timestamp()+{duration},
           payload=CASE WHEN j.payload ?| ARRAY['forceNext','timerTurn'] THEN j.payload-'forceNext'-'timerTurn' ELSE j.payload END,
           lease_owner={},attempts=attempts+CASE WHEN %s AND j.job_type='timeline' THEN 0 ELSE 1 END,updated_at=now()
-        FROM candidate c WHERE j.job_id=c.job_id RETURNING j.*{}""").format(
-            active, candidate, source_admission.lease_owner(owner) if picked != sql.SQL("") else owner, returning
+        FROM candidate c WHERE j.job_id=c.job_id RETURNING j.*{}, {page} AS "_pageLease"
+        """).format(
+            active, candidate, source_admission.lease_owner(owner) if picked != sql.SQL("") else owner, returning,
+            duration=job_lease.DURATION, page=job_lease.PUBLIC,
         ),
         ((lane + "-" if lane in ("mirror", "pool") else "") + uuid.uuid4().hex, lane in ("mirror", "pool")),
     )
@@ -302,15 +303,6 @@ def claim(db, *, lane="all", allow_recovery=True, shared_claim=False, prefer_art
         if expansion:
             return [expansion] if pool_slots is not None else expansion
     return selected
-
-
-def renew(db, j):
-    result = db.execute(
-        """UPDATE jobs SET lease_until=clock_timestamp()+interval '15 minutes' WHERE job_id=%s
-        AND state='leased' AND lease_token=%s AND lease_owner=%s AND lease_until>clock_timestamp() RETURNING job_id""",
-        (j["job_id"], j["lease_token"], j["lease_owner"]),
-    ).fetchone()
-    return bool(result)
 
 
 @contextmanager
@@ -3181,6 +3173,7 @@ def _report_internal_error(job_id, exc):
 
 def tick(*, lane="all", stopped=None, window=None, allow_recovery=True):
     job = failure = None
+    started = job_lease.clock()
     edge = lane == "download" and edge_media.configured()
     try:
         job, variant = _take_job(lane, stopped, edge, allow_recovery)
@@ -3200,7 +3193,7 @@ def tick(*, lane="all", stopped=None, window=None, allow_recovery=True):
                     connect() as db,
                     _page_pipeline(db) if job.get("job_type") in ("timeline", "status") else nullcontext(),
                     route_health.monitor(),
-                    provider_limit.monitor(job),
+                    provider_limit.monitor(job, started=started),
                     pool_scope(job, db),
                 ):
                     if job.get("_replyBranch"):
@@ -3209,7 +3202,8 @@ def tick(*, lane="all", stopped=None, window=None, allow_recovery=True):
                         process_mirror(db, job, pool=True)
                     elif job.get("_mirrorLease"):
                         process_mirror(db, job)
-                    elif job.get("job_type") in ("timeline", "status") and secondary_origin():
+                    elif (not job.get("_pageLease") and job.get("job_type") in ("timeline", "status")
+                          and secondary_origin()):
                         with heartbeat(job):
                             process(db, job, early_profile=True)
                     else:

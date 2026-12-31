@@ -10,7 +10,7 @@ from datetime import UTC, datetime, timedelta
 from email.utils import parsedate_to_datetime
 from threading import Lock
 
-from . import official_gate, pool_limits
+from . import job_lease, official_gate, pool_limits
 from .database import connect
 from .media import UpstreamError
 from .source_registry import MIRROR, OFFICIAL, POOL
@@ -93,12 +93,13 @@ class Waiting(Exception):
 
 
 @contextmanager
-def monitor(job=None):
+def monitor(job=None, *, started=None):
     owner = _owner.set(_public_owner(job))
     token = _monitored.set(True)
     previous = _previous_error.set(None)
     try:
-        yield
+        with job_lease.watch(job, started):
+            yield
     finally:
         _previous_error.reset(previous)
         _monitored.reset(token)
@@ -108,7 +109,7 @@ def monitor(job=None):
 def _reserve(provider, route=None):
     # The deadline doubles as a single-probe lease. Its exact value is the
     # fence: a late response can never clear a newer cooldown.
-    with connect() as db:
+    with job_lease.admission(connect) as db:
         # A short route gate expires on its own. Only an expired, whole-provider
         # incident needs the existing exclusive recovery probe. Keep one round trip.
         scopes = list(pool_limits.keys(route)) if provider == POOL else []
@@ -345,6 +346,10 @@ class Request:
             if self.probe:
                 official_gate.invalidate()
             delay = official_gate.enter()
+            if delay is None:
+                # The preceding reservation already checked this provider. No
+                # coordinator or coordination lock intervened on this path.
+                return self
             if delay > 0:
                 if self.durable:
                     until, _ = _pause(delay, self.probe, self.provider)
