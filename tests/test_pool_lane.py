@@ -2081,6 +2081,69 @@ class PoolLane(TestCase):
                 self.assertEqual(self.db.execute("SELECT head_ids FROM targets").fetchone()["head_ids"],
                                  ["51", "50", "49", "47", "46", "45"])
 
+    def test_increment_replaces_a_missing_newest_event_only_with_two_matching_walks(self):
+        from datetime import datetime, timedelta, timezone
+
+        def page(ids):
+            return [{**POST, "id": str(i), "createdAt": (
+                datetime(2026, 1, 1, 10, tzinfo=timezone.utc) +
+                timedelta(seconds=(43 if case == "pin" and i == 51 else i))
+            ).isoformat()} for i in ids]
+
+        for case in ("pair", "different-head", "different-tail", "different-page", "partial",
+                     "pin", "reordered", "new-older", "excluded", "expired", "review", "unrelated"):
+            with self.subTest(case=case), self.db.transaction(force_rollback=True):
+                old = [str(i) for i in range(50, 44, -1)]
+                self.recent_head(anchors=old, listingHeads={"replies": old})
+                self.db.execute("UPDATE targets SET head_ids=%s", (old,))
+                ingest_page(self.db, {"posts": page(range(30, 51))})
+                self.db.execute("UPDATE timeline_events SET first_observed_at=now()-interval '1 day'")
+                first, second = [51, 49, 48, 47, 46, 45, 44, 43], [42, 41, 40, 39, 38, 37]
+                for ids, ticket in ((first, "x"), (second, "y"), ([36, 35, 34, 33, 32, 31], "z")):
+                    self.transport.return_value = {
+                        "results": page(ids), "poolPage": "p1." + ticket * 66,
+                        **({"partial": True} if case == "partial" and ticket == "x" else {}),
+                    }
+                    self.run_lease(self.take())
+                self.assertEqual(self.db.execute("SELECT state FROM jobs WHERE dedupe_key='head'").fetchone(),
+                                 {"state": "ready"})
+                if case == "different-head":
+                    first[0] = 52
+                if case == "different-tail":
+                    first[-1] = 30
+                if case == "different-page":
+                    second[-1] = 30
+                if case == "new-older":
+                    self.db.execute("UPDATE timeline_events SET first_observed_at=now() WHERE source_event_id='43'")
+                if case == "reordered":
+                    first[-2:] = [43, 44]
+                if case == "excluded":
+                    self.db.execute("INSERT INTO exclusions(post_id) VALUES ('50')")
+                if case == "review":
+                    self.db.execute("""UPDATE jobs SET payload=payload||'{"coverageCheck":"media_only"}'
+                                       WHERE dedupe_key='head'""")
+                if case in ("expired", "unrelated"):
+                    field, value = ("until", "0") if case == "expired" else ("proof", '"other"')
+                    self.db.execute("""UPDATE jobs SET payload=jsonb_set(payload,ARRAY['boundaryPair',%s],%s::jsonb)
+                                       WHERE dedupe_key='head'""", (field, value))
+                for ids, token in ((first, "first"), (second, "second")):
+                    self.db.execute("UPDATE jobs SET run_after=now() WHERE dedupe_key='head'")
+                    self.transport.return_value = {"results": page(ids), "cursor": {"bottom": token}}
+                    jobs.process(self.db, jobs.claim(self.db, lane="source"))
+                row = self.db.execute("""SELECT j.state,j.payload,p.state AS coverage,p.pages FROM jobs j
+                  JOIN source_progress p ON p.scope='head:fxembed' WHERE j.dedupe_key='head'""").fetchone()
+                if case == "pair":
+                    self.assertEqual((row["state"], row["coverage"], row["pages"]),
+                                     ("succeeded", "recent_scan", 2))
+                    self.assertEqual(row["payload"]["skippedAnchor"], "50")
+                else:
+                    self.assertEqual(row["state"], "ready")
+                    self.assertNotIn("skippedAnchor", row["payload"])
+                self.assertNotIn("boundaryPair", row["payload"])
+                self.assertNotIn("boundaryTail", row["payload"])
+                self.assertEqual(self.db.execute("SELECT availability FROM posts WHERE post_id='50'").fetchone(),
+                                 {"availability": "available"})
+
     def test_gap_needs_both_boundaries_and_an_independent_prior_page(self):
         cases = [{"missing": (50,)}, {"missing": (45,)}, {"missing": (48, 47)},
                  {"second": [44, 43]}, {"second": [44, 44, 42, 41, 40, 39]},

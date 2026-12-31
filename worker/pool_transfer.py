@@ -4,7 +4,7 @@ from time import time
 
 from psycopg import sql
 
-from . import pool_limits, source_admission, source_schedule
+from . import listing_boundary, pool_limits, source_admission, source_schedule
 from .ingest import digest
 from .pool_client import PoolPage, articles_enabled, valid_ticket
 
@@ -202,6 +202,25 @@ def confirms_between_pages(previous, saved, signature):
             and previous["next"] != saved["next"] and saved["pages"] == 2
             and saved.get("walkData") and not saved.get("empty")
             and len(seen) == 2 and seen[0] == signature and seen[1] != signature)
+
+
+def replacement_pair(job_id, uid, route, anchors, previous, saved):
+    """The first two uninterrupted verified pages are evidence, never completion on their own."""
+    head = previous.get("recentHead")
+    signatures = saved.get("seen", [])
+    missing = previous.get("remaining")
+    if (saved.get("pages") != 2 or previous.get("pages") != 1 or not saved.get("knownPage")
+            or previous.get("added") != 1 or saved.get("added") != 1
+            or previous.get("priorPages") or previous.get("failures") or not previous.get("walkData")
+            or not valid_ticket(previous.get("next")) or not valid_ticket(saved.get("next"))
+            or previous["next"] == saved["next"] or not saved.get("walkData") or saved.get("empty")
+            or previous.get("uid") != uid or previous.get("route") != route
+            or head != saved.get("recentHead") or saved.get("remaining") != missing
+            or len(signatures) != 2 or signatures[0] == signatures[1]
+            or previous.get("seen") != signatures[:1] or not listing_boundary.shifted(anchors, missing, head)):
+        return None
+    return {"proof": listing_boundary.witness(job_id, uid, route, anchors, head, signatures),
+            "until": int(time()) + 300}
 
 
 def recent_head(previous, current, items, token, anchors, *, matched=False, terminal=False):

@@ -22,6 +22,7 @@ from . import (
     coverage_review,
     edge_media,
     handoff,
+    listing_boundary,
     media,
     media_fallback,
     mirror_progress,
@@ -1068,38 +1069,6 @@ def checkpoint_stopped(db, j, *, terminal=None):
     return True
 
 
-def _crossed_gap(db, job, uid, route, head, missing, events):
-    """A scheduled public listing lost one interior event. Never infer a deletion."""
-    # Five old anchors were seen on preceding pages by this one reader.
-    # Require a separate page of strictly older, dated events, all archived
-    # before this job. A pin, shifted boundary, repost, exclusion or new
-    # record cannot substitute for either end of the old head.
-    payload = job["payload"]
-    if (not head or len(head) != 6 or len(missing) != 1 or missing[0] not in head[1:-1]
-            or not 6 <= len(events) <= 40 or not job.get("created_at")
-            or payload.get("anchorUserId") != uid or payload.get("userId") != uid
-            or route not in ("replies", "statuses") or not payload.get("recent")
-            or any(payload.get(key) for key in ("backlog", "recoveryRoute", "publicReview", "anchorPostId",
-                   "coverageReview", "coverageFollowup", "byHandle", "privateUid", "recheckPartial",
-                   "requiresLogin", "loginRequired", "sourceRefused", "window", "stallRetried"))):
-        return False
-    ids = head + events
-    if len(set(ids)) != len(ids):
-        return False
-    rows = db.execute(
-        """SELECT e.source_event_id,e.event_at FROM timeline_events e
-           JOIN posts p ON p.post_id=e.displayed_post_id AND p.author_user_id=e.owner_user_id
-           WHERE e.owner_user_id=%s AND e.source_event_id=ANY(%s)
-             AND e.source_event_id=e.displayed_post_id AND e.first_observed_at<%s
-             AND e.event_at IS NOT NULL AND (e.event_kind='original' OR (%s AND e.event_kind='reply'))
-             AND NOT p.is_stub AND p.availability='available'
-             AND NOT EXISTS (SELECT FROM exclusions x WHERE x.post_id=p.post_id)
-           ORDER BY e.event_at DESC""",
-        (uid, ids, job["created_at"], route == "replies"),
-    ).fetchall()
-    return [r["source_event_id"] for r in rows] == ids and len({r["event_at"] for r in rows}) == len(ids)
-
-
 def remember_head(db, payload, route, events):
     # Match only event IDs from this exact public listing. A repost may
     # refer to the same original on multiple timelines.
@@ -1366,7 +1335,8 @@ def collect_page(db, j, *, early_profile=False):
             # Change only the in-memory candidate. The old progress survives
             # failure; archived posts, listing boundaries and date ranges stay.
             progress = dict(progress, pages=0, cursor=None, seen=[])
-            for key in ("pageHistory", "emptyPages", "matchedAnchors", "priorHead", "awaitingHead", "readerIssuer"):
+            for key in ("pageHistory", "emptyPages", "matchedAnchors", "priorHead", "awaitingHead", "readerIssuer",
+                        "boundaryPair", "boundaryTail"):
                 p.pop(key, None)
     request_cursor = None if restart else progress.get("cursor")
     conversation = (
@@ -1715,11 +1685,14 @@ def collect_page(db, j, *, early_profile=False):
     more = bool(cursor or supplement)
     at_limit = more and source_schedule.yield_turn(pages)
     old_head = p.pop("priorHead", None)
+    pair = p.pop("boundaryPair", None) if pages >= 2 else None
+    tail = p.pop("boundaryTail", None)
     if (anchored and pages == 1 and p.get("recent") and not failed
             and route in ("replies", "statuses") and p.get("anchors")
             and p.get("anchors") == p.get("listingHeads", {}).get(route)
             and len(p["anchors"]) == 6):
         old_head = p["anchors"]
+        listing_boundary.keep_tail(p, old_head, events)
     if mode == "timeline" and not p.get("backlog") and (pages == 1 or p.pop("awaitingHead", False)):
         if events:
             remember_head(db, p, route, events)
@@ -1733,7 +1706,8 @@ def collect_page(db, j, *, early_profile=False):
         if len(p["anchors"]) > 1:
             # Only retain the original six until the first page after a possible gap.
             p["priorHead"] = old_head
-        elif _crossed_gap(db, j, uid, route, old_head, p["anchors"], events):
+        elif listing_boundary.crossed(db, j, uid, route, old_head, p["anchors"], events,
+                                      pair=pair, tail=tail, history=p.get("pageHistory")):
             p["skippedAnchor"] = p["anchors"][0]
             recent_end = True
     if recent_end:
@@ -1988,11 +1962,15 @@ def _first_pool_listing(db, job, payload, uid, route, items, token, saved, previ
         gap = None
         if (not matched and not head_ids and previous.get("walkData") and saved.get("recentHead")
                 and saved.get("remaining") == previous.get("remaining") and saved["pages"] <= 6
-                and _crossed_gap(db, job, uid, route, anchors, saved["remaining"], [
+                and listing_boundary.crossed(db, job, uid, route, anchors, saved["remaining"], [
                     row.get("eventId") or row["id"] for row in items if not row.get("_context")
                 ])):
             head_ids = saved["recentHead"]
             gap = saved["remaining"][0]
+        if not matched and not head_ids and not restored and not history and saved.get("pages") == 2:
+            pair = pool_transfer.replacement_pair(job["job_id"], uid, route, anchors, previous, saved)
+            if pair:
+                payload["boundaryPair"] = pair
         if matched and saved.get("recentHead"):
             saved["matchedHead"] = anchors
         # _lock_page already holds this target. A stale profile still needs
@@ -2248,6 +2226,8 @@ def process_mirror(db, j, *, pool=False):
                     and not j["last_error_code"] and duplicates and not new_count
                 ),
             )
+            if p.get("boundaryPair") and (added != 1 or p["pool"].get("outcome") not in (None, "known")):
+                p.pop("boundaryPair")
             pool_transfer.defer_page(p["pool"], listing_info.get("retryAt"))
             matched = _matched_increment(p, current, variant)
             # An outage can end while two independent walks overlap. After
