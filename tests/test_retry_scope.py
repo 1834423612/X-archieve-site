@@ -226,6 +226,63 @@ class RetryScope(TestCase):
         self.assertNotIn("checkpointExhausted", manual["revised"])
         self.assertEqual(manual["revised"]["pageHistory"], ["archived"])
 
+    def test_interrupted_review_of_duplicate_head_preserves_timer_and_does_not_extend_retries(self):
+        self.repeated_history()
+        self.db.execute("""UPDATE targets SET head_ids=ARRAY['81']""")
+        self.db.execute("""UPDATE jobs SET attempts=5,max_attempts=12,payload=payload||'{
+                         "recent":true,"matchedAnchors":true,"anchors":[],"listingHeads":{"statuses":["81"]},
+                         "recheckedPool":true,"pool":{"uid":"9","route":"statuses","priorPages":2,
+                         "paged":true,"listing":true,"outcome":"interrupted","added":0}}'::jsonb""")
+        self.db.execute("UPDATE source_progress SET state='partial_scan',pages=1")
+        self.db.execute("""UPDATE queue_job_sources SET requests=3,failed=1,saved_pages=2,measured_pages=2,
+                        empty_pages=0,last_ok=false,last_status=NULL,last_at=now()-interval '1 minute'
+                        WHERE source='pool'""")
+        for edit in (
+            "UPDATE jobs SET attempts=4",
+            "UPDATE jobs SET lease_token=lease_token+1",
+            "UPDATE jobs SET payload=payload||'{\"privateUid\":\"9\"}'",
+            "UPDATE jobs SET payload=payload-'recheckedPool'",
+            "UPDATE jobs SET payload=payload-'matchedAnchors'",
+            "UPDATE jobs SET payload=jsonb_set(payload,'{pool,next}','\"still-live\"')",
+            "UPDATE jobs SET payload=jsonb_set(payload,'{pool,priorPages}','3')",
+            "UPDATE source_progress SET pages=2",
+            "UPDATE queue_job_sources SET added=1 WHERE source='pool'",
+            "UPDATE queue_job_sources SET last_status=429 WHERE source='pool'",
+            "UPDATE queue_job_sources SET last_status=403 WHERE source='pool'",
+            "UPDATE queue_job_sources SET last_status=503 WHERE source='official'",
+            "UPDATE queue_job_sources SET saved_pages=1 WHERE source='pool'",
+            "UPDATE queue_job_sources SET failed=4 WHERE source='official'",
+            "UPDATE targets SET capture_policy=capture_policy||'{\"scheduled\":false}'",
+            "UPDATE targets SET head_ids=ARRAY['82']",
+            "UPDATE targets SET state='disabled'",
+        ):
+            with self.subTest(edit=edit), self.db.transaction(force_rollback=True):
+                self.db.execute(edit)
+                jobs.recover_scheduled_jobs(self.db)
+                self.assertEqual(self.db.execute("SELECT state FROM jobs WHERE dedupe_key='head'").fetchone()["state"], "ready")
+        for status in (None, 500):
+            with self.subTest(status=status), self.db.transaction(force_rollback=True):
+                self.db.execute("UPDATE queue_job_sources SET last_status=%s WHERE source='pool'", (status,))
+                jobs.recover_scheduled_jobs(self.db)
+                jobs.recover_scheduled_jobs(self.db)
+                outcome = self.db.execute("""SELECT j.state,j.attempts,j.last_error_code,p.pages,p.cursor,
+                         j.payload->'checkpointExhausted' closed,t.next_sync=now()+interval '20 minutes' untouched
+                         FROM jobs j CROSS JOIN targets t CROSS JOIN source_progress p WHERE j.dedupe_key='head'""").fetchone()
+                self.assertEqual(outcome, {"state": "paused", "attempts": 5, "last_error_code": "http_500",
+                                           "closed": True, "pages": 1, "cursor": "same-cursor", "untouched": True})
+                self.assertIsNone(jobs.claim(self.db, lane="pool"))
+                self.assertIsNone(jobs.claim(self.db, lane="source"))
+                manual = sql.SQL("SELECT {} AS revised FROM jobs j WHERE dedupe_key='head'").format(
+                    retry_payload(sql.SQL("j.payload")))
+                resumed = self.db.execute(manual).fetchone()["revised"]
+                self.assertNotIn("checkpointExhausted", resumed)
+                self.assertTrue(resumed["recheckedPool"])
+                self.assertEqual(resumed["pool"], {"uid": "9", "route": "statuses", "priorPages": 2, "added": 0})
+                self.db.execute("""UPDATE jobs SET payload=jsonb_set(payload,'{pool,next}','"live"')""")
+                held = self.db.execute(manual).fetchone()["revised"]["pool"]
+                self.assertTrue(held["listing"])
+                self.assertEqual(held["next"], "live")
+
     def test_never_close_a_healthy_partial_changed_or_inflight_peer(self):
         self.repeated_history()
         for edit in (

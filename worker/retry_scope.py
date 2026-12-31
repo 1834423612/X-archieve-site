@@ -21,6 +21,14 @@ def retry_payload(expr, *, job_id=_JOB_ID, automatic=False):
           AND NOT coalesce({p}->'publicHandoff'->'failed'='null'::jsonb,false)
         THEN coalesce((
             SELECT CASE
+                -- A deliberate retry can replace an interrupted *review*
+                -- without discarding the saved page count or issuer cursor.
+                WHEN q.saved_pages>0 AND q.last_route={p}->>'profileRoute'
+                     AND q.last_route IN ('statuses','replies')
+                     AND probe=jsonb_build_object('uid',{p}->>'anchorUserId','route',q.last_route,
+                           'priorPages',q.saved_pages,'added',0,'paged',true,'listing',true,'outcome','interrupted')
+                     THEN jsonb_set({p},'{{pool}}',probe-'listing'-'paged'-'outcome')
+                WHEN q.saved_pages>0 THEN {p}
                 WHEN q.last_route='profile' AND probe='{{"profile":true}}'::jsonb
                     THEN {p}-'pool'
                 WHEN q.last_route IN ('conversation','status') AND probe IN (
@@ -40,10 +48,12 @@ def retry_payload(expr, *, job_id=_JOB_ID, automatic=False):
             FROM queue_job_sources q
             CROSS JOIN LATERAL (SELECT {p}->'pool' AS probe) previous
             WHERE q.job_id={job_id} AND q.source='pool' AND NOT q.last_ok AND q.failed>0
-              AND q.saved_pages=0 AND q.added=0
+              AND q.added=0 AND (q.saved_pages=0 OR (
+                  {manual} AND q.limited=0 AND {p} @> '{{"recheckedPool":true,"checkpointExhausted":true}}'::jsonb
+              ))
               AND (q.last_status IS NULL OR q.last_status IN (408,425) OR q.last_status BETWEEN 500 AND 599)
         ), {p})
-        ELSE {p} END)""").format(p=expr, job_id=job_id)
+        ELSE {p} END)""").format(p=expr, job_id=job_id, manual=sql.Literal(not automatic))
     if automatic:
         return retry
     return sql.SQL("({}-'unreadExhausted'-'poolReprobe'-'checkpointExhausted')").format(retry)
@@ -73,21 +83,39 @@ def stop_replayed_history(db):
               AND NOT jobs.payload ?| ARRAY['privateUid','mark','requiresLogin','loginRequired','byHandle',
                     'sourceRefused','publicReview','anchorPostId','coverageFollowup','mirrorIssuer',
                     'reviewParked','cursor','forceNext','resumedCheckpoint','checkpointExhausted']
-              AND p.state IN ('page_budget','partial_scan') AND p.cursor IS NOT NULL AND p.pages>=2
+              AND p.state IN ('page_budget','partial_scan') AND p.cursor IS NOT NULL
               AND p.provider='fxembed' AND p.target=jobs.payload->>'handle' AND p.mode='timeline'
               AND p.endpoint='fxembed-v2-profile-'||q.last_route
               AND q.last_route IN ('replies','statuses','media') AND q.last_route=jobs.payload->>'profileRoute'
               AND jobs.payload->'pool' @> jsonb_build_object('uid',jobs.payload->>'anchorUserId',
-                    'route',q.last_route,'outcome','replayed','listing',true,'paged',true,'added',0)
+                    'route',q.last_route,'listing',true,'paged',true,'added',0)
               AND NOT (jobs.payload->'pool' ?| ARRAY['next','issue','failures','standby','holdUntil','retryAt'])
-              AND jsonb_typeof(jobs.payload->'pool'->'pages')='number'
-              AND jobs.payload->'pool'->'pages' BETWEEN to_jsonb(greatest(4,p.pages)) AND to_jsonb(q.saved_pages)
-              AND q.last_ok AND q.last_status=200 AND q.failed=0 AND q.limited=0
-              AND q.requests=q.measured_pages AND q.measured_pages=q.saved_pages AND q.added=0
-              AND q.duplicate_posts>0 AND q.empty_pages>=2
-              AND q.last_at BETWEEN p.updated_at AND now()-interval '10 minutes'
-              AND s.last_at>=q.last_at AND s.last_route=q.last_route AND NOT s.last_ok AND s.failed>=4
+              AND q.added=0 AND q.limited=0 AND q.duplicate_posts>0 AND q.measured_pages=q.saved_pages
+              AND s.last_route=q.last_route AND NOT s.last_ok AND s.failed>=4
               AND 'http_'||s.last_status=jobs.last_error_code
+              AND ((
+                   p.pages>=2 AND jobs.payload->'pool'->>'outcome'='replayed'
+                   AND jsonb_typeof(jobs.payload->'pool'->'pages')='number'
+                   AND jobs.payload->'pool'->'pages' BETWEEN to_jsonb(greatest(4,p.pages)) AND to_jsonb(q.saved_pages)
+                   AND q.last_ok AND q.last_status=200 AND q.failed=0 AND q.requests=q.saved_pages AND q.empty_pages>=2
+                   AND q.last_at BETWEEN p.updated_at AND now()-interval '10 minutes' AND s.last_at>=q.last_at
+              ) OR (
+                   -- An interrupted second opinion on two entirely archived
+                   -- pages must not buy seven more attempts on the same cursor.
+                   p.state='partial_scan' AND p.pages=1 AND jobs.attempts>=5 AND s.failed>=5
+                   AND jobs.payload @> '{{"recheckedPool":true,"recent":true,"matchedAnchors":true,"anchors":[],
+                        "pool":{{"outcome":"interrupted","priorPages":2}}}}'::jsonb
+                   AND jobs.payload->>'headRoute'=q.last_route AND q.last_route IN ('statuses','replies')
+                   AND NOT jobs.payload ?| ARRAY['recoveryRoute','coverageReview','window']
+                   AND NOT jobs.payload->'pool' ? 'pages'
+                   AND q.requests=3 AND q.saved_pages=2 AND q.failed=1 AND q.empty_pages=0 AND q.excluded_posts=0
+                   AND NOT q.last_ok AND (q.last_status IS NULL OR q.last_status BETWEEN 500 AND 599)
+                   AND q.last_at<=now()-interval '45 seconds'
+                   AND EXISTS (SELECT FROM targets t WHERE t.handle=jobs.payload->>'handle'
+                       AND t.user_id=jobs.payload->>'anchorUserId' AND t.state='waiting' AND t.last_success IS NOT NULL
+                       AND t.capture_policy->>'scheduled' IS DISTINCT FROM 'false' AND t.next_sync IS NOT NULL
+                       AND cardinality(t.head_ids)>0 AND to_jsonb(t.head_ids)=jobs.payload->'listingHeads'->q.last_route)
+              ))
               AND {subject}
             ORDER BY jobs.updated_at,jobs.job_id LIMIT 8 FOR UPDATE OF jobs SKIP LOCKED
         )
