@@ -413,6 +413,22 @@ class CrawlActivityTests(TestCase):
                 if params.get("filter") == "retry":
                     self.assertEqual([job["target"] for job in data["jobs"]], ["12"])
 
+    @patch("worker.crawl.pool_client.enabled", return_value=True)
+    def test_checkpoint_wait_is_normal_continuation_and_shows_the_ticket_deadline(self, _):
+        deadline = self.now + timedelta(seconds=2)
+        queue(self.db, "status", "21", {"source": "fxembed", "id": "21", "pool": {
+            "next": "p1." + "k"*65, "holdUntil": int(self.now.timestamp())+60,
+            "ranking": "likes", "post": "21", "retryAt": deadline.timestamp(), "pages": 25,
+        }})
+        self.db.execute("""UPDATE jobs SET last_error_code='page_budget',
+                          run_after=now()+interval '1 second' WHERE dedupe_key='21'""")
+        data = self.dashboard(filter="queued")
+        row = data["jobs"][0]
+        self.assertEqual(row["queueStage"], "continue")
+        self.assertFalse(row["autoRetry"])
+        self.assertEqual(row["runAfter"], deadline.isoformat())
+        self.assertEqual(data["activity"]["nextQueuedAt"], deadline.isoformat())
+
     def test_next_times_match_provider_route_and_page_specific_scheduling(self):
         for key in ("first", "next"):
             queue(

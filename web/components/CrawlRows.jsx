@@ -169,7 +169,8 @@ function jobStatus(job, providerUntil, now) {
   if (job.error === "http_429" && Date.parse(job.runAfter) > now) return "rate";
   if (job.queueStage === "cooling") return "cooling";
   if (job.autoRetry || job.queueStage === "retry") return "retry";
-  if (job.queueStage === "continue") return "continue";
+  if (job.queueStage === "continue" || (job.hasProgress && job.error === "page_budget"))
+    return "continue";
   if (job.queueStage === "scheduled" && Date.parse(job.runAfter) > now)
     return "scheduled";
   return "ready";
@@ -545,6 +546,12 @@ function JobNotice({ job, status, earliest, canRetry }) {
       </p>
     );
   }
+  if (status === "continue" && job.error === "page_budget")
+    return (
+      <p className={schedule}>
+        断点已保存{earliest ? <>，最早 <RunTime value={earliest} /> 自动续抓</> : "，有空位时自动续抓。"}
+      </p>
+    );
   if (earliest)
     return (
       <p>

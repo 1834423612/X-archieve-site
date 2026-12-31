@@ -149,7 +149,7 @@ def advance(previous, uid, route, items, token, added, head):
     }
 
 
-def save(db, uid, route, saved, items, token, added, *, retry, limited, budget):
+def save(db, uid, route, saved, items, token, added, *, retry, limited):
     previous = saved.get("page") or {}
     head = saved.get("head", [])
     failures = saved.get("failures", 0)
@@ -171,7 +171,9 @@ def save(db, uid, route, saved, items, token, added, *, retry, limited, budget):
         failures = 0
         page = advance(previous, uid, route, items, token, added, head)
         if page:
-            delay = 300 if page["count"] % budget == 0 else 0
+            # RANK rotates by checked_at on *every* commit. Only an actual
+            # error or provider limit needs a future eligibility time.
+            delay = 0
         else:
             idle = 0 if added else min(5, idle + 1)
             delay = min(86400, 3600 * 2**idle)

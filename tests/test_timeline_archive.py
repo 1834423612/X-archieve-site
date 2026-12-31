@@ -217,14 +217,14 @@ class TimelineArchiveTest(unittest.TestCase):
             {"results": [row("90")]},
             {"results": [row("80")]},
         ]
-        with patch.dict("os.environ", {"ARCHIVE_PAGES_PER_RUN": "1"}):
+        with patch.dict("os.environ", ARCHIVE_PAGES_PER_RUN="1", ARCHIVE_PAGE_INTERVAL="2"):
             process(self.db, j)
         self.assertEqual(self.target()["state"], "waiting")
         self.assertIsNone(self.target()["last_success"])
         self.assertIsNotNone(
             self.db.execute(
                 """SELECT FROM jobs WHERE state='ready' AND last_error_code='page_budget'
-               AND payload->>'backlog'='true' AND run_after>=now()+interval '5 minutes'"""
+               AND payload->>'backlog'='true' AND run_after=now()+interval '2 seconds' AND attempts=0"""
             ).fetchone()
         )
         schedule(self.db)

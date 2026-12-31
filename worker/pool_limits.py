@@ -2,6 +2,8 @@
 
 from urllib.parse import urlsplit
 
+from .source_schedule import TICKET_GRACE
+
 POOL = "fxembed_pool"
 ROUTES = frozenset(("profile", "status", "conversation", "statuses", "replies", "media", "articles"))
 
@@ -43,6 +45,25 @@ OPERATION = """CASE WHEN subject.stage='profile' THEN 'profile'
 CLAIM = admitted(OPERATION) + f" AND ({OPERATION}) NOT IN (SELECT route FROM recovery_slots WHERE slots<=0)"
 
 
+def handoff_ready(alias):
+    """Only soft failures let another reader ignore the primary's backoff."""
+    return f"""({alias}.last_error_code ~ '^http_5[0-9]{{2}}$'
+        OR {alias}.last_error_code IN ('route_cooling','http_408','ReadTimeoutError','TimeoutError','ConnectTimeoutError',
+            'ConnectionResetError','ConnectionError','NewConnectionError','NameResolutionError',
+            'ProtocolError','URLError'))"""
+
+
+def ticket_due(alias):
+    return f"""CASE WHEN {alias}.payload->'pool'->>'retryAt' ~ '^[0-9]{{1,12}}([.][0-9]{{1,9}})?$'
+              THEN ({alias}.payload->'pool'->>'retryAt')::numeric END"""
+
+
 def ticket(alias, *, wall=False):
-    return admitted(f"""CASE WHEN {alias}.job_type='status' THEN 'conversation'
-        ELSE {alias}.payload->'pool'->>'route' END""", wall=wall)
+    """Affinity only. A paced route is still unavailable in CLAIM."""
+    clock = "clock_timestamp()" if wall else "now()"
+    return f"""(CASE WHEN {alias}.job_type='status' THEN 'conversation'
+        ELSE {alias}.payload->'pool'->>'route' END) NOT IN (
+        SELECT split_part(provider, ':', -1) FROM provider_cooldowns
+        WHERE starts_with(provider,'fxembed_pool:') AND retry_at>{clock}
+          AND (NOT starts_with(provider,'fxembed_pool:pace:')
+               OR retry_at>{clock}+interval '{TICKET_GRACE} seconds'))"""

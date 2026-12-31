@@ -141,6 +141,20 @@ async function dashboard(page, jobs, options = {}) {
   return { main, row, changes };
 }
 
+test("满一批的健康进度直接标为自动续抓，真实冷却仍优先显示", async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 780 });
+  const { row } = await dashboard(page, [
+    { target: "moving", hasProgress: true, pages: 25, error: "page_budget", queueStage: "scheduled", runAfter: soon },
+    { target: "due", hasProgress: true, pages: 50, error: "page_budget", queueStage: "continue" },
+    { target: "cold", hasProgress: true, pages: 25, error: "page_budget", queueStage: "cooling", routeCoolingUntil: later },
+  ]);
+  await expect(row("moving")).toContainText("自动续抓");
+  await expect(row("moving")).not.toContainText(/上限|等待调度|自动重试/);
+  await expect(row("due")).toContainText("断点已保存");
+  await expect(row("cold")).toContainText("接口冷却");
+  await expect(row("cold")).not.toContainText("有空位");
+});
+
 test("只把正在执行的任务标为抓取中，区分排队和自动重试", async ({ page }) => {
   await page.setViewportSize({ width: 320, height: 780 });
   const { row } = await dashboard(page, [

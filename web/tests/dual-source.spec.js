@@ -337,12 +337,12 @@ test("未开启自建来源也能独立使用小号池", async ({ page }) => {
   await expect(main).not.toContainText(/全局限流|自建/);
 });
 
-test("单源批量提交也立即排队，保留分页上限和同步频率", async ({ page }) => {
+test("单源批量提交也立即排队，解释翻页轮转和同步频率", async ({ page }) => {
   const main = await openCrawl(page, false, [null]);
   await main.getByText("公开来源与隐私").click();
   await expect(main.getByText(/首次添加的账号和单帖优先/)).toBeVisible();
   await expect(main.getByText(/复查任务保存当前页后让位/)).toBeVisible();
-  await expect(main.getByText(/每轮最多 25 页/)).toContainText("60 分钟");
+  await expect(main.getByText(/每 25 页轮转/)).toContainText("60 分钟");
   await expect(main).not.toContainText(/错开|共享公开任务|旧版号池/);
   await expect(main).not.toContainText("双源");
 });

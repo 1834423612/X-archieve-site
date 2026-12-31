@@ -4,11 +4,13 @@ The database is authoritative. Timed polling still covers other processes and
 changes that did not come through the local API.
 """
 
+import math
 import threading
 from contextlib import contextmanager
 from time import monotonic
 
 _changed = threading.Condition()
+_deadlines = {}
 _generation = 0
 _fresh = False
 _batch_size = 0
@@ -58,16 +60,49 @@ def generation():
         return _generation
 
 
-def wait(previous, stopped, timeout):
-    """A commit between the empty scan and this wait must not be missed."""
+def _reader(lane):
+    return "source" if lane in ("source", "archive", "all") else lane
+
+
+def after(lane, delay):
+    """One local hint per 50 ms window. Never a lease, job id or DB timer.
+
+    An idle reader will consume all elapsed hints for its source. Its next
+    claim still verifies access, quotas and the exact deadline in PostgreSQL.
+    Longer waits use the regular cross-process poll. No Timer threads.
+    """
+    if not 0 <= delay <= 10:
+        return
+    with _changed:
+        now = monotonic()
+        due = math.ceil((now + delay) * 20) / 20
+        slots = _deadlines.setdefault(_reader(lane), set())
+        if len(slots) >= 205:
+            # An absent reader must not leave an unbounded process queue.
+            slots.difference_update([t for t in slots if t < now - 0.25])
+        slots.add(due)
+
+
+def wait(previous, stopped, timeout, *, lane=None):
+    """Return True to bypass only this reader's cached miss after a due page."""
     deadline = monotonic() + timeout
     with _changed:
         while _generation == previous and not stopped.is_set():
-            remaining = deadline - monotonic()
-            if remaining <= 0:
+            now = monotonic()
+            until = deadline
+            slots = _deadlines.get(_reader(lane))
+            if slots:
+                earliest = min(slots)
+                if earliest <= now:
+                    slots.difference_update([t for t in slots if t <= now])
+                    return True
+                until = min(until, earliest)
+            if until <= now:
                 break
-            # Prompt shutdown even when the supervisor only sets stopped.
-            _changed.wait(min(0.25, remaining))
+            # Short poll covers a new hint and shutdown without broadcasting
+            # every page to all idle readers.
+            _changed.wait(min(0.25, until - now))
+    return False
 
 
 @contextmanager

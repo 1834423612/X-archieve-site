@@ -628,8 +628,9 @@ class PoolLane(TestCase):
                 self.assertEqual(queue_wakeup.generation(), generation)
                 with patch.object(jobs, "claim", wraps=jobs.claim) as next_scan:
                     continuation = jobs._take_pool_job(stopped)
-                    self.assertEqual(next_scan.call_count, int(mode == "more"))
-                    self.assertEqual(continuation is not None, mode == "more")
+                    expected = mode in ("more", "budget")
+                    self.assertEqual(next_scan.call_count, int(expected))
+                    self.assertEqual(continuation is not None, expected)
 
     def test_pool_can_certify_overlapping_stalled_history_without_swapping_cursors(self):
         for route in ("statuses", "media"):

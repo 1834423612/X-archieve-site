@@ -31,6 +31,58 @@ class SourceWakeup(TestCase):
     def take(self, lane):
         return jobs._take_job(lane, self.stop, False, True)[0]
 
+    def test_deadline_only_reopens_a_reader_of_the_right_lane(self):
+        with patch.object(queue_wakeup, "_deadlines", {}), patch.object(queue_wakeup, "monotonic") as clock:
+            start = queue_wakeup.generation()
+            clock.return_value = 12
+            queue_wakeup.after("source", 1.01)
+            queue_wakeup.after("source", 1.03)
+            for i in range(2000):
+                queue_wakeup.after("pool", 2)
+            self.assertEqual(len(queue_wakeup._deadlines["pool"]), 1)
+            clock.return_value = 13
+            self.assertFalse(queue_wakeup.wait(start, self.stop, 0, lane="source"))
+            clock.return_value = 13.1
+            self.assertFalse(queue_wakeup.wait(start, self.stop, 0, lane="pool"))
+            self.assertTrue(queue_wakeup.wait(start, self.stop, 0, lane="archive"))
+            self.assertFalse(queue_wakeup.wait(start, self.stop, 0, lane="source"))
+            clock.return_value = 14
+            self.assertTrue(queue_wakeup.wait(start, self.stop, 0, lane="pool"))
+            self.assertEqual(start, queue_wakeup.generation())
+            self.assertFalse(queue_wakeup.sharing())
+
+    def test_deadline_during_inflight_miss_cannot_poison_the_next_claim(self):
+        def missed(*args, **kwargs):
+            jobs._deadline_due("source")
+            return None
+
+        with patch.object(jobs, "claim", side_effect=missed) as claim:
+            self.assertIsNone(self.take("source"))
+            claim.side_effect = None
+            claim.return_value = {"job_id": 19}
+            self.assertEqual(self.take("source")["job_id"], 19)
+
+    def test_sparse_checkpoint_reawakens_before_the_normal_idle_poll(self):
+        for lane in ("source", "pool", "archive", "mirror"):
+            stopped = threading.Event()
+            def poll(**kwargs):
+                if poll.called:
+                    stopped.set()
+                    return True
+                poll.called = True
+                queue_wakeup.after(lane, 0.06)
+                return False
+            poll.called = False
+            with (self.subTest(lane=lane), patch.object(queue_wakeup, "_deadlines", {}),
+                  patch.object(jobs, "tick", side_effect=poll), patch.object(jobs, "_pool_idle_until", 1236.5),
+                  ThreadPoolExecutor(1) as threads):
+                task = threads.submit(jobs._run_queue, lane, stopped)
+                try:
+                    self.assertTrue(stopped.wait(0.8))
+                    task.result(1)
+                finally:
+                    stopped.set()
+
     def test_new_submission_claims_before_one_background_scan_without_cancelling_it(self):
         queue_wakeup.notify()
         with patch.object(jobs, "claim", return_value={"job_id": 91, "priority": jobs.FIRST_CAPTURE}) as claim:

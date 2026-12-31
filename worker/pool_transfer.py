@@ -4,7 +4,7 @@ from time import time
 
 from psycopg import sql
 
-from . import pool_limits
+from . import pool_limits, source_schedule
 from .ingest import digest
 from .pool_client import PoolPage, articles_enabled, valid_ticket
 
@@ -68,10 +68,12 @@ def filter_articles(db, uid, items):
 
 
 def defer_page(saved, retry_at):
-    """Honor issuer pacing on this exact ticket, never shorten a page budget."""
-    if saved.get("next") and retry_at and retry_at > time():
+    """Honor issuer pacing on this exact ticket, never shorten an existing deadline."""
+    now = time()
+    if saved.get("next") and retry_at and retry_at > now:
         saved["retryAt"] = max(retry_at, saved.get("retryAt", 0))
-        saved.pop("holdUntil", None)
+        if saved["retryAt"] > now + source_schedule.TICKET_GRACE:
+            saved.pop("holdUntil", None)
 
 
 def page(saved):
@@ -113,10 +115,8 @@ def advance(saved, uid, route, items, token, added, budget, *, known_page=False,
         state["knownPage"] = True
     state.update(next=token, seen=[*prior[-63:], signature], empty=not events)
     now = int(time())
-    if count % budget == 0:
-        state["retryAt"] = now + 300
-    elif not park:
-        state["holdUntil"] = now + 90
+    if not park:
+        source_schedule.ticket_turn(state, now, budget)
     if count == 1 and park_known and events and not saved.get("priorPages"):
         # No standby yet. The other reader may acquire its first page
         # before we have fetched this ticket's continuation.
@@ -287,8 +287,8 @@ def conversation_checkpoint(previous, post, ranking, ticket, traversed, added):
     saved = {"status": True, "paged": True, "pages": previous.get("pages", 0) + 1,
              "added": previous.get("added", 0) + added}
     if ticket:
-        saved.update(post=post, ranking=ranking, next=ticket, holdUntil=int(time())+90,
-                     traversed=sorted(traversed))
+        saved.update(post=post, ranking=ranking, next=ticket, traversed=sorted(traversed))
+        source_schedule.ticket_turn(saved, int(time()))
     return saved
 
 

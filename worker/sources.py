@@ -25,6 +25,7 @@ from . import (
     queue_metrics,
     route_health,
     source_diagnostics,
+    source_schedule,
 )
 from .cf_limits import daily_wait
 from .evidence import is_recommendation, sanitize
@@ -190,7 +191,7 @@ def profile_mirror_origin():
 
 def public_interval(official):
     """A configured rate is a ceiling, never a target or a concurrency grant."""
-    base = max(1, int(os.getenv("ARCHIVE_PAGE_INTERVAL", "6")))
+    base = source_schedule.page_interval()
     if not official:
         return max(1, int(os.getenv("ARCHIVE_MIRROR_INTERVAL", str(base))))
     rpm = os.getenv("ARCHIVE_FXEMBED_RPM", "")

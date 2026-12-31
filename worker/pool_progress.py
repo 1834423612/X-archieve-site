@@ -154,16 +154,12 @@ ELIGIBLE = sql.SQL(" AND " + pool_limits.CLAIM) + sql.SQL(""" AND (jobs.state='r
     -- the standby ticket parked until the original checkpoint changes.
     AND ((subject.saved ? 'matchedOverlap') IS NOT TRUE OR pc.cursor IS NULL OR pc.pages<>1
          OR (jobs.payload->'matchedAnchors'='true'::jsonb) IS NOT TRUE)
-    AND CASE WHEN jobs.payload->'pool'->>'retryAt' ~ '^[0-9]{1,12}([.][0-9]{1,9})?$'
-             THEN (jobs.payload->'pool'->>'retryAt')::numeric<=extract(epoch FROM now()) ELSE true END
+    AND coalesce(""" + pool_limits.ticket_due("jobs") + """<=extract(epoch FROM now()),true)
     AND NOT coalesce(
         jobs.payload->'publicHandoff'->>'job'=jobs.job_id::text
         AND jobs.payload->'publicHandoff'->>'lease'=jobs.lease_token::text
         AND jobs.payload->'publicHandoff'->'failed'='null'::jsonb, false)
-    AND (jobs.run_after<=now() OR jobs.last_error_code ~ '^http_5[0-9]{2}$'
-        OR jobs.last_error_code IN ('route_cooling','http_408','ReadTimeoutError','TimeoutError','ConnectTimeoutError',
-            'ConnectionResetError','ConnectionError','NewConnectionError','NameResolutionError',
-            'ProtocolError','URLError'))
+    AND (jobs.run_after<=now() OR """ + pool_limits.handoff_ready("jobs") + """)
     -- Do not start a second walk on a healthy listing. Continue a genuine
     -- handoff, or wake its parked ticket if the owner can no longer advance.
     -- Neither a first-page failure on another route nor an ordinary page
@@ -259,14 +255,18 @@ def eligible():
         (subject.stage='listing' AND coalesce(pt.capture_policy->'article',pt.capture_policy->'original') IS DISTINCT FROM 'false'::jsonb))""")
 
 
-# Continue an active pool lease first, rotating among leases by the last update.
-# Keep simultaneous first captures in submission order. Preferring unresolved
-# handles here would fetch every profile before the first post can be saved.
-RANK = sql.SQL("""CASE WHEN subject.saved ? 'next' AND
+# Issuer affinity prevents competing walks but should not monopolize a slot.
+# Rotate at quantum boundaries. Age waiting heads into the active group and
+# order that group by last service, preserving first-capture submission order.
+RANK = sql.SQL("""CASE WHEN greatest(jobs.run_after,jobs.updated_at)<=now()-interval '30 seconds'
+                       OR (subject.saved ? 'next' AND NOT subject.saved ? 'yielded' AND
                        CASE WHEN subject.saved->>'holdUntil' ~ '^[0-9]{{1,12}}([.][0-9]{{1,9}})?$'
                             THEN (subject.saved->>'holdUntil')::numeric>extract(epoch FROM now())
-                            ELSE false END THEN 0 ELSE 1 END,
-                  CASE WHEN subject.saved ? 'next' THEN jobs.updated_at+interval '1 minute'
+                            ELSE false END) THEN 0 ELSE 1 END,
+                  CASE WHEN subject.saved ? 'next' AND NOT subject.saved ? 'holdUntil'
+                           THEN jobs.updated_at+interval '1 minute'
+                       WHEN subject.saved ? 'next' THEN jobs.updated_at
+                            + CASE WHEN subject.saved ? 'yielded' THEN interval '1 second' ELSE interval '0' END
                        ELSE least(jobs.run_after,jobs.updated_at+interval '2 minutes') END,
                   CASE WHEN subject.stage='profile' AND jobs.priority<>{} THEN 0 ELSE 1 END,""").format(
     sql.Literal(FIRST_CAPTURE)

@@ -19,6 +19,7 @@ from . import (
     queue_metrics,
     retry_scope,
     source_diagnostics,
+    source_schedule,
     sources,
 )
 from .ingest import FIRST_CAPTURE, guard, handle, queue
@@ -118,7 +119,7 @@ def parse_batch(text):
 
 
 def interval():
-    return max(1, int(os.getenv("ARCHIVE_PAGE_INTERVAL", "6")))
+    return source_schedule.page_interval()
 
 
 def _tracked_aliases(db, handles):
@@ -548,7 +549,7 @@ def _describe_job(job):
         stage = "cooling"
     elif job["autoRetry"]:
         stage = "retry"
-    elif waiting:
+    elif waiting and not job["hasProgress"]:
         stage = "scheduled"
     else:
         stage = "continue" if job["hasProgress"] else "new"
@@ -715,7 +716,11 @@ def dashboard(db, args, *, private=None):
               AND public_hold_until(j.payload) IS NULL"""
         choices = "alt.choices"
     waits = f"greatest(CASE WHEN {choices} IS NULL THEN greatest(c.retry_at,h.retry_at) END,public_hold_until(j.payload))"
-    run_after = f"greatest(CASE WHEN r.preferred OR {choices} IS NOT NULL THEN now() ELSE j.run_after END,{waits})"
+    ticket_due = f"to_timestamp(({pool_limits.ticket_due('j')})::double precision)"
+    run_after = f"""greatest(CASE WHEN {choices} IS NOT NULL THEN now()
+              WHEN r.preferred THEN greatest(now(), {ticket_due},
+                   CASE WHEN {pool_limits.handoff_ready('j')} THEN now() ELSE j.run_after END)
+              ELSE j.run_after END,{waits})"""
     # Both totals and page selection consume one classification. Clamp the
     # offset in SQL so a shrinking queue never needs a second page request.
     jobs = db.execute(
@@ -794,8 +799,7 @@ def dashboard(db, args, *, private=None):
              {run_after}>now() AS waiting,coalesce({waits}>now(),false) AS blocked,
              j.payload->'pool'->>'route' AS pool_route,coalesce(j.payload->'pool' ? 'next',false) AS pool_more,
              (j.payload->'pool'->>'pages')::int AS pool_pages,coalesce((j.payload->'pool'->>'added')::int,0) AS pool_added,
-             CASE WHEN j.payload->'pool'->>'retryAt' ~ '^[0-9]{{1,12}}([.][0-9]{{1,9}})?$'
-                  THEN to_timestamp((j.payload->'pool'->>'retryAt')::double precision) END AS pool_retry,
+             {ticket_due} AS pool_retry,
              CASE r.active_provider WHEN 'fxembed_pool' THEN 'pool'
                  WHEN 'fxembed_mirror' THEN 'mirror'
                  WHEN 'fxembed' THEN 'official' END AS "requestSource",
@@ -946,7 +950,7 @@ def dashboard(db, args, *, private=None):
         "poolCoolingUntil": limits.get("fxembed_pool"),
         "routeCooldowns": timestamps(route_cooldowns),
         "syncSeconds": max(60, int(os.getenv("ARCHIVE_SYNC_SECONDS", "3600"))),
-        "pageBudget": max(1, int(os.getenv("ARCHIVE_PAGES_PER_RUN", "25"))),
+        "pageBudget": source_schedule.quantum(),
         "paidFallback": bool(
             os.getenv("TWITTERAPI_IO_KEY") and os.getenv("ARCHIVE_ENABLE_PAID_FALLBACK") == "1"
         ),

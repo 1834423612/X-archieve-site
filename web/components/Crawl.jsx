@@ -232,14 +232,14 @@ function Intake({ data, busy, submit }) {
               <p>
                 帖子、媒体和评论都能翻页，双方沿各自的断点继续。旧版号池无法翻页的评论由官方重新核对。
                 {data.poolArticles === true && "小号池也可补抓公开文章。"}
-                池内任一账号收到限流提示，整个池暂停。
+                单个接口冷却时，其他可用接口仍可接单。
               </p>
             </>
           )}
           {data && (
             <p>
               首次添加的账号和单帖优先抓取。评论复查任务保存当前页后让位，稍后从断点继续。
-              每轮最多 {data.pageBudget} 页。账号每{" "}
+              每 {data.pageBudget} 页轮转，空闲时自动续抓。定时账号每{" "}
               {data.syncSeconds % 60 === 0
                 ? data.syncSeconds / 60 + " 分钟"
                 : data.syncSeconds + " 秒"}{" "}

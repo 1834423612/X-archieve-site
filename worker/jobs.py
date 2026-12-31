@@ -10,7 +10,7 @@ from datetime import datetime
 from functools import lru_cache
 from itertools import cycle
 from pathlib import Path
-from time import monotonic
+from time import monotonic, time
 
 import urllib3
 from psycopg import OperationalError, Pipeline, sql
@@ -36,6 +36,7 @@ from . import (
     public_sources,
     queue_metrics,
     queue_wakeup,
+    source_schedule,
     reply_branches,
     reply_queue,
     retry_scope,
@@ -1655,9 +1656,8 @@ def collect_page(db, j, *, early_profile=False):
             # Only remember pages that advanced. A stalled page may later be
             # returned with a repaired cursor and must be allowed through.
             p["pageHistory"] = [*p.get("pageHistory", [])[-31:], signature]
-    budget = max(1, int(os.getenv("ARCHIVE_PAGES_PER_RUN", "25")))
     more = bool(cursor or supplement)
-    at_limit = more and pages % budget == 0
+    at_limit = more and source_schedule.yield_turn(pages)
     old_head = p.pop("priorHead", None)
     if (anchored and pages == 1 and p.get("recent") and not failed
             and route in ("replies", "statuses") and p.get("anchors")
@@ -1726,6 +1726,13 @@ def collect_page(db, j, *, early_profile=False):
     record_progress(db, scope, p, mode, items, cursor, seen, state, pages, removed=removed)
     if anchored:
         db.execute("UPDATE source_progress SET endpoint=%s WHERE scope=%s", (endpoint, scope))
+    if more and not stalled and not recent_end and (anchored or conversation):
+        # The hint travels only with this lease. Publish it after COMMIT,
+        # never from a rolled-back pipeline or after a failed fence.
+        delay = source_schedule.page_interval()
+        if pool_read and p.get("pool", {}).get("next"):
+            delay = max(delay, p["pool"].get("retryAt", 0) - time())
+        j["_pageWake"] = monotonic() + delay
     if anchored and stalled:
         schedule_sweeps(db, j, p)
         retry = not (p.get("stallRetried") or p.get("recoveryRoute"))
@@ -1733,9 +1740,11 @@ def collect_page(db, j, *, early_profile=False):
         db.execute("UPDATE jobs SET payload=%s WHERE job_id=%s", (Jsonb(p), j["job_id"]))
         defer_history(db, j, p, state, retry=retry)
     elif anchored and at_limit:
-        defer_history(db, j, p, state, retry=True)
+        # The page is durable. Release the author and rotate at the normal
+        # page cadence, without claiming that a provider asked us to wait.
+        defer_history(db, j, p, state, retry=True, delay=source_schedule.page_interval())
     elif conversation and at_limit and not stalled:
-        release(db, j, "ready", delay=300, error=state, reset=True)
+        release(db, j, "ready", delay=source_schedule.page_interval(), error=state, reset=True)
     elif stalled or at_limit:
         release(db, j, "paused", error=state)
     elif not more or recent_end:
@@ -1756,7 +1765,7 @@ def collect_page(db, j, *, early_profile=False):
             db,
             j,
             "ready",
-            delay=max(1, int(os.getenv("ARCHIVE_PAGE_INTERVAL", "6"))),
+            delay=source_schedule.page_interval(),
             reset=True,
             # A gap or a page entirely outside the selected policy is not
             # the requested head. Give it one more turn, never a whole walk.
@@ -2154,7 +2163,6 @@ def process_mirror(db, j, *, pool=False):
             if not pool:
                 mirror_progress.save(
                     db, uid, variant, saved, items, next_token, added, retry=retry, limited=limited,
-                    budget=max(1, int(os.getenv("ARCHIVE_PAGES_PER_RUN", "25"))),
                 )
     if cooldown:
         db.execute(
@@ -2169,7 +2177,7 @@ def process_mirror(db, j, *, pool=False):
     if pool:
         if uid and state == "supplement":
             p["pool"] = pool_transfer.advance(
-                previous, uid, variant, items, next_token, added, max(1, int(os.getenv("ARCHIVE_PAGES_PER_RUN", "25"))),
+                previous, uid, variant, items, next_token, added, source_schedule.quantum(),
                 park_known=bool(listing_info.get("verified") and variant in ("replies", "statuses")
                                 and p.get("refreshProfile") and p.get("userId") == p.get("anchorUserId") == uid),
                 known_page=not new_count if variant == "articles" else bool(
@@ -2257,6 +2265,8 @@ def process_mirror(db, j, *, pool=False):
         page = p["pool"]
         if page.get("next") and not page.get("retryAt") and not page.get("matchedOverlap"):
             j["_poolContinuation"] = True
+        elif page.get("next") and page.get("retryAt") and not page.get("standby"):
+            j["_pageWake"] = monotonic() + max(0, page["retryAt"] - time())
 
 
 def _save_download(db, job, variant, path):
@@ -2821,6 +2831,7 @@ _pool_idle_until = 0.0
 _pool_idle_generation = None
 _pool_commits = 0
 _source_idle = None
+_source_commits = 0
 _pool_claim = threading.Condition()
 _pool_waiters = []
 _source_claims = threading.BoundedSemaphore(2)
@@ -2837,6 +2848,17 @@ def _pool_page_committed():
     with _pool_claim:
         _pool_commits += 1
         _pool_idle_until = 0.0
+
+
+def _deadline_due(lane):
+    """Invalidate a negative scan even if that scan is still in flight."""
+    global _source_idle, _source_commits
+    if lane == "pool":
+        _pool_page_committed()
+    elif lane in ("source", "archive", "all"):
+        with _maintenance_lock:
+            _source_commits += 1
+            _source_idle = None
 
 
 def _take_pool_job(stopped):
@@ -2976,13 +2998,15 @@ def _take_official_job(lane, stopped, edge, allow_recovery):
         generation = queue_wakeup.generation()
         if lane == "source":
             with _maintenance_lock:
+                revision = _source_commits
                 if (_source_idle and _source_idle[:2] == (stopped, generation)
                         and monotonic() < _source_idle[2]):
                     return None, None
         job, variant = _claim_job(lane, stopped, edge, allow_recovery)
         if lane == "source" and not job and not stopped.is_set():
             with _maintenance_lock:
-                _source_idle = (stopped, generation, monotonic() + 0.5)
+                if revision == _source_commits:
+                    _source_idle = (stopped, generation, monotonic() + 0.5)
         return job, variant
 
 
@@ -3115,6 +3139,8 @@ def tick(*, lane="all", stopped=None, window=None, allow_recovery=True):
             with connect() as db, _page_pipeline(db) if job.get("job_type") in ("timeline", "status") else nullcontext():
                 handle_failure(db, job, exc)
         else:
+            if "_pageWake" in job and stopped is not None:
+                queue_wakeup.after(lane, max(0, job["_pageWake"] - monotonic()))
             if job.get("_poolContinuation"):
                 _pool_page_committed()
             if window:
@@ -3225,7 +3251,8 @@ def _run_queue(lane, stopped):
                     elif public_lane:
                         timeout = max(0.5, _pool_idle_until - monotonic()) if lane == "pool" else 3
                         with queue_wakeup.available(lane) if lane in ("source", "archive", "pool") else nullcontext():
-                            queue_wakeup.wait(generation, stopped, timeout)
+                            if queue_wakeup.wait(generation, stopped, timeout, lane=lane):
+                                _deadline_due(lane)
                     else:
                         stopped.wait(3)
                 delay = 1

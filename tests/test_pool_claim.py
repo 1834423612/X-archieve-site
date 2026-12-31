@@ -545,6 +545,44 @@ class PoolClaimTests(TestCase):
         self.timeline("later", "11")
         self.assertEqual(self.take()["dedupe_key"], "reader")
 
+    def test_short_soft_pacing_does_not_replay_a_healthy_public_walk(self):
+        from time import time
+
+        saved = jobs.pool_transfer.advance({}, "9", "replies", [{"id": "120"}], "p1."+"k"*48, 1, 25)
+        jobs.pool_transfer.defer_page(saved, time()+2)
+        self.timeline(pool=saved)
+        self.db.execute("""INSERT INTO provider_cooldowns VALUES
+                          ('fxembed_pool:pace:replies',now()+interval '1.1 seconds')""")
+        self.assertIsNone(self.take())
+        self.assertIsNone(jobs.claim(self.db, lane="source"))
+        # A real outage, however short, still makes room for a healthy source.
+        self.db.execute("""INSERT INTO provider_cooldowns VALUES
+                          ('fxembed_pool:replies',now()+interval '1 second')""")
+        self.assertEqual(jobs.claim(self.db, lane="source")["dedupe_key"], "reader")
+
+    def test_quantum_rotates_without_making_a_healthy_ticket_ineligible(self):
+        checkpoint = jobs.pool_transfer.advance(
+            {"pages": 24}, "9", "replies", [{"id": "100"}], "p1." + "q" * 48, 1, 25
+        )
+        self.timeline(pool=checkpoint)
+        self.timeline("quiet", "10")
+        self.assertEqual(self.take()["dedupe_key"], "quiet")
+        self.assertIsNone(jobs.claim(self.db, lane="source"))  # no speculative restart
+        self.assertEqual(self.take()["payload"]["pool"]["next"], checkpoint["next"])
+
+    def test_quantum_does_not_replace_a_real_issuer_deadline(self):
+        from time import time
+
+        checkpoint = jobs.pool_transfer.advance(
+            {"pages": 24}, "9", "replies", [{"id": "100"}], "p1." + "q" * 48, 1, 25
+        )
+        deadline = time() + 12
+        jobs.pool_transfer.defer_page(checkpoint, deadline)
+        self.assertEqual(checkpoint["retryAt"], deadline)
+        self.timeline(pool=checkpoint)
+        self.assertIsNone(self.take())
+        self.assertEqual(jobs.claim(self.db, lane="source")["dedupe_key"], "reader")
+
     def test_live_pool_lease_keeps_its_turn_before_a_fresh_head(self):
         until = self.db.execute(
             "SELECT extract(epoch FROM now())::float8 + 300 AS deadline"

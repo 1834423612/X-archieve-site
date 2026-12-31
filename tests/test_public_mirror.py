@@ -159,7 +159,6 @@ class MirrorTests(TestCase):
                 0,
                 retry=not wait,
                 limited=wait,
-                budget=25,
             )
             saved = mirror_progress.checkpoint(self.db, "9", "statuses")
         self.assertEqual(saved["failures"], 2)
@@ -171,7 +170,7 @@ class MirrorTests(TestCase):
             "SELECT clock_timestamp()+interval '60 seconds' AS deadline"
         ).fetchone()["deadline"]
         mirror_progress.save(
-            self.db, "9", "statuses", {}, None, None, 0, retry=True, limited=0, budget=25
+            self.db, "9", "statuses", {}, None, None, 0, retry=True, limited=0
         )
         deadline = self.db.execute(
             "SELECT retry_at FROM public_mirror_progress WHERE user_id='9'"
@@ -569,7 +568,7 @@ class MirrorTests(TestCase):
             self.transport.assert_called_with(
                 MIRROR + "/2/profile/id:9/statuses", {"count": 20, "cursor": f"guest-{page - 1}"}, {}
             )
-        self.assertIsNone(jobs.claim(self.db, lane="mirror"))
+        self.assertTrue(self.db.execute("SELECT retry_at<=now() AS due FROM public_mirror_progress").fetchone()["due"])
         self.assertEqual(feed(self.db, {})["total"], 3)
         progress = self.db.execute("SELECT pages,cursor FROM source_progress").fetchone()
         self.assertEqual(progress, {"pages": 4, "cursor": "private-cursor"})
@@ -579,7 +578,6 @@ class MirrorTests(TestCase):
         record = dashboard(self.db, {})["jobs"][0]
         self.assertEqual(record["mirror"]["added"], 3)
         self.assertNotIn("guest-", str(record))
-        self.db.execute("update public_mirror_progress set retry_at=now()")
         self.transport.return_value={"results":[row("104")]}
         jobs.process_mirror(self.db,self.take())
         self.assertEqual(self.transport.call_args.args[1]["cursor"],"guest-3")

@@ -150,6 +150,16 @@ class Capture(unittest.TestCase):
     def progress(self):
         return self.db.execute("SELECT * FROM source_progress WHERE scope='capture:fxembed'").fetchone()
 
+    def test_full_quantum_still_obeys_only_the_normal_reply_page_interval(self):
+        with patch.dict("os.environ", ARCHIVE_PAGES_PER_RUN="1", ARCHIVE_PAGE_INTERVAL="4"):
+            self.fetch(page(post("11", "10"), cursor="next"))
+            row = self.db.execute("""SELECT state, attempts, run_after=now()+interval '4 seconds' AS paced
+                                     FROM jobs WHERE dedupe_key='capture'""").fetchone()
+            self.assertEqual(row, {"state": "ready", "attempts": 0, "paced": True})
+            self.assertEqual(self.progress()["cursor"], "next")
+            self.assertIsNone(claim(self.db))
+            self.assertEqual(self.fetch(page(post("12","10")))["cursor"], "next")
+
     def test_logical_restore_keeps_explicit_reply_label(self):
         self.fetch(page(post("11", "10", reply_visibility="probable_spam"), reported=1))
         with tempfile.TemporaryDirectory() as tmp:

@@ -8,7 +8,7 @@ import time
 import psycopg
 from flask import Blueprint
 
-from . import capture_plan, supervisor
+from . import capture_plan, source_schedule, supervisor
 from . import private_fx as fx
 from . import private_routing as routing
 from .ingest import guard
@@ -307,15 +307,13 @@ def _advance(db, run, payload, response, uid, more, saved, *, reposts, restart):
         # Pace long dry stretches, keeping the verified next cursor and the
         # original grant. Never shorten a provider pause or spend a retry.
         dry = fx.no_growth_pages(db, run["job_id"], run["pages"] + 1, saved, recorded=False)
-        if dry and dry % 16 == 0:
-            state = "waiting"
+        if source_schedule.yield_turn(dry, 16):
+            # A moving cursor with known/filtered records is useful progress.
+            # Cycles, actual failures and the session budget have their own gates.
+            state, delay = "waiting", max(fx.INTERVAL, 12)
             if skipped == "reposts" and not reposts:
-                # A known exclusion with a new cursor is useful progress.
-                # Keep a short pacing break without escalating to five minutes.
-                delay = max(fx.INTERVAL, 12)
                 message = "已跳过转帖并保存断点，稍后继续查找更早的帖子。"
             else:
-                delay = min(300, 60 * (dry // 16))
                 message = "已保存断点，稍后自动继续查找更早的帖子。"
         elif dry and not message:
             message = "本页没有新增，继续查看更早的帖子。"

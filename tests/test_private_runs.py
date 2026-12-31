@@ -466,14 +466,14 @@ class AccountRuns(TestCase):
         self.assertEqual(self.summary()["run"]["noGrowthPages"], 0)
         self.assertEqual(self.summary()["saved"], 2)
 
-    def test_successful_duplicate_pages_also_back_off_with_a_five_minute_cap(self):
+    def test_distinct_private_pages_with_no_new_records_only_yield_briefly(self):
         self.start()
         runs.tick()
         self.page("a", "content", [post("95"), post("96")])
         # Replay cumulative totals, interspersed with failures which must
         # neither count as pages nor reset this grant's no-growth streak.
         previous = 0
-        for pages, seconds, pid in ((32, 120, "95"), (96, 300, "96")):
+        for pages, seconds, pid in ((32, 12, "95"), (96, 12, "96")):
             self.db.execute(
                 """INSERT INTO private_fx_requests(job_id,session_tag,result,saved)
                    SELECT %s,'offline',CASE WHEN i%%2=0 THEN 'ok' ELSE 'failed' END,

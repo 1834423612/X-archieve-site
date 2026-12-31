@@ -698,7 +698,7 @@ function LiveActivity({ data, filter, select, until, opening }) {
             {b.history} 项历史补抓），另有 {b.replies} 项评论补查。
           </p>
           <p>
-            主列表每轮最多 {data.pageBudget} 页。
+            每 {data.pageBudget} 页轮转一次，空闲时按正常间隔续抓。
             {data.poolEnabled &&
               "小号池逐页保存进度，切换任务后会从自己的断点续抓。"}
             点击「抓取中」查看正在执行的任务。

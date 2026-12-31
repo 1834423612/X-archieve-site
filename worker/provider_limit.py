@@ -389,7 +389,7 @@ class Request:
                 next_ms = info.get("x-fx-pool-next-ms", "")
                 if (status == 200 and not self.exhausted and not self.retry_header
                         and re.fullmatch(r"[1-9][0-9]{3,7}", next_ms) and int(next_ms) <= 86_400_000):
-                    self.page_retry_at = math.ceil(time.time() + int(next_ms) / 1000)
+                    self.page_retry_at = (math.ceil(time.time() * 1000) + int(next_ms)) / 1000
                 if status in (200, 429) and wait and retry_after(info.get("retry-after", "")):
                     self.scope = keys[0]
                 elif self.durable and status in (200, 503) and not self.exhausted and not self.retry_header:

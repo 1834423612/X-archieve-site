@@ -421,7 +421,9 @@ function TaskList({ jobs, coverage = [], refresh }) {
             <div>
               <b>{typeNames[j.type] || j.type}</b>
               <small title={j.id}>{j.id}</small>
-              {j.error && (
+              {j.state === "ready" && j.error === "page_budget" ? (
+                <p className="mt-1 text-[13px] text-secondary">已保存断点，自动续抓</p>
+              ) : j.error && (
                 <p className="mt-1 text-[13px] whitespace-pre-wrap wrap-anywhere text-danger">
                   {textState(j.error)}
                 </p>
@@ -430,7 +432,7 @@ function TaskList({ jobs, coverage = [], refresh }) {
             <span
               className={
                 "shrink-0 text-xs " +
-                (j.error ? "text-danger" : "text-secondary")
+                (j.error && j.error !== "page_budget" ? "text-danger" : "text-secondary")
               }
             >
               {j.state === "succeeded" && mediaOnly.has(j.id)
