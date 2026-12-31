@@ -1,18 +1,20 @@
-"""Release failed public pool probes during an authorized manual retry."""
+"""Reopen only failed, uncommitted public probes. Never replay a saved cursor."""
 
 from psycopg import sql
+
+from . import handoff
 
 _JOB_ID = sql.SQL("j.job_id")
 
 
-def retry_payload(expr, *, job_id=_JOB_ID):
+def retry_payload(expr, *, job_id=_JOB_ID, automatic=False):
     """Return a JSONB expression for a public job already checked by its caller.
 
     A stage bit alone can mean either success or failure. Require matching
     transport failure telemetry before clearing it. Only bare probes qualify,
     so unknown fields, pagination, waits and successful saves always survive.
     """
-    return sql.SQL("""(CASE
+    retry = sql.SQL("""(CASE
         WHEN {p}->>'source'='fxembed' AND jsonb_typeof({p}->'pool')='object'
           AND NOT {p} ?| ARRAY['privateUid','loginRequired','requiresLogin','sourceRefused',
                                'publicReview','legacyForbiddenReview','mark','anchorPostId']
@@ -21,13 +23,18 @@ def retry_payload(expr, *, job_id=_JOB_ID):
             SELECT CASE
                 WHEN q.last_route='profile' AND probe='{{"profile":true}}'::jsonb
                     THEN {p}-'pool'
-                WHEN q.last_route IN ('conversation','status') AND probe='{{"status":true}}'::jsonb
+                WHEN q.last_route IN ('conversation','status') AND probe IN (
+                     '{{"status":true}}'::jsonb, '{{"status":true,"paged":true}}'::jsonb)
                     THEN {p}-'pool'
-                WHEN q.last_route=coalesce({p}->>'profileRoute','replies')
+                WHEN q.last_route=coalesce({p}->>'profileRoute', CASE WHEN EXISTS(
+                    SELECT FROM targets policy WHERE policy.handle={p}->>'handle' AND policy.source='fxembed'
+                    AND policy.capture_policy->>'reply'='false') THEN 'statuses' ELSE 'replies' END)
                     AND q.last_route IN ('replies','statuses','media','articles')
-                    AND probe-'profile' IN ('{{"listing":true}}'::jsonb,'{{"listing":true,"paged":true}}'::jsonb)
+                    AND probe-'profile' IN (
+                      '{{"listing":true}}'::jsonb, '{{"listing":true,"paged":true}}'::jsonb,
+                      '{{"listing":true,"paged":true,"outcome":"interrupted"}}'::jsonb)
                     THEN CASE WHEN probe ? 'profile'
-                         THEN jsonb_set({p},'{{pool}}',probe-'listing'-'paged')
+                         THEN jsonb_set({p},'{{pool}}',probe-'listing'-'paged'-'outcome')
                          ELSE {p}-'pool' END
             END
             FROM queue_job_sources q
@@ -37,3 +44,71 @@ def retry_payload(expr, *, job_id=_JOB_ID):
               AND (q.last_status IS NULL OR q.last_status IN (408,425) OR q.last_status BETWEEN 500 AND 599)
         ), {p})
         ELSE {p} END)""").format(p=expr, job_id=job_id)
+    if automatic:
+        return retry
+    return sql.SQL("({}-'unreadExhausted'-'poolReprobe')").format(retry)
+
+def recover_unread(db, sync_seconds):
+    """Give one second look to a failed peer, then stop an unproductive head.
+
+    The peer's attempt is free in the ordinary scheduler. Charge the second
+    look here exactly once per job, not once per lease or scheduler tick.
+    A transient failure is not evidence of a deletion or a successful sync.
+    """
+    db.execute(sql.SQL("""
+        WITH candidate AS MATERIALIZED (
+            SELECT jobs.job_id, q.failed, q.last_route,
+                   jobs.payload ? 'poolReprobe' AS exhausted, {retry} AS revised
+            FROM jobs JOIN queue_job_sources q ON q.job_id=jobs.job_id AND q.source='pool'
+            WHERE jobs.state='ready' AND jobs.job_type IN ('timeline','status')
+              AND jobs.payload->>'source'='fxembed' AND jobs.attempts>=2 AND jobs.attempts<jobs.max_attempts
+              -- The ready index is small. A membership test for the pool key
+              -- here would also read the entire historical pool index.
+              AND jobs.payload->'pool' IS NOT NULL AND NOT starts_with(jobs.dedupe_key,'enrich:')
+              AND (jobs.last_error_code ~ '^http_5[0-9][0-9]$' OR jobs.last_error_code IN (
+                  'http_408','ReadTimeoutError','TimeoutError','ConnectTimeoutError','ConnectionResetError',
+                  'ConnectionError','NewConnectionError','NameResolutionError','ProtocolError','URLError'))
+              AND jobs.payload->'publicHandoff' @> jsonb_build_object('job',jobs.job_id,
+                    'lease',jobs.lease_token,'failed','fxembed','error',jobs.last_error_code)
+              AND NOT jobs.payload ?| ARRAY['privateUid','mark','loginRequired','requiresLogin','byHandle',
+                    'sourceRefused','publicReview','anchorPostId','coverageFollowup','mirrorIssuer',
+                    'reviewParked','cursor','replyTraversal','forceNext','recheckedPool','supplementPage']
+              AND public_hold_until(jobs.payload) IS NULL
+              AND NOT EXISTS (SELECT FROM source_progress s
+                   WHERE s.scope=coalesce(jobs.payload->>'scope',jobs.job_id::text)||':fxembed'
+                   AND (s.pages>0 OR s.cursor IS NOT NULL OR s.endpoint IS NOT NULL))
+              AND NOT q.last_ok AND q.failed>0 AND q.limited=0 AND q.added=0 AND q.saved_pages=0
+              AND CASE WHEN jobs.payload ? 'poolReprobe' THEN jobs.attempts>=3
+                    AND jobs.payload->'poolReprobe'->>'route'=q.last_route
+                    AND jobs.payload->'poolReprobe'->'failed'<to_jsonb(q.failed)
+                  ELSE q.last_at<=now()-interval '10 minutes' END
+              AND NOT EXISTS (SELECT FROM jobs newer WHERE jobs.job_type='timeline'
+                    AND jobs.payload->>'backlog' IS DISTINCT FROM 'true'
+                    AND newer.job_type='timeline' AND newer.job_id>jobs.job_id
+                    AND newer.payload->>'handle'=jobs.payload->>'handle'
+                    AND newer.payload->>'backlog' IS DISTINCT FROM 'true')
+              AND {subject}
+              AND jobs.payload IS DISTINCT FROM ({retry})
+            ORDER BY jobs.updated_at,jobs.job_id LIMIT 8 FOR UPDATE OF jobs SKIP LOCKED
+        ), repaired AS (
+            UPDATE jobs j SET updated_at=clock_timestamp(),
+                state=CASE WHEN c.exhausted THEN 'paused' ELSE 'ready' END,
+                payload=CASE WHEN c.exhausted THEN j.payload || jsonb_build_object('unreadExhausted',true)
+                     ELSE c.revised || jsonb_build_object('poolReprobe',
+                          jsonb_build_object('route',c.last_route,'failed',c.failed)) END
+            FROM candidate c WHERE j.job_id=c.job_id
+            RETURNING j.*,c.exhausted
+        ), timers AS (
+            UPDATE targets t SET
+               state=CASE WHEN t.last_success IS NOT NULL AND t.capture_policy->>'scheduled' IS DISTINCT FROM 'false'
+                        THEN 'waiting' ELSE 'paused' END,
+               next_sync=greatest(t.next_sync,now()+make_interval(secs=>%s))
+            FROM repaired r WHERE r.exhausted AND r.job_type='timeline' AND t.handle=r.payload->>'handle'
+              AND t.state='syncing' AND r.payload->>'backlog' IS DISTINCT FROM 'true'
+              AND NOT EXISTS (SELECT FROM jobs n WHERE n.job_type='timeline' AND n.job_id<>r.job_id
+                    AND n.payload->>'handle'=t.handle AND n.state IN ('ready','leased')
+                    AND n.payload->>'backlog' IS DISTINCT FROM 'true')
+        )
+        SELECT count(*) AS changed FROM repaired
+    """).format(retry=retry_payload(sql.SQL("jobs.payload"), job_id=sql.SQL("jobs.job_id"), automatic=True),
+                subject=handoff.PUBLIC_SUBJECT), (max(10800, sync_seconds),))

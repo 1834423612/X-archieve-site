@@ -38,6 +38,7 @@ from . import (
     queue_wakeup,
     reply_branches,
     reply_queue,
+    retry_scope,
     route_health,
     source_review,
     sources,
@@ -392,6 +393,8 @@ def recover_scheduled_jobs(db):
     pending.retire(db)
     account_review.schedule_rechecks(db)
     source_review.resume_missing_profiles(db)
+    if pool_client.enabled():
+        retry_scope.recover_unread(db, int(os.getenv("ARCHIVE_SYNC_SECONDS", "3600")))
     if reply_queue.limit():
         public_recovery.resume_missing_reply(db)
     # Reuse the same lease history, scope, cursor and provider. Only extend the
@@ -425,6 +428,7 @@ def recover_scheduled_jobs(db):
                      + make_interval(secs=>mod(j.job_id,60))) END
             WHERE j.job_type IN ('timeline','status') AND j.payload->>'source'='fxembed'
               AND j.state IN ('paused','dead_letter') AND j.attempts>0
+              AND NOT j.payload ? 'unreadExhausted'
               AND ((j.max_attempts=5 AND j.attempts=5 AND (
                     j.last_error_code ~ '^http_5[0-9]{2}$' OR j.last_error_code IN (
                     'http_408','http_429','invalid_response','route_cooling','missing_replies','URLError',

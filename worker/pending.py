@@ -3,6 +3,14 @@
 # A completed or active replacement for the same first page supersedes an
 # exhausted copy. Never hide a saved cursor, a private job or a manual pause.
 SUPERSEDED = """CASE
+    WHEN j.job_type='timeline' AND j.state='paused' AND j.payload ? 'unreadExhausted'
+         AND j.payload->>'backlog' IS DISTINCT FROM 'true' AND j.payload->>'anchorUserId' IS NOT NULL
+         AND j.last_error_code IS DISTINCT FROM 'manual_pause'
+    THEN EXISTS (SELECT FROM jobs n WHERE n.job_type='timeline' AND n.job_id>j.job_id
+              AND n.payload->>'handle'=j.payload->>'handle' AND n.payload->>'source'='fxembed'
+              AND n.payload->>'backlog' IS DISTINCT FROM 'true'
+              AND coalesce(n.payload->>'anchorUserId',n.payload->>'userId')=j.payload->>'anchorUserId'
+              AND NOT n.payload ?| ARRAY['privateUid','mark','loginRequired','requiresLogin'])
     WHEN j.job_type='timeline' AND j.state='paused' AND j.payload->>'reviewParked'='true'
          AND j.payload->>'backlog'='true' AND j.last_error_code IN ('profile_suspended','profile_suspected')
     THEN EXISTS (SELECT FROM jobs head WHERE head.job_type='timeline'
