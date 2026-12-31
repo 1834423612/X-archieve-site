@@ -41,7 +41,8 @@ def load_dev_ingest(root):
                 os.environ[rate[1]] = rate[3]
                 continue
             match = re.fullmatch(
-                r"\s*(?:export\s+)?(ARCHIVE_MEDIA_WORKER_(?:URL|TOKEN)|FXEMBED_MIRROR_ENABLED)=(.*)", line
+                r"\s*(?:export\s+)?(ARCHIVE_MEDIA_WORKER_(?:URL|TOKEN)|FXEMBED_MIRROR_ENABLED|"
+                r"ARCHIVE_EXPORT_(?:MODE|CHANNEL|DAY_CALLS|MONTH_(?:BYTES|CALLS|WRITES|READS)))=(.*)", line
             )
             if match:
                 key, value = match.groups()

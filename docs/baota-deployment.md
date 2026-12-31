@@ -41,7 +41,9 @@ SETUP
 
 **调整预览时效**　在「文件」里打开项目根目录的 `.env`。R2 直读默认 1 小时。需要一天时，加入 `R2_PREVIEW_TTL_SECONDS=86400`，保存后重启 Python 项目即可。每次访问站内媒体地址仍会检查权限，已复制的直链在过期前仍可能可用。
 
-**离线包自动过期**　使用 R2 时，在 Cloudflare 打开该私有桶的「设置 → 对象生命周期规则」，添加一条前缀为 `offline-packages/` 的规则，选择 1 天后删除对象并中止未完成分片上传。前缀必须包含末尾的斜杠，勿选整个桶。网站会自动清理过期记录，详见[管理离线阅读包](../README.md#管理离线阅读包)。
+**云端离线包**　使用 R2 时先更新 [采集 Worker](../cloudflare/ingest/README.md#更新已有-worker)，再部署网站。将 `ARCHIVE_EXPORT_MODE=worker` 写入后端环境，确认与媒体采集使用同一个私有桶。Python 负责权限、排队和阅读器文件，Worker 在 R2 组装媒体。超限或配置异常时停止。升级后在项目根目录执行 `scripts/run --export-usage` 查看站点打包额度。首次部署的合成验证与限额说明见[云端打包](cloud-exports.md)。
+
+**自动过期**　在该桶的「设置 → 对象生命周期规则」分别给 `offline-packages/` 和 `__xmedia_tmp/` 两个前缀设置 1 天后删除对象并中止未完成的分片上传。保留末尾斜杠和原有其他规则，禁止将删除规则应用到整个桶。网站会自动清理过期记录，详见[管理离线阅读包](../README.md#管理离线阅读包)。
 
 **从旧版升级**　在下面的更新流程中，先用项目虚拟环境执行 `.venv/bin/python -m pip install -r requirements.txt`，再执行 `./scripts/run --build` 并重启 Python 和 Node 项目。切换读取方式后，已打开的网页请刷新一次，以载入新的媒体域名策略。
 

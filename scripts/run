@@ -11,8 +11,8 @@ case "${1:-}" in
   --build) backend=0 production=1 web_mode=build ;;
   --production-web) backend=0 production=1 web_mode=start ;;
   --production-backend) frontend=0 production=1 ;;
-  --audit-r2|--check-media-worker) frontend=0 ;;
-  *) echo "Usage: scripts/run [--frontend-only | --backend-only | --audit-r2 | --check-media-worker | --build | --production-web | --production-backend]" >&2; exit 2 ;;
+  --audit-r2|--check-media-worker|--audit-r2-staging|--export-usage|--check-export-worker) frontend=0 ;;
+  *) echo "Usage: scripts/run [--frontend-only | --backend-only | --audit-r2 | --audit-r2-staging --bucket BUCKET [--apply] | --check-media-worker | --export-usage | --check-export-worker | --build | --production-web | --production-backend]" >&2; exit 2 ;;
 esac
 
 # A pasted PostgreSQL URL can contain &, $ or #. Treat .env values as data.
@@ -23,8 +23,9 @@ if [[ -f .env ]]; then
     key=${BASH_REMATCH[2]}
     value=${BASH_REMATCH[3]}
     case "$key" in
-      ARCHIVE_MEDIA_WORKER_URL|ARCHIVE_MEDIA_WORKER_TOKEN|FXEMBED_MIRROR_ENABLED)
-        # The development child reloads the mirror switch and the ingest pair.
+      ARCHIVE_MEDIA_WORKER_URL|ARCHIVE_MEDIA_WORKER_TOKEN|FXEMBED_MIRROR_ENABLED|\
+      ARCHIVE_EXPORT_MODE|ARCHIVE_EXPORT_CHANNEL|ARCHIVE_EXPORT_DAY_CALLS|ARCHIVE_EXPORT_MONTH_BYTES|ARCHIVE_EXPORT_MONTH_CALLS|ARCHIVE_EXPORT_MONTH_WRITES|ARCHIVE_EXPORT_MONTH_READS)
+        # In development the child refreshes these values on reload.
         if [[ -z ${1:-} || ${1:-} == --backend-only ]]; then continue; fi ;;
       ARCHIVE_*|R2_*|FXEMBED_*|TWITTERAPI_IO_KEY|DATABASE_URL) ;;
       *) continue ;;
@@ -36,10 +37,15 @@ if [[ -f .env ]]; then
   done < .env
 fi
 
-if [[ ${1:-} == --check-media-worker ]]; then
+if [[ ${1:-} == --check-media-worker || ${1:-} == --export-usage || ${1:-} == --audit-r2-staging || ${1:-} == --check-export-worker ]]; then
   python_path=.venv/bin/python
   if [[ ! -x $python_path && ${VIRTUAL_ENV:-} == /* ]]; then python_path="$VIRTUAL_ENV/bin/python"; fi
-  exec "$python_path" -m worker.edge_media
+  case "$1" in
+    --audit-r2-staging) shift; exec "$python_path" -m worker.r2_staging "$@" ;;
+    --export-usage) exec "$python_path" -m worker.export_budget ;;
+    --check-export-worker) exec "$python_path" -m worker.export_check ;;
+    --check-media-worker) exec "$python_path" -m worker.edge_media ;;
+  esac
 fi
 if [[ ${1:-} == --audit-r2 ]]; then
   # Reuse the server's environment parser without starting or migrating a DB.

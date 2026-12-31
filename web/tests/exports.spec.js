@@ -165,3 +165,36 @@ test("手机离线包从空队列新建，搜索、关闭、刷新后保留任�
     320,
   );
 });
+
+
+test("管理员按需查看云端打包配额，收起时不查询，末项用满亦提示", async ({page}) => {
+  await page.setViewportSize({ width: 340, height: 720 });
+  await setup(page);
+  let reads = 0;
+  await page.route("**/api/exports?*", r => r.fulfill({json:{
+    exports: [job], nextCursor: null, cloudUsage: true
+  }}));
+  await page.route("**/api/exports/usage", r => {
+    reads++;
+    return r.fulfill({json:{
+      day:"2026-12-31", dayCalls:{used:3,limit:400},
+      monthCalls:{used:23,limit:2500},monthBytes:{used:5242880,limit:10737418240},
+      monthReads:{used:450,limit:20000},monthWrites:{used:reads===1?5000:100,limit:5000}
+    }});
+  });
+  await page.goto("/exports");
+  const toggle = page.getByRole("button",{name:"云端打包用量",exact:true});
+  await expect(toggle).toBeVisible();
+  expect(reads).toBe(0);
+  await toggle.click();
+  const panel = page.getByRole("region",{name:"打包额度"});
+  await expect(panel).toContainText("5 MiB / 10 GiB");
+  await expect(panel).toContainText("本月 R2 写入已达上限");
+  await expect(panel).toContainText("3 / 400");
+  expect(await panel.evaluate(el=>el.scrollWidth-el.clientWidth)).toBe(0);
+  await panel.getByRole("button",{name:"刷新用量"}).click();
+  await expect(panel).not.toContainText("已达上限");
+  await toggle.click();
+  await expect(panel).toBeHidden();
+  expect(reads).toBe(2);
+});

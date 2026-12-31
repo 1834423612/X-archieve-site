@@ -4,13 +4,13 @@
 
 如果已经部署，日常更新见下方“更新已有 Worker”。首次使用可以直接粘贴发布包里的 `worker.js`，也可从源码部署。
 
-**流量路径**　X CDN → Cloudflare Worker → 私有 R2。服务器依旧抓取帖子和资料，给 Worker 发送媒体地址，接收小型 JSON 回执，并对新对象发 S3 HEAD 请求。浏览器预览、离线包、代理下载、导入和备份是其他路径。本站默认授权后通过预签名链接[直读私有 R2](../../README.md#私有媒体域名)。预览和采集可独立配置。
+**流量路径**　X CDN → Cloudflare Worker → 私有 R2。服务器依旧抓取帖子和资料，给 Worker 发送媒体地址，接收小型 JSON 回执，并对新对象发 S3 HEAD 请求。离线包可使用同一 Worker 在桶内组装媒体，详见[云端离线包](../../docs/cloud-exports.md)。浏览器预览、代理下载、导入和备份是其他路径。本站默认授权后通过预签名链接[直读私有 R2](../../README.md#私有媒体域名)。预览和采集可独立配置。
 
 **请求用量**　更新 Worker 和后端依赖后，每条下载队列会尝试用一条经过认证的 WebSocket 串行处理最多 6 张图片，最长复用 90 秒。每张图仍要暂存、按哈希去重并发布或清理，只传控制消息和回执。按 [Cloudflare 的请求计费规则](https://developers.cloudflare.com/workers/platform/pricing/)，建立连接计一次请求，连接内的消息不另计 Worker 请求。R2 操作仍单独计量。视频和重试走 HTTP。旧版 Worker 不支持升级时自动回退到 HTTP，15 分钟后再尝试建连。如需停用长连接，在后端配置 `ARCHIVE_MEDIA_CHANNEL=0` 并重启。
 
 ## 在 Cloudflare 面板部署
 
-1. 打开 **R2 对象存储**，找到本站的私有桶。保持公开访问关闭。进入设置，在[对象生命周期规则](https://developers.cloudflare.com/r2/buckets/object-lifecycles/)中仅为前缀 `__xmedia_tmp/` 添加 1 天后删除对象的规则，保留中止未完成分片上传的规则。保存前检查前缀，**留空会影响整个桶，切勿对 `objects/` 设置过期清理**。
+1. 打开 **R2 对象存储**，找到本站的私有桶。保持公开访问关闭。进入设置，在[对象生命周期规则](https://developers.cloudflare.com/r2/buckets/object-lifecycles/)中为 `__xmedia_tmp/` 和 `offline-packages/` 分别设置 1 天后删除对象并中止未完成的分片上传。保留全桶原有的分片中止规则。保存前检查前缀，**留空会影响整个桶，切勿对 `objects/` 设置过期清理**。
 2. 打开 **Workers 和 Pages**，新建一个独立 Worker，例如 `xarchive-ingest`，先部署默认模板。在设置中添加[兼容性标记](https://developers.cloudflare.com/workers/runtime-apis/nodejs/) `nodejs_compat`，兼容日期按 `wrangler.jsonc` 设置为 `2026-12-28`。
 3. 按下表添加一个 R2 绑定、两个变量和一个[加密密钥](https://developers.cloudflare.com/workers/configuration/secrets/)。在密码管理器中生成独立的 64 位随机十六进制字符串作为密钥。也可以在可信的本机终端用 `openssl rand -hex 32` 生成，勿把结果贴进聊天或代码。
 4. 编辑代码，全选替换为 ZIP 中 `worker.js` 的完整内容，保存并部署。复制 Worker 的 HTTPS 根地址。不要用原先签名读取服务的地址。浏览器直接打开没有授权的地址时，收到 401 是正常现象。
@@ -96,6 +96,8 @@ cd /www/wwwroot/xarchive
 - 数据落库确认和媒体可用是两个阶段。启用后会有额外的 R2 暂存、读回和删除操作。大视频需要核对 [Workers 运行限制](https://developers.cloudflare.com/workers/platform/limits/) 与自己的套餐，配置的文件上限不代表每次都能在 CPU 和请求时限内完成。
 - `GET /v1/channel` 用相同的 Bearer 令牌升级到 WebSocket。每条连接最多处理 12 条按序编号的 JSON 命令，每条最大 16 KiB，同时只处理一条。命令使用 `id`、`action`、`body` 字段，响应包含 `id`、`status`、`body`。图片的 `stage`、`publish`、`discard` 与 HTTP 共用校验流程。
 - v1.0 由本站调度。`GET /v1/health` 与 `POST /v1/probe`、`/v1/stage`、`/v1/publish`、`/v1/discard` 均需 `Authorization: Bearer <API_TOKEN>`。POST 仅接受 JSON，包含 `bucket`，最大 16 KiB。`stage` 另需 `url,kind,limit`，`publish` 另需 `stage,key,bytes,mime,sha256`，`discard` 只接收额外的 `stage`。发布响应丢失后，同一键可重复核验。错误只返回分类、是否可重试和可选等待时间。
+
+- [云端打包](../../docs/cloud-exports.md) 通过 `POST /v1/pack` 或同一鉴权通道的 `pack` 指令执行。输入只能指向本站约定的哈希路径和私有离线包分片。Python 先在数据库预留额度，再签发上传并指挥组装。后端令牌仅留在受信任的服务中。禁止把这个接口或令牌提供给浏览器。
 
 ## 更新已有 Worker
 

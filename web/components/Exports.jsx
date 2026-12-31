@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { useEffect, useState } from "react";
 import ExportPicker from "./ExportPicker";
+import ExportUsage from "./ExportUsage";
 import { useSession } from "./SessionGate";
 import { downloadZip, failureReason, labels, working } from "./AuthorExport";
 import { api, dateLabel, queryPath } from "./client";
@@ -243,6 +244,7 @@ export default function Exports() {
           新建离线包
         </button>
       </div>
+      {data?.cloudUsage && <ExportUsage />}
       <nav
         aria-label="离线包分类"
         className="sticky top-[53px] z-20 flex border-b border-line bg-canvas/95 backdrop-blur-md"

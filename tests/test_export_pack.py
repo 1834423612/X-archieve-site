@@ -275,6 +275,64 @@ class OfflinePack(unittest.TestCase):
         self.assertGreaterEqual(usage.bytes, size)
         self.s3.get_object.assert_not_called()
 
+    def test_scoped_reader_through_workerd_includes_shared_media_once_without_downloads(self):
+        from PIL import Image
+
+        from worker import export_access, media
+        from worker.ingest import ingest_page
+        from worker.portable import export_reader
+
+        def upload(row, path, mime):
+            self.assertEqual(mime, "image/png")
+            self.send("put", key=row["location_key"], bytes=encoded(path.read_bytes()))
+
+        picture = self.root / "sample.png"
+        Image.new("RGB", (4, 6), (20, 144, 238)).save(picture)
+        with (
+            connect() as db,
+            db.transaction(force_rollback=True),
+            patch.dict(os.environ, ARCHIVE_INTENT_DIR=str(self.root)),
+            patch("worker.media.put", side_effect=upload) as publication,
+            patch("worker.portable.open_object", side_effect=AssertionError("unexpected media read")),
+        ):
+            owner = db.execute(
+                """INSERT INTO site_users(username,password_hash,can_export)
+                   VALUES ('reader','_',true) RETURNING id"""
+            ).fetchone()["id"]
+            author = {"id": "30", "handle": "shared", "name": "Shared author"}
+            ingest_page(db, {"posts": [
+                {"id": pid, "author": author, "text": text, "media": [{"kind": "image"}]}
+                for pid, text in (("401", "first"), ("402", "second"), ("403", "private hidden"))
+            ]})
+            db.execute("INSERT INTO site_links(owner_id,kind,target,x_uid) VALUES (%s,'handle','shared','30')", (owner,))
+            db.execute("INSERT INTO site_marks(owner_id,post_id,hidden) VALUES (%s,'403',true)", (owner,))
+            for variant in db.execute("SELECT variant_id FROM media_variants"):
+                media.publish_file(db, variant["variant_id"], picture)
+            publication.assert_called_once()
+            members = []
+            with export_access.scope(db, owner):
+                self.assertTrue(export_access.permitted(db, owner, "30"))
+                export_reader(db, self.meta, "30", record_member=members.append, media_plan=self.refs)
+            self.assertCountEqual(members, ["401", "402"])
+            self.assertEqual(len(self.refs), 1)
+            self.assertIsNone(next(iter(self.refs.values()))["provider_etag"])
+            _, key, size = export_pack.assemble(uuid4(), self.meta, "30", self.refs, lambda: None)
+            self.out.write_bytes(base64.b64decode(self.send("get", key=key)))
+            self.assertEqual(size, self.out.stat().st_size)
+            verify_reader(self.out)
+            with zipfile.ZipFile(self.out) as z:
+                self.assertIsNone(z.testzip())
+                self.assertNotIn(b"private hidden", z.read("data.js"))
+                self.assertNotIn(b"private hidden", z.read("events.jsonl"))
+                self.assertIn("README.txt", z.namelist())
+                self.assertEqual(json.loads(z.read("data/summary.json"))["events"], 2)
+                names = [k for k in z.namelist() if k.startswith("objects/")]
+                self.assertEqual(names, list(self.refs))
+                self.assertEqual(z.read(names[0]), picture.read_bytes())
+            self.s3.get_object.assert_not_called()
+            self.assertEqual(self.channels.call_count, 1)
+            self.requests.assert_not_called()
+
     def test_split_descriptor_then_header_legacy_video_and_many_small_files(self):
         # header + filename (106), payload, data descriptor (16).
         self.add(export_pack.PART - 109)
@@ -283,6 +341,33 @@ class OfflinePack(unittest.TestCase):
         for n in range(50):
             self.add(250 + n)
         self.roundtrip()
+
+    def test_admin_probe_checks_real_worker_receipt_and_removes_only_its_inputs(self):
+        from io import BytesIO
+
+        from worker import export_check
+
+        self.s3.get_object.side_effect = lambda Key, **kw: {
+            "Body": BytesIO(base64.b64decode(self.send("get", key=Key)))
+        }
+        self.s3.list_objects_v2.side_effect = lambda Prefix, **kw: {
+            "KeyCount": sum(x.startswith(Prefix) for x in self.send("list"))
+        }
+        self.s3.list_multipart_uploads.return_value = {}
+        self.add(313)
+        before = self.send("list")
+        status = export_check.check()
+        self.assertEqual(before, self.send("list"))
+        self.assertEqual(status["files"], 6)
+        self.assertEqual(status["calls"], 1)
+        self.assertEqual(self.channels.call_count, 1)
+        self.assertEqual(sum(i.args[0].calls for i in self.reserve.call_args_list), 1)
+        self.reserve.side_effect = export_budget.PackError("export_month_reads")
+        before_calls = self.s3.put_object.call_count
+        with self.assertRaisesRegex(export_budget.PackError, "export_month_reads"):
+            export_check.check()
+        self.assertEqual(self.s3.put_object.call_count, before_calls)
+        self.assertEqual(before, self.send("list"))
 
     def test_exact_part_no_temporary_object(self):
         self.add(export_pack.PART - 122)

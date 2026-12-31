@@ -67,6 +67,21 @@ class DevTests(unittest.TestCase):
             os.environ.update(ARCHIVE_POOL_WORKERS="8", ARCHIVE_POOL_RPM="400")
             self.assertEqual(limits('{"accounts": 5,"totalLimit":3750,"maxInFlight":30}'), (8, 400))
 
+    def test_reload_loads_only_export_settings_and_preserves_explicit_shell_limits(self):
+        env = self.root / ".env"
+        env.write_text("ARCHIVE_EXPORT_MODE=worker\nARCHIVE_EXPORT_DAY_CALLS='330'\n"
+                       "ARCHIVE_EXPORT_CHANNEL=0\nARCHIVE_EXPORT_MONTH_BYTES=5368709120\n"
+                       "ARCHIVE_EXPORT_OTHER=ignore\nARCHIVE_EXPORT_DIR=/ignore\n")
+        with patch.dict(os.environ, {"ARCHIVE_EXPORT_DAY_CALLS":"210"},clear=True):
+            dev.load_dev_ingest(self.root)
+            self.assertEqual(dict(os.environ), {
+                "ARCHIVE_EXPORT_MODE":"worker", "ARCHIVE_EXPORT_DAY_CALLS":"210",
+                "ARCHIVE_EXPORT_CHANNEL":"0","ARCHIVE_EXPORT_MONTH_BYTES":"5368709120",
+            })
+        with patch.dict(os.environ, {"ARCHIVE_PRODUCTION":"1"},clear=True):
+            dev.load_dev_ingest(self.root)
+            self.assertNotIn("ARCHIVE_EXPORT_MODE", os.environ)
+
     def test_no_default_tcp_or_relative_path(self):
         for value in ("", "relative.local"):
             with patch.dict(os.environ, {"ARCHIVE_API_SOCKET": value}), self.assertRaises(SystemExit):
