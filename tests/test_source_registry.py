@@ -108,7 +108,7 @@ class SourceRegistry(TestCase):
         self.assertNotIn("hidden.example.org", json.dumps(policy))
         self.assertEqual(policy["west"], {
             "driver": "fxembed", "scope": "public", "enabled": True, "operations": ["profile", "status"],
-            "workers": 2, "rpm": 4,
+            "workers": 2, "rpm": 4, "series": registry.load(path)["west"].series,
         })
         self.assertEqual(policy["private"]["hourly"], 15)
         self.assertEqual(policy["private"]["operations"], ["status"])

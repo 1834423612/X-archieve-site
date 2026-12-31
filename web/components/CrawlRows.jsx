@@ -5,6 +5,7 @@ import { CaptureSettings } from "./CapturePlan";
 import { useEffect, useRef, useState } from "react";
 import { anchorRequest, canVerifyAuthor } from "./crawl-anchor.mjs";
 import { dateLabel } from "./client";
+import { publicSeries, sourceName } from "./queue-sources.mjs";
 import Icon from "./Icon";
 import { AuthorIdentity } from "./Shared";
 import { button, field, iconButton, primary, textButton } from "./styles";
@@ -299,11 +300,6 @@ function VerifyAuthor({ handle, busy, act }) {
   );
 }
 
-function sourceName(source) {
-  if (source === "pool") return "小号池";
-  return source === "mirror" ? "自建" : "官方";
-}
-
 const routes = {
   statuses: "帖子",
   replies: "帖子和本人回复",
@@ -316,7 +312,7 @@ const routes = {
 
 function RequestStats({ stats }) {
   if (!stats?.requests) return null;
-  const sources = ["official", "mirror", "pool"].filter(
+  const sources = publicSeries(stats.sources).filter(
     (key) => stats.sources?.[key]?.requests,
   );
   const last = [

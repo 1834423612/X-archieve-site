@@ -68,19 +68,20 @@ def available(db, route, *, direct_only=False):
                if direct_only else providers(route))
     if not readers:
         raise sources.SourceError("No source permits this operation", "source_disabled")
+    labels = {name: key for key, name in source_registry.public_labels().items() if key in readers}
     waits = db.execute(
         """SELECT CASE WHEN starts_with(provider,'fxembed_pool:') THEN 'fxembed_pool' ELSE provider END AS provider,
                   retry_at,false AS listing FROM provider_cooldowns
            WHERE provider=ANY(%s) AND retry_at>now()
            UNION ALL
-           SELECT CASE source WHEN 'official' THEN 'fxembed' ELSE 'fxembed_mirror' END,
-                  retry_at,true FROM timeline_health
-           WHERE source IN ('official','mirror') AND route=%s AND NOT pagination AND retry_at>now()""",
-        ([*readers, *pool_limits.keys(route)], route),
+           SELECT source,retry_at,true FROM timeline_health
+           WHERE source=ANY(%s) AND route=%s AND NOT pagination AND retry_at>now()""",
+        ([*readers, *pool_limits.keys(route)], list(labels), route),
     ).fetchall()
     blocked = {}
     for row in waits:
-        name = row["provider"]
+        name = labels.get(row["provider"], row["provider"]) if row["listing"] else row["provider"]
+        row["provider"] = name
         if name in readers and (
             name not in blocked or row["retry_at"] > blocked[name]["retry_at"]
         ):
@@ -235,12 +236,12 @@ def ready_alternatives():
     if source_registry.peers():
         catalogue, joins, provider, extra = primary_plan()
         history += catalogue
-        # The API exposes categories, never the private deployment inventory.
-        readers.append(sql.SQL("""SELECT jobs.job_id,'fxembed_mirror' AS provider FROM jobs {}
+        # The API translates this internal provider into an opaque series key.
+        readers.append(sql.SQL("""SELECT jobs.job_id,{} AS provider FROM jobs {}
             WHERE jobs.state='ready' AND jobs.attempts<jobs.max_attempts
               AND jobs.job_type IN ('timeline','status','poll_refresh')
               AND jobs.payload->>'source'='fxembed' AND starts_with({},'fxembed_node:')
-              {} AND {}""").format(joins, provider, extra, eligible("source", sql.SQL("jobs.run_after<=now()"), provider)))
+              {} AND {}""").format(provider, joins, provider, extra, eligible("source", sql.SQL("jobs.run_after<=now()"), provider)))
     if not readers:
         return sql.SQL(
             "SELECT NULL::bigint AS job_id,NULL::text AS provider WHERE false"

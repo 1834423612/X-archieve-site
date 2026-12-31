@@ -38,6 +38,96 @@ class SourceClaims(TestCase):
         )
         queue(self.db, "timeline", handle, {"handle": handle, "scope": handle, "source": "fxembed", **extra})
 
+    def test_each_replica_trips_only_its_own_route_and_pagination_and_reserves_a_probe(self):
+        from worker import route_health, source_manager
+        from worker.crawl import dashboard
+        from worker.media import UpstreamError
+
+        readers = self.use(replica("east"), replica("west"), {"id": "official", "enabled": False})
+        east, west = readers["east"], readers["west"]
+        with (patch.object(route_health, "connect", return_value=nullcontext(self.db)),
+              route_health.monitor(), source_manager.select(east.provider)):
+            for person in ("94", "95", "96"):
+                with self.assertRaises(UpstreamError), route_health.watch(False, "media", True, person):
+                    raise UpstreamError(500)
+            with self.assertRaises(route_health.Cooling), route_health.watch(False, "media", True, "97"):
+                self.fail("opened before deadline")
+            with route_health.watch(False, "media", False, "97"):
+                pass
+            with source_manager.select(west.provider), route_health.watch(False, "media", True, "97"):
+                pass
+        affected = self.db.execute("SELECT source FROM timeline_health").fetchall()
+        self.assertEqual(affected, [{"source": east.series}])
+        self.assertRegex(east.series, r"^node_[0-9a-f]{12}$")
+        for name, uid, node in (("f01", "87", east), ("f02", "88", east), ("f03", "89", west)):
+            self.add(name, uid, anchorUserId=uid, profileRoute="media", readerIssuer=node.issuer)
+            self.db.execute("""INSERT INTO source_progress(scope,state,cursor,provider,mode,target,endpoint,pages)
+                 VALUES (%s,'in_progress','opaque','fxembed','timeline',%s,'fxembed-v2-profile-media',1)""",
+                 (name + ":fxembed", name))
+        first = jobs.claim(self.db, lane="source", source_slots=5)
+        self.assertEqual([j["_provider"] for j in first], [west.provider])
+        data = dashboard(self.db, {}, private=[])
+        self.assertEqual(data["runningSources"][west.series], 1)
+        self.assertEqual(data["runningSources"]["official"], 0)
+        self.assertEqual(data["currentWork"][west.series]["id"], str(first[0]["job_id"]))
+        self.assertEqual(data["breakdown"]["queuedCooling"], 2)
+        self.assertEqual(data["routeCooldowns"][0]["source"], east.series)
+        self.assertEqual(list(sorted(data["peerSources"])), sorted((east.series, west.series)))
+        self.assertNotIn("fxembed_node:", str(data))
+        self.assertNotIn("east.example.org", str(data))
+        self.assertNotIn("opaque", str(data))
+        self.db.execute("UPDATE timeline_health SET retry_at=now()-interval '1 second'")
+        resumed = jobs.claim(self.db, lane="source", source_slots=4)
+        self.assertEqual([j["_provider"] for j in resumed], [east.provider])
+        self.assertIsNone(jobs.claim(self.db, lane="source"))
+        with (patch.object(route_health, "connect", return_value=nullcontext(self.db)),
+              route_health.monitor(), source_manager.select(east.provider),
+              route_health.watch(False, "media", True, "97")):
+            pass
+        self.assertEqual(jobs.claim(self.db, lane="source")["_provider"], east.provider)
+
+    def test_named_head_route_cooling_is_consistent_for_manual_and_background_reads(self):
+        from worker import route_health, source_manager
+
+        settings = self.use(replica("east"), replica("west"), {"id": "official", "enabled": False})
+        east, west = settings["east"], settings["west"]
+        with (patch.object(route_health, "connect", return_value=nullcontext(self.db)),
+              route_health.monitor(), source_manager.select(east.provider)):
+            for person in ("94", "95", "96"):
+                with self.assertRaises(TimeoutError), route_health.watch(False, "statuses", False, person):
+                    raise TimeoutError()
+        self.assertEqual(public_sources.available(self.db, "statuses"), [west.provider])
+        self.assertCountEqual(public_sources.available(self.db, "media"), [east.provider, west.provider])
+        self.add(anchorUserId="87", profileRoute="statuses")
+        self.assertEqual(jobs.claim(self.db, lane="source")["_provider"], west.provider)
+
+    def test_public_performance_keeps_peers_distinct_and_safe_after_config_changes(self):
+        from unittest.mock import Mock
+
+        from worker import queue_metrics
+
+        settings = self.use(replica("east"), replica("west"))
+        self.add(anchorUserId="87", profileRoute="media")
+        work = jobs.claim(self.db, lane="source")
+        with (patch.object(queue_metrics, "connect", return_value=nullcontext(self.db)),
+              patch.object(queue_metrics, "_pending", queue_metrics.buffer())):
+            with queue_metrics.track(work):
+                for reader, status in (("east", 500), ("west", 200), ("west", 200)):
+                    attempt = Mock(provider=settings[reader].provider, status=status, delay=None)
+                    queue_metrics.dispatched(attempt, "https://example.org/2/profile/id:87/media", {})
+                    queue_metrics.finished(attempt, status == 200)
+            queue_metrics.flush(force=True)
+        self.use(replica("west", origin="https://other.example.org"))
+        records = [{"id": str(work["job_id"])}]
+        data = queue_metrics.dashboard(self.db, records)
+        for stats in (data, records[0]["requestStats"]):
+            self.assertEqual((stats["requests"], stats["failed"]), (3, 1))
+            self.assertEqual(stats["sources"]["mirror"]["requests"], 0)
+            self.assertEqual(stats["sources"][settings["east"].series]["failed"], 1)
+            self.assertEqual(stats["sources"][settings["west"].series]["succeeded"], 2)
+            for secret in ("east", "west", "example.org", "fxembed_node:", settings["east"].issuer):
+                self.assertNotIn(secret, str(stats))
+
     def test_named_reader_is_visible_during_cooldown_only_for_matching_public_jobs(self):
         self.use(replica("north", operations=["media"]), replica("east", operations=["media"]))
         self.add(anchorUserId="87", profileRoute="media")
@@ -48,7 +138,7 @@ class SourceClaims(TestCase):
         self.db.execute("INSERT INTO provider_cooldowns VALUES ('fxembed',now()+interval '5 minutes')")
         choices = self.db.execute(public_sources.ready_alternatives()).fetchall()
         self.assertEqual(len(choices), 1)
-        self.assertEqual(choices[0]["provider"], registry.MIRROR)
+        self.assertIn(choices[0]["provider"], {registry.NODE + "north", registry.NODE + "east"})
         job = jobs.claim(self.db, lane="source")
         self.assertEqual(job["payload"]["handle"], "folio")
         self.assertEqual(job["job_id"], choices[0]["job_id"])

@@ -7,7 +7,7 @@ from collections import deque
 from datetime import UTC, datetime
 from urllib.parse import urlsplit
 
-from . import provider_limit
+from . import provider_limit, source_registry
 
 
 def buffer():
@@ -47,7 +47,8 @@ def observe(official, endpoint, params, status, headers, data, elapsed_ms):
     limited = provider_limit.header_delay(status, headers) is not None or provider_limit.limited_body(body)
     sample = {
         "at": datetime.now(UTC).isoformat(timespec="seconds"),
-        "source": "official" if official else "mirror",
+        "source": (node.series if (node := source_registry.by_origin("https://" + urlsplit(endpoint).netloc))
+                   else "official" if official else "mirror"),
         "route": route,
         "byId": match[1].startswith("id:"),
         "pagination": bool(params.get("cursor")),

@@ -18,6 +18,7 @@ from . import (
     public_sources,
     queue_metrics,
     retry_scope,
+    source_admission,
     source_diagnostics,
     source_registry,
     source_schedule,
@@ -517,7 +518,8 @@ def _watch_ids(args):
 
 
 def _describe_job(job):
-    names = {"fxembed": "official", "fxembed_mirror": "mirror", "fxembed_pool": "pool"}
+    names = source_registry.public_labels()
+    job["requestSource"] = names.get(job.pop("active_provider"))
     ready = job.pop("ready_sources", None) or []
     job["readySources"] = [names[key] for key in ready]
     if ready:
@@ -566,12 +568,14 @@ def dashboard(db, args, *, private=None):
     private_handles = {i["target"].lower() for i in private if i["kind"] == "timeline"}
     hidden = ([int(i["id"]) for i in private], list(private_handles))
     limits, route_cooldowns, pool_gates = {}, [], {}
+    peers = source_registry.peers()
+    labels = {node.provider: node.series for node in peers}
     for row in db.execute(
         """SELECT provider,retry_at AS "until",NULL AS source,NULL AS route,NULL AS pagination,
                   NULL AS level,NULL AS "lastError",NULL AS probing
            FROM provider_cooldowns
            WHERE (provider IN ('fxembed','fxembed_mirror','fxembed_pool')
-                  OR starts_with(provider,'fxembed_pool:')) AND retry_at>now()
+                  OR starts_with(provider,'fxembed_pool:') OR starts_with(provider,'fxembed_node:')) AND retry_at>now()
            UNION ALL
            SELECT NULL,retry_at,source,route,pagination,level,last_error_code,probing
            FROM timeline_health WHERE retry_at>now()
@@ -587,7 +591,7 @@ def dashboard(db, args, *, private=None):
                 pool_gates[route] = row
         elif provider is not None:
             limits[provider] = row["until"].isoformat()
-        else:
+        elif not row["source"].startswith("node_") or row["source"] in labels.values():
             route_cooldowns.append(row)
     selected = args.get("filter", "all")
     watch = _watch_ids(args)
@@ -597,7 +601,19 @@ def dashboard(db, args, *, private=None):
     if not re.fullmatch(r"[1-9][0-9]{0,6}", page):
         raise ValueError("页码无效。")
     counts = {key: 0 for key in STATES}
-    running_sources = {"official": 0, "mirror": 0, "pool": 0}
+    running_sources = dict.fromkeys(source_registry.public_labels().values(), 0)
+    # Resolve only live leases or existing issuer-bound cursors. These maps
+    # never leave the server. Avoid any extra cursor lookup on default setups.
+    affinity = ""
+    if peers:
+        leases = sql.Literal(Jsonb({n.series: n.provider for n in peers})).as_string()
+        issuers = sql.Literal(Jsonb({n.issuer: n.provider for n in peers})).as_string()
+        affinity = f"""
+            WHEN j.state='leased' AND starts_with(j.lease_owner,'node_')
+                THEN coalesce({leases}::jsonb->>split_part(j.lease_owner,'/',1),t.provider)
+            WHEN j.state='ready' AND j.payload ? 'readerIssuer'
+                AND EXISTS (SELECT FROM source_progress pin WHERE pin.scope=t.scope AND pin.cursor IS NOT NULL)
+                THEN coalesce({issuers}::jsonb->>(j.payload->>'readerIssuer'),t.provider)"""
     activity = {"running": 0, "queued": 0, "retrying": 0, "nextRetryAt": None, "nextQueuedAt": None}
     pool_enabled = pool_client.enabled()
     if pool_enabled:
@@ -625,7 +641,7 @@ def dashboard(db, args, *, private=None):
                 OR (%s AND t.mode='status' AND j.payload->>'mirrorCursor'='true'
                     AND j.state<>'succeeded' AND EXISTS (
                         SELECT FROM source_progress pin WHERE pin.scope=t.scope AND pin.cursor IS NOT NULL)))
-                THEN 'fxembed_mirror' ELSE t.provider END AS active_provider,
+                THEN 'fxembed_mirror' """ + affinity + """ ELSE t.provider END AS active_provider,
             (j.state='ready' AND NOT gate.preferred AND j.last_error_code IS NOT NULL AND j.attempts>0
                 AND j.last_error_code NOT IN ('page_budget','route_cooling')) AS retry,
             j.state AS bucket,
@@ -695,17 +711,19 @@ def dashboard(db, args, *, private=None):
         SELECT count(*)-(SELECT count(*) FROM incomplete) AS n FROM completed
     )"""
     # Keep the global schedule and the rows on this page consistent with claim().
-    cooldowns = """
+    series = source_admission.health_series(sql.SQL("r.active_provider")).as_string()
+    cooldowns = f"""
       LEFT JOIN provider_cooldowns c ON c.provider=r.active_provider
-      LEFT JOIN timeline_health h ON h.source='official' AND h.retry_at>now()
+      LEFT JOIN timeline_health h ON h.source={series} AND h.retry_at>now()
           AND h.route=j.payload->>'profileRoute' AND h.pagination=(p.cursor IS NOT NULL)
-          AND r.active_provider='fxembed' AND r.mode='timeline' AND r.job_state='ready'"""
+          AND r.mode='timeline' AND r.job_state='ready'"""
     hidden = (FIRST_CAPTURE, mirror_enabled, pool_enabled, *hidden, *hidden)
-    # Only consult the claim predicates during an official cooldown. Share
+    # Only consult the claim predicates during a direct reader cooldown. Share
     # the result across totals and rows, counting each eligible job just once.
     choices = "NULL::text[]"
     official_limited = "fxembed" in limits or any(row["source"] == "official" for row in route_cooldowns)
-    if official_limited and (
+    peer_limited = any(key in limits for key in labels) or any(row["source"] in labels.values() for row in route_cooldowns)
+    if (official_limited or peer_limited) and (
         (pool_enabled and "fxembed_pool" not in limits) or (mirror_enabled and "fxembed_mirror" not in limits)
         or source_registry.peers()
     ):
@@ -714,7 +732,8 @@ def dashboard(db, args, *, private=None):
             FROM (""" + public_sources.ready_alternatives().as_string() + """) eligible GROUP BY job_id)"""
         cooldowns += """
           LEFT JOIN alternates alt ON alt.job_id=r.job_id AND r.job_state='ready'
-              AND r.active_provider='fxembed' AND (c.retry_at>now() OR h.retry_at>now())
+              AND (r.active_provider='fxembed' OR starts_with(r.active_provider,'fxembed_node:'))
+              AND (c.retry_at>now() OR h.retry_at>now())
               AND public_hold_until(j.payload) IS NULL"""
         choices = "alt.choices"
     waits = f"greatest(CASE WHEN {choices} IS NULL THEN greatest(c.retry_at,h.retry_at) END,public_hold_until(j.payload))"
@@ -732,12 +751,14 @@ def dashboard(db, args, *, private=None):
                count(*) FILTER (WHERE active_provider='fxembed') AS official,
                count(*) FILTER (WHERE active_provider='fxembed_mirror') AS mirror,
                count(*) FILTER (WHERE active_provider='fxembed_pool') AS pool,
+               array_agg(active_provider) FILTER (WHERE job_state='leased'
+                   AND starts_with(active_provider,'fxembed_node:')) AS peers,
                count(*) FILTER (WHERE first_capture) AS first_count,0 AS advanced,0 AS cooling,0 AS due,0 AS history,0 AS replies,0 AS accounts,0 AS timelines
         FROM visible WHERE job_state<>'ready' GROUP BY bucket
         UNION ALL
-        SELECT 'succeeded',false,n,NULL,0,0,0,0,0,0,0,0,0,0,0 FROM history_size
+        SELECT 'succeeded',false,n,NULL,0,0,0,NULL,0,0,0,0,0,0,0,0 FROM history_size
         UNION ALL
-        SELECT r.job_state,r.retry,count(*) n,min({run_after}) AS next_at,0,0,0,
+        SELECT r.job_state,r.retry,count(*) n,min({run_after}) AS next_at,0,0,0,NULL,
                count(*) FILTER (WHERE r.first_capture),
                count(*) FILTER (WHERE NOT r.first_capture AND {advanced}),
                count(*) FILTER (WHERE {waits}>now()),
@@ -763,7 +784,8 @@ def dashboard(db, args, *, private=None):
                        + CASE WHEN %s THEN n ELSE 0 END - 1,0)/%s*%s) FROM history_size)
       ), current_work AS (
         SELECT DISTINCT ON (active_provider) job_id FROM visible
-        WHERE job_state='leased' AND active_provider IN ('fxembed','fxembed_pool','fxembed_mirror')
+        WHERE job_state='leased' AND (active_provider IN ('fxembed','fxembed_pool','fxembed_mirror')
+            OR starts_with(active_provider,'fxembed_node:'))
         ORDER BY active_provider,updated_at DESC,job_id DESC
       ), page_keys AS MATERIALIZED (
         SELECT job_id FROM recent UNION SELECT unnest(%s::bigint[]) UNION SELECT job_id FROM current_work
@@ -802,9 +824,7 @@ def dashboard(db, args, *, private=None):
              j.payload->'pool'->>'route' AS pool_route,coalesce(j.payload->'pool' ? 'next',false) AS pool_more,
              (j.payload->'pool'->>'pages')::int AS pool_pages,coalesce((j.payload->'pool'->>'added')::int,0) AS pool_added,
              {ticket_due} AS pool_retry,
-             CASE r.active_provider WHEN 'fxembed_pool' THEN 'pool'
-                 WHEN 'fxembed_mirror' THEN 'mirror'
-                 WHEN 'fxembed' THEN 'official' END AS "requestSource",
+             r.active_provider,
              r.retry AS "autoRetry", j.payload->'mirror' AS mirror,
              r.bucket='partial' AS "needsCoverage",
              CASE WHEN r.bucket='partial' AND t.state='waiting'
@@ -873,7 +893,9 @@ def dashboard(db, args, *, private=None):
         breakdown["first"] += row["first_count"]
         if row["job_state"] == "leased":
             activity["running"] = row["n"]
-            running_sources = {key: row[key] for key in running_sources}
+            running_sources.update({key: row[key] for key in source_registry.PUBLIC_LABELS.values()})
+            for key in row.get("peers") or []:
+                running_sources[labels[key]] += 1
         elif row["job_state"] == "ready":
             breakdown["history"] += row["history"]
             breakdown["replies"] += row["replies"]
@@ -947,6 +969,8 @@ def dashboard(db, args, *, private=None):
         "poolEnabled": pool_enabled,
         "poolArticles": pool_enabled and pool_client.articles_enabled(),
         "runningSources": running_sources,
+        "officialEnabled": source_registry.source("official").enabled,
+        "peerSources": {series: {"until": limits.get(key)} for key, series in labels.items()},
         "providerCoolingUntil": limits.get("fxembed"),
         "mirrorCoolingUntil": limits.get("fxembed_mirror") if mirror_enabled else None,
         "poolCoolingUntil": limits.get("fxembed_pool"),

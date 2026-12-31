@@ -14,9 +14,8 @@ from psycopg.types.json import Jsonb
 
 from .database import connect
 from .pool_limits import route_for
-from .source_registry import NODE
+from .source_registry import NODE, PUBLIC_LABELS, peers, public_labels
 
-_SOURCES = {"fxembed": "official", "fxembed_mirror": "mirror", "fxembed_pool": "pool"}
 _LISTING = {
     "saved_pages": "savedPages",
     "added": "added",
@@ -103,7 +102,7 @@ def track(job):
 def dispatched(attempt, endpoint, params):
     """Only called immediately before transport, after admission and all waits."""
     if _batch.get() is None or attempt is None or (
-        attempt.provider not in _SOURCES and not attempt.provider.startswith(NODE)
+        attempt.provider not in PUBLIC_LABELS and not attempt.provider.startswith(NODE)
     ):
         return
     if route := route_for(endpoint, params):
@@ -121,13 +120,16 @@ def finished(attempt, ok):
         if type(attempt.status) is int and 100 <= attempt.status < 600
         else None
     )
+    label = (public_labels() if attempt.provider.startswith(NODE) else PUBLIC_LABELS).get(attempt.provider)
+    if not label:
+        return
     if attempt.provider == "fxembed_mirror" and route == "conversation":
         _mirror_health.observe(ok)
     samples.append(
         {
             "job_id": job_id,
             "at": datetime.now(UTC).isoformat(),
-            "source": _SOURCES.get(attempt.provider, "mirror"),
+            "source": label,
             "route": route,
             "status": status,
             "ok": ok,
@@ -328,11 +330,13 @@ def _totals():
         "lastRoute": None,
         "lastStatus": None,
         "lastOk": None,
-        "sources": {name: {**_counts(), "lastAt": None} for name in _SOURCES.values()},
+        "sources": {name: {**_counts(), "lastAt": None} for name in PUBLIC_LABELS.values()},
     }
 
 
 def _accumulate(total, row, minute=None):
+    if row["source"] not in total["sources"]:
+        total["sources"][row["source"]] = {**_counts(), "lastAt": None}
     source = total["sources"][row["source"]]
     succeeded = row["requests"] - row["failed"]
     if minute is not None:
@@ -374,6 +378,8 @@ def dashboard(db, jobs):
         at = (data["since"] + timedelta(minutes=n)).isoformat()
         trend[at] = {"at": at, **_counts(), "sources": {}, "created": 0, "completed": 0}
     totals = _totals()
+    for node in peers():
+        totals["sources"][node.series] = {**_counts(), "lastAt": None}
     for row in data["sources"] or []:
         _accumulate(totals, row, trend[row["minute"]])
     totals.update(

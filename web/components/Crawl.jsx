@@ -501,12 +501,18 @@ export function Crawl({ onChange }) {
     Date.parse(dashboard.poolCoolingUntil) > Date.now()
       ? dashboard.poolCoolingUntil
       : null;
+  const peerSources = Object.fromEntries(
+    Object.entries(dashboard?.peerSources ?? {}).map(([key, { until }]) => [
+      key, { until: Date.parse(until) > Date.now() ? until : null },
+    ]),
+  );
   const publicCooldowns = [
-    providerUntil,
+    ...Object.values(peerSources).map(({ until }) => until),
+    ...(dashboard?.officialEnabled === false ? [] : [providerUntil]),
     ...(dashboard?.dualSource ? [mirrorUntil] : []),
     ...(dashboard?.poolEnabled ? [poolUntil] : []),
   ];
-  const allWaiting = publicCooldowns.every(Boolean)
+  const allWaiting = publicCooldowns.length && publicCooldowns.every(Boolean)
     ? publicCooldowns.reduce((a, b) => Date.parse(a) < Date.parse(b) ? a : b)
     : null;
   function paginate(next) {
@@ -682,6 +688,8 @@ export function Crawl({ onChange }) {
             poolEnabled={privateOnly ? undefined : dashboard.poolEnabled}
             poolUntil={privateOnly ? null : poolUntil}
             runningSources={dashboard.runningSources}
+            officialEnabled={dashboard.officialEnabled}
+            peerSources={privateOnly ? undefined : peerSources}
             currentWork={privateOnly ? null : dashboard.currentWork}
             routes={privateOnly ? [] : dashboard.routeCooldowns}
           />
@@ -777,7 +785,9 @@ export function Crawl({ onChange }) {
                           ? poolUntil
                           : job.requestSource === "mirror"
                             ? mirrorUntil
-                            : providerUntil
+                            : Object.hasOwn(peerSources, job.requestSource)
+                              ? peerSources[job.requestSource].until
+                              : providerUntil
                     }
                   />
                 ))}

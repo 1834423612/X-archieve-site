@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from "react";
 import { Value } from "./QueuePerformance";
+import { isPeer, sourceName } from "./queue-sources.mjs";
 import Icon from "./Icon";
 
 const routeNames = {
@@ -143,7 +144,7 @@ export function TimelineRequests({ rows }) {
                 {new Date(r.at).toLocaleTimeString("zh-CN", { hour12: false })}
               </time>
               <span className="font-medium text-content">
-                {r.source === "official" ? "官方" : "自建"} ·{" "}
+                {sourceName(r.source)} ·{" "}
                 {routeNames[r.route]} · {r.pagination ? "翻页" : "首页"}
               </span>
               <span className="ml-auto">{r.elapsedMs} ms</span>
@@ -280,8 +281,11 @@ export function Cooldowns({
   poolUntil,
   runningSources,
   currentWork,
+  peerSources = {},
+  officialEnabled = true,
 }) {
-  if (until && !dualSource && poolEnabled == null)
+  const peers = Object.keys(peerSources).filter(isPeer).sort();
+  if (until && !dualSource && poolEnabled == null && !peers.length)
     return (
       <div
         role="status"
@@ -310,29 +314,35 @@ export function Cooldowns({
   const active = future
     .filter((r) => r.source !== "pool")
     .map((r) => {
-      const limit = r.source === "mirror" ? mirrorUntil : until;
+      const limit = isPeer(r.source)
+        ? peerSources[r.source]?.until
+        : r.source === "mirror" ? mirrorUntil : until;
       return Date.parse(limit) > Date.parse(r.until)
         ? { ...r, until: limit }
         : r;
     })
     .sort((a, b) => Date.parse(a.until) - Date.parse(b.until));
   const hasPool = poolEnabled != null;
-  const deadlines = [until];
+  const deadlines = officialEnabled ? [until] : [];
+  peers.forEach((key) => deadlines.push(peerSources[key]?.until));
   if (dualSource) deadlines.push(mirrorUntil);
   if (poolEnabled) deadlines.push(poolUntil);
   const cooling = deadlines.filter(Boolean).length;
   const available = deadlines.length - cooling;
-  const sources = (dualSource || hasPool) && (
+  const sources = (dualSource || hasPool || peers.length > 0) && (
     <div
       role="group"
       aria-label="公开来源状态"
       className={
         "grid gap-x-1 gap-y-1.5 border-b border-line px-3 py-2.5 text-[12px] leading-5 sm:px-4 sm:text-[13px] " +
-        (dualSource && hasPool ? "grid-cols-3" : "grid-cols-2")
+        (peers.length
+          ? "max-h-64 grid-cols-2 overflow-y-auto sm:grid-cols-3"
+          : dualSource && hasPool ? "grid-cols-3" : "grid-cols-2")
       }
     >
       <SourceState
         label="官方"
+        disabled={!officialEnabled}
         live={!!currentWork}
         work={currentWork?.official}
         count={runningSources?.official}
@@ -363,6 +373,17 @@ export function Cooldowns({
           />
         </div>
       )}
+      {peers.map((key) => (
+        <SourceState
+          key={key}
+          label={sourceName(key)}
+          live={!!currentWork}
+          work={currentWork?.[key]}
+          count={runningSources?.[key]}
+          until={peerSources[key].until}
+          waiting={active.some((r) => r.source === key)}
+        />
+      ))}
       {poolEnabled && !poolUntil && poolWaits.length > 0 && (
         <ul aria-label="小号池接口等待" className="col-span-full mt-1 border-t border-line pt-1.5 text-secondary">
           {poolWaits.map((gate) => (
@@ -391,7 +412,7 @@ export function Cooldowns({
   return (
     <>
       {sources}
-      <RouteWaits active={active} limited={until || mirrorUntil} />
+      <RouteWaits active={active} limited={cooling > 0} />
     </>
   );
 }
@@ -458,7 +479,7 @@ function RouteWaits({ active, limited }) {
               >
                 <dt>
                   <span className="block font-medium text-content">
-                    {source === "mirror" ? "自建" : "官方"} ·{" "}
+                    {sourceName(source)} ·{" "}
                     {routeNames[route] ?? "时间线"} ·{" "}
                     {pagination ? "翻页" : "首页"}
                   </span>

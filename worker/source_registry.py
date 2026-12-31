@@ -24,6 +24,7 @@ OFFICIAL = "fxembed"
 MIRROR = "fxembed_mirror"
 POOL = "fxembed_pool"
 NODE = "fxembed_node:"
+PUBLIC_LABELS = MappingProxyType({OFFICIAL: "official", MIRROR: "mirror", POOL: "pool"})
 _MAX_BYTES = 64 * 1024
 
 
@@ -52,6 +53,12 @@ class Source:
     @property
     def issuer(self):
         return hashlib.sha256(f"{self.id}@{self.origin}".encode()).hexdigest()
+
+    @property
+    def series(self):
+        # Public counters and probes must not expose an origin, account or
+        # config id. A replacement host starts a new time series.
+        return "node_" + self.issuer[:12] if self.peer else PUBLIC_LABELS[self.provider]
 
     def permits(self, route):
         """Credentials and target authorization are checked separately by the adapter."""
@@ -163,6 +170,9 @@ def validate(config):
             raise ConfigError("存在未知字段或启用状态不正确")
         nodes[name] = replace(spec, enabled=entry.get("enabled", True),
                               operations=frozenset(allowed), **options)
+    keys = [n.series for n in nodes.values() if n.peer]
+    if len(keys) != len(set(keys)):
+        raise ConfigError("来源统计标识冲突，请更换节点 ID")
     return MappingProxyType(nodes)
 
 
@@ -229,6 +239,10 @@ def peers(route=None):
     return tuple(n for n in installed().values() if n.peer and n.enabled and (not route or n.permits(route)))
 
 
+def public_labels():
+    return {**PUBLIC_LABELS, **{n.provider: n.series for n in peers()}}
+
+
 def by_origin(origin):
     return next((n for n in peers() if n.origin == origin), None)
 
@@ -278,6 +292,7 @@ def describe(catalogue):
     return {
         n.id: {"driver": n.driver, "scope": n.scope, "enabled": n.enabled,
                "operations": sorted(n.operations), "workers": n.workers, "rpm": n.rpm,
+               **({"series": n.series} if n.peer else {}),
                **{k: getattr(n, k) for k in ("hourly", "daily") if getattr(n, k) is not None}}
         for n in catalogue.values()
     }

@@ -96,12 +96,10 @@ def _failed(key, owner, exc, lease):
 
 @contextmanager
 def watch(secondary, route, cursor, owner):
-    # Named installations use per-node gates. Never probe, trip or reset
-    # the default site's listing circuit on their behalf.
-    if not _enabled.get() or (not secondary and source_manager.primary().peer):
+    if not _enabled.get():
         yield
         return
-    key = ("mirror" if secondary else "official", route, bool(cursor))
+    key = ("mirror" if secondary else source_manager.primary().series, route, bool(cursor))
     incident, lease = _before(key)
     try:
         yield

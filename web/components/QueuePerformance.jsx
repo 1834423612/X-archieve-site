@@ -5,13 +5,8 @@ import { useViewState } from "./useViewMemory";
 import { createPortal } from "react-dom";
 import Icon from "./Icon";
 
-const names = { official: "官方", mirror: "自建", pool: "小号池" };
-// Keep series independent of theme accents and of which sources are active.
-const sourceColors = {
-  official: "bg-[#0066ee] [[data-theme=dark]_&]:bg-[#479bff]",
-  mirror: "bg-[#f59a00] [[data-theme=dark]_&]:bg-[#ffb522]",
-  pool: "bg-[#00954d] [[data-theme=dark]_&]:bg-[#00d679]",
-};
+import { publicSeries, seriesColors, sourceEnabled, sourceName } from "./queue-sources.mjs";
+
 const failurePattern =
   "bg-[#dc1747] [[data-theme=dark]_&]:bg-[#ff4164] bg-[repeating-linear-gradient(135deg,transparent_0_2px,rgba(255,255,255,0.65)_2px_3px)]";
 const failureText = "text-[#bf123c] [[data-theme=dark]_&]:text-[#ff829c]";
@@ -74,6 +69,7 @@ function RequestHistory({ metrics, sources }) {
   const max = Math.max(1, ...list.map((x) => x.requests));
   if (!list.length) return null;
   const selected = pick ?? metrics;
+  const sourceColors = seriesColors(sources);
   // Older cached minutes have totals only. Never apportion those requests
   // using the window-wide source ratios.
   const split = pick ? pick.sources : list.some((m) => m.sources);
@@ -111,7 +107,7 @@ function RequestHistory({ metrics, sources }) {
               aria-label={
                 clock(m.at) + " 成功 " + m.succeeded + " 次，失败 " + m.failed + " 次" +
                 series.map((k) =>
-                  "，" + names[k] + " " + m.sources[k].requests + " 次，失败 " + (m.sources[k].failed ?? 0) + " 次"
+                  "，" + sourceName(k) + " " + m.sources[k].requests + " 次，失败 " + (m.sources[k].failed ?? 0) + " 次"
                 ).join("")
               }
               className={
@@ -171,7 +167,7 @@ function RequestHistory({ metrics, sources }) {
         <div
           role="group"
           aria-label="各来源请求数"
-          className="mt-2 flex flex-wrap justify-between gap-x-2 gap-y-1 text-xs text-secondary"
+          className="mt-2 flex max-h-48 flex-wrap justify-between gap-x-2 gap-y-1 overflow-y-auto text-xs text-secondary"
         >
           {sources.map((k) => {
             const counts = selected.sources[k];
@@ -183,7 +179,7 @@ function RequestHistory({ metrics, sources }) {
                   className={"size-2.5 rounded-xs " + sourceColors[k]}
                 />
                 <span className="whitespace-nowrap">
-                  {names[k]} <b className="text-content">{number(counts?.requests)}</b>
+                  {sourceName(k)} <b className="text-content">{number(counts?.requests)}</b>
                 </span>
                 <span className={"col-start-2 " + (counts?.failed ? failureText : "")}>
                   失败 {number(counts?.failed)}
@@ -216,9 +212,9 @@ function Report({ data, stale, children }) {
   const poolMinutes = m.trend?.length === m.windowMinutes && m.trend?.every((row) => row.sources)
     ? m.trend.filter((row) => row.sources.pool?.requests > 0).length
     : null;
-  const visibleSources = Object.keys(names).filter((k) => {
+  const visibleSources = publicSeries(m.sources).filter((k) => {
     const counts = m.sources[k];
-    const enabled = k === "official" || (k === "mirror" ? data.dualSource : data.poolEnabled);
+    const enabled = sourceEnabled(k, data);
     return counts && (enabled || counts.requests > 0);
   });
   return (
@@ -271,13 +267,12 @@ function Report({ data, stale, children }) {
                     <button
                       type="button"
                       aria-expanded={source === k}
-                      aria-label={names[k] + "请求详情"}
-                      className="inline-flex min-h-10 items-center gap-0.5 hover:text-link"
+                      aria-label={sourceName(k) + "请求详情"}
+                      className="inline-flex min-h-10 flex-wrap items-center gap-0.5 text-left hover:text-link"
                       onClick={() => setSource(source === k ? null : k)}
                     >
-                      {names[k]}
-                      {((k === "mirror" && data.dualSource === false) ||
-                        (k === "pool" && data.poolEnabled === false)) && (
+                      {sourceName(k)}
+                      {sourceEnabled(k, data) === false && (
                         <span className="ml-1 text-xs font-normal text-secondary">
                           已停用
                         </span>
@@ -313,10 +308,10 @@ function Report({ data, stale, children }) {
           <div
             className="border-b border-line py-2.5 text-[13px] leading-5 text-secondary"
             role="region"
-            aria-label={names[source] + "最近请求"}
+            aria-label={sourceName(source) + "最近请求"}
           >
             <p>
-              <b className="text-content">{names[source]}</b>　失败{" "}
+              <b className="text-content">{sourceName(source)}</b>　失败{" "}
               {number(detail.failed)} 次，其中限流或要求等待{" "}
               {number(detail.limited)} 次。
               {detail.poolWaits > 0 && (

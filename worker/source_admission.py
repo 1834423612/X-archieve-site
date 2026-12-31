@@ -1,6 +1,7 @@
 """Compile the configured reader capabilities once per queue scan, never per job."""
 
 from psycopg import sql
+from psycopg.types.json import Jsonb
 
 from . import pool_limits, source_manager
 from . import source_registry as registry
@@ -24,7 +25,7 @@ def batch_candidates(eligible, order, slots, *, pool, picked):
         fields = sql.SQL("""coalesce(jobs.payload->>'anchorUserId', jobs.payload->>'userId',
                 jobs.payload->>'checkpointOwner', public_job_owner(jobs.payload)) AS uid,
             coalesce(jobs.payload->>'handle',jobs.payload->>'replyHandle') AS handle,
-            CASE WHEN h.retry_at IS NOT NULL THEN h.route||':'||h.pagination::text END AS operation""")
+            CASE WHEN h.retry_at IS NOT NULL THEN h.source||':'||h.route||':'||h.pagination::text END AS operation""")
         recovery = sql.SQL("WHERE f.operation IS NULL OR f.position=1")
     chosen = sql.SQL(",chosen") if picked != sql.SQL("") else sql.SQL("")
     return sql.SQL("""ranked AS (
@@ -130,6 +131,25 @@ def customized():
             or not paid.enabled or len(paid.operations) < 4)
 
 
+def health_series(provider):
+    """Match the exact anonymous reader. Authenticated readers have their own gates."""
+    nodes = registry.peers()
+    if not nodes:
+        return sql.SQL("CASE WHEN ({})='fxembed' THEN 'official' END").format(provider)
+    labels = {n.provider: n.series for n in nodes}
+    labels[registry.OFFICIAL] = "official"
+    return sql.SQL("({}::jsonb->>({}))").format(sql.Literal(Jsonb(labels)), provider)
+
+
+def lease_owner(owner):
+    """A label on the fenced lease records which peer owns the current turn."""
+    nodes = registry.peers()
+    if not nodes:
+        return owner
+    labels = {n.provider: n.series + "/" for n in nodes}
+    return sql.SQL("coalesce({}::jsonb->>c.chosen,'') || {}").format(sql.Literal(Jsonb(labels)), owner)
+
+
 def _choices(*, spread):
     # Produce an ordered relation of eligible readers, with no connection
     # checkout or DNS resolution. Active counts are hints. The in-process
@@ -143,12 +163,12 @@ def _choices(*, spread):
             seats = 0
             if spread and not any(score[:2]):
                 seats = min(MAX_DIRECT_BATCH, source_manager.room(node, operation))
-            values.append(sql.SQL("({},{},{},{},{})").format(
-                sql.Literal(node.provider), sql.Literal(operation),
+            values.append(sql.SQL("({},{},{},{},{},{})").format(
+                sql.Literal(node.provider), sql.Literal(node.series), sql.Literal(operation),
                 sql.Literal(node.issuer if node.peer else ""), sql.Literal(rank), sql.Literal(seats),
             ))
     if not values:
-        return sql.SQL("SELECT NULL::text,NULL::text,NULL::text,0,0 WHERE false")
+        return sql.SQL("SELECT NULL::text,NULL::text,NULL::text,NULL::text,0,0 WHERE false")
     return sql.SQL("VALUES ") + sql.SQL(",").join(values)
 
 
@@ -181,11 +201,11 @@ def plan(default_provider, *, spread=False):
                jsonb_object_agg(route.issuer,route.reader) AS issuers,
                array_agg(route.reader ORDER BY route.rank)
                    FILTER (WHERE d.provider IS NULL AND t.source IS NULL{first}) AS available{seats}
-        FROM ({choices}) AS route(reader,operation,issuer,rank,seats)
+        FROM ({choices}) AS route(reader,series,operation,issuer,rank,seats)
         {expand}
         CROSS JOIN (VALUES (false),(true)) phase(paged)
         LEFT JOIN provider_cooldowns d ON d.provider=route.reader AND d.retry_at>now()
-        LEFT JOIN timeline_health t ON route.reader='fxembed' AND t.source='official'
+        LEFT JOIN timeline_health t ON t.source=route.series
             AND t.route=route.operation AND t.pagination=phase.paged AND t.retry_at>now()
         GROUP BY route.operation,phase.paged), """).format(choices=_choices(spread=spread), first=first, seats=seats, expand=expand)
     join = sql.SQL("""

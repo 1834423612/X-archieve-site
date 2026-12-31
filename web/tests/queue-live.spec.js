@@ -602,6 +602,38 @@ for (const width of [320, 390, 1376]) {
   });
 }
 
+for (const width of [375, 1400]) {
+  test("新节点单独显示运行状态和失败计数 " + width, async ({ page }) => {
+    await page.setViewportSize({ width, height: 854 });
+    const { live } = await setup(page);
+    const active = "node_ab12cd2367ef", stopped = "node_8899ee415034";
+    live.dualSource = false;
+    live.peerSources = { [active]: { until: null } };
+    live.runningSources[active] = 1;
+    live.currentWork[active] = { handle: "secondUser", pages: 2, id: "7", mode: "timeline" };
+    live.metrics.sources[active] = { requests: 8, succeeded: 6, failed: 2, limited: 0 };
+    live.metrics.sources[stopped] = { requests: 2, succeeded: 2, failed: 0, limited: 0 };
+    live.metrics.trend = live.metrics.trend.map((row) => ({ ...row, sources: {} }));
+    Object.assign(live.metrics.trend.at(-1), {
+      requests: 10, succeeded: 8, failed: 2,
+      sources: { [active]: live.metrics.sources[active], [stopped]: live.metrics.sources[stopped] },
+    });
+    await page.getByRole("button", { name: "刷新抓取状态" }).click();
+    const state = page.getByRole("group", { name: "公开来源状态" });
+    await expect(state).toContainText("节点 AB12CD");
+    await expect(state).toContainText("secondUser");
+    await expect(state).not.toContainText("节点 8899EE");
+    if (width < 1000) await page.getByRole("button", { name: "查看来源表现" }).click();
+    const report = page.getByRole("region", { name: "来源表现" });
+    await expect(report.getByRole("row").filter({ hasText: "节点 AB12CD" })).toContainText("75%");
+    await expect(report.getByRole("row").filter({ hasText: "节点 8899EE" })).toContainText("已停用");
+    await expect(report.getByRole("group", { name: "各来源请求数" })).toContainText("节点 AB12CD 8失败 2");
+    await report.getByRole("button", { name: "节点 AB12CD请求详情" }).click();
+    await expect(report.getByLabel("节点 AB12CD最近请求")).toContainText("失败 2");
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
+  });
+}
+
 test("匿名镜像停用后保留历史请求，同时标注当前状态", async ({ page }) => {
   const { live } = await setup(page);
   live.dualSource = false;

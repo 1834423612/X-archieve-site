@@ -197,13 +197,13 @@ def claim(db, *, lane="all", allow_recovery=True, shared_claim=False, prefer_art
             returning = sql.SQL(',c.chosen AS "_provider"')
         # Skip an entire failing list before the lease or attempts change.
         # A first page with no fixed route can still use a healthy alternative.
-        health_join += sql.SQL(""" LEFT JOIN timeline_health h ON h.source='official' AND ({})='fxembed'
+        health_join += sql.SQL(""" LEFT JOIN timeline_health h ON h.source={}
             AND jobs.job_type='timeline' AND jobs.payload->>'source'='fxembed'
             AND h.route=jobs.payload->>'profileRoute'
             AND (h.retry_at IS NOT NULL OR h.last_failure>now()-interval '10 minutes')
             AND h.pagination=EXISTS (SELECT FROM source_progress sp
                 WHERE sp.scope=coalesce(jobs.payload->>'scope',jobs.job_id::text)||':fxembed'
-                AND sp.cursor IS NOT NULL)""").format(provider)
+                AND sp.cursor IS NOT NULL)""").format(source_admission.health_series(provider))
         # The I/O probe is fenced in route_health, but several readers can
         # win distinct jobs before the first one reaches that fence. Reserve
         # the recovering route with its real lease under the ownership lock.
@@ -212,6 +212,8 @@ def claim(db, *, lane="all", allow_recovery=True, shared_claim=False, prefer_art
             SELECT FROM active a
             WHERE a.job_type='timeline' AND a.payload->>'source'='fxembed'
               AND NOT starts_with(a.lease_owner,'pool-') AND NOT starts_with(a.lease_owner,'mirror-')
+              AND (CASE WHEN starts_with(a.lease_owner,'node_') THEN split_part(a.lease_owner,'/',1)
+                   ELSE 'official' END)=h.source
               AND a.payload->>'profileRoute'=h.route
               AND h.pagination=EXISTS (SELECT FROM source_progress sp
                   WHERE sp.scope=coalesce(a.payload->>'scope',a.job_id::text)||':fxembed'
@@ -290,7 +292,7 @@ def claim(db, *, lane="all", allow_recovery=True, shared_claim=False, prefer_art
           payload=CASE WHEN j.payload ?| ARRAY['forceNext','timerTurn'] THEN j.payload-'forceNext'-'timerTurn' ELSE j.payload END,
           lease_owner={},attempts=attempts+CASE WHEN %s AND j.job_type='timeline' THEN 0 ELSE 1 END,updated_at=now()
         FROM candidate c WHERE j.job_id=c.job_id RETURNING j.*{}""").format(
-            active, candidate, owner, returning
+            active, candidate, source_admission.lease_owner(owner) if picked != sql.SQL("") else owner, returning
         ),
         ((lane + "-" if lane in ("mirror", "pool") else "") + uuid.uuid4().hex, lane in ("mirror", "pool")),
     )
