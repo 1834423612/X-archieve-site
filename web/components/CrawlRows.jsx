@@ -500,7 +500,9 @@ function JobNotice({ job, status, earliest, canRetry }) {
               : errorText(job.error)}
           </p>
         )}
-        {job.unreadExhausted ? (
+        {job.checkpointExhausted ? (
+          <p>同一页多次请求失败，其他来源只读到已有内容。本轮已暂停，保留断点，可手动继续。</p>
+        ) : job.unreadExhausted ? (
           <p>两个来源复查后仍未读到数据，本轮已停止。已有归档保留。</p>
         ) : status === "dead_letter" && canRetry && <p>本轮自动重试已结束，可手动重试。</p>}
       </div>

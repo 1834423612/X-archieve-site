@@ -260,6 +260,15 @@ test("全局限流不覆盖手动暂停、用尽次数或等待续抓的任务",
       },
       { target: "more", state: "paused", error: "page_budget", pages: 25 },
       {
+        target: "replayed",
+        state: "paused",
+        attempts: 4,
+        pages: 25,
+        error: "http_500",
+        checkpointExhausted: true,
+        progress: "page_budget",
+      },
+      {
         target: "saved",
         state: "succeeded",
         pages: 2,
@@ -282,6 +291,8 @@ test("全局限流不覆盖手动暂停、用尽次数或等待续抓的任务",
   await expect(row("manual")).toContainText("手动暂停");
   await expect(row("manual")).toContainText("不会自动恢复");
   await expect(row("stopped")).toContainText("本轮自动重试已结束");
+  await expect(row("replayed")).toContainText("其他来源只读到已有内容");
+  await expect(row("replayed")).toContainText("保留断点，可手动继续");
   await expect(row("saved")).toContainText("已完成");
   await expect(row("saved").getByRole("button", { name: "暂停" })).toHaveCount(
     0,

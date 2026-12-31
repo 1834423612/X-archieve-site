@@ -46,7 +46,56 @@ def retry_payload(expr, *, job_id=_JOB_ID, automatic=False):
         ELSE {p} END)""").format(p=expr, job_id=job_id)
     if automatic:
         return retry
-    return sql.SQL("({}-'unreadExhausted'-'poolReprobe')").format(retry)
+    return sql.SQL("({}-'unreadExhausted'-'poolReprobe'-'checkpointExhausted')").format(retry)
+
+
+def stop_replayed_history(db):
+    """Bound a detached, failing cursor when a second walk yielded only archived rows.
+
+    Only the page reader can prove coverage. A long duplicate walk with two
+    empty pages is reason to stop spending, never proof of completion. Keep
+    the issuer's last page, the user's timer and manual retry intact.
+    """
+    return db.execute(sql.SQL("""
+        WITH stale AS (
+            SELECT jobs.job_id FROM jobs
+            JOIN source_progress p ON p.scope=(jobs.payload->>'scope')||':fxembed'
+            JOIN queue_job_sources q ON q.job_id=jobs.job_id AND q.source='pool'
+            JOIN queue_job_sources s ON s.job_id=jobs.job_id AND s.source='official'
+            WHERE jobs.state='ready' AND jobs.job_type='timeline' AND jobs.attempts>=4
+              AND jobs.parent_job_id IS NULL AND jobs.payload->>'source'='fxembed'
+              AND jobs.payload->>'scope'=jobs.dedupe_key AND NOT starts_with(jobs.dedupe_key,'enrich:')
+              AND jobs.payload->'backlog'='true'::jsonb AND jobs.payload->'pageHistory'->>-1 IS NOT NULL
+              AND jobs.last_error_code ~ '^http_5[0-9][0-9]$'
+              AND jobs.payload->'publicHandoff' @> jsonb_build_object('job',jobs.job_id,
+                    'lease',jobs.lease_token,'failed','fxembed','error',jobs.last_error_code)
+              AND public_hold_until(jobs.payload) IS NULL
+              AND NOT jobs.payload ?| ARRAY['privateUid','mark','requiresLogin','loginRequired','byHandle',
+                    'sourceRefused','publicReview','anchorPostId','coverageFollowup','mirrorIssuer',
+                    'reviewParked','cursor','forceNext','resumedCheckpoint','checkpointExhausted']
+              AND p.state IN ('page_budget','partial_scan') AND p.cursor IS NOT NULL AND p.pages>=2
+              AND p.provider='fxembed' AND p.target=jobs.payload->>'handle' AND p.mode='timeline'
+              AND p.endpoint='fxembed-v2-profile-'||q.last_route
+              AND q.last_route IN ('replies','statuses','media') AND q.last_route=jobs.payload->>'profileRoute'
+              AND jobs.payload->'pool' @> jsonb_build_object('uid',jobs.payload->>'anchorUserId',
+                    'route',q.last_route,'outcome','replayed','listing',true,'paged',true,'added',0)
+              AND NOT (jobs.payload->'pool' ?| ARRAY['next','issue','failures','standby','holdUntil','retryAt'])
+              AND jsonb_typeof(jobs.payload->'pool'->'pages')='number'
+              AND jobs.payload->'pool'->'pages' BETWEEN to_jsonb(greatest(4,p.pages)) AND to_jsonb(q.saved_pages)
+              AND q.last_ok AND q.last_status=200 AND q.failed=0 AND q.limited=0
+              AND q.requests=q.measured_pages AND q.measured_pages=q.saved_pages AND q.added=0
+              AND q.duplicate_posts>0 AND q.empty_pages>=2
+              AND q.last_at BETWEEN p.updated_at AND now()-interval '10 minutes'
+              AND s.last_at>=q.last_at AND s.last_route=q.last_route AND NOT s.last_ok AND s.failed>=4
+              AND 'http_'||s.last_status=jobs.last_error_code
+              AND {subject}
+            ORDER BY jobs.updated_at,jobs.job_id LIMIT 8 FOR UPDATE OF jobs SKIP LOCKED
+        )
+        UPDATE jobs j SET state='paused',updated_at=clock_timestamp(),
+               payload=j.payload||jsonb_build_object('checkpointExhausted',true)
+        FROM stale WHERE j.job_id=stale.job_id
+    """).format(subject=handoff.PUBLIC_SUBJECT))
+
 
 def recover_unread(db, sync_seconds):
     """Give one second look to a failed peer, then stop an unproductive head.

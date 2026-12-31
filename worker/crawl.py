@@ -775,6 +775,7 @@ def dashboard(db, args, *, private=None):
       ), details AS (
       SELECT r.job_id::text id,r.mode,r.target,r.provider,r.job_state state,j.last_error_code error,
              j.payload ? 'unreadExhausted' AS "unreadExhausted",
+             j.payload ? 'checkpointExhausted' AS "checkpointExhausted",
              j.payload->'publicReview'->'denied' AS review_denied,
              j.payload->'publicReview'->'missing' AS review_missing,
              CASE WHEN j.last_error_code='reply_scope_changed' AND j.payload ? 'replyQueue'

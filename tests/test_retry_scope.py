@@ -194,6 +194,62 @@ class RetryScope(TestCase):
                 jobs.recover_scheduled_jobs(self.db)
                 self.assertIsNone(jobs.claim(self.db, lane="pool"))
 
+    def repeated_history(self):
+        row = self.blocked()
+        self.db.execute("""UPDATE jobs SET attempts=4,max_attempts=5,payload=payload||'{
+                          "backlog":true,"listedStatuses":true,"profileRoute":"statuses","headRoute":"statuses",
+                          "pageHistory":["archived"],"pool":{"uid":"9","route":"statuses","pages":45,
+                          "paged":true,"listing":true,"outcome":"replayed","added":0}}'::jsonb""")
+        self.db.execute("UPDATE targets SET state='waiting',next_sync=now()+interval '20 minutes'")
+        self.db.execute("""INSERT INTO source_progress(scope,state,cursor,pages,provider,mode,target,endpoint,updated_at)
+                        VALUES ('head:fxembed','page_budget','same-cursor',25,'fxembed','timeline','folio',
+                                'fxembed-v2-profile-statuses',now()-interval '1 hour')""")
+        self.db.execute("""UPDATE queue_job_sources SET last_ok=true,last_status=200,failed=0,requests=47,
+                        measured_pages=47,saved_pages=47,duplicate_posts=844,empty_pages=2""")
+        self.db.execute("""INSERT INTO queue_job_sources(job_id,source,requests,failed,limited,saved_pages,
+                        added,last_at,last_route,last_status,last_ok)
+                        VALUES (%s,'official',31,5,0,0,0,now(),'statuses',500,false)""", (row["job_id"],))
+
+    def test_failed_checkpoint_and_exhausted_peer_stop_without_rearming_or_losing_progress(self):
+        self.repeated_history()
+        jobs.recover_scheduled_jobs(self.db)
+        outcome = self.db.execute("""SELECT j.state,j.attempts,j.last_error_code,p.pages,p.cursor,
+                   j.payload->'checkpointExhausted' closed,t.next_sync=now()+interval '20 minutes' untouched
+                   FROM jobs j CROSS JOIN targets t CROSS JOIN source_progress p WHERE j.dedupe_key='head'""").fetchone()
+        self.assertEqual(outcome, {"state": "paused", "attempts": 4, "last_error_code": "http_500",
+                                   "closed": True, "pages": 25, "cursor": "same-cursor", "untouched": True})
+        self.db.execute("UPDATE jobs SET attempts=5")
+        jobs.recover_scheduled_jobs(self.db)
+        manual = self.db.execute(sql.SQL("SELECT state,{} AS revised FROM jobs j WHERE dedupe_key='head'").format(
+            retry_payload(sql.SQL("j.payload")))).fetchone()
+        self.assertEqual(manual["state"], "paused")
+        self.assertNotIn("checkpointExhausted", manual["revised"])
+        self.assertEqual(manual["revised"]["pageHistory"], ["archived"])
+
+    def test_never_close_a_healthy_partial_changed_or_inflight_peer(self):
+        self.repeated_history()
+        for edit in (
+            "UPDATE jobs SET attempts=3",
+            "UPDATE jobs SET lease_token=lease_token+1",
+            "UPDATE jobs SET payload=payload||'{\"privateUid\":\"9\"}'",
+            "UPDATE jobs SET payload=jsonb_set(payload,'{pool,next}','\"issuer\"')",
+            "UPDATE source_progress SET updated_at=now()",
+            "UPDATE source_progress SET state='in_progress'",
+            "UPDATE queue_job_sources SET added=1 WHERE source='pool'",
+            "UPDATE queue_job_sources SET last_status=429 WHERE source='official'",
+            "UPDATE queue_job_sources SET empty_pages=0 WHERE source='pool'",
+            "UPDATE queue_job_sources SET last_route='replies' WHERE source='pool'",
+            "UPDATE queue_job_sources SET saved_pages=0 WHERE source='pool'",
+            "UPDATE queue_job_sources SET limited=1 WHERE source='pool'",
+            "UPDATE queue_job_sources SET duplicate_posts=0 WHERE source='pool'",
+        ):
+            with self.subTest(edit=edit), self.db.transaction(force_rollback=True):
+                self.db.execute(edit)
+                jobs.recover_scheduled_jobs(self.db)
+                row = self.db.execute("SELECT state,payload FROM jobs WHERE dedupe_key='head'").fetchone()
+                self.assertEqual(row["state"], "ready")
+                self.assertNotIn("checkpointExhausted", row["payload"])
+
     def test_do_not_touch_private_refused_recent_changed_or_saved_probes(self):
         for edit in (
             "INSERT INTO protected_authors(user_id,handle) VALUES ('9','folio')",
