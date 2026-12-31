@@ -64,25 +64,21 @@ HIDDEN = """j.payload ? 'retiredReason' OR (j.state<>'succeeded' AND (""" + TERM
 
 # Compute evidence for each bound identity once, not with a full job scan
 # per historical tab. An old check cannot satisfy an unrelated future scan.
-COVERAGE_HISTORY = """LEFT JOIN (
-    -- Materialize only the narrow keys and flags. Estimating both JSON
-    -- predicates on jobs before joining severely undercounts bound owners.
-    WITH owners AS MATERIALIZED (
-        SELECT h.job_id,h.payload->>'handle' AS handle,h.payload->>'anchorUserId' AS uid,
-            h.payload->>'source'='fxembed' AND h.payload ? 'anchorUserId' AS bound,
-            h.payload ? 'headRoute' AND h.state='succeeded'
-            AND h.payload->>'backlog' IS DISTINCT FROM 'true' AS head
-        -- Keep repeated identity tests on a single decoded document.
-        FROM (
-            SELECT job_id,state,payload #> ARRAY[]::text[] AS payload
-            FROM jobs WHERE job_type='timeline' OFFSET 0
-        ) h
+COVERAGE_CHECKS = """LEFT JOIN (
+    WITH owners AS (
+        SELECT job_id,target AS handle,uid,head
+        FROM collection_history WHERE mode='timeline' AND provider='fxembed' AND uid IS NOT NULL
+        UNION ALL
+        SELECT job_id,payload->>'handle',payload->>'anchorUserId',false
+        FROM jobs WHERE job_type='timeline' AND state<>'succeeded'
+            AND payload->>'source'='fxembed' AND payload ? 'anchorUserId'
     )
     SELECT h.handle,h.uid,max(q.last_at) AS checked,max(h.job_id) FILTER (WHERE h.head) AS latest_head
     FROM owners h LEFT JOIN queue_job_sources q ON q.job_id=h.job_id
         AND q.source IN ('pool','mirror') AND q.last_route='replies' AND q.last_ok
-    WHERE h.bound GROUP BY h.handle,h.uid
-) checks ON j.job_type='timeline' AND checks.handle=j.payload->>'handle'
+    GROUP BY h.handle,h.uid
+) checks ON """
+COVERAGE_HISTORY = COVERAGE_CHECKS + """j.job_type='timeline' AND checks.handle=j.payload->>'handle'
      AND checks.uid=j.payload->>'anchorUserId'"""
 
 _LISTING = "{p}.state IN ('media_only','posts_only')"
@@ -97,26 +93,33 @@ GAPS = f"""gaps AS MATERIALIZED (
 )"""
 
 
-def needs_coverage(progress=None):
+def needs_coverage(progress="p", *, receipt=False):
     # An exhausted tab with a bounded cross-check is still *partial* in
     # source_progress. It is no longer an actionable repair. Keep true
     # continuation checkpoints, including historical partial_scan cursors.
-    if progress:
+    if receipt:
+        # Join gaps first. Read a full job only for the handful of identities
+        # that still need a suspension or remote-availability check.
+        listing, ended, partial = "g.listing", "g.ended", "true"
+        followup, reviewed, backlog = "h.followup", "h.reviewed", "h.independent"
+        key, created = "h.job_id", "h.created_at"
+        suspended = f"EXISTS (SELECT FROM jobs j WHERE j.job_id=h.job_id AND ({SUSPENDED}))"
+        terminal = f"EXISTS (SELECT FROM jobs j WHERE j.job_id=h.job_id AND ({TERMINAL}))"
+    else:
         listing = _LISTING.format(p=progress)
         ended = f"{progress}.cursor IS NULL"
         partial = _PARTIAL.format(p=progress)
-    else:
-        listing = "t.scope IN (SELECT scope FROM gaps WHERE listing)"
-        ended = "t.scope IN (SELECT scope FROM gaps WHERE ended)"
-        partial = "t.scope IN (SELECT scope FROM gaps)"
-    return f"""NOT j.payload ? 'coverageFollowup' AND CASE
+        followup, reviewed = "j.payload ? 'coverageFollowup'", "j.payload ? 'coverageReview'"
+        backlog = "coalesce(j.payload->>'backlog'='true',false)"
+        key, created = "j.job_id", "j.created_at"
+        suspended, terminal = SUSPENDED, TERMINAL
+    return f"""NOT ({followup}) AND CASE
         WHEN {listing} THEN
-            NOT j.payload ? 'coverageReview'
-            AND (checks.checked IS NULL OR checks.checked<j.created_at-interval '10 minutes')
-            AND NOT (coalesce(j.payload->>'backlog'='true',false) AND {ended}
-                AND coalesce(checks.latest_head>j.job_id,false))
-            AND NOT ({SUSPENDED})
-        WHEN {partial} THEN NOT ({TERMINAL})
+            NOT ({reviewed})
+            AND (checks.checked IS NULL OR checks.checked<{created}-interval '10 minutes')
+            AND NOT ({backlog} AND {ended} AND coalesce(checks.latest_head>{key},false))
+            AND NOT ({suspended})
+        WHEN {partial} THEN NOT ({terminal})
         ELSE false END"""
 
 

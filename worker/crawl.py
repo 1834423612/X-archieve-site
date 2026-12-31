@@ -94,6 +94,13 @@ def parse_item(value):
     raise ValueError("请使用有效的 X 帖子链接、主页链接或 @用户名。")
 
 
+def status_hint(value):
+    """Display hint from an already parsed status URL. Never used to bind an ID."""
+    url = urlsplit(value.strip() if "://" in value else "https://" + value.strip())
+    first = url.path.split("/")[1].lower()
+    return first if first not in RESERVED else None
+
+
 def parse_batch(text):
     if not isinstance(text, str) or not text.strip() or len(text) > 102400:
         raise ValueError("请输入帖子链接或账号，每行一项。")
@@ -598,13 +605,13 @@ def dashboard(db, args, *, private=None):
         "first": 0, "fresh": 0, "continuing": 0, "otherQueued": 0, "queuedCooling": 0, "retryCooling": 0, "retryScheduled": 0,
         "retryDue": 0, "queuedDue": 0, "history": 0, "replies": 0, "accounts": 0, "timelines": 0,
     }
-    # Scan jobs directly. Joining collection_tasks (a view of jobs) back to
-    # jobs caused a second heap lookup per archived task. Retain narrow keys
-    # for eligibility and paging, and read the full view only for listed IDs.
+    # Classify only open tasks and potential gaps. Successful receipts are
+    # compact, ordered independently and never expand JSON until displayed.
+    include_history = selected in ("done", "all")
     advanced = """(coalesce(p.pages,0)>0 OR p.cursor IS NOT NULL
         OR coalesce(j.payload->'pool' ?| ARRAY['pages','profile'],false)
         OR coalesce(j.payload->'mirror'->>'state' IN ('profile','supplement'),false))"""
-    visible = "WITH " + pending.GAPS + """, classified AS MATERIALIZED (
+    visible = "WITH " + pending.GAPS + """, open_jobs AS MATERIALIZED (
         SELECT j.job_id,j.updated_at,j.state AS job_state,t.provider,t.mode,t.target,
             CASE WHEN j.state='ready' THEN t.scope END AS scope,
             gate.preferred,
@@ -619,8 +626,7 @@ def dashboard(db, args, *, private=None):
                 THEN 'fxembed_mirror' ELSE t.provider END AS active_provider,
             (j.state='ready' AND NOT gate.preferred AND j.last_error_code IS NOT NULL AND j.attempts>0
                 AND j.last_error_code NOT IN ('page_budget','route_cooling')) AS retry,
-            CASE WHEN j.state='succeeded' AND (""" + pending.needs_coverage() + """)
-                 THEN 'partial' ELSE j.state END AS bucket,
+            j.state AS bucket,
             coalesce(j.payload->>'backlog'='true',false) OR t.mode='window' AS independent
         -- Long pagination histories live out of line. Extract the document
         -- once per task before applying the many visibility predicates.
@@ -629,13 +635,13 @@ def dashboard(db, args, *, private=None):
             SELECT job_id,job_type,state,priority,attempts,lease_owner,updated_at,created_at,last_error_code,
                    payload #> ARRAY[]::text[] AS payload
             FROM jobs
-            WHERE job_type IN ('timeline','window','status') AND last_error_code IS DISTINCT FROM 'merged_sweep'
+            WHERE state<>'succeeded' AND job_type IN ('timeline','window','status')
+                AND last_error_code IS DISTINCT FROM 'merged_sweep'
             OFFSET 0
         ) j
         CROSS JOIN LATERAL (SELECT j.job_type AS mode,j.payload->>'source' AS provider,
             coalesce(j.payload->>'handle',j.payload->>'id') AS target,
             coalesce(j.payload->>'scope',j.job_id::text)||':'||(j.payload->>'source') AS scope) t
-        """ + pending.COVERAGE_HISTORY + """
         CROSS JOIN LATERAL (SELECT coalesce(%s AND j.state='ready' AND t.provider='fxembed'
             AND j.payload->'pool' ? 'next'
             AND ((t.mode='timeline' AND j.payload->'pool'->>'route'=coalesce(j.payload->>'profileRoute',
@@ -652,11 +658,34 @@ def dashboard(db, args, *, private=None):
           AND NOT j.job_id=ANY(%s::bigint[])
           AND NOT (t.mode='timeline' AND lower(t.target)=ANY(%s::text[]))
           AND NOT (t.mode='status' AND EXISTS (SELECT FROM exclusions e WHERE e.post_id=t.target))
+    ), completed AS NOT MATERIALIZED (
+        SELECT t.* FROM collection_history t
+        WHERE t.listed AND NOT t.job_id=ANY(%s::bigint[])
+          AND NOT (t.mode='timeline' AND lower(t.target)=ANY(%s::text[]))
+          AND NOT (t.mode='status' AND EXISTS (SELECT FROM exclusions e WHERE e.post_id=t.target))
+    ), incomplete AS MATERIALIZED (
+        SELECT h.job_id,h.updated_at,h.provider,h.mode,h.target,h.independent
+        FROM completed h JOIN gaps g ON g.scope=h.scope
+        """ + pending.COVERAGE_CHECKS + """ h.mode='timeline' AND checks.handle=h.target AND checks.uid=h.uid
+        WHERE """ + pending.needs_coverage(receipt=True) + """
     ), visible AS MATERIALIZED (
-        SELECT * FROM classified
-        WHERE bucket<>'partial' OR independent OR job_id IN (
-            SELECT max(job_id) FROM classified WHERE NOT independent GROUP BY provider,mode,target
+        SELECT * FROM open_jobs
+        UNION ALL
+        SELECT i.job_id,i.updated_at,'succeeded',i.provider,i.mode,i.target,
+               NULL,false,false,i.provider,false,'partial',i.independent
+        FROM incomplete i WHERE i.independent OR i.job_id IN (
+            SELECT max(n.job_id) FROM (
+                SELECT job_id,provider,mode,target FROM completed WHERE NOT independent
+                UNION ALL
+                SELECT job_id,provider,mode,target FROM open_jobs WHERE NOT independent
+            ) n WHERE (n.provider,n.mode,n.target) IN (
+                SELECT provider,mode,target FROM incomplete WHERE NOT independent
+            ) GROUP BY n.provider,n.mode,n.target
         )
+    ), history AS NOT MATERIALIZED (
+        SELECT * FROM completed WHERE job_id NOT IN (SELECT job_id FROM incomplete)
+    ), history_size AS MATERIALIZED (
+        SELECT count(*) AS n FROM history
     )"""
     # Keep the global schedule and the rows on this page consistent with claim().
     cooldowns = """
@@ -664,7 +693,7 @@ def dashboard(db, args, *, private=None):
       LEFT JOIN timeline_health h ON h.source='official' AND h.retry_at>now()
           AND h.route=j.payload->>'profileRoute' AND h.pagination=(p.cursor IS NOT NULL)
           AND r.active_provider='fxembed' AND r.mode='timeline' AND r.job_state='ready'"""
-    hidden = (FIRST_CAPTURE, mirror_enabled, pool_enabled, *hidden)
+    hidden = (FIRST_CAPTURE, mirror_enabled, pool_enabled, *hidden, *hidden)
     # Only consult the claim predicates during an official cooldown. Share
     # the result across totals and rows, counting each eligible job just once.
     choices = "NULL::text[]"
@@ -687,12 +716,14 @@ def dashboard(db, args, *, private=None):
     jobs = db.execute(
         visible
         + f""", summary AS (
-        SELECT bucket AS job_state,false AS retry,count(*) n,NULL AS next_at,
+        SELECT bucket AS job_state,false AS retry,count(*) n,NULL::timestamptz AS next_at,
                count(*) FILTER (WHERE active_provider='fxembed') AS official,
                count(*) FILTER (WHERE active_provider='fxembed_mirror') AS mirror,
                count(*) FILTER (WHERE active_provider='fxembed_pool') AS pool,
                count(*) FILTER (WHERE first_capture) AS first_count,0 AS advanced,0 AS cooling,0 AS due,0 AS history,0 AS replies,0 AS accounts,0 AS timelines
         FROM visible WHERE job_state<>'ready' GROUP BY bucket
+        UNION ALL
+        SELECT 'succeeded',false,n,NULL,0,0,0,0,0,0,0,0,0,0,0 FROM history_size
         UNION ALL
         SELECT r.job_state,r.retry,count(*) n,min({run_after}) AS next_at,0,0,0,
                count(*) FILTER (WHERE r.first_capture),
@@ -710,16 +741,29 @@ def dashboard(db, args, *, private=None):
         SELECT job_id,updated_at FROM visible
         WHERE (%s OR bucket=ANY(%s) OR (%s AND retry) OR (%s AND job_state='leased')
                OR (%s AND job_state='ready' AND NOT retry) OR (%s AND first_capture))
-      ), recent AS (
-        SELECT job_id FROM matching ORDER BY updated_at DESC,job_id DESC LIMIT %s
-        OFFSET (SELECT least(%s,greatest(count(*)-1,0)/%s*%s) FROM matching)
+      ), recent AS MATERIALIZED (
+        SELECT job_id FROM (
+            SELECT job_id,updated_at FROM matching
+            UNION ALL
+            SELECT job_id,updated_at FROM history WHERE %s
+        ) items ORDER BY updated_at DESC,job_id DESC LIMIT %s
+        OFFSET (SELECT least(%s,greatest((SELECT count(*) FROM matching)
+                       + CASE WHEN %s THEN n ELSE 0 END - 1,0)/%s*%s) FROM history_size)
       ), current_work AS (
         SELECT DISTINCT ON (active_provider) job_id FROM visible
         WHERE job_state='leased' AND active_provider IN ('fxembed','fxembed_pool','fxembed_mirror')
         ORDER BY active_provider,updated_at DESC,job_id DESC
+      ), page_keys AS MATERIALIZED (
+        SELECT job_id FROM recent UNION SELECT unnest(%s::bigint[]) UNION SELECT job_id FROM current_work
       ), listed AS MATERIALIZED (
-        SELECT v.*,recent.job_id IS NOT NULL AS on_page FROM visible v LEFT JOIN recent USING(job_id)
-        WHERE recent.job_id IS NOT NULL OR v.job_id=ANY(%s::bigint[]) OR v.job_id IN (SELECT job_id FROM current_work)
+        SELECT v.*,recent.job_id IS NOT NULL AS on_page
+        FROM (
+            SELECT v.* FROM page_keys k JOIN visible v USING(job_id)
+            UNION ALL
+            SELECT h.job_id,h.updated_at,'succeeded',h.provider,h.mode,h.target,
+                   NULL,false,false,h.provider,false,'succeeded',h.independent
+            FROM page_keys k JOIN history h USING(job_id)
+        ) v LEFT JOIN recent USING(job_id)
         -- Tell the planner the bound before joining profiles, posts and progress.
         -- At most one page, every watched ID and one row per public source.
         LIMIT %s
@@ -796,8 +840,10 @@ def dashboard(db, args, *, private=None):
             selected == "running",
             selected == "queued",
             selected == "first",
+            include_history,
             PAGE_SIZE,
             (int(page) - 1) * PAGE_SIZE,
+            include_history,
             PAGE_SIZE,
             PAGE_SIZE,
             watch,

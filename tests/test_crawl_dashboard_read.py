@@ -25,7 +25,7 @@ class DashboardReadTests(TestCase):
         self.assertEqual([j["id"] for j in result["watched"]], [watch])
         queries = [str(call.args[0]) for call in observed.execute.call_args_list]
         # Every classification evaluates the shared visibility predicate.
-        self.assertEqual(sum("merged_sweep" in q and "coverageFollowup" in q for q in queries), 1)
+        self.assertEqual(sum("merged_sweep" in q and "h.followup" in q for q in queries), 1)
         for query in queries:
             self.assertNotRegex(query.upper(), r"FOR (?:NO KEY )?UPDATE|PG_ADVISORY")
             # A per-job lookup in the full progress table used to run even
@@ -126,3 +126,57 @@ class DashboardReadTests(TestCase):
                    WHERE pid=pg_backend_pid() AND relation='jobs'::regclass"""
             ).fetchall()
             self.assertEqual({row["mode"] for row in locks}, {"AccessShareLock"})
+
+
+    def test_compact_receipts_follow_reopen_retirement_and_private_visibility(self):
+        db = connect()
+        self.addCleanup(db.close)
+        self.addCleanup(db.rollback)
+        for key in range(1, 76):
+            queue(db, "status", str(key), {"source": "fxembed", "id": str(key)})
+        queue(db, "timeline", "hidden", {"source": "fxembed", "handle": "hidden"})
+        queue(db, "download", "outside", {"variant": 1})
+        db.execute("""UPDATE jobs SET state='succeeded',updated_at=now()-interval '180 days'""")
+        oldest = db.execute("SELECT job_id FROM jobs WHERE dedupe_key='1'").fetchone()["job_id"]
+        db.execute("UPDATE jobs SET state='ready' WHERE dedupe_key='3'")
+        db.execute("""UPDATE jobs SET payload=payload||'{"retiredReason":"remote_post"}'
+                      WHERE dedupe_key='4'""")
+        db.execute("UPDATE jobs SET last_error_code='merged_sweep' WHERE dedupe_key='5'")
+        db.execute("DELETE FROM jobs WHERE dedupe_key='6'")
+        db.execute("""UPDATE jobs SET payload=jsonb_set(payload,'{id}','"112"') WHERE dedupe_key='75'""")
+        rows = db.execute("SELECT job_id,target FROM collection_history WHERE listed").fetchall()
+        self.assertEqual(len(rows), 72)
+        self.assertIn("112", {r["target"] for r in rows})
+        private = [{"kind": "timeline", "target": "Hidden", "id": "9999999"}]
+        result = crawl.dashboard(db, {"filter": "done", "page": "99", "watch": str(oldest)}, private=private)
+        self.assertEqual((result["page"], result["pages"], result["counts"]["done"]), (3, 3, 71))
+        self.assertEqual([r["target"] for r in result["jobs"]], [*map(str, range(15, 6, -1)), "2", "1"])
+        self.assertEqual(result["watched"], [])  # Already on this page.
+        db.execute("UPDATE jobs SET state='succeeded',updated_at=now() WHERE dedupe_key='3'")
+        result = crawl.dashboard(db, {"watch": str(oldest)}, private=private)
+        self.assertEqual(result["jobs"][0]["target"], "3")
+        self.assertEqual(result["counts"]["all"], 72)
+        self.assertEqual([r["target"] for r in result["watched"]], ["1"])
+
+    def test_older_gaps_stay_actionable_only_for_independent_walks(self):
+        db = connect()
+        self.addCleanup(db.close)
+        self.addCleanup(db.rollback)
+        for i in range(4):
+            queue(db, "timeline", "walk-" + str(i), {
+                "handle": "folio", "source": "fxembed", "scope": str(i),
+                "backlog": i == 1, "anchorUserId": "42",
+            })
+            if i < 3:
+                db.execute("""INSERT INTO source_progress(scope,state) VALUES (%s,'partial_scan')""",
+                           (str(i) + ":fxembed",))
+        db.execute("""UPDATE jobs SET state='succeeded' WHERE job_type='timeline'""")
+        result = crawl.dashboard(db, {}, private=[])
+        self.assertEqual(result["counts"], {"active": 0, "done": 1, "partial": 1, "paused": 0, "all": 2})
+        db.execute("UPDATE jobs SET state='ready' WHERE dedupe_key='walk-3'")
+        result = crawl.dashboard(db, {}, private=[])
+        self.assertEqual(result["counts"], {"active": 1, "done": 0, "partial": 1, "paused": 0, "all": 2})
+        db.execute("DELETE FROM jobs WHERE dedupe_key='walk-3'")
+        result = crawl.dashboard(db, {"filter": "partial"}, private=[])
+        self.assertEqual(result["counts"]["partial"], 2)
+        self.assertTrue(all(row["needsCoverage"] for row in result["jobs"]))
