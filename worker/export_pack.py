@@ -347,7 +347,7 @@ def _send(s3, edge, ticket, layout, path, bucket, key, account_id, validate_leas
                 s3.delete_object(Bucket=bucket, Key=piece)
 
 
-def assemble(eid, path, account_id, refs, validate_lease):
+def assemble(eid, path, account_id, refs, validate_lease, *, reserve=None):
     bucket = os.getenv("R2_BUCKET")
     if (
         not bucket
@@ -358,7 +358,7 @@ def assemble(eid, path, account_id, refs, validate_lease):
     key = f"{export_storage.PREFIX}{UUID(str(eid))}/{uuid4().hex}.zip"
     layout = plan(bucket, path, refs)
     validate_lease()
-    ticket = export_budget.reserve(layout.usage)
+    ticket = (reserve or export_budget.reserve)(layout.usage)
     try:
         with (
             edge_media.Client() as edge,

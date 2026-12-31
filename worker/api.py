@@ -787,10 +787,12 @@ def promote_jobs():
 
 @app.post("/api/jobs/<int:jid>/retry")
 def retry(jid):
+    data = request.get_json(silent=True)
+    confirmed = isinstance(data, dict) and data.keys() == {"confirm"} and data["confirm"] is True
     with connect() as db:
         guard(db)
-        if not prepare_export_retry(db, jid):
-            abort(409)
+        if not prepare_export_retry(db, jid, confirmed=confirmed):
+            return jsonify(error="请在离线包页面重新选择作者并确认生成。"), 409
         if not crawl.retry_job(db, jid):
             return jsonify(error="无法重试，请检查任务状态和排除记录。"), 409
         return {"queued": str(jid)}

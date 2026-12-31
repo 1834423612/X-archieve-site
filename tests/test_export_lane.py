@@ -120,6 +120,111 @@ class ExportLaneTests(unittest.TestCase):
             "succeeded",
         )
 
+    def test_cloud_interruption_cannot_repeat_a_committed_reservation(self):
+        self.run_cloud_job("interrupt")
+
+    def test_cloud_success_publishes_membership_after_the_reservation_commit(self):
+        self.run_cloud_job("success")
+
+    def test_cloud_exclusion_after_last_probe_revokes_package_on_publication(self):
+        self.run_cloud_job("excluded")
+
+    def run_cloud_job(self, outcome):
+        import zipfile
+
+        from test_edge_media import CONFIG
+
+        from worker import export_budget
+
+        # Use the actual queue and lease. Keep the committed test ledger and
+        # export metadata private to this connection.
+        for table in ("reading_exports", "reading_export_usage", "reading_export_posts", "reading_export_deletions"):
+            self.db.execute(f"CREATE TEMP TABLE {table} (LIKE xarchive.{table} INCLUDING ALL)")
+        self.enqueue("reading_export")
+        job = jobs.claim(self.db, lane="export")
+        eid = job["payload"]["exportId"]
+        self.db.execute("INSERT INTO reading_exports(export_id,account_id,job_id) VALUES (%s,'999',%s)",
+                        (eid, job["job_id"]))
+
+        def remove_job():
+            self.db.rollback()
+            self.db.execute("DELETE FROM jobs WHERE job_id=%s AND dedupe_key=%s",(job["job_id"],eid))
+            self.db.commit()
+
+        self.addCleanup(remove_job)
+        self.db.commit()
+
+        def build(db,destination,account,*,record_member,media_plan):
+            record_member("37")
+            with zipfile.ZipFile(destination,"w") as z:
+                z.writestr("test","test")
+            sha="9"*64
+            media_plan[f"objects/{sha}.jpg"] = {
+                "backend":"r2","storage_name":CONFIG["R2_BUCKET"],"object_sha256":sha,
+                "location_key":f"objects/99/{sha}/" + uuid4().hex,"size_bytes":65536,
+                "provider_etag":None,
+            }
+            return {"events":1,"missingAttachments":0}
+
+        def send(*args):
+            self.assertEqual(self.db.info.transaction_status.name,"IDLE")
+            args[-1]()  # a periodic lease validation must also end its transaction
+            self.assertEqual(self.db.info.transaction_status.name,"IDLE")
+            with connect() as observer:
+                row=observer.execute("SELECT payload ? 'exportReserved' mark FROM jobs WHERE job_id=%s",
+                                     (job["job_id"],)).fetchone()
+                self.assertTrue(row["mark"])
+                self.assertTrue(observer.execute(
+                    "SELECT pg_try_advisory_xact_lock(hashtextextended('reading-file:'||%s,0)) free", (eid,)
+                ).fetchone()["free"])
+            if outcome == "interrupt":
+                raise jobs.LostLease()
+            if outcome == "excluded":
+                self.db.execute("INSERT INTO reading_export_deletions VALUES ('37',nextval('reading_export_epoch'))")
+                self.db.commit()
+            return args[5], args[6], 66000
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.dict("os.environ",{**CONFIG,"ARCHIVE_EXPORT_DIR":tmp,"ARCHIVE_EXPORT_MODE":"worker"}),
+            patch("worker.export_jobs.export_reader",side_effect=build) as write,
+            patch("worker.export_pack.bucket_client"),
+            patch("worker.export_pack.edge_media.Client"),
+            patch("worker.export_pack._send", side_effect=send) as transfer,
+        ):
+            if outcome != "interrupt":
+                jobs.process(self.db, job)
+                self.db.commit()
+                row = self.db.execute(
+                    """SELECT j.state,e.events,e.r2_bucket,e.size_bytes,e.expires_at>now() valid,
+                              e.revoked_at IS NOT NULL revoked, p.post_id, j.payload ? 'exportReserved' reserved
+                         FROM reading_exports e JOIN jobs j USING(job_id) JOIN reading_export_posts p USING(export_id)
+                        WHERE e.export_id=%s""", (eid,)
+                ).fetchone()
+                self.assertEqual(row, {"state": "succeeded", "events": 1, "r2_bucket": CONFIG["R2_BUCKET"],
+                                       "size_bytes": 66000, "valid": True, "revoked": outcome == "excluded",
+                                       "post_id": "37", "reserved": True})
+                self.assertEqual(export_budget.report(self.db)["dayCalls"]["used"], 1)
+                self.assertFalse(export_jobs.directory(eid).exists())
+                self.assertIsNone(self.db.execute("SELECT to_regclass('pg_temp.reading_members') tmp").fetchone()["tmp"])
+                transfer.assert_called_once()
+                write.assert_called_once()
+                return
+            with self.assertRaises(jobs.LostLease):
+                jobs.process(self.db,job)
+            self.db.rollback()
+            self.db.execute("UPDATE jobs SET lease_until=clock_timestamp()-interval '1 minute' WHERE job_id=%s",(job["job_id"],))
+            retry=jobs.claim(self.db,lane="export")
+            self.assertEqual(retry["job_id"],job["job_id"])
+            with self.assertRaisesRegex(export_budget.PackError,"export_interrupted") as failure:
+                jobs.process(self.db,retry)
+            jobs.handle_failure(self.db,retry,failure.exception)
+            self.assertEqual(self.db.execute("SELECT state FROM jobs WHERE job_id=%s",(job['job_id'],)).fetchone()["state"],"paused")
+            self.assertEqual(export_budget.report(self.db)["dayCalls"]["used"],1)
+            self.assertFalse(export_jobs.prepare_export_retry(self.db, job["job_id"], confirmed=True))
+            transfer.assert_called_once()
+            write.assert_called_once()
+
     def test_new_zip_wakes_export_lane_only_after_transaction_commit(self):
         wake = threading.Event()
         self.db.execute("INSERT INTO users(user_id) VALUES ('999')")

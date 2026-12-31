@@ -71,8 +71,22 @@ class ExportR2Test(unittest.TestCase):
         self.assertFalse(self.client_r2.method_calls)
         self.assertFalse((self.folder/self.eid).exists())
 
+    def test_exhausted_cloud_budget_stops_before_building_even_the_local_manifest(self):
+        from worker.export_budget import PackError
+
+        with (
+            patch.dict(os.environ, ARCHIVE_EXPORT_MODE="worker", ARCHIVE_EXPORT_MONTH_BYTES="0"),
+            patch("worker.export_jobs.export_reader") as reader,
+            patch("worker.export_pack.assemble") as remote,
+        ):
+            with self.assertRaisesRegex(PackError, "export_month_bytes"):
+                self.build()
+            reader.assert_not_called()
+            remote.assert_not_called()
+            self.assertFalse(self.client_r2.method_calls)
+
     def test_r2_defaults_to_remote_only_and_keeps_existing_download_contract(self):
-        def assemble(eid,path,account_id,refs,validate_lease):
+        def assemble(eid,path,account_id,refs,validate_lease,*,reserve):
             self.assertEqual(str(eid),self.eid)
             self.assertTrue(path.name.endswith(".tmp"))
             self.assertEqual(account_id,"999")

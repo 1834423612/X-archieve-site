@@ -8,10 +8,10 @@ import time
 from pathlib import Path
 from uuid import UUID, uuid4
 
-from flask import Blueprint, abort, request, send_file
+from flask import Blueprint, abort, g, request, send_file
 from psycopg.types.json import Jsonb
 
-from . import export_access, export_pack, export_storage
+from . import export_access, export_budget, export_pack, export_storage
 from .database import ROOT, connect
 from .export_budget import PackError
 from .ingest import LOCK, guard
@@ -152,6 +152,20 @@ def latest_export(uid):
         return {"export": summary(latest) if latest else None}
 
 
+def _cloud_mode():
+    return os.getenv("ARCHIVE_STORAGE") == "r2" and os.getenv("ARCHIVE_EXPORT_MODE","worker") == "worker"
+
+
+@exports.get("/api/exports/usage")
+def export_usage():
+    if not g.site_user or g.site_user["role"] != "admin":
+        abort(403)
+    if not _cloud_mode():
+        abort(404)
+    with connect() as db:
+        return export_budget.report(db)
+
+
 @exports.get("/api/exports")
 def export_list():
     group = request.args.get("group", "all")
@@ -184,6 +198,7 @@ def export_list():
             (owner, cursor, cursor, owner, group == "all", group == "active", limit + 1),
         ).fetchall()
     return {
+        **({"cloudUsage": True} if g.site_user and g.site_user["role"] == "admin" and _cloud_mode() else {}),
         "exports": [
             {
                 **summary(row),
@@ -243,6 +258,32 @@ def export_file(eid):
     return export_storage.download(row)
 
 
+def _cloud_package(db, job, row, path, plan, validate_lease):
+    # The job marker protects the unique upload while the transaction-scoped
+    # file lock is released. Only the lease owner can publish the finished ZIP.
+    transferring = False
+    eid = row["export_id"]
+
+    def begin(usage):
+        nonlocal transferring
+        ticket = export_budget.reserve_job(db, job, usage)
+        transferring = True
+        return ticket
+
+    def check():
+        validate_lease()
+        if transferring:
+            live = db.execute(
+                """SELECT FROM reading_exports WHERE export_id=%s
+                     AND revoked_at IS NULL AND cleaned_at IS NULL AND expires_at IS NULL""", (eid,)
+            ).fetchone()
+            db.commit()
+            if live is None:
+                raise PackError("export_interrupted")
+
+    return export_pack.assemble(eid, path, row["account_id"], plan, check, reserve=begin)
+
+
 def build_export(db, job, validate_lease):
     eid = UUID(job["payload"]["exportId"])
     db.execute("SELECT pg_advisory_xact_lock(hashtextextended('reading-file:'||%s,0))", (str(eid),))
@@ -253,6 +294,8 @@ def build_export(db, job, validate_lease):
         raise ValueError("Missing reading export")
     if row["revoked_at"] or row["expired"]:
         return
+    if job["payload"].get("exportReserved"):
+        raise PackError("export_interrupted")
     # Synchronize the epoch boundary with commits from writers that already
     # have an exclusion in flight. Release the session lock before copying any bytes.
     db.execute("SELECT pg_advisory_lock_shared(%s)", (LOCK,))
@@ -282,8 +325,25 @@ def build_export(db, job, validate_lease):
                     db.execute("UPDATE reading_exports SET revoked_at=now() WHERE export_id=%s", (eid,))
                     clean_files(eid)
                     return
+                if plan is not None:
+                    export_budget.preflight(db)
                 manifest = export_reader(db, path, row["account_id"], record_member=record_member,
                                          media_plan=plan)
+            size = path.stat().st_size
+            bucket = key = None
+            lifetime = ttl()
+            if backend == "r2":
+                lifetime = min(lifetime, export_storage.DAY)
+                if plan is not None:
+                    bucket, key, size = _cloud_package(db, job, row, path, plan, validate_lease)
+                else:
+                    bucket, key = export_storage.upload(eid, path, row["account_id"])
+                clean_files(eid)
+                validate_lease()
+            elif backend != "local":
+                raise ValueError("Unsupported export storage backend")
+            # Hold only the local membership spool during remote assembly.
+            # Create the temporary SQL table in the publishing transaction.
             members.seek(0)
             db.execute(
                 "CREATE TEMP TABLE IF NOT EXISTS reading_members (post_id text NOT NULL) ON COMMIT DROP"
@@ -292,19 +352,6 @@ def build_export(db, job, validate_lease):
             with db.cursor().copy("COPY pg_temp.reading_members(post_id) FROM STDIN") as copy:
                 while chunk := members.read(CHUNK):
                     copy.write(chunk)
-        size = path.stat().st_size
-        bucket = key = None
-        lifetime = ttl()
-        if backend == "r2":
-            lifetime = min(lifetime, export_storage.DAY)
-            if plan is not None:
-                bucket, key, size = export_pack.assemble(eid, path, row["account_id"], plan, validate_lease)
-            else:
-                bucket, key = export_storage.upload(eid, path, row["account_id"])
-            clean_files(eid)
-            validate_lease()
-        elif backend != "local":
-            raise ValueError("Unsupported export storage backend")
         guard(db)
         db.execute(
             """INSERT INTO reading_export_posts(export_id,post_id) SELECT DISTINCT %s,post_id
@@ -334,12 +381,17 @@ def build_export(db, job, validate_lease):
         raise
 
 
-def prepare_export_retry(db, jid):
+def prepare_export_retry(db, jid, *, confirmed=False):
     row = db.execute(
-        "SELECT account_id,export_id,owner_id FROM reading_exports WHERE job_id=%s", (jid,)
+        """SELECT account_id,export_id,owner_id,j.payload ? 'exportReserved' reserved
+             FROM reading_exports JOIN jobs j USING(job_id) WHERE job_id=%s""", (jid,)
     ).fetchone()
     if not row:
         return True
+    # Old clients could bypass the picker via the generic retry endpoint.
+    # Member-owned copies must always be requested in the member's scope.
+    if not confirmed or row["owner_id"] is not None or row["reserved"]:
+        return False  # A fresh confirmation creates a new export and reservation.
     lock_account(db, row["account_id"])
     latest = db.execute(
         DETAIL + """ WHERE e.account_id=%s AND e.owner_id IS NOT DISTINCT FROM %s::bigint

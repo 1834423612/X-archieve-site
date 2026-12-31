@@ -18,6 +18,7 @@ export const labels = {
   failed: "离线包生成失败",
 };
 const reasons = {
+  export_interrupted: "上次云端打包已中断，未重复请求。如需重建，请重新勾选并确认。",
   export_daily_calls: "当日打包请求额度不足，每天北京时间 8 点重置。",
   export_month_calls: "本月打包请求额度不足，请下月再试。",
   export_month_bytes: "本月打包容量不足，单包也不能超过月度上限。",

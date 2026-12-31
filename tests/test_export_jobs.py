@@ -22,6 +22,30 @@ class ExportJobTest(unittest.TestCase):
         substitution.start()
         self.addCleanup(substitution.stop)
 
+    def test_budget_is_read_on_demand_only_by_a_signed_in_cloud_admin(self):
+        url = "/api/exports/usage"
+        with (patch.dict("os.environ", ARCHIVE_REQUIRE_LOGIN="1", ARCHIVE_STORAGE="r2",
+                         ARCHIVE_EXPORT_MODE="worker", ARCHIVE_EXPORT_DAY_CALLS="360"),
+              patch("worker.site_auth.current_user") as who):
+            who.return_value = {"role":"user","id":2,"canExport":True}
+            self.assertEqual(self.client.get(url).status_code, 403)
+            self.assertNotIn("cloudUsage", self.client.get("/api/exports").json)
+            who.return_value = {"role":"admin","id":1}
+            with patch("worker.export_budget.report", side_effect=AssertionError("eager read")):
+                self.assertTrue(self.client.get("/api/exports").json["cloudUsage"])
+            self.db.execute("DELETE FROM reading_export_usage")
+            self.db.execute("""INSERT INTO reading_export_usage
+                SELECT (clock_timestamp() AT TIME ZONE 'UTC')::date, 1234, 3, 27, 23""")
+            data = self.client.get(url).json
+            self.assertEqual(data["dayCalls"], {"used":3,"limit":360})
+            self.assertEqual(data["monthBytes"], {"used":1234,"limit":10*1024**3})
+            self.assertEqual(data["monthReads"]["used"], 23)
+            self.assertEqual(data["monthWrites"]["used"], 27)
+            self.assertEqual(data["monthCalls"]["used"], 3)
+            with patch.dict("os.environ", ARCHIVE_EXPORT_MODE="server"):
+                self.assertEqual(self.client.get(url).status_code,404)
+                self.assertNotIn("cloudUsage", self.client.get("/api/exports").json)
+
     def test_explicit_authorization_is_required_and_batch_is_atomic(self):
         for data in ({}, {"confirm": False}, {"confirm": 1}, {"confirm": "true"}, {"confirm": True, "any": 1}):
             self.assertEqual(self.client.post("/api/accounts/999/exports", json=data).status_code, 400)
@@ -218,9 +242,12 @@ class ExportJobTest(unittest.TestCase):
                 ).fetchone()["cleaned_at"]
 
             self.assertIsNotNone(cleaned())
-            self.assertEqual(
-                self.client.post(f"/api/jobs/{job['job_id']}/retry", json={}).status_code, 200
-            )
+            retry = f"/api/jobs/{job['job_id']}/retry"
+            for payload in ({}, {"confirm": 1}, {"confirm": False}, {"confirm": "yes"}):
+                self.assertEqual(self.client.post(retry, json=payload).status_code, 409)
+                self.assertIsNotNone(cleaned())
+                self.assertIsNone(claim(self.db, lane="export"))
+            self.assertEqual(self.client.post(retry, json={"confirm": True}).status_code, 200)
             self.assertIsNone(cleaned())
             process(self.db, claim(self.db))
             self.assertEqual(self.client.get(path).json["export"]["state"], "succeeded")
