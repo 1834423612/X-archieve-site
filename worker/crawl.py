@@ -675,7 +675,10 @@ def dashboard(db, args, *, private=None):
                NULL,false,false,i.provider,false,'partial',i.independent
         FROM incomplete i WHERE i.independent OR i.job_id IN (
             SELECT max(n.job_id) FROM (
+                -- A candidate already appears in its own group, so an older
+                -- receipt cannot win. With no candidates the scan is empty.
                 SELECT job_id,provider,mode,target FROM completed WHERE NOT independent
+                  AND job_id >= (SELECT min(job_id) FROM incomplete WHERE NOT independent)
                 UNION ALL
                 SELECT job_id,provider,mode,target FROM open_jobs WHERE NOT independent
             ) n WHERE (n.provider,n.mode,n.target) IN (
@@ -685,7 +688,9 @@ def dashboard(db, args, *, private=None):
     ), history AS NOT MATERIALIZED (
         SELECT * FROM completed WHERE job_id NOT IN (SELECT job_id FROM incomplete)
     ), history_size AS MATERIALIZED (
-        SELECT count(*) AS n FROM history
+        -- A scope is unique in source_progress and checks groups by owner.
+        -- Each incomplete row therefore removes exactly one completed receipt.
+        SELECT count(*)-(SELECT count(*) FROM incomplete) AS n FROM completed
     )"""
     # Keep the global schedule and the rows on this page consistent with claim().
     cooldowns = """
