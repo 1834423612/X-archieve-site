@@ -1370,7 +1370,7 @@ def collect_page(db, j, *, early_profile=False):
                     raise SourceError("Cannot confirm the article author", "profile_unavailable")
                 _article_head(p, uid)
             posts_only = policy.get("reply") is False
-            review = coverage_review.prepare(db, j, p, progress, uid)
+            review = coverage_review.prepare(db, j, p, progress, uid, policy)
             items, cursor, route = anchored_page(
                 uid,
                 request_cursor,
@@ -1380,6 +1380,12 @@ def collect_page(db, j, *, early_profile=False):
                 **({"review": review} if review else {}),
                 **({"posts_first": True} if posts_only and not p.get("profileRoute") and not progress.get("cursor") else {}),
             )
+            if review and review.ticket:
+                process_mirror(db, j, pool=True, reviewed=review)
+                # The normal writer already persisted this attempt and token.
+                # A generic 'listing' marker would permanently hide the ticket.
+                j.pop("_poolTried", None)
+                return
         else:
             items, cursor = fetch_page(
                 p["source"],
@@ -2007,7 +2013,7 @@ def _first_pool_listing(db, job, payload, uid, route, items, token, saved, previ
     return _finish_pool_listing(db, job, payload, route, items, pages)
 
 
-def process_mirror(db, j, *, pool=False):
+def process_mirror(db, j, *, pool=False, reviewed=None):
     """Prepare an independent account or fill gaps without changing its official cursor."""
     p = j["payload"]
     name = p["handle"]
@@ -2066,7 +2072,15 @@ def process_mirror(db, j, *, pool=False):
             raise SourceError("Protected profile", "profile_protected")
         if expected and expected != uid:
             raise SourceError("Timeline owner changed", "profile_mismatch")
-        if not uid:
+        if reviewed is not None:
+            if (not pool or previous or uid != reviewed.uid or variant != reviewed.route
+                    or reviewed.job_id != j["job_id"] or not reviewed.listing.get("verified")
+                    or not pool_client.valid_ticket(reviewed.ticket)):
+                raise SourceError("Pool head no longer matches the job", "profile_mismatch")
+            listing_info = reviewed.listing
+            items = owned_timeline(reviewed.items, uid, with_replies=variant == "replies")
+            next_token = reviewed.ticket
+        elif not uid:
             profile = public_profile(name, secondary_only=True)
         else:
             # Never reuse a primary cursor, even for the same numeric user ID.
@@ -2288,10 +2302,10 @@ def process_mirror(db, j, *, pool=False):
     # The primary still owns the retry budget, timestamps, error and cursor.
     db.execute(
         """UPDATE jobs SET state='ready', lease_owner=NULL,lease_until=NULL,
-                    payload=%s,updated_at=now(),
+                    payload=%s,updated_at=now(),attempts=greatest(0,attempts-%s),
                     priority=CASE WHEN priority=%s AND %s THEN 100 ELSE priority END
                   WHERE job_id=%s""",
-        (Jsonb(p), FIRST_CAPTURE, first_done, j["job_id"]),
+        (Jsonb(p), int(reviewed is not None), FIRST_CAPTURE, first_done, j["job_id"]),
     )
     if pool and state == "supplement":
         page = p["pool"]

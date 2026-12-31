@@ -508,26 +508,36 @@ def resume_legacy_listings(db):
                 AND p.endpoint='fxembed-v2-profile-'||h.route AND p.state='in_progress'
                 AND p.cursor IS NOT NULL AND p.pages>0 AND p.updated_at<now()-interval '5 minutes'
             JOIN queue_job_sources q ON q.job_id=j.job_id AND q.source='pool' AND q.last_route=h.route
-                AND q.last_status=200 AND q.last_ok AND q.saved_pages>0 AND q.last_at<now()-interval '10 minutes'
+                AND q.last_status=200 AND q.last_ok AND q.last_at<now()-interval '10 minutes'
             WHERE j.state='ready' AND j.job_type='timeline' AND j.run_after<=now()
               AND j.attempts<j.max_attempts AND j.payload->>'source'='fxembed'
               AND h.route IN ('replies','statuses','media')
-              AND ((j.payload->'backlog'='true'::jsonb AND NOT j.payload->'pool' ? 'outcome')
-                  -- Early pool-first timers stopped after two known pages
-                  -- without storing their proof. Recheck once only after
-                  -- the direct reader verified the same incremental head.
-                  OR (j.payload->'pool'->>'outcome'='unconfirmed' AND h.route IN ('replies','statuses')
-                      AND p.pages=1 AND q.saved_pages=2 AND j.payload->'pool'->>'pages'='2'
-                      AND j.payload->'recent'='true'::jsonb AND j.payload->'matchedAnchors'='true'::jsonb
-                      AND j.payload->'anchors'='[]'::jsonb AND j.payload->>'headRoute'=h.route
-                      AND j.payload->>'userId'=j.payload->>'anchorUserId'
-                      AND NOT j.payload ? 'recoveryRoute'))
-              AND coalesce(j.payload->>'recoveryRoute', j.payload->>'headRoute')=h.route
               AND j.payload->'pageHistory'->>-1 IS NOT NULL
               AND j.payload->'pool'->>'uid'=j.payload->>'anchorUserId'
-              AND j.payload->'pool'->>'route'=h.route AND j.payload->'pool'->'paged'='true'::jsonb
+              AND j.payload->'pool'->>'route'=h.route
               AND j.payload->'pool'->'listing'='true'::jsonb
-              AND j.payload->'pool'->>'pages' ~ '^[1-9][0-9]{{0,6}}$'
+              AND coalesce(j.payload->>'recoveryRoute', j.payload->>'headRoute')=h.route
+              AND ((q.saved_pages>0 AND j.payload->'pool'->'paged'='true'::jsonb
+                        AND j.payload->'pool'->>'pages' ~ '^[1-9][0-9]{{0,6}}$'
+                        AND (j.payload->'backlog'='true'::jsonb AND NOT j.payload->'pool' ? 'outcome'
+                             OR (j.payload->'pool'->>'outcome'='unconfirmed' AND h.route IN ('replies','statuses')
+                                 AND p.pages=1 AND q.saved_pages=2 AND j.payload->'pool'->>'pages'='2'
+                                 AND j.payload->'recent'='true'::jsonb AND j.payload->'matchedAnchors'='true'::jsonb
+                                 AND j.payload->'anchors'='[]'::jsonb AND j.payload->>'headRoute'=h.route
+                                 AND j.payload->>'userId'=j.payload->>'anchorUserId'
+                                 AND NOT j.payload ? 'recoveryRoute')))
+                   -- A legacy optional probe saved only the check, never a
+                   -- cursor. Re-prove a stalled matched head in two pages.
+                   OR (q.saved_pages=0 AND q.requests=1 AND h.route='replies' AND p.pages=1
+                       AND j.last_error_code ~ '^http_5[0-9][0-9]$' AND j.attempts>=2
+                       AND j.payload->'pool'=jsonb_build_object('uid',j.payload->>'anchorUserId',
+                                                                'route',h.route,'listing',true)
+                       AND j.payload->'coverageReview' @> '{{"source":"pool","route":"replies","outcome":"verified"}}'
+                       AND j.payload->'recent'='true'::jsonb AND j.payload->'matchedAnchors'='true'::jsonb
+                       AND j.payload->'anchors'='[]'::jsonb AND j.payload->'listedStatuses'='true'::jsonb
+                       AND j.payload->>'userId'=j.payload->>'anchorUserId'
+                       AND j.payload->'listingHeads'->h.route->>0 IS NOT NULL
+                       AND NOT j.payload ?| ARRAY['backlog','recoveryRoute']))
               AND NOT j.payload->'pool' ?| ARRAY['issue','next','retryAt','holdUntil','failures']
               AND (j.last_error_code IS NULL OR j.last_error_code ~ '^http_5[0-9][0-9]$'
                    OR j.last_error_code='route_cooling')
@@ -541,9 +551,11 @@ def resume_legacy_listings(db):
             ORDER BY p.updated_at, j.job_id LIMIT 3 FOR UPDATE OF j SKIP LOCKED
         )
         UPDATE jobs j SET updated_at=clock_timestamp(),payload=j.payload||jsonb_build_object(
-            'recheckedPool',true, 'pool',jsonb_build_object('uid',r.saved->>'uid','route',r.saved->>'route',
+            'recheckedPool',true, 'pool',jsonb_build_object('uid',r.saved->>'uid','route',r.saved->>'route') ||
+            CASE WHEN r.saved ? 'pages' THEN jsonb_build_object(
                 'priorPages', coalesce((r.saved->>'priorPages')::int,0)+(r.saved->>'pages')::int,
-                'added', coalesce((r.saved->>'added')::bigint,0)))
+                'added', coalesce((r.saved->>'added')::bigint,0))
+            ELSE jsonb_build_object('verifyLimit',2) END)
         FROM repair r WHERE r.job_id=j.job_id
     """).format(_PUBLIC_TIMELINE, sql.SQL(pool_limits.admitted("h.route")),
                 issuer=source_admission.issuer_key("j"), series=source_admission.issuer_key("j", series=True)))

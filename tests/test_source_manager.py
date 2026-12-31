@@ -123,6 +123,22 @@ class SourceManager(TestCase):
         self.assertEqual([info[k] for k in ("minuteLimit", "hourlyLimit", "limit", "interval")],
                          [5, 7, 11, 12])
 
+    def test_registered_public_issuers_share_one_optional_handoff_without_broadening_access(self):
+        north = self.install(replica("north"))["north"]
+        error = sources.UpstreamError(503)
+        with patch.object(sources, "_read_pool", return_value={"code": 200}) as read:
+            for provider in (north.provider, registry.OFFICIAL, registry.MIRROR):
+                error.provider = provider
+                with sources.track_pool_attempts(lambda path: None):
+                    self.assertEqual(sources._pool_page(error, "/2/status/77", {}), {"code": 200})
+            for provider in (registry.POOL, "fxembed_node:missing", "private", "twitterapi", None):
+                error.provider = provider
+                self.assertIsNone(sources._pool_page(error, "/2/status/77", {}))
+            error.provider = north.provider
+            error.retry_after = 5
+            self.assertIsNone(sources._pool_page(error, "/2/status/77", {}))
+            self.assertEqual(read.call_count, 3)
+
     def test_busy_and_nested_observation_are_attributed_to_the_exact_reader(self):
         self.install(replica("north"), replica("west"))
         url = "https://north.example.org/2/status/81"

@@ -64,6 +64,108 @@ class CoverageReview(TestCase):
             "SELECT payload FROM jobs WHERE dedupe_key='review'"
         ).fetchone()["payload"]
 
+    def scheduled(self, route="replies"):
+        ingest_page(self.db, {"posts": [post("10"), post("11"), post("12")]})
+        job = self.timeline(recent=True, refreshProfile=True, userId="9", headRoute=route,
+                            anchors=["10", "11"], listingHeads={route: ["10", "11"]}, coverageCheck=None)
+        self.db.execute("UPDATE targets SET head_ids=ARRAY['10','11']")
+        self.db.execute("UPDATE users SET fx_profile_checked_at=now() WHERE user_id='9'")
+        if route == "statuses":
+            self.db.execute("""UPDATE targets SET capture_policy='{"reply":false}'""")
+        return job
+
+    def test_verified_scheduled_peer_head_owns_the_next_page_without_a_second_fallback(self):
+        for route in ("replies", "statuses"):
+            with self.subTest(route=route), self.db.transaction(force_rollback=True):
+                job = self.scheduled(route)
+                self.transport.reset_mock()
+                self.transport.side_effect = [
+                    UpstreamError(500),
+                    {"results": [post("15"), post("10")], "poolPage": "p1." + "a" * 66},
+                    {"results": [post("11"), post("12")], "poolPage": "p1." + "b" * 66},
+                ]
+                payload = self.process(job)
+                self.assertEqual(self.transport.call_count, 2)
+                self.assertEqual(self.transport.call_args.args[1].get("with_replies"), "true" if route == "replies" else None)
+                self.assertNotIn("coverageReview", payload)
+                self.assertNotIn("listing", payload["pool"])
+                self.assertEqual(payload["pool"]["next"], "p1." + "a" * 66)
+                self.assertEqual(payload["pool"]["route"], route)
+                self.assertIsNone(self.db.execute("SELECT 1 FROM source_progress").fetchone())
+                self.assertIsNone(jobs.claim(self.db, lane="source"))
+                follow = jobs.claim(self.db, lane="pool")
+                self.assertEqual(follow["attempts"], 0)
+                follow["_poolLease"] = True
+                with jobs.pool_scope(follow):
+                    jobs.process_mirror(self.db, follow, pool=True)
+                self.assertEqual(self.transport.call_count, 3)
+                self.assertEqual(self.transport.call_args.args[1]["pool_page"], "p1." + "a" * 66)
+                self.assertEqual(self.db.execute("""SELECT j.state,p.state coverage,p.pages,p.cursor,t.head_ids
+                    FROM jobs j CROSS JOIN source_progress p CROSS JOIN targets t
+                    WHERE j.job_id=%s""", (job["job_id"],)).fetchone(), {
+                        "state": "succeeded", "coverage": "recent_scan", "pages": 2,
+                        "cursor": None, "head_ids": ["15", "10"],
+                    })
+
+    def test_first_capture_reuses_verified_coverage_then_advances_to_media(self):
+        job = self.timeline()
+        self.db.execute("UPDATE jobs SET payload=payload-'coverageCheck',priority=%s", (jobs.FIRST_CAPTURE,))
+        job["payload"].pop("coverageCheck")
+        job["priority"] = jobs.FIRST_CAPTURE
+        self.transport.side_effect = [
+            UpstreamError(500),
+            {"results": [post("15")], "poolPage": "p1." + "g" * 66},
+            {"results": [post("14")]},
+        ]
+        payload = self.process(job)
+        self.assertEqual(self.transport.call_count, 2)
+        self.assertTrue(payload["pool"]["primary"])
+        self.assertEqual(payload["listingHeads"]["replies"], ["15"])
+        self.assertTrue(job.get("_poolContinuation"))
+        follow = jobs.claim(self.db, lane="pool")
+        self.assertEqual(follow["attempts"], 0)
+        follow["_poolLease"] = True
+        with jobs.pool_scope(follow):
+            jobs.process_mirror(self.db, follow, pool=True)
+        self.assertEqual(self.transport.call_args.args[1]["pool_page"], "p1." + "g" * 66)
+        self.assertEqual(self.db.execute("SELECT payload->>'profileRoute' AS tab FROM jobs WHERE job_id=%s",
+                                         (job["job_id"],)).fetchone()["tab"], "media")
+        self.assertEqual(self.db.execute("SELECT count(*) AS n FROM posts WHERE NOT is_stub").fetchone()["n"], 2)
+
+    def test_incomplete_check_cannot_supply_a_continuation(self):
+        for extra in ({"partial": True}, {"cursor": {"bottom": "raw"}}, {"has_next_page": True},
+                      {"results": [post("11"), post("12", "8")]}):
+            with self.subTest(extra=extra), self.db.transaction(force_rollback=True):
+                job = self.scheduled()
+                self.transport.reset_mock()
+                self.transport.side_effect = [
+                    UpstreamError(500),
+                    {"results": [post("11")], "poolPage": "p1." + "x" * 66, **extra},
+                    {"results": [post("13")], "cursor": {"bottom": "own"}},
+                ]
+                payload = self.process(job)
+                self.assertEqual(self.transport.call_count, 3)
+                self.assertNotIn("next", payload["pool"])
+                self.assertEqual(self.db.execute("SELECT cursor FROM source_progress").fetchone()["cursor"], "own")
+
+    def test_scoped_cooldown_and_disabled_operation_suppress_the_peer_probe(self):
+        for block in ("fxembed_pool:replies", "fxembed_pool:pace:replies", "disabled"):
+            with self.subTest(block=block), self.db.transaction(force_rollback=True):
+                job = self.scheduled()
+                self.transport.reset_mock()
+                if block != "disabled":
+                    self.db.execute("INSERT INTO provider_cooldowns VALUES (%s, now()+interval '1 hour')", (block,))
+                self.transport.side_effect = [
+                    UpstreamError(500),
+                    {"results": [post("13")], "cursor": {"bottom": "own"}},
+                    {"results": [post("13")], "cursor": {"bottom": "own"}},
+                ]
+                with patch.object(pool_client, "listing_allowed", return_value=block != "disabled"):
+                    payload = self.process(job)
+                self.assertFalse(any(c.args[0].startswith(pool_client.ORIGIN) for c in self.transport.call_args_list))
+                self.assertNotIn("pool", payload)
+                self.assertNotIn("coverageReview", payload)
+
     def test_one_pool_head_before_degrading_preserves_official_cursor_and_local_data(
         self,
     ):

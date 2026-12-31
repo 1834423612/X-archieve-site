@@ -2420,6 +2420,50 @@ class PoolLane(TestCase):
                     JOIN source_progress p ON p.scope='side:fxembed' WHERE j.job_id=%s""", (jid,)).fetchone()
         self.assertEqual(outcome, {"state": "succeeded", "coverage": "recent_scan", "pages": 1, "cursor": "issuer-only"})
 
+    def test_verified_legacy_probe_gets_one_bounded_review_only_on_its_own_stalled_route(self):
+        self.interrupted_recent(
+            pageHistory=[jobs.digest(["10", "11"])],
+            pool={"uid": "9", "route": "replies", "listing": True},
+            coverageReview={"source": "pool", "route": "replies", "outcome": "verified", "added": 0},
+        )
+        self.db.execute("UPDATE jobs SET attempts=2,last_error_code='http_500'")
+        self.db.execute("UPDATE timeline_health SET level=3")
+        self.db.execute("UPDATE source_progress SET updated_at=now()-interval '8 minutes'")
+        self.db.execute("""INSERT INTO queue_job_sources(job_id,source,requests,failed,limited,saved_pages,
+                        added,last_at,last_route,last_status,last_ok)
+            SELECT job_id,'pool',1,0,0,0,0,now()-interval '12 minutes','replies',200,true FROM jobs""")
+        for change in (
+            "UPDATE queue_job_sources SET saved_pages=1",
+            "UPDATE queue_job_sources SET last_ok=false",
+            "UPDATE queue_job_sources SET last_at=now()",
+            "UPDATE timeline_health SET level=1",
+            "UPDATE jobs SET attempts=1",
+            "UPDATE jobs SET last_error_code='http_403'",
+            "UPDATE jobs SET payload=jsonb_set(payload,'{coverageReview,route}','\"statuses\"')",
+            "UPDATE jobs SET payload=jsonb_set(payload,'{coverageReview,outcome}','\"empty\"')",
+            "UPDATE jobs SET payload=jsonb_set(payload,'{pool,uid}','\"99\"')",
+            "UPDATE jobs SET payload=payload||'{\"privateUid\":\"9\"}'::jsonb",
+            "UPDATE jobs SET payload=payload||'{\"matchedAnchors\":false}'::jsonb",
+            "UPDATE jobs SET payload=payload||'{\"recheckedPool\":true}'::jsonb",
+        ):
+            with self.subTest(change=change), self.db.transaction(force_rollback=True):
+                self.db.execute(change)
+                self.assertEqual(jobs.public_recovery.resume_legacy_listings(self.db).rowcount, 0)
+        jobs.public_recovery.resume_legacy_listings(self.db)
+        self.assertEqual(self.db.execute("SELECT payload->'pool'->>'verifyLimit' cap, attempts FROM jobs").fetchone(),
+                         {"cap": "2", "attempts": 2})
+        with self.db.transaction(force_rollback=True):
+            self.recent_page([13], "x")
+            self.recent_page([14], "y")
+            jobs.public_recovery.resume_legacy_listings(self.db)
+            self.assertIsNone(jobs.claim(self.db, lane="pool"))
+            self.assertEqual(self.db.execute("SELECT state,cursor FROM source_progress").fetchone(),
+                             {"state": "in_progress", "cursor": "issuer-only"})
+        self.recent_page([10, 11], "x")
+        self.recent_page([12], "y")
+        self.assertEqual(self.db.execute("SELECT state,cursor FROM source_progress").fetchone(),
+                         {"state": "recent_scan", "cursor": "issuer-only"})
+
     def test_stalled_pre_upgrade_pair_gets_one_review_not_automatic_credit(self):
         self.interrupted_recent(coverageCheck="media_only", recheckPartial=False,
                                 pageHistory=[jobs.digest(["10", "11"])],

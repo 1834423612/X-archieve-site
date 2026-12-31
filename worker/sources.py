@@ -600,7 +600,7 @@ def _pool_page(exc, path, params, *, verify_missing=False):
     if (
         _pool_mode.get() != "optional"
         or _pool_recorder.get() is _POOL_SPENT
-        or getattr(exc, "provider", None) not in (provider_limit.OFFICIAL, provider_limit.MIRROR)
+        or not source_registry.anonymous(getattr(exc, "provider", None))
         or not pool_client.available(exc, verify_missing=verify_missing)
     ):
         return None
@@ -1485,6 +1485,8 @@ def anchored_page(uid, cursor, route, *, by_handle=None, expect_items=False, rev
             # for an actual transient error before degrading to media.
             if review and variant == candidates[0] and not by_handle:
                 review.check(exc)
+                if review.ticket:
+                    return review.items, None, review.route
             if not deferred or exc.until < deferred.until:
                 deferred = exc
             continue
@@ -1493,6 +1495,8 @@ def anchored_page(uid, cursor, route, *, by_handle=None, expect_items=False, rev
                 raise
             if review and variant == candidates[0] and not by_handle:
                 review.check(exc)
+                if review.ticket:
+                    return review.items, None, review.route
             attempted = exc
             if not isinstance(exc, UpstreamError) or exc.status != 404:
                 transient = exc
@@ -1620,8 +1624,8 @@ def _reply_context(results, owned):
     return False
 
 
-def review_pool_head(uid):
-    """One optional listing. The standalone pool lane alone can own its ticket."""
+def review_pool_head(uid, route, listing):
+    """The pool writer alone can take ownership of an optional read's ticket."""
     if _pool_mode.get() != "optional" or _pool_recorder.get() is _POOL_SPENT:
         return None
     recorder = _pool_recorder.get()
@@ -1629,8 +1633,8 @@ def review_pool_head(uid):
         _pool_recorder.set(_POOL_SPENT)
         recorder("/2/profile/id:" + uid + "/statuses")
     with pool_primary():
-        rows, _ = fetch_page("fxembed", "timeline", "id:" + uid, None, profile="replies", secondary=True)
-        return rows
+        return fetch_page("fxembed", "timeline", "id:" + uid, None, profile=route,
+                          secondary=True, listing_info=listing)
 
 
 def fetch_page(

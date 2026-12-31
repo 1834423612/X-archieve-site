@@ -10,15 +10,16 @@ from . import (
     handoff,
     pool_client,
     provider_limit,
+    public_sources,
     reply_queue,
     route_health,
     sources,
 )
-from .ingest import ingest_page
+from .ingest import FIRST_CAPTURE, ingest_page
 from .media import UpstreamError
 
 
-def prepare(db, job, payload, progress, uid):
+def prepare(db, job, payload, progress, uid, policy):
     # A successful official head needs no extra SQL or network traffic. Delay
     # checking the live subject and cooldown until that route actually fails.
     if (
@@ -53,7 +54,20 @@ def prepare(db, job, payload, progress, uid):
         )
     ):
         return None
-    return Review(db, job["job_id"], uid, payload)
+    # Only an unpinned, identified first or scheduled read can turn into
+    # a regular pool walk. Older and narrow jobs still get a supplement.
+    original = job["payload"]
+    walk = bool(
+        not progress and not job["last_error_code"] and payload.get("scope")
+        and original.get("anchorUserId") == uid
+        and not any(k in original for k in ("pool", "backlog", "forceNext", "coverageFollowup", "readerIssuer"))
+        and (job["priority"] == FIRST_CAPTURE or (
+            original.get("recent") and original.get("userId") == uid
+            and original.get("anchors") and original.get("listingHeads")
+        ))
+    )
+    route = capture_plan.initial_listing(policy) if walk else "replies"
+    return Review(db, job["job_id"], uid, payload, route, walk)
 
 
 @dataclass
@@ -62,6 +76,10 @@ class Review:
     job_id: int
     uid: str
     payload: dict
+    route: str
+    walk: bool
+    ticket: str | None = None
+    listing: dict = field(default_factory=dict)
     evidence: dict = field(default_factory=dict)
     items: list = field(default_factory=list)
     supplement_only: bool = False
@@ -78,22 +96,19 @@ class Review:
             is not None
         )
 
-    def available(self, source):
+    def available(self, source, route):
         # Match the scheduler's per-subject ten-minute lookback. This
         # includes a preceding manual check and a concurrent background run.
-        provider = provider_limit.POOL if source == "pool" else provider_limit.MIRROR
         return (
             self.db.execute(
-                """SELECT WHERE NOT EXISTS (SELECT FROM provider_cooldowns
-                   WHERE provider=%s AND retry_at>now())
-               AND NOT EXISTS (SELECT FROM jobs j JOIN queue_job_sources s USING(job_id)
+                """SELECT WHERE NOT EXISTS (SELECT FROM jobs j JOIN queue_job_sources s USING(job_id)
                    WHERE j.job_type='timeline' AND j.payload->>'source'='fxembed'
                      AND j.updated_at>now()-interval '25 minutes'
-                     AND j.payload->>'handle'=%s AND s.source=%s AND s.last_route='replies'
+                     AND j.payload->>'handle'=%s AND s.source=%s AND s.last_route=%s
                      AND s.last_at>now()-interval '10 minutes')
                AND (%s OR NOT EXISTS (SELECT FROM public_mirror_progress
                    WHERE user_id=%s AND route='statuses' AND retry_at>now()))""",
-                (provider, self.payload["handle"], source, source == "pool", self.uid),
+                (self.payload["handle"], source, route, source == "pool", self.uid),
             ).fetchone()
             is not None
         )
@@ -123,21 +138,24 @@ class Review:
                 "outcome": "verified" if prior.get("pages") else "inconclusive",
             }
             return
-        if not prior and pool_client.enabled() and self.available("pool"):
+        readers = public_sources.optional_readers(self.db, self.route)
+        if (not prior and provider_limit.POOL in readers and pool_client.listing_allowed(self.route)
+                and self.available("pool", self.route)):
             source = "pool"
         elif (
             not self.payload.get("mirror")
-            and sources.secondary_origin()
-            and self.available("mirror")
+            and provider_limit.MIRROR in readers
+            and self.available("mirror", self.route)
         ):
             source = "mirror"
         else:
             return
         try:
             if source == "pool":
-                items = sources.review_pool_head(self.uid)
-                if items is None:
+                page = sources.review_pool_head(self.uid, self.route, self.listing)
+                if page is None:
                     return
+                items, ticket = page
             else:
                 # A failed guest head must not call the pool a second time.
                 with sources.pool_already_tried():
@@ -146,7 +164,7 @@ class Review:
                         "timeline",
                         "id:" + self.uid,
                         None,
-                        profile="replies",
+                        profile=self.route,
                         secondary=True,
                     )
         except (provider_limit.Waiting, route_health.Cooling):
@@ -181,9 +199,15 @@ class Review:
                 if include:
                     self.items.append(item)
             outcome = "verified" if self.items else "inconclusive" if items else "empty"
+            if (source == "pool" and self.walk and self.items and len(self.items) == len(items)
+                    and self.listing.get("verified") and pool_client.valid_ticket(ticket)):
+                # No cursor escapes into the anonymous code path. Reuse the
+                # already parsed page behind the ordinary pool writer fence.
+                self.ticket = ticket
+                return
         self.evidence = {
             "source": source,
-            "route": "replies",
+            "route": self.route,
             "added": 0,
             "outcome": outcome,
         }
@@ -196,7 +220,7 @@ def save(db, job, payload, review, policy, primary):
     payload["coverageReview"] = review.evidence
     if review.evidence["source"] == "pool":
         payload.setdefault(
-            "pool", {"listing": True, "uid": review.uid, "route": "replies"}
+            "pool", {"listing": True, "uid": review.uid, "route": review.route}
         )
     if not review.items:
         return
@@ -226,7 +250,7 @@ def save(db, job, payload, review, policy, primary):
             db,
             {"posts": fresh},
             "fxembed",
-            endpoint="fxembed-v2-profile-replies",
+            endpoint="fxembed-v2-profile-" + review.route,
             profile_ids={review.uid},
         )
         if policy.get("comments", True):
