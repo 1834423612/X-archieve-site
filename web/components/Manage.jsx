@@ -7,6 +7,8 @@ import { providerName } from "./CrawlRows";
 import Organize from "./Organize";
 import AuthorCleanup from "./AuthorCleanup";
 import StorageUsage from "./StorageUsage";
+import MediaProgress from "./MediaProgress";
+import { resumeMedia } from "./useMediaAvailability";
 import { button, field, muted, panel, primary, textButton } from "./styles";
 import { dateLabel, mutate } from "./client";
 import { CapturePlan, CaptureSettings, planFor } from "./CapturePlan";
@@ -392,11 +394,12 @@ function TaskList({ jobs, coverage = [], refresh }) {
   );
   const [retrying, setRetrying] = useState({});
   const [error, setError] = useState("");
-  async function retry(id) {
+  async function retry({ id, variantId }) {
     setRetrying((s) => ({ ...s, [id]: true }));
     setError("");
     try {
       await mutate("/jobs/" + encodeURIComponent(id) + "/retry", "POST", {});
+      resumeMedia(variantId);
       refresh();
     } catch (e) {
       setError(e.message);
@@ -438,7 +441,7 @@ function TaskList({ jobs, coverage = [], refresh }) {
               <button
                 className={button}
                 disabled={retrying[j.id]}
-                onClick={() => retry(j.id)}
+                onClick={() => retry(j)}
               >
                 {j.error === "manual_pause"
                   ? "恢复"
@@ -491,6 +494,11 @@ export function Manage({ status, refresh }) {
           className="shrink-0 text-secondary"
         />
       </Link>
+      {status.data && (
+        <section aria-label="媒体获取进度" className="border-b border-line px-4 py-4">
+          <MediaProgress data={status.data} refresh={refresh} />
+        </section>
+      )}
       <StorageUsage revision={storageRevision} />
       <AuthorCleanup refresh={refreshAfterCleanup} />
       <Intake
@@ -502,9 +510,7 @@ export function Manage({ status, refresh }) {
           <h2 className="text-[17px] font-bold">归档任务</h2>
           {status.data && (
             <p className="mt-1 text-[13px] text-secondary">
-              {status.data.posts} 条帖子 · {status.data.accounts} 位作者 ·
-              已校验媒体 {status.data.verifiedMedia} /{" "}
-              {status.data.discoveredMedia}
+              {status.data.posts} 条帖子 · {status.data.accounts} 位作者
             </p>
           )}
         </div>

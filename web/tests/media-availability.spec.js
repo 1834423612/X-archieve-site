@@ -125,6 +125,22 @@ test("隐藏页面暂停所有查询，恢复后按间隔重试，错误地址�
   expect(calls).toHaveLength(2);
 });
 
+test("已保存的媒体无法播放时明确标为预览错误，不重复提交抓取", async ({ page }) => {
+  const calls = await show(page, [{ ...attachment(728, "ready"), url: "/api/media/728" }], () => {
+    throw new Error("不应查询下载任务");
+  });
+  const post = page.getByRole("article").first();
+  const video = post.locator("video");
+  await expect(video).toHaveJSProperty("paused", false);
+  await video.evaluate((v) => {
+    v.src = "/api/not-a-video";
+    v.load();
+  });
+  await expect(post).toContainText("已归档 · 预览读取失败");
+  await page.clock.fastForward(120000);
+  expect(calls).toEqual([]);
+});
+
 test("长列表分批限频查询，排在后面的媒体也能更新", async ({ page }) => {
   const items = Array.from({ length: 68 }, (_, i) =>
     attachment(500 + i, "queued"),
@@ -142,4 +158,22 @@ test("长列表分批限频查询，排在后面的媒体也能更新", async ({
   expect(new Set(calls.flat()).size).toBe(68);
   await page.clock.fastForward(8000);
   expect(calls).toHaveLength(2);
+});
+
+test("同一附件重试原因更新并在暂停后停止轮询，只显示已知原因", async ({ page }) => {
+  const calls = await show(page, [attachment(722, "queued")], (n) => ({
+    json: { media: [{ id: "722", status: n < 3 ? "retrying" : "paused",
+      issue: ["upstream_403", "worker_limit", "https://secret.invalid"][n - 1],
+    }] },
+  }));
+  const post = page.getByRole("article").first();
+  await page.clock.fastForward(2500);
+  await expect(post).toContainText("X 媒体源拒绝访问");
+  await page.clock.fastForward(16000);
+  await expect(post).toContainText("Worker 资源超限");
+  await page.clock.fastForward(16000);
+  await expect(post).toContainText("保存已暂停");
+  await expect(post).not.toContainText("secret.invalid");
+  await page.clock.fastForward(60000);
+  expect(calls).toHaveLength(3);
 });

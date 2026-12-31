@@ -14,10 +14,50 @@ const labels = {
   missing: "存档副本缺失",
 };
 
+const issues = {
+  too_large: "超过抓取大小上限，请核对本站和 Worker 的限制",
+  local_limit: "超过本站下载或临时存储大小限制",
+  worker_limit: "Cloudflare Worker 资源超限",
+  worker_daily: "Cloudflare Worker 今日额度已用完",
+  worker_busy: "Cloudflare Worker 正忙或已限流",
+  worker_config: "Worker 鉴权或存储绑定异常",
+  worker_connection: "本站与 Worker 通信异常",
+  storage: "归档存储写入或读取失败",
+  integrity: "存储校验不一致，未采用该副本",
+  format: "未通过媒体格式校验",
+  incomplete: "媒体传输不完整",
+  network: "下载连接异常或超时",
+  manual: "手动暂停",
+  unavailable: "来源未提供可保存的媒体",
+  missing: "已归档文件缺少可用副本",
+  unknown: "未能确定原因，请查看任务日志",
+};
+
+export function mediaIssueLabel(code) {
+  if (typeof code !== "string") return "";
+  if (Object.hasOwn(issues, code)) return issues[code];
+  const status = code.match(/^upstream_([1-5]\d\d)$/)?.[1];
+  if (!status) return "";
+  if (status === "403") return "X 媒体源拒绝访问（403）";
+  if (status === "429") return "X 媒体源限流（429）";
+  return "X 媒体源返回 " + status;
+}
+
+export function previewErrorLabel(code) {
+  const label = "已归档 · 预览读取失败";
+  if (code === 2) return label + "（网络中断）";
+  if (code === 3) return label + "（浏览器解码失败）";
+  if (code === 4) return label + "（无法读取或不支持此格式）";
+  return label;
+}
+
 export function mediaStatusLabel(item) {
-  return typeof item?.status === "string" && Object.hasOwn(labels, item.status)
+  const label = typeof item?.status === "string" && Object.hasOwn(labels, item.status)
     ? labels[item.status]
     : "媒体尚未保存";
+  const reason = mediaIssueLabel(item?.issue);
+  if (item?.issue === "local_limit" && item.status === "too_large") return reason + "，已暂停";
+  return reason && item?.status !== "too_large" ? label + " · " + reason : label;
 }
 
 const pending = new Set(["queued", "retrying", "downloading"]);
@@ -25,14 +65,39 @@ const batchSize = 64;
 const gap = 2000;
 const interval = 15000;
 const entries = new Map();
+// Keep only a bounded hint for cached cards that are currently unmounted.
+// No URLs, permissions or completed responses are shared across mounts.
+const retried = new Map();
+
+export function resumeMedia(id) {
+  if (!id) return;
+  id = String(id);
+  retried.delete(id);
+  retried.set(id, Date.now() + 10 * 60 * 1000);
+  if (retried.size > 128) retried.delete(retried.keys().next().value);
+  const entry = entries.get(id);
+  if (!entry) return;
+  // Replacing the entry also discards a stale in-flight poll for this ID.
+  entries.set(id, {
+    listeners: entry.listeners,
+    due: 0,
+    revision: ++revision,
+    value: { status: "retrying" },
+  });
+  for (const notify of entry.listeners) notify();
+  clearTimeout(timer);
+  timer = null;
+  schedule();
+}
+
 let timer,
   active,
   revision = 0,
   nextBatch = 0,
   failures = 0;
 
-function pendingId(item) {
-  if (!pending.has(item?.status) || localMedia(item.url)) return;
+function trackedId(item) {
+  if (!item || !Object.hasOwn(labels, item.status) || item.status === "unavailable" || localMedia(item.url)) return;
   const id = String(item.id);
   if (
     /^[1-9]\d{0,18}$/.test(id) &&
@@ -50,6 +115,7 @@ function sanitize(id, item) {
   }
   // Omitted or inaccessible rows never disclose a URL or trigger more reads.
   return {
+    issue: mediaIssueLabel(item?.issue) ? item.issue : null,
     status:
       typeof item?.status === "string" && Object.hasOwn(labels, item.status)
         ? item.status
@@ -101,9 +167,10 @@ async function poll() {
       if (entries.get(id) !== entry) continue;
       const update = sanitize(id, rows.get(id));
       entry.due = pending.has(update.status) ? Date.now() + interval : Infinity;
+      if (entry.due === Infinity && update.status !== "ready") retried.delete(id);
       entries.delete(id);
       entries.set(id, entry);
-      if (entry.value?.status === update.status) continue;
+      if (entry.value?.status === update.status && entry.value?.issue === update.issue) continue;
       entry.value = update;
       entry.revision = ++revision;
       for (const notify of entry.listeners) changed.add(notify);
@@ -120,7 +187,8 @@ async function poll() {
 }
 
 function subscription(key) {
-  const ids = key ? key.split(",") : [];
+  const tokens = key ? key.split(",") : [];
+  const ids = tokens.map((token) => token.slice(1));
   return {
     subscribe(notify) {
       if (!ids.length) return () => {};
@@ -128,9 +196,15 @@ function subscription(key) {
         nextBatch = Math.max(nextBatch, Date.now() + gap);
         document.addEventListener("visibilitychange", visibilityChanged);
       }
-      for (const id of ids) {
-        if (!entries.has(id)) entries.set(id, { listeners: new Set(), due: 0 });
-        entries.get(id).listeners.add(notify);
+      for (const token of tokens) {
+        const id = token.slice(1);
+        const check = token[0] === "+" || retried.get(id) > Date.now();
+        if (!entries.has(id)) {
+          entries.set(id, { listeners: new Set(), due: check ? 0 : Infinity });
+        }
+        const entry = entries.get(id);
+        if (check && !entry.value) entry.due = 0;
+        entry.listeners.add(notify);
       }
       schedule();
       return () => {
@@ -159,7 +233,15 @@ const serverSnapshot = () => 0;
 
 export default function useMediaAvailability(items) {
   const key = useMemo(
-    () => [...new Set(items?.map(pendingId).filter(Boolean))].join(","),
+    () => {
+      const tokens = new Map();
+      for (const item of items || []) {
+        const id = trackedId(item);
+        if (id && (!tokens.has(id) || pending.has(item.status)))
+          tokens.set(id, (pending.has(item.status) ? "+" : "-") + id);
+      }
+      return [...tokens.values()].join(",");
+    },
     [items],
   );
   const store = useMemo(() => subscription(key), [key]);
@@ -172,10 +254,10 @@ export default function useMediaAvailability(items) {
     if (!version) return items;
     let result = items;
     items.forEach((item, index) => {
-      const update = entries.get(pendingId(item))?.value;
-      if (!update || update.status === item.status) return;
+      const update = entries.get(trackedId(item))?.value;
+      if (!update || (update.status === item.status && update.issue === item.issue)) return;
       if (result === items) result = items.slice();
-      result[index] = { ...item, ...update };
+      result[index] = { ...item, issue: null, ...update };
     });
     return result;
   }, [items, version]);

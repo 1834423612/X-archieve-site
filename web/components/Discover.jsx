@@ -1008,6 +1008,12 @@ export function Sidebar({ section, filters, actions, accounts, open }) {
                 </span>
               </Link>
             ))}
+            {data.mediaProgress?.failed > 0 && (
+              <button onClick={() => open("stats")}
+                className="w-full px-4 py-2 text-left text-sm font-semibold text-danger hover:bg-hover">
+                {data.mediaProgress.failed} 项媒体保存失败 · 查看原因
+              </button>
+            )}
             <button
               onClick={() => open("stats")}
               className="w-full p-4 text-left text-link hover:bg-hover"
