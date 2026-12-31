@@ -1,15 +1,16 @@
 "use client";
 
 import Link from "next/link";
-import { useEffect, useRef, useState } from "react";
-import { downloadZip, labels, working } from "./AuthorExport";
-import { api, dateLabel, mutate, queryPath, useResource } from "./client";
+import { useEffect, useState } from "react";
+import ExportPicker from "./ExportPicker";
+import { useSession } from "./SessionGate";
+import { downloadZip, failureReason, labels, working } from "./AuthorExport";
+import { api, dateLabel, queryPath } from "./client";
 import { usePanelTabs, useViewState } from "./useViewMemory";
 import Icon from "./Icon";
 import { AuthorName, Avatar, Empty, ErrorBox, Loading } from "./Shared";
 import {
   button,
-  dialogStyle,
   iconButton,
   muted,
   primary,
@@ -22,104 +23,6 @@ const tabs = [
   ["history", "历史记录", "还没有历史记录"],
 ];
 
-function AuthorPicker({ close, submit, busy, error }) {
-  const ref = useRef(null);
-  const [term, setTerm] = useState("");
-  const [revision, reload] = useState(0);
-  const accounts = useResource("/accounts", revision);
-  useEffect(() => {
-    const dialog = ref.current;
-    dialog.showModal();
-    return () => dialog.close();
-  }, []);
-  const query = term.trim().replace(/^@/, "").toLowerCase();
-  const matches = accounts.data?.accounts.filter(
-    (a) =>
-      a.id &&
-      a.count !== 0 &&
-      [a.handle, a.name].some((s) => s?.toLowerCase().includes(query)),
-  );
-  return (
-    <dialog
-      ref={ref}
-      aria-label="新建离线包"
-      className={dialogStyle + " flex-col open:flex"}
-      onCancel={(e) => {
-        e.preventDefault();
-        close();
-      }}
-      onClick={(e) => {
-        if (e.target !== ref.current) return;
-        const b = e.target.getBoundingClientRect();
-        if (
-          e.clientX < b.left ||
-          e.clientX > b.right ||
-          e.clientY < b.top ||
-          e.clientY > b.bottom
-        )
-          close();
-      }}
-    >
-      <div className="mb-3 flex items-center gap-3">
-        <button
-          type="button"
-          aria-label="关闭"
-          className={iconButton}
-          onClick={close}
-        >
-          <Icon icon="lucide:x" />
-        </button>
-        <h2 className="text-xl font-bold">新建离线包</h2>
-      </div>
-      <p className={muted}>
-        选择一位作者，打包已归档的帖子和媒体。仍在下载的附件不会包含在这次生成的
-        ZIP 中。
-      </p>
-      <label className="my-3 flex shrink-0 items-center gap-2 rounded-full bg-surface px-4 focus-within:ring-2 focus-within:ring-accent">
-        <Icon icon="lucide:search" size={18} className="text-secondary" />
-        <input
-          type="search"
-          className="min-w-0 flex-1 bg-transparent py-2.5 outline-none!"
-          placeholder="搜索名字或 @用户名"
-          aria-label="搜索归档作者"
-          value={term}
-          onChange={(e) => setTerm(e.target.value)}
-        />
-      </label>
-      {error && <ErrorBox text={error} />}
-      <div className="-mx-2 min-h-0 overflow-y-auto overscroll-contain">
-        {accounts.error ? (
-          <ErrorBox text={accounts.error} retry={() => reload((n) => n + 1)} />
-        ) : !matches ? (
-          <Loading />
-        ) : !matches.length ? (
-          <p className="p-4 text-secondary">没有匹配且已有帖子的作者</p>
-        ) : (
-          matches.map((a) => (
-            <button
-              key={a.id}
-              className="flex w-full items-center gap-3 rounded-xl p-2 text-left hover:bg-hover focus-visible:-outline-offset-2"
-              disabled={busy}
-              onClick={() => submit(a.id)}
-            >
-              <Avatar author={a} />
-              <span className="min-w-0 flex-1">
-                <b className="block truncate">
-                  <AuthorName author={a} />
-                </b>
-                <span className="block truncate text-secondary">
-                  {a.handle && "@" + a.handle}
-                  {a.count != null && " · " + a.count + " 条"}
-                </span>
-              </span>
-              <span className={textButton}>生成</span>
-            </button>
-          ))
-        )}
-      </div>
-    </dialog>
-  );
-}
 
 function fileSize(n) {
   const unit = n >= 1073741824 ? 3 : n >= 1048576 ? 2 : n >= 1024 ? 1 : 0;
@@ -130,7 +33,8 @@ function fileSize(n) {
   );
 }
 
-function Package({ job, submit, busy, update }) {
+function Package({ job, choose, update }) {
+  const { admin } = useSession();
   const [error, setError] = useState("");
   const [checking, setChecking] = useState(false);
   const available = job.state === "succeeded";
@@ -207,8 +111,11 @@ function Package({ job, submit, busy, update }) {
         )}
         {available && job.missingAttachments > 0 && (
           <p className={muted + " mt-1"}>
-            {job.missingAttachments} 个附件尚未归档，待下载完成后可重新生成。
+            {job.missingAttachments} 个附件尚未归档。
           </p>
+        )}
+        {job.state === "failed" && (
+          <p className={muted + " mt-1 leading-5"}>{failureReason(job)}</p>
         )}
         {!working(job) && (
           <div className="mt-3 flex flex-wrap gap-2">
@@ -222,13 +129,15 @@ function Package({ job, submit, busy, update }) {
                 {checking ? "检查中…" : "下载 ZIP"}
               </button>
             )}
-            <button
-              className={button}
-              disabled={busy || checking}
-              onClick={() => submit(job.accountId)}
-            >
-              {job.state === "failed" ? "重试" : "重新生成"}
-            </button>
+            {(!available || admin) && (
+              <button
+                className={button}
+                disabled={checking}
+                onClick={() => choose({ author: job.author, regenerate: available && admin })}
+              >
+                {job.state === "failed" ? "重试" : "重新生成"}
+              </button>
+            )}
           </div>
         )}
         {error && <ErrorBox text={error} />}
@@ -248,8 +157,7 @@ export default function Exports() {
   );
   const [pages, setPages] = useViewState("export-pages", firstPage);
   const [picker, setPicker] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
   const [loadError, setLoadError] = useState("");
   const [result, setResult] = useViewState("export-list", null);
   const [revision, reload] = useState(0);
@@ -262,7 +170,7 @@ export default function Exports() {
     let timer,
       loading = false;
     async function fetchList() {
-      if (signal.aborted || loading) return;
+      if (signal.aborted || loading || document.hidden) return;
       clearTimeout(timer);
       loading = true;
       try {
@@ -272,7 +180,7 @@ export default function Exports() {
         setLoadError("");
         timer = setTimeout(
           fetchList,
-          data.exports.some(working) || group === "active" ? 2500 : 30000,
+          data.exports.some(working) ? 2500 : 30000,
         );
       } catch (e) {
         if (!signal.aborted) {
@@ -298,27 +206,13 @@ export default function Exports() {
   const reset = usePanelTabs(group, (next) => {
     setGroup(next);
     setPages([]);
-    setError("");
     setLoadError("");
     reload((n) => n + 1);
   });
-  async function submit(id) {
-    if (busy) return;
-    setBusy(true);
-    setError("");
-    try {
-      await mutate(
-        "/accounts/" + encodeURIComponent(id) + "/exports",
-        "POST",
-        {},
-      );
-      setPicker(false);
-      reset("all");
-    } catch (e) {
-      setError(e.message);
-    } finally {
-      setBusy(false);
-    }
+  function submitted({ exports: packages, reused = 0 }) {
+    setPicker(false);
+    reset(group === "history" && reused < packages.length ? "active" : group);
+    setNotice("已提交 " + packages.length + " 位作者" + (reused ? "，已复用 " + reused + " 个离线包" : "") + "。");
   }
   function update(latest) {
     setResult(
@@ -343,11 +237,7 @@ export default function Exports() {
         </p>
         <button
           className={primary}
-          disabled={busy}
-          onClick={() => {
-            setError("");
-            setPicker(true);
-          }}
+          onClick={() => setPicker({})}
         >
           <Icon icon="lucide:plus" size={17} />
           新建离线包
@@ -364,6 +254,7 @@ export default function Exports() {
             aria-current={group === key ? "page" : undefined}
             onClick={() => {
               window.scrollTo(0, 0);
+              setNotice("");
               reset(key);
             }}
           >
@@ -386,7 +277,7 @@ export default function Exports() {
       {loadError && (
         <ErrorBox text={loadError} retry={() => reload((n) => n + 1)} />
       )}
-      {!picker && error && <ErrorBox text={error} />}
+      {notice && <p role="status" className="px-4 pt-3 text-sm text-secondary">{notice}</p>}
       {!data ? (
         !loadError && <Loading />
       ) : !data.exports.length ? (
@@ -400,7 +291,7 @@ export default function Exports() {
         />
       ) : (
         data.exports.map((job) => (
-          <Package key={job.id} {...{ job, submit, busy, update }} />
+          <Package key={job.id} job={job} choose={setPicker} update={update} />
         ))
       )}
       {(pages.length > 0 || data?.nextCursor) && (
@@ -428,13 +319,7 @@ export default function Exports() {
         </div>
       )}
       {picker && (
-        <AuthorPicker
-          close={() => {
-            setPicker(false);
-            setError("");
-          }}
-          {...{ busy, error, submit }}
-        />
+        <ExportPicker {...picker} close={() => setPicker(false)} onSubmitted={submitted} />
       )}
     </>
   );

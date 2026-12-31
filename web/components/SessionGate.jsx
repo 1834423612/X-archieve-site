@@ -330,7 +330,7 @@ export default function SessionGate({ children }) {
           throw new Error("Invalid session");
         const user = result.user;
         const next =
-          user && JSON.stringify([user.id, user.role, !!user.canViewProtected]);
+          user && JSON.stringify([user.id, user.role, !!user.canViewProtected, !!user.canExport]);
         if (scope.current !== undefined && scope.current !== next)
           return leaveSession();
         scope.current = next;

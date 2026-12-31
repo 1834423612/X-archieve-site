@@ -19,6 +19,7 @@ FLAGS = (
     "canDeletePost",
     "canDeleteMedia",
     "canViewProtected",
+    "canExport",
 )
 
 

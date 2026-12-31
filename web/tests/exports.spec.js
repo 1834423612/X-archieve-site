@@ -25,6 +25,7 @@ async function setup(page) {
       return ok({
         accounts: [
           author,
+          { id: "81", name: "松风", handle: "pine", count: 14 },
           { id: null, name: "尚未解析" },
           { id: "8", name: "无帖子", count: 0 },
         ],
@@ -33,15 +34,22 @@ async function setup(page) {
       pathname === "/api/accounts/7/exports" &&
       r.request().method() === "POST"
     ) {
+      expect(r.request().postDataJSON()).toEqual({ confirm: true });
       count++;
       pending = true;
       return ok({ ...job, id: "002", state: "queued" });
+    }
+    if (pathname === "/api/exports" && r.request().method() === "POST") {
+      expect(r.request().postDataJSON()).toEqual({ accounts: ["7", "81"], confirm: true });
+      count++;
+      pending = true;
+      return ok({ exports: [job], created: 1, reused: 1 });
     }
     if (pathname === "/api/exports") {
       const group = searchParams.get("group");
       if (searchParams.has("cursor"))
         return ok({
-          exports: [{ ...job, id: "000", state: "failed" }],
+          exports: [{ ...job, id: "000", state: "failed", error: "export_daily_calls" }],
           nextCursor: null,
         });
       return ok({
@@ -87,7 +95,12 @@ test("离线包按状态分页，下载复核失效保护，在历史页可重�
   await page.getByRole("button", { name: "历史记录", exact: true }).click();
   await page.getByRole("button", { name: "下一页" }).click();
   await expect(row).toContainText("离线包生成失败");
-  await page.getByRole("button", { name: "重试", exact: true }).click();
+  await expect(row).toContainText("打包请求额度");
+  await row.getByRole("button", { name: "重试", exact: true }).click();
+  const confirm = page.getByRole("dialog");
+  await confirm.getByRole("checkbox").click();
+  expect(state.count()).toBe(0);
+  await confirm.getByRole("button", { name: /确认生成/ }).click();
   await expect(row).toContainText("离线包已排队");
   expect(state.count()).toBe(1);
 });
@@ -127,7 +140,23 @@ test("手机离线包从空队列新建，搜索、关闭、刷新后保留任�
   await search.fill("unknown");
   await expect(dialog.getByText(/没有匹配/)).toBeVisible();
   await search.fill("@reader");
-  await dialog.getByRole("button", { name: /生成/ }).click();
+  const confirm = dialog.getByRole("button", { name: /确认生成/ });
+  await expect(confirm).toBeDisabled();
+  await dialog.getByRole("checkbox", { name: /读书人/ }).click();
+  await search.fill("松风");
+  await dialog.getByRole("checkbox", { name: /松风/ }).click();
+  await expect(confirm).toContainText("2");
+  expect(state.count()).toBe(0);
+  await dialog.getByRole("button", { name: "取消" }).click();
+  await expect(dialog).toBeHidden();
+  expect(state.count()).toBe(0);
+  await create.click();
+  await expect(confirm).toBeDisabled();
+  await dialog.getByRole("checkbox", { name: /读书人/ }).click();
+  await dialog.getByRole("checkbox", { name: /松风/ }).click();
+  expect(await dialog.evaluate((el) => el.scrollWidth - el.clientWidth)).toBe(0);
+  await confirm.click();
+  await expect(page.getByText(/已复用 1 个/)).toBeVisible();
   await expect(page.getByText("离线包已排队")).toBeVisible();
   await page.reload();
   await expect(page.getByText("离线包已排队")).toBeVisible();

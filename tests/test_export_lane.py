@@ -8,6 +8,7 @@ from unittest.mock import patch
 from uuid import uuid4
 
 from worker import export_jobs, jobs
+from worker.api import app
 from worker.database import connect
 from worker.ingest import LOCK, guard, queue
 
@@ -140,12 +141,13 @@ class ExportLaneTests(unittest.TestCase):
 
         with (
             patch.object(export_jobs, "_requested", wake, create=True),
-            patch("worker.export_jobs.reader.accounts", return_value={"id": "999"}),
+            patch("worker.export_access.resolve", return_value={"999": None}),
             patch("worker.export_jobs.connect", side_effect=submission),
             patch("worker.jobs.tick", side_effect=poll),
             patch.object(stopped, "wait", side_effect=AssertionError("Slept through a queued export")),
         ):
-            self.assertEqual(export_jobs.request_export("999")[1], 202)
+            response = app.test_client().post("/api/accounts/999/exports", json={"confirm": True})
+            self.assertEqual(response.status_code, 202)
             self.assertTrue(wake.is_set())
             jobs.run_queue("export", stopped)
         self.assertEqual(polls, ["export", "export"])

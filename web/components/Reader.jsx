@@ -510,7 +510,7 @@ export default function Reader({ section, id, filters }) {
                 revision={revision + cleanupRevision + statusRevision}
               />
             )}
-            {!admin && ["manage", "exports", "users"].includes(section) ? (
+            {!admin && (section === "exports" ? !user.canExport : ["manage", "users"].includes(section)) ? (
               <Restricted />
             ) : section === "users" ? (
               <Users id={id} />

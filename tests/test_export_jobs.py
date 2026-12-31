@@ -22,13 +22,89 @@ class ExportJobTest(unittest.TestCase):
         substitution.start()
         self.addCleanup(substitution.stop)
 
+    def test_explicit_authorization_is_required_and_batch_is_atomic(self):
+        for data in ({}, {"confirm": False}, {"confirm": 1}, {"confirm": "true"}, {"confirm": True, "any": 1}):
+            self.assertEqual(self.client.post("/api/accounts/999/exports", json=data).status_code, 400)
+        for ids in ([], None, ["999", False], "999", ["999"] * 21):
+            self.assertEqual(self.client.post("/api/exports", json={"confirm": True, "accounts": ids}).status_code, 400)
+        data = {"confirm": True, "accounts": ["999", "777"]}
+        self.assertEqual(self.client.post("/api/exports", json=data).status_code, 404)
+        self.assertFalse(self.db.execute("SELECT FROM reading_exports").fetchall())
+        ingest_page(self.db, {"posts": [{**self.post, "id": "52", "author": {"id": "777", "handle": "beta"}}]})
+        data["accounts"] += ["999"]
+        jobs = self.client.post("/api/exports", json=data).json["exports"]
+        self.assertEqual([row["accountId"] for row in jobs], ["999", "777"])
+        self.assertEqual(jobs, self.client.post("/api/exports", json=data).json["exports"])
+        self.assertEqual(self.db.execute("SELECT count(*) AS n FROM reading_exports").fetchone()["n"], 2)
+
+    def test_private_member_packages_recheck_visibility_and_only_admin_can_force_regeneration(self):
+        path = "/api/accounts/999/exports"
+        ingest_page(self.db, {"posts": [{**self.post, "id": "913", "text": "not for this user"}]})
+        users = [self.db.execute(
+            """INSERT INTO site_users(username,password_hash,can_export) VALUES (%s,'_',true) RETURNING id""",
+            (username,),
+        ).fetchone()["id"] for username in ("alpha", "beta")]
+        for uid in users:
+            self.db.execute("INSERT INTO site_links(owner_id,kind,target,x_uid) VALUES (%s,'handle','testfolio','999')",
+                            (uid,))
+        self.db.execute("INSERT INTO site_marks(owner_id,post_id,hidden) VALUES (%s,'913',true)", (users[0],))
+        with (tempfile.TemporaryDirectory() as tmp,
+              patch.dict("os.environ", ARCHIVE_REQUIRE_LOGIN="1", ARCHIVE_EXPORT_DIR=tmp),
+              patch("worker.site_auth.current_user") as who):
+            who.return_value = {"role": "user", "id": users[0], "canExport": False}
+            self.assertEqual(self.client.post(path, json={"confirm": True}).status_code, 403)
+            who.return_value["canExport"] = True
+            req = self.client.post(path, json={"confirm": True})
+            self.assertEqual(req.status_code, 202, req.json)
+            eid = req.json["id"]
+            process(self.db, claim(self.db, lane="export"))
+            url = f"/api/exports/{eid}/file"
+            with self.client.get(url) as response, ZipFile(BytesIO(response.data)) as z:
+                self.assertNotIn(b"not for this user", z.read("events.jsonl"))
+                self.assertIn(b"archive", z.read("events.jsonl"))
+            self.assertEqual(self.client.post(path, json={"confirm": True}).json["id"], eid)
+            self.assertEqual(self.client.post(path, json={"confirm": True, "regenerate": True}).status_code, 403)
+            who.return_value["id"] = users[1]
+            self.assertEqual(self.client.get(url).status_code, 404)
+            self.assertIsNone(self.client.get(path).json["export"])
+            self.assertEqual(self.client.get("/api/exports").json["exports"], [])
+            who.return_value["id"] = users[0]
+            self.db.execute("INSERT INTO protected_authors(user_id,handle) VALUES ('999','testfolio')")
+            self.assertIn(self.client.get(url).status_code, (404, 410))
+            self.assertEqual(self.client.post(path, json={"confirm": True}).status_code, 404)
+
+    def test_member_hiding_an_attachment_revokes_only_their_package(self):
+        ingest_page(self.db, {"posts": [{**self.post, "id": "933", "media":[{"kind":"image"}]}]})
+        user = self.db.execute(
+            "INSERT INTO site_users(username,password_hash,can_export) VALUES ('abcde','_',true) RETURNING id"
+        ).fetchone()["id"]
+        self.db.execute("INSERT INTO site_links(owner_id,kind,target,x_uid) VALUES (%s,'handle','testfolio','999')",
+                        (user,))
+        vid=self.db.execute("""SELECT variant_id FROM media_variants JOIN media_slots USING(slot_id)
+                                JOIN post_versions ON post_version_id=version_id WHERE post_id='933'""").fetchone()["variant_id"]
+        path="/api/accounts/999/exports"
+        with (tempfile.TemporaryDirectory() as tmp, patch.dict("os.environ",ARCHIVE_REQUIRE_LOGIN="1", ARCHIVE_EXPORT_DIR=tmp),
+              patch("worker.site_auth.current_user") as who):
+            admin={"role":"admin","id":user+20}
+            who.return_value=admin
+            old=self.client.post(path,json={"confirm":True}).json["id"]
+            process(self.db,claim(self.db,lane="export"))
+            who.return_value={"role":"user","id":user,"canExport":True,"canDeleteMedia":True}
+            own=self.client.post(path,json={"confirm":True}).json["id"]
+            process(self.db,claim(self.db,lane="export"))
+            self.assertEqual(self.client.delete(f"/api/media/{vid}").status_code,200)
+            self.assertEqual(self.client.get(f"/api/exports/{own}/file").status_code,410)
+            self.assertNotEqual(self.client.post(path,json={"confirm":True}).json["id"],own)
+            who.return_value=admin
+            self.assertEqual(self.client.get(f"/api/exports/{old}").json["state"],"succeeded")
+
     def test_relative_directory_serves_the_existing_zip_and_byte_ranges(self):
         with (
             tempfile.TemporaryDirectory() as tmp,
             patch("worker.export_jobs.ROOT", Path(tmp)),
             patch.dict("os.environ", {"ARCHIVE_EXPORT_DIR": ".state/xarchive/exports"}),
         ):
-            eid = self.client.post("/api/accounts/999/exports", json={}).json["id"]
+            eid = self.client.post("/api/accounts/999/exports", json={"confirm": True}).json["id"]
             process(self.db, claim(self.db, lane="export"))
             url = f"/api/exports/{eid}/file"
             saved = Path(tmp) / ".state/xarchive/exports" / eid / "reading.zip"
@@ -49,9 +125,11 @@ class ExportJobTest(unittest.TestCase):
     def test_export_history_is_paginated_and_separate_from_live_queue(self):
         with tempfile.TemporaryDirectory() as tmp, patch.dict("os.environ", {"ARCHIVE_EXPORT_DIR": tmp}):
             path = "/api/accounts/999/exports"
-            first = self.client.post(path, json={}).json
+            first = self.client.post(path, json={"confirm": True}).json
             process(self.db, claim(self.db, lane="export"))
-            second = self.client.post(path, json={}).json
+            with (patch.dict("os.environ", ARCHIVE_REQUIRE_LOGIN="1"),
+                  patch("worker.site_auth.current_user", return_value={"role": "admin", "id": 3})):
+                second = self.client.post(path, json={"confirm": True, "regenerate": True}).json
             page = self.client.get("/api/exports?limit=1").json
             self.assertEqual(page["exports"][0]["id"], second["id"])
             self.assertEqual(page["exports"][0]["author"]["id"], "999")
@@ -70,10 +148,10 @@ class ExportJobTest(unittest.TestCase):
     def test_queued_reading_copy_is_revoked_after_exclusion(self):
         with tempfile.TemporaryDirectory() as tmp, patch.dict("os.environ", {"ARCHIVE_EXPORT_DIR": tmp}):
             path = "/api/accounts/999/exports"
-            asked = self.client.post(path, json={})
+            asked = self.client.post(path, json={"confirm": True})
             self.assertEqual(asked.status_code, 202)
             status = "/api/exports/" + asked.json["id"]
-            self.assertEqual(self.client.post(path, json={}).json, asked.json)
+            self.assertEqual(self.client.post(path, json={"confirm": True}).json, asked.json)
             self.assertEqual(self.client.get(status + "/file").status_code, 409)
             job = claim(self.db)
             process(self.db, job)
@@ -100,7 +178,7 @@ class ExportJobTest(unittest.TestCase):
     def test_expiry_cleanup_and_rebuild(self):
         with tempfile.TemporaryDirectory() as tmp, patch.dict("os.environ", {"ARCHIVE_EXPORT_DIR": tmp}):
             path = "/api/accounts/testfolio/exports"
-            first = self.client.post(path, json={}).json
+            first = self.client.post(path, json={"confirm": True}).json
             process(self.db, claim(self.db))
             self.assertEqual(self.client.get(path).json["export"]["events"], 1)
             self.db.execute(
@@ -111,7 +189,7 @@ class ExportJobTest(unittest.TestCase):
             self.assertEqual(self.client.get(f"/api/exports/{first['id']}/file").status_code, 410)
             reap_exports(self.db)
             self.assertFalse((Path(tmp) / first["id"]).exists())
-            second = self.client.post(path, json={}).json
+            second = self.client.post(path, json={"confirm": True}).json
             self.assertNotEqual(second["id"], first["id"])
             process(self.db, claim(self.db))
             self.assertEqual(self.client.get(path).json["export"]["state"], "succeeded")
@@ -119,7 +197,7 @@ class ExportJobTest(unittest.TestCase):
     def test_failed_attempt_is_cleaned_and_retry_recovers(self):
         with tempfile.TemporaryDirectory() as tmp, patch.dict("os.environ", {"ARCHIVE_EXPORT_DIR": tmp}):
             path = "/api/accounts/999/exports"
-            asked = self.client.post(path, json={}).json
+            asked = self.client.post(path, json={"confirm": True}).json
             job = claim(self.db)
 
             def broken(db, destination, account, **kwargs):
@@ -150,7 +228,7 @@ class ExportJobTest(unittest.TestCase):
     def test_deletion_and_reimport_after_bytes_written_prevent_publication(self):
         with tempfile.TemporaryDirectory() as tmp, patch.dict("os.environ", {"ARCHIVE_EXPORT_DIR": tmp}):
             path = "/api/accounts/999/exports"
-            asked = self.client.post(path, json={}).json
+            asked = self.client.post(path, json={"confirm": True}).json
 
             def raced(db, destination, account, **kwargs):
                 result = export_reader(db, destination, account, **kwargs)
@@ -165,6 +243,6 @@ class ExportJobTest(unittest.TestCase):
             self.assertEqual(self.client.get(f"/api/exports/{asked['id']}/file").status_code, 410)
             reap_exports(self.db)
             self.assertFalse((Path(tmp) / asked["id"]).exists())
-            fresh = self.client.post(path, json={}).json
+            fresh = self.client.post(path, json={"confirm": True}).json
             process(self.db, claim(self.db))
             self.assertEqual(self.client.get("/api/exports/" + fresh["id"]).json["state"], "succeeded")

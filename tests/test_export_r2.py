@@ -24,6 +24,7 @@ class ExportR2Test(unittest.TestCase):
             patch.dict(
                 os.environ,
                 ARCHIVE_STORAGE="r2",
+                ARCHIVE_EXPORT_MODE="server",
                 R2_BUCKET="example",
                 R2_READ_MODE="direct",
                 ARCHIVE_EXPORT_DIR=str(self.folder),
@@ -39,7 +40,7 @@ class ExportR2Test(unittest.TestCase):
         self.client_r2.generate_presigned_url.return_value = (
             "https://example.invalid/signed"
         )
-        self.eid = self.client.post("/api/accounts/999/exports", json={}).json["id"]
+        self.eid = self.client.post("/api/accounts/999/exports", json={"confirm": True}).json["id"]
         self.url = f"/api/exports/{self.eid}"
 
     def upload(self, file, bucket, key, **kwargs):
@@ -54,6 +55,39 @@ class ExportR2Test(unittest.TestCase):
 
     def build(self):
         jobs.process(self.db, jobs.claim(self.db, lane="export"))
+
+    def test_cloud_mode_is_fail_closed_on_quota_and_missing_configuration(self):
+        from worker.export_budget import PackError
+
+        with patch.dict(os.environ, ARCHIVE_EXPORT_MODE="worker"), patch(
+            "worker.export_pack.assemble",side_effect=PackError("export_daily_calls")
+        ):
+            job = jobs.claim(self.db,lane="export")
+            with self.assertRaisesRegex(PackError,"export_daily_calls") as failure:
+                jobs.process(self.db,job)
+            jobs.handle_failure(self.db,job,failure.exception)
+        status=self.client.get(self.url).json
+        self.assertEqual((status["state"],status["error"]),("failed","export_daily_calls"))
+        self.assertFalse(self.client_r2.method_calls)
+        self.assertFalse((self.folder/self.eid).exists())
+
+    def test_r2_defaults_to_remote_only_and_keeps_existing_download_contract(self):
+        def assemble(eid,path,account_id,refs,validate_lease):
+            self.assertEqual(str(eid),self.eid)
+            self.assertTrue(path.name.endswith(".tmp"))
+            self.assertEqual(account_id,"999")
+            self.assertEqual(refs,{})
+            validate_lease()
+            return "example","offline-packages/"+self.eid+"/"+"4"*32+".zip",2048
+
+        del os.environ["ARCHIVE_EXPORT_MODE"]
+        with patch("worker.export_pack.assemble",side_effect=assemble) as remote:
+            self.build()
+        remote.assert_called_once()
+        self.assertFalse(self.client_r2.method_calls)
+        self.assertEqual(self.client.get(self.url).json["bytes"],2048)
+        self.assertEqual(self.client.get(self.url+"/file").status_code,307)
+        self.assertFalse((self.folder/self.eid).exists())
 
     def test_r2_upload_direct_download_and_no_status_poll_bucket_io(self):
         with patch.dict(os.environ, ARCHIVE_EXPORT_TTL_SECONDS="172800"):

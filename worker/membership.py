@@ -215,6 +215,8 @@ def remove_media(db, vid):
 def check_access(user):
     if user["role"] == "admin":
         return
+    if request.blueprint == "reading_exports" and user.get("canExport"):
+        return
     if request.endpoint in {
         "feed",
         "all_accounts",

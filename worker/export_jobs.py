@@ -11,8 +11,9 @@ from uuid import UUID, uuid4
 from flask import Blueprint, abort, request, send_file
 from psycopg.types.json import Jsonb
 
-from . import export_storage, reader
+from . import export_access, export_pack, export_storage
 from .database import ROOT, connect
+from .export_budget import PackError
 from .ingest import LOCK, guard
 from .media import CHUNK
 from .portable import export_reader
@@ -95,46 +96,58 @@ def lock_account(db, uid):
     db.execute("SELECT pg_advisory_xact_lock(hashtextextended('reading-export:'||%s,0))", (uid,))
 
 
+def _queue_one(db, uid, owner, regenerate):
+    existing = db.execute(
+        DETAIL + """ WHERE e.account_id=%s AND e.owner_id IS NOT DISTINCT FROM %s::bigint
+           AND (j.state IN ('ready','leased') OR (NOT %s AND j.state='succeeded'
+                AND e.expires_at>clock_timestamp()))
+           AND (e.expires_at IS NULL OR e.expires_at>clock_timestamp()) AND e.revoked_at IS NULL
+           ORDER BY (j.state IN ('ready','leased')) DESC,e.created_at DESC LIMIT 1""",
+        (uid, owner, regenerate),
+    ).fetchone()
+    if existing and state(existing) != "missing":
+        return summary(existing), False
+    eid = uuid4()
+    job = db.execute(
+        """INSERT INTO jobs(job_type,dedupe_key,payload) VALUES ('reading_export',%s,%s)
+                RETURNING job_id""",
+        (str(eid), Jsonb({"exportId": str(eid)})),
+    ).fetchone()
+    db.execute(
+        """INSERT INTO reading_exports(export_id,account_id,job_id,owner_id) VALUES (%s,%s,%s,%s)""",
+        (eid, uid, job["job_id"], owner),
+    )
+    return summary(db.execute(DETAIL + " WHERE e.export_id=%s", (eid,)).fetchone()), True
+
+
+@exports.post("/api/exports")
 @exports.post("/api/accounts/<uid>/exports")
-def request_export(uid):
-    with connect() as db:
-        account = reader.accounts(db, uid)
-        if not account:
-            abort(404)
-        lock_account(db, account["id"])
-        active = db.execute(
-            DETAIL
-            + """ WHERE e.account_id=%s AND j.state IN ('ready','leased')
-            AND (e.expires_at IS NULL OR e.expires_at>clock_timestamp()) AND e.revoked_at IS NULL ORDER BY e.created_at DESC LIMIT 1""",
-            (account["id"],),
-        ).fetchone()
-        if active:
-            return summary(active), 202
-        eid = uuid4()
-        job = db.execute(
-            """INSERT INTO jobs(job_type,dedupe_key,payload) VALUES ('reading_export',%s,%s)
-                    RETURNING job_id""",
-            (str(eid), Jsonb({"exportId": str(eid)})),
-        ).fetchone()
-        db.execute(
-            """INSERT INTO reading_exports(export_id,account_id,job_id)
-                   VALUES (%s,%s,%s)""",
-            (eid, account["id"], job["job_id"]),
-        )
-        result = summary(db.execute(DETAIL + " WHERE e.export_id=%s", (eid,)).fetchone())
-    # Only signal after commit, when the export lane can see the new job.
-    _requested.set()
-    return result, 202
+def request_export(uid=None):
+    selected, regenerate = export_access.selection(uid)
+    owner = export_access.owner_id()
+    with connect() as db, export_access.scope(db, owner):
+        ids = export_access.resolve(db, owner, selected)
+        # Oppositely ordered batches must never take the same locks in reverse.
+        for account_id in sorted(ids):
+            lock_account(db, account_id)
+        decisions = [_queue_one(db, ident, owner, regenerate) for ident in ids]
+    created = sum(added for _, added in decisions)
+    if created:
+        _requested.set()
+    results = [job for job, _ in decisions]
+    if uid is not None:
+        return results[0], 202
+    return {"exports": results, "created": created, "reused": len(results) - created}, 202
 
 
 @exports.get("/api/accounts/<uid>/exports")
 def latest_export(uid):
-    with connect() as db:
-        account = reader.accounts(db, uid)
-        if not account:
-            abort(404)
+    owner = export_access.owner_id()
+    with connect() as db, export_access.scope(db, owner):
+        account_id, = export_access.resolve(db, owner, [uid])
         latest = db.execute(
-            DETAIL + " WHERE e.account_id=%s ORDER BY e.created_at DESC LIMIT 1", (account["id"],)
+            DETAIL + """ WHERE e.account_id=%s AND e.owner_id IS NOT DISTINCT FROM %s::bigint
+              ORDER BY e.created_at DESC LIMIT 1""", (account_id, owner)
         ).fetchone()
         return {"export": summary(latest) if latest else None}
 
@@ -151,7 +164,8 @@ def export_list():
         abort(400)
     if not 1 <= limit <= 100:
         abort(400)
-    with connect() as db:
+    owner = export_access.owner_id()
+    with connect() as db, export_access.scope(db, owner):
         rows = db.execute(
             """SELECT e.*,j.state job_state,j.last_error_code,
                 e.expires_at<=clock_timestamp() expired,
@@ -160,12 +174,14 @@ def export_list():
                 EXISTS (SELECT FROM protected_authors pa WHERE pa.user_id=e.account_id) protected
             FROM reading_exports e JOIN jobs j USING (job_id)
             LEFT JOIN current_authors a ON a.id=e.account_id
-            WHERE (%s::uuid IS NULL OR (e.created_at,e.export_id) <
-                (SELECT created_at,export_id FROM reading_exports WHERE export_id=%s))
+            WHERE """ + export_access.VISIBLE + """
+            AND (%s::uuid IS NULL OR (e.created_at,e.export_id) <
+                (SELECT created_at,export_id FROM reading_exports WHERE export_id=%s
+                 AND owner_id IS NOT DISTINCT FROM %s::bigint))
             AND (%s OR (j.state IN ('ready','leased') AND e.revoked_at IS NULL
                 AND (e.expires_at IS NULL OR e.expires_at>now()))=%s)
             ORDER BY e.created_at DESC,e.export_id DESC LIMIT %s""",
-            (cursor, cursor, group == "all", group == "active", limit + 1),
+            (owner, cursor, cursor, owner, group == "all", group == "active", limit + 1),
         ).fetchall()
     return {
         "exports": [
@@ -188,15 +204,18 @@ def export_list():
 
 @exports.get("/api/exports/<uuid:eid>")
 def export_status(eid):
-    with connect() as db:
-        row = db.execute(DETAIL + " WHERE e.export_id=%s", (eid,)).fetchone()
+    owner = export_access.owner_id()
+    with connect() as db, export_access.scope(db, owner):
+        row = db.execute(DETAIL + " WHERE e.export_id=%s AND " + export_access.VISIBLE, (eid, owner)).fetchone()
         return summary(row) if row else abort(404)
 
 
 @exports.get("/api/exports/<uuid:eid>/file")
 def export_file(eid):
-    with connect() as db:
-        row = db.execute(DETAIL + " WHERE e.export_id=%s FOR SHARE OF e", (eid,)).fetchone()
+    owner = export_access.owner_id()
+    with connect() as db, export_access.scope(db, owner):
+        row = db.execute(DETAIL + " WHERE e.export_id=%s AND " + export_access.VISIBLE +
+                         " FOR SHARE OF e", (eid, owner)).fetchone()
         if not row:
             abort(404)
         availability = state(row)
@@ -204,6 +223,8 @@ def export_file(eid):
             abort(410)
         if availability != "succeeded":
             abort(409)
+        if not export_access.still_visible(db, row):
+            abort(410)
         if not row["r2_key"]:
             # Open the local file under the row lock, before maintenance can unlink it.
             try:
@@ -239,10 +260,15 @@ def build_export(db, job, validate_lease):
         started = db.execute("SELECT nextval('reading_export_epoch') seq").fetchone()["seq"]
     finally:
         db.execute("SELECT pg_advisory_unlock_shared(%s)", (LOCK,))
+    backend = os.getenv("ARCHIVE_STORAGE", "local")
+    mode = os.getenv("ARCHIVE_EXPORT_MODE", "worker" if backend=="r2" else "server")
+    if mode not in ("worker","server") or (mode=="worker" and backend!="r2"):
+        raise PackError("export_config")
+    plan = {} if mode=="worker" else None
     clean_files(eid)
     folder = directory(eid)
     folder.mkdir(parents=True, mode=0o700)
-    path = folder / "reading.zip"
+    path = folder / (".reading-metadata.tmp" if plan is not None else "reading.zip")
     try:
         # Record exactly the emitted rows. Other accounts can be edited and new
         # exclusions can commit while the worker reads and verifies large files.
@@ -251,7 +277,13 @@ def build_export(db, job, validate_lease):
             def record_member(pid):
                 members.write(pid.encode("ascii") + b"\n")
 
-            manifest = export_reader(db, path, row["account_id"], record_member=record_member)
+            with export_access.scope(db, row["owner_id"]):
+                if not export_access.permitted(db, row["owner_id"], row["account_id"]):
+                    db.execute("UPDATE reading_exports SET revoked_at=now() WHERE export_id=%s", (eid,))
+                    clean_files(eid)
+                    return
+                manifest = export_reader(db, path, row["account_id"], record_member=record_member,
+                                         media_plan=plan)
             members.seek(0)
             db.execute(
                 "CREATE TEMP TABLE IF NOT EXISTS reading_members (post_id text NOT NULL) ON COMMIT DROP"
@@ -263,10 +295,12 @@ def build_export(db, job, validate_lease):
         size = path.stat().st_size
         bucket = key = None
         lifetime = ttl()
-        backend = os.getenv("ARCHIVE_STORAGE", "local")
         if backend == "r2":
             lifetime = min(lifetime, export_storage.DAY)
-            bucket, key = export_storage.upload(eid, path, row["account_id"])
+            if plan is not None:
+                bucket, key, size = export_pack.assemble(eid, path, row["account_id"], plan, validate_lease)
+            else:
+                bucket, key = export_storage.upload(eid, path, row["account_id"])
             clean_files(eid)
             validate_lease()
         elif backend != "local":
@@ -281,7 +315,7 @@ def build_export(db, job, validate_lease):
         # exclusion runs the revocation trigger on our committed membership.
         db.execute(
             """UPDATE reading_exports SET expires_at=clock_timestamp()+make_interval(secs=>%s),
-            revoked_at=CASE WHEN EXISTS(SELECT 1 FROM pg_temp.reading_members JOIN reading_export_deletions USING(post_id) WHERE deletion_epoch>%s)
+            revoked_at=CASE WHEN revoked_at IS NOT NULL OR EXISTS(SELECT 1 FROM pg_temp.reading_members JOIN reading_export_deletions USING(post_id) WHERE deletion_epoch>%s)
                        THEN clock_timestamp() END, size_bytes=%s,events=%s,missing_attachments=%s,
                        cleaned_at=NULL,r2_bucket=%s,r2_key=%s WHERE export_id=%s""",
             (
@@ -302,13 +336,14 @@ def build_export(db, job, validate_lease):
 
 def prepare_export_retry(db, jid):
     row = db.execute(
-        "SELECT account_id,export_id FROM reading_exports WHERE job_id=%s", (jid,)
+        "SELECT account_id,export_id,owner_id FROM reading_exports WHERE job_id=%s", (jid,)
     ).fetchone()
     if not row:
         return True
     lock_account(db, row["account_id"])
     latest = db.execute(
-        DETAIL + " WHERE e.account_id=%s ORDER BY e.created_at DESC LIMIT 1", (row["account_id"],)
+        DETAIL + """ WHERE e.account_id=%s AND e.owner_id IS NOT DISTINCT FROM %s::bigint
+                 ORDER BY e.created_at DESC LIMIT 1""", (row["account_id"], row["owner_id"])
     ).fetchone()
     if not latest or latest["export_id"] != row["export_id"] or state(latest) != "failed":
         return False

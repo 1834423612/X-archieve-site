@@ -31,6 +31,7 @@ _PERMISSIONS = {
     "canDeletePost": "can_delete_post",
     "canDeleteMedia": "can_delete_media",
     "canViewProtected": "can_view_protected",
+    "canExport": "can_export",
 }
 _PROFILE = "id,username,role," + ",".join(_PERMISSIONS.values())
 
@@ -566,7 +567,8 @@ def users(user_id=None):
                        can_capture_post=coalesce(%s,can_capture_post),
                        can_delete_post=coalesce(%s,can_delete_post),
                        can_delete_media=coalesce(%s,can_delete_media),
-                       can_view_protected=coalesce(%s,can_view_protected)
+                       can_view_protected=coalesce(%s,can_view_protected),
+                       can_export=coalesce(%s,can_export)
                WHERE id=%s AND role='user' RETURNING *""",
             (*(fields.get(k) for k in _PERMISSIONS), user_id),
         ).fetchone()

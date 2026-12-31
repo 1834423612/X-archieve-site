@@ -3,7 +3,9 @@
 import { useEffect, useState } from "react";
 import Link from "next/link";
 import Icon from "./Icon";
-import { api, dateLabel, mutate, viewerUrl, viewerHeaders } from "./client";
+import { api, dateLabel, viewerUrl, viewerHeaders } from "./client";
+import ExportPicker from "./ExportPicker";
+import { useSession } from "./SessionGate";
 import { button, muted, primary, textButton } from "./styles";
 
 export const labels = {
@@ -11,10 +13,27 @@ export const labels = {
   running: "正在生成离线包",
   succeeded: "离线包已就绪",
   expired: "离线包已过期",
-  revoked: "包中有帖子已删除，下载已撤销",
+  revoked: "内容或权限已变更，下载已撤销",
   missing: "离线包文件已不可用",
   failed: "离线包生成失败",
 };
+const reasons = {
+  export_daily_calls: "当日打包请求额度不足，每天北京时间 8 点重置。",
+  export_month_calls: "本月打包请求额度不足，请下月再试。",
+  export_month_bytes: "本月打包容量不足，单包也不能超过月度上限。",
+  export_month_reads: "本月打包读取额度不足，请下月再试。",
+  export_month_writes: "本月打包写入额度不足，请下月再试。",
+  export_reset: "打包期间进入新的额度周期，请重新确认生成。",
+  export_worker_limit: "云端打包达到运行上限，已停止。请联系管理员检查用量。",
+  export_config: "云端打包配置不可用，请联系管理员。",
+  export_source: "归档媒体缺失或校验不符，请先修复对应媒体。",
+  export_worker: "云端打包连接中断，已停止。原归档未受影响。",
+  export_worker_response: "云端返回的分片未通过校验，已停止生成。",
+  export_storage: "离线包写入存储或校验失败，请稍后手动重试。",
+};
+export const failureReason = (job) =>
+  Object.hasOwn(reasons, job.error) ? reasons[job.error] : "请检查归档和存储状态，再手动重试。";
+
 export const working = (job) =>
   job && ["queued", "running"].includes(job.state);
 
@@ -49,7 +68,10 @@ export async function downloadZip(id, onChange) {
   link.remove();
 }
 
-export default function AuthorExport({ accountId, children }) {
+export default function AuthorExport({ author, children }) {
+  const { admin } = useSession();
+  const [picker, setPicker] = useState(null);
+  const accountId = author.id;
   const path = "/accounts/" + encodeURIComponent(accountId) + "/exports";
   const [job, setJob] = useState(null);
   const [loading, setLoading] = useState(true);
@@ -82,8 +104,11 @@ export default function AuthorExport({ accountId, children }) {
       state === "succeeded"
         ? Math.max(500, Math.min(30000, Date.parse(expires) - Date.now()))
         : 1250;
-    let timer;
+    let timer, pending = false;
     async function poll() {
+      if (document.hidden || pending || controller.signal.aborted) return;
+      clearTimeout(timer);
+      pending = true;
       try {
         const latest = await api("/exports/" + id, {
           signal: controller.signal,
@@ -95,28 +120,26 @@ export default function AuthorExport({ accountId, children }) {
       } catch (e) {
         if (!controller.signal.aborted) {
           setError(e.message);
-          timer = setTimeout(poll, 5000);
+          if ([403, 404, 410].includes(e.status)) setJob(null);
+          else timer = setTimeout(poll, 10000);
         }
+      } finally {
+        pending = false;
       }
     }
+    function visibility() {
+      clearTimeout(timer);
+      if (!document.hidden) poll();
+    }
+    document.addEventListener("visibilitychange", visibility);
     timer = setTimeout(poll, delay());
     return () => {
+      document.removeEventListener("visibilitychange", visibility);
       clearTimeout(timer);
       controller.abort();
     };
   }, [id, state, expires]);
 
-  async function request() {
-    setBusy(true);
-    setError("");
-    try {
-      setJob(await mutate(path, "POST", {}));
-    } catch (e) {
-      setError(e.message);
-    } finally {
-      setBusy(false);
-    }
-  }
 
   async function download(event) {
     event.preventDefault();
@@ -151,8 +174,8 @@ export default function AuthorExport({ accountId, children }) {
         <button
           type="button"
           className={button + " max-[419px]:gap-1.5 max-[419px]:px-3"}
-          onClick={request}
-          disabled={loading || busy || working(job)}
+          onClick={() => setPicker({ author, regenerate: admin && state === "succeeded" })}
+          disabled={loading || busy || working(job) || (state === "succeeded" && !admin)}
         >
           <Icon
             icon={
@@ -165,7 +188,7 @@ export default function AuthorExport({ accountId, children }) {
             className={state === "running" ? "motion-safe:animate-spin" : ""}
             size={16}
           />
-          {job && !working(job) ? "重新生成离线包" : "生成离线包"}
+          {state === "succeeded" && !admin ? "有效期内可重复下载" : job && !working(job) ? "重新生成离线包" : "生成离线包"}
         </button>
         <Link
           href="/exports"
@@ -184,6 +207,13 @@ export default function AuthorExport({ accountId, children }) {
           <span className="max-[479px]:sr-only">管理离线包</span>
         </Link>
       </div>
+      {picker && (
+        <ExportPicker {...picker} close={() => setPicker(null)} onSubmitted={({ exports }) => {
+          setJob(exports[0]);
+          setPicker(null);
+          setError("");
+        }} />
+      )}
       {job && (
         <p className={muted + " mt-2"} role="status">
           {labels[state] || state}
@@ -196,12 +226,12 @@ export default function AuthorExport({ accountId, children }) {
                 <>
                   {" "}
                   · {job.missingAttachments}{" "}
-                  个附件尚未归档，待下载完成后可重新生成。
+                  个附件尚未归档。
                 </>
               )}
             </>
           )}
-          {state === "failed" && job.error && <>（{job.error}）</>}
+          {state === "failed" && <>。{failureReason(job)}</>}
         </p>
       )}
       {error && (

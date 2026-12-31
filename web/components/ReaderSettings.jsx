@@ -283,6 +283,7 @@ function Row({ label, icon, note, href, onClick }) {
 const grants = [
   ["canCaptureAccount", "抓取账号"],
   ["canCapturePost", "抓取帖子"],
+  ["canExport", "生成离线包"],
   ["canDeletePost", "删除帖子"],
   ["canDeleteMedia", "删除媒体"],
   ["canViewProtected", "查看受保护归档"],

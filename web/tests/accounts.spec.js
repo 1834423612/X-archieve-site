@@ -238,17 +238,20 @@ test("管理员可单独更新普通用户权限，管理员本人不提供降�
   await reader.click();
   await page.waitForURL("**/users/2");
   const account = page.getByRole("group", { name: "reader" });
-  await expect(account.getByRole("switch")).toHaveCount(5);
+  await expect(account.getByRole("switch")).toHaveCount(6);
   await account.getByRole("switch", { name: "抓取帖子" }).click();
   await expect(account.getByRole("switch", { name: "抓取帖子" })).toBeChecked();
   await expect.poll(() => s.member.canCapturePost).toBe(true);
   expect(s.calls.find(([method]) => method === "PATCH")).toEqual([
     "PATCH", "/auth/users/2", { canCapturePost: true },
   ]);
-  await expect(page.getByRole("switch")).toHaveCount(5);
+  await expect(page.getByRole("switch")).toHaveCount(6);
   await account.getByRole("switch", { name: "查看受保护归档" }).click();
   await expect(account.getByRole("switch", { name: "查看受保护归档" })).toBeChecked();
   expect(s.member.canViewProtected).toBeTruthy();
+  await account.getByRole("switch", { name: "生成离线包" }).click();
+  await expect(account.getByRole("switch", { name: "生成离线包" })).toBeChecked();
+  await expect.poll(() => s.member.canExport).toBe(true);
   await page.getByRole("link", { name: "返回用户列表" }).click();
   await expect(search).toHaveValue("READ");
   await search.fill("");
@@ -294,7 +297,7 @@ test("管理员身份变化时显示冲突提示，不重放角色操作", async
   await button(page, "设为管理员").click();
   await button(page, "确认设为管理员").click();
   await expect(page.getByText(/当前登录账号已切换/)).toBeVisible();
-  await expect(page.getByRole("switch")).toHaveCount(5);
+  await expect(page.getByRole("switch")).toHaveCount(6);
   expect(s.calls.filter(([method]) => method === "PATCH")).toHaveLength(1);
 });
 

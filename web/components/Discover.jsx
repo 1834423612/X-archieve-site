@@ -655,7 +655,7 @@ export function Authors({ accounts, actions, filters }) {
 }
 
 export function Profile({ id, profile, filters, revision, actions }) {
-  const { admin } = useSession();
+  const { admin, user } = useSession();
   const [panel, setPanel] = useState("all");
   const switchPanel = usePanelTabs(panel, setPanel, id + "/" + filters.kind);
   const { profile: region, dock } = useProfileDock(profile.data?.account?.id);
@@ -813,9 +813,9 @@ export function Profile({ id, profile, filters, revision, actions }) {
               close={() => switchPanel("all")}
             />
           )}
-          {admin && (
-            <AuthorExport key={a.id} accountId={a.id}>
-              {Array.isArray(actions.status.data?.targets) && a.handle && !hasSourceIssue(a) && (
+          {(admin || user.canExport) && (
+            <AuthorExport key={a.id} author={a}>
+              {admin && Array.isArray(actions.status.data?.targets) && a.handle && !hasSourceIssue(a) && (
                 <CaptureSettings
                   profile
                   author={a}

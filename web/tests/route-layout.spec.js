@@ -197,10 +197,18 @@ for (const width of [320, 680, 1440]) {
       const create = page.getByRole("button", { name: "新建离线包" });
       await create.click();
       const picker = page.getByRole("dialog", { name: "新建离线包" });
-      const choice = picker.getByRole("button", { name: /verylong_handle/ });
+      const choice = picker.getByRole("checkbox", { name: /verylong_handle/ });
+      const confirm = picker.getByRole("button", { name: /^确认生成/ });
+      await expect(confirm).toBeDisabled();
+      await expect(choice).not.toBeChecked();
       await expect(choice).toBeVisible();
       await choice.scrollIntoViewIfNeeded();
       await expect(choice).toBeInViewport();
+      await choice.check();
+      await expect(confirm).toBeEnabled();
+      await expect(confirm).toBeInViewport({ ratio: 1 });
+      await choice.uncheck();
+      await expect(confirm).toBeDisabled();
       expect(
         await picker.evaluate((el) => el.scrollWidth - el.clientWidth),
       ).toBe(0);

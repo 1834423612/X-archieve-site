@@ -45,6 +45,7 @@ from . import (
     supervisor,
 )
 from .database import ROOT, bound_queue_transaction, connect, migrate
+from .export_budget import PackError
 from .export_jobs import (
     build_export,
     reap_export_objects,
@@ -2487,6 +2488,10 @@ def handle_failure(db, j, exc):
         return
     guard(db)
     fence(db, j)
+    if j["job_type"] == "reading_export" and isinstance(exc, PackError):
+        # An ambiguous remote build must not consume the reservation twice.
+        release(db, j, "paused", error=exc.code)
+        return
     if j["job_type"] == "poll_refresh" and not isinstance(exc, provider_limit.Waiting):
         polls.failed(db, j, exc)
         return

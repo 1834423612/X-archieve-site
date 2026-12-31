@@ -17,6 +17,7 @@ import { button, iconButton, primary, textButton } from "./styles";
 const permissions = [
   ["canCaptureAccount", "抓取账号", "提交账号主页并关联已有归档"],
   ["canCapturePost", "抓取帖子", "提交单条帖子链接"],
+  ["canExport", "生成离线包", "仅导出自己的可见归档，有效期内复用已有包"],
   ["canDeletePost", "删除帖子", "仅从该用户的个人归档移除帖子"],
   ["canDeleteMedia", "删除媒体", "仅从该用户的个人归档移除媒体"],
   ["canViewProtected", "查看受保护归档", "仅限已关联的受保护账号和帖子"],

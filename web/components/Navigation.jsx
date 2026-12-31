@@ -265,7 +265,7 @@ function Links({ section, open, close, drawer = false, bottom = false }) {
   const allowed = destinations.filter(([path]) =>
     bottom
       ? ["", "search", "bookmarks", "crawl", "authors"].includes(path)
-      : admin || !["manage", "exports", "users"].includes(path),
+      : admin || (path === "exports" ? !!user.canExport : !["manage", "users"].includes(path)),
   );
   const stats = ["stats", "归档统计", "chart-no-axes-column"];
   const settings = ["settings", "设置和隐私", "settings"];

@@ -915,6 +915,7 @@ test("作者离线包排队、轮询、刷新恢复和撤销后的下载检查",
   });
   await page.route("**/api/accounts/a1/exports", async (r) => {
     if (r.request().method() === "POST") {
+      expect(r.request().postDataJSON()).toEqual({ confirm: true });
       submissions++;
       stage = "queued";
       return r.fulfill({ status: 202, json: summary() });
@@ -943,6 +944,13 @@ test("作者离线包排队、轮询、刷新恢复和撤销后的下载检查",
   await page.goto("/authors/a1");
   const region = page.getByRole("region", { name: "作者离线阅读包" });
   await region.getByRole("button", { name: "生成离线包" }).click();
+  const modal = page.getByRole("dialog", { name: "新建离线包" });
+  const confirm = modal.getByRole("button", { name: /确认生成/ });
+  await expect(confirm).toBeDisabled();
+  expect(submissions).toBe(0);
+  await modal.getByRole("checkbox").click();
+  expect(submissions).toBe(0);
+  await confirm.click();
   await expect(region.getByRole("status")).toHaveText(
     "离线包已排队，可离开此页，稍后回到这里下载。",
   );
@@ -973,7 +981,7 @@ test("作者离线包排队、轮询、刷新恢复和撤销后的下载检查",
   stage = "revoked";
   await region.getByRole("link", { name: "下载 ZIP" }).click();
   await expect(region.getByRole("status")).toHaveText(
-    "包中有帖子已删除，下载已撤销",
+    "内容或权限已变更，下载已撤销",
   );
   await expect(region.getByRole("link", { name: "下载 ZIP" })).toHaveCount(0);
   expect(downloads).toBe(1);
