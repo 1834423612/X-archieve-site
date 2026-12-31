@@ -60,7 +60,7 @@ def retry_payload(expr, *, job_id=_JOB_ID, automatic=False):
 
 
 def stop_replayed_history(db):
-    """Bound a detached, failing cursor when a second walk yielded only archived rows.
+    """Bound a detached, failing cursor after an exhausted independent check.
 
     Only the page reader can prove coverage. A long duplicate walk with two
     empty pages is reason to stop spending, never proof of completion. Keep
@@ -72,7 +72,9 @@ def stop_replayed_history(db):
             JOIN source_progress p ON p.scope=(jobs.payload->>'scope')||':fxembed'
             JOIN queue_job_sources q ON q.job_id=jobs.job_id AND q.source='pool'
             JOIN queue_job_sources s ON s.job_id=jobs.job_id AND s.source='official'
-            WHERE jobs.state='ready' AND jobs.job_type='timeline' AND jobs.attempts>=4
+            WHERE (jobs.state='ready' OR (jobs.state IN ('paused','dead_letter')
+                     AND jobs.attempts=5 AND jobs.max_attempts=5))
+              AND jobs.job_type='timeline' AND jobs.attempts>=4
               AND jobs.parent_job_id IS NULL AND jobs.payload->>'source'='fxembed'
               AND jobs.payload->>'scope'=jobs.dedupe_key AND NOT starts_with(jobs.dedupe_key,'enrich:')
               AND jobs.payload->'backlog'='true'::jsonb AND jobs.payload->'pageHistory'->>-1 IS NOT NULL
@@ -88,12 +90,13 @@ def stop_replayed_history(db):
               AND p.endpoint='fxembed-v2-profile-'||q.last_route
               AND q.last_route IN ('replies','statuses','media') AND q.last_route=jobs.payload->>'profileRoute'
               AND jobs.payload->'pool' @> jsonb_build_object('uid',jobs.payload->>'anchorUserId',
-                    'route',q.last_route,'listing',true,'paged',true,'added',0)
+                    'route',q.last_route,'listing',true,'paged',true)
               AND NOT (jobs.payload->'pool' ?| ARRAY['next','issue','failures','standby','holdUntil','retryAt'])
-              AND q.added=0 AND q.limited=0 AND q.duplicate_posts>0 AND q.measured_pages=q.saved_pages
+              AND q.limited=0 AND q.duplicate_posts>0 AND q.measured_pages=q.saved_pages
               AND s.last_route=q.last_route AND NOT s.last_ok AND s.failed>=4
               AND 'http_'||s.last_status=jobs.last_error_code
-              AND ((
+              AND ((jobs.state='ready' AND q.added=0
+                AND jobs.payload->'pool'->'added'=to_jsonb(0) AND ((
                    p.pages>=2 AND jobs.payload->'pool'->>'outcome'='replayed'
                    AND jsonb_typeof(jobs.payload->'pool'->'pages')='number'
                    AND jobs.payload->'pool'->'pages' BETWEEN to_jsonb(greatest(4,p.pages)) AND to_jsonb(q.saved_pages)
@@ -115,6 +118,24 @@ def stop_replayed_history(db):
                        AND t.user_id=jobs.payload->>'anchorUserId' AND t.state='waiting' AND t.last_success IS NOT NULL
                        AND t.capture_policy->>'scheduled' IS DISTINCT FROM 'false' AND t.next_sync IS NOT NULL
                        AND cardinality(t.head_ids)>0 AND to_jsonb(t.head_ids)=jobs.payload->'listingHeads'->q.last_route)
+              ))) OR (
+                   -- Do not extend a spent retry budget from five to twelve
+                   -- after a long walk actually saved posts but hit a loop.
+                   -- Keep all posts, the issuer cursor and the user's timer.
+                   jobs.attempts=5 AND s.failed>=5 AND p.state='partial_scan' AND p.pages>=2
+                   AND jobs.payload->'sweepsQueued'='true'::jsonb
+                   AND jobs.payload->>'headRoute'=q.last_route
+                   AND NOT jobs.payload ?| ARRAY['readerIssuer','recoveryRoute','recheckedPool']
+                   AND jobs.payload->'pool'->>'outcome'='replayed'
+                   AND jobs.payload->'pool'->'pages'=to_jsonb(q.saved_pages)
+                   AND jobs.payload->'pool'->'added'=to_jsonb(q.added) AND q.added>0
+                   AND q.saved_pages>=greatest(p.pages,4) AND q.empty_pages>=2
+                   AND q.requests=q.saved_pages+q.failed AND q.failed BETWEEN 0 AND 1
+                   AND q.excluded_posts=0 AND q.last_ok AND q.last_status=200
+                   AND q.last_at<=now()-interval '1 minute' AND s.last_at>=q.last_at
+                   AND EXISTS (SELECT FROM targets t WHERE t.handle=jobs.payload->>'handle'
+                       AND t.user_id=jobs.payload->>'anchorUserId' AND t.state='waiting'
+                       AND t.last_success IS NOT NULL AND t.next_sync IS NOT NULL)
               ))
               AND {subject}
             ORDER BY jobs.updated_at,jobs.job_id LIMIT 8 FOR UPDATE OF jobs SKIP LOCKED

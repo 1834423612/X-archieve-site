@@ -128,6 +128,7 @@ def alternate(lane):
         history = pool_progress.RECENT
         health_join, health_rank = pool_progress.JOINS, pool_progress.RANK
         due = sql.SQL("TRUE") + pool_progress.eligible()
+        due += source_admission.mixed_threads([p for p in providers("conversation") if p != provider_limit.POOL])
         provider = sql.SQL("'fxembed_pool'")
     else:
         history = sql.SQL("")

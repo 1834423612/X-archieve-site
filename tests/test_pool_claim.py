@@ -376,6 +376,58 @@ class PoolClaimTests(TestCase):
         )
         self.assertEqual(self.take()["dedupe_key"], "again")
 
+    def mixed_replies(self):
+        self.timeline()
+        ingest_page(self.db, {"posts": [
+            {"id": str(pid), "text": "post", "author": {"id": "9", "handle": "reader"}}
+            for pid in range(20, 25)
+        ]})
+        self.db.execute("UPDATE jobs SET state='succeeded'")
+        for pid in range(20, 25):
+            self.status(str(pid), replyQueue=True, userId="9", replyHandle="reader")
+        self.db.execute("""UPDATE jobs SET state='succeeded',
+                payload=payload||'{"pool":{"status":true,"paged":true,"issue":"pool_mixed"}}'
+                WHERE job_type='status' AND dedupe_key < '23'""")
+        self.db.execute("""INSERT INTO queue_job_sources(job_id,source,requests,failed,limited,saved_pages,
+                         added,last_at,last_route,last_status,last_ok)
+                         SELECT job_id,'pool',1,1,0,0,0,now()-interval '10 seconds','conversation',200,false
+                         FROM jobs WHERE state='succeeded' AND job_type='status'""")
+
+    def test_automatic_mixed_replies_yield_only_one_authors_fresh_conversations(self):
+        self.mixed_replies()
+        self.status("60")
+        # An independent subject remains eligible, with no extra cooldown row,
+        # no job mutation and no impact on the anonymous reader.
+        tasks = jobs.claim(self.db, lane="pool", pool_slots=6)
+        self.assertEqual([job["payload"]["id"] for job in tasks], ["60"])
+        self.assertIsNone(self.take())
+        self.assertFalse(self.db.execute("SELECT FROM provider_cooldowns").fetchall())
+        task = jobs.claim(self.db, lane="source")
+        self.assertEqual(task["payload"]["id"], "23")
+        self.assertEqual(task["attempts"], 1)
+
+    def test_mixed_response_window_requires_distinct_matching_owner_and_recovers(self):
+        self.mixed_replies()
+        for tweak in (
+            "UPDATE jobs SET payload=jsonb_set(payload,'{userId}','\"3\"') WHERE dedupe_key='21'",
+            "UPDATE jobs SET payload=jsonb_set(payload,'{id}','\"22\"') WHERE dedupe_key='21'",
+            "UPDATE jobs SET payload=payload-'replyQueue' WHERE dedupe_key='21'",
+            "UPDATE jobs SET payload=payload||'{\"forceNext\":\"single\"}' WHERE state='ready'",
+            "UPDATE queue_job_sources SET last_route='replies'",
+            "UPDATE queue_job_sources SET last_ok=true,last_at=now(),failed=0 WHERE job_id=(SELECT min(job_id) FROM queue_job_sources)",
+            "UPDATE queue_job_sources SET last_at=now()-interval '11 minutes'",
+            "UPDATE queue_job_sources SET last_at=now()-interval '2 minutes'",
+            "UPDATE queue_job_sources SET last_status=429",
+            "INSERT INTO provider_cooldowns VALUES ('fxembed',now()+interval '3 minutes'),('fxembed_mirror',now()+interval '1 minute')",
+        ):
+            with self.subTest(tweak=tweak), self.db.transaction(force_rollback=True):
+                self.db.execute(tweak)
+                self.assertIsNotNone(self.take())
+        # After the observation window only one real probe may be in flight.
+        self.db.execute("UPDATE queue_job_sources SET last_at=now()-interval '2 minutes'")
+        self.assertIsNotNone(self.take())
+        self.assertIsNone(self.take())
+
     def test_public_reply_must_still_belong_to_this_active_target(self):
         self.timeline()
         self.db.execute("UPDATE jobs SET state='succeeded'")

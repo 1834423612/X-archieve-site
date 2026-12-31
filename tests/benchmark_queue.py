@@ -11,6 +11,9 @@ from threading import Barrier
 from time import perf_counter
 from unittest.mock import patch
 
+from psycopg import sql
+from psycopg.conninfo import conninfo_to_dict
+
 from worker import database, jobs, source_registry
 
 
@@ -20,6 +23,15 @@ def check(test, message):
 
 
 def open_db():
+    # Reject before opening any connection, then also check the real endpoint.
+    params = conninfo_to_dict(database.dsn())
+    check(not (set(params) - {"host", "port", "user", "dbname"})
+          and os.getenv("ARCHIVE_STORAGE") == "local"
+          and params.get("host") == str(database.ROOT / ".runtime/socket")
+          and params.get("port") == "55432" and params.get("user") == "archive"
+          and re.fullmatch("xarchive_test_[0-9]+_[0-9]+", params.get("dbname", ""))
+          and not any(os.getenv(k) for k in ("PGHOSTADDR", "PGSERVICE", "PGSERVICEFILE")),
+          "Only for scripts/test --queue")
     db = database.connect()
     if not (re.fullmatch("xarchive_test_[0-9]+_[0-9]+", db.info.dbname)
             and db.info.host == str(database.ROOT / ".runtime/socket")
@@ -62,6 +74,30 @@ def finish(db):
 def claim(db, lane="source", slots=None):
     with db.transaction():
         return jobs.claim(db, lane=lane, pool_slots=slots, shared_claim=True)
+
+
+def check_plan(db, lane):
+    """No serialized claim may classify the sixty thousand historical jobs."""
+    class Explain:
+        checked = False
+
+        def execute(self, statement, params=()):
+            rendered = statement if isinstance(statement, str) else statement.as_string(db)
+            if "FROM candidate c WHERE" in rendered:
+                plan = db.execute(sql.SQL("EXPLAIN (FORMAT JSON) ") + statement, params).fetchone()
+                pending = [plan["QUERY PLAN"][0]["Plan"]]
+                while pending:
+                    node = pending.pop()
+                    if node.get("Relation Name") == "jobs":
+                        check(node["Node Type"] != "Seq Scan", f"{lane} scans completed jobs")
+                    pending.extend(node.get("Plans", []))
+                self.checked = True
+            return db.execute(statement, params)
+
+    wrapped = Explain()
+    with db.transaction(force_rollback=True):
+        jobs.claim(wrapped, lane=lane, shared_claim=True)
+    check(wrapped.checked, "Missing job plan")
 
 
 def simultaneous(label, workers, *, mixed=False, expect=None):
@@ -127,6 +163,8 @@ def run():
             for i in range(8)
         ]})
         with patch.object(source_registry, "installed", return_value=settings):
+            for lane in ("source", "pool"):
+                check_plan(db, lane)
             consume(db, "custom-eight", 256)
             consume(db, "custom-surge", 2000)
 

@@ -29,6 +29,31 @@ def secondary(lane):
         WHEN mt.user_id IS NULL THEN 'profile' ELSE list.variant END""")
 
 
+def mixed_threads(alternatives):
+    """Lend only new automatic reply heads to an alternative.
+
+    The recent read snapshot is shared across the batch. Keep manual probes,
+    authenticated continuations and outage handoffs available. Limit recovery
+    to one real lease per affected owner. No extra per-post query or timer.
+    """
+    if not alternatives:
+        return sql.SQL("")
+    return sql.SQL(""" AND (jobs.job_type<>'status' OR jobs.payload->>'replyQueue' IS DISTINCT FROM 'true'
+        OR jobs.payload ?| ARRAY['publicHandoff','publicReview','forceNext','replyCheck']
+        OR jobs.last_error_code IS NOT NULL OR pc.cursor IS NOT NULL OR subject.saved ? 'next'
+        OR NOT EXISTS (SELECT FROM unnest({}::text[]) AS peer(name)
+              WHERE NOT EXISTS (SELECT FROM provider_cooldowns d WHERE d.provider=peer.name AND d.retry_at>now()))
+        OR subject.uid IS NULL OR subject.uid NOT IN (
+            SELECT m.owner_id FROM mixed_threads m
+            WHERE m.latest>now()-CASE WHEN m.failures>=8 THEN interval '5 minutes'
+                                      WHEN m.failures>=5 THEN interval '2 minutes'
+                                      ELSE interval '45 seconds' END
+               OR EXISTS (SELECT FROM jobs live WHERE live.state='leased'
+                         AND live.job_type='status' AND starts_with(live.lease_owner,'pool-')
+                         AND live.lease_until>now() AND live.payload ? 'replyQueue'
+                         AND live.payload->>'userId'=m.owner_id)))""").format(sql.Literal(alternatives))
+
+
 def customized():
     first = registry.source("official")
     paid = registry.source("twitterapi")

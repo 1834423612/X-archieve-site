@@ -89,26 +89,42 @@ JOINS = _SUBJECT + sql.SQL("""
                                    ELSE coalesce('uid:'||pt.user_id,pt.handle) END""")
 
 # A plain aggregated join can be rescanned for every eligible timeline.
-RECENT = sql.SQL("""recent AS MATERIALIZED (
+RECENT = sql.SQL("""pool_reads AS MATERIALIZED (
         SELECT j.job_type AS kind,
             CASE WHEN j.job_type='status' THEN j.payload->>'id'
                  ELSE coalesce('uid:'||coalesce(j.payload->>'anchorUserId',j.payload->>'userId',rt.user_id),
                                j.payload->>'handle') END AS subject_key,
-            bool_or(j.payload->'pool' ? 'status') AS did_status,
-            bool_or(j.payload->'pool' ? 'profile') AS did_profile,
-            array_agg(coalesce(j.payload->'pool'->>'route',j.payload->>'profileRoute','replies'))
-                FILTER (WHERE j.payload->'pool' ?| ARRAY['listing','next']) AS checked_tabs,
-            array_agg(coalesce(j.payload->'pool'->>'route',j.payload->>'profileRoute','replies'))
-                FILTER (WHERE j.payload->'pool' ?| ARRAY['paged','next']) AS paged_tabs
+            j.payload->'pool' ? 'status' AS did_status,
+            j.payload->'pool' ? 'profile' AS did_profile,
+            coalesce(j.payload->'pool'->>'route',j.payload->>'profileRoute','replies') AS tab,
+            j.payload->'pool' ?| ARRAY['listing','next'] AS checked,
+            j.payload->'pool' ?| ARRAY['paged','next'] AS paged,
+            CASE WHEN j.job_type='status' AND j.payload->>'replyQueue'='true'
+                   AND q.last_route='conversation' AND q.last_status=200
+                   AND NOT j.payload ?| ARRAY['privateUid','loginRequired','requiresLogin','mark']
+                 THEN j.payload->>'userId' END AS owner_id, q.last_at,
+            (NOT q.last_ok AND j.payload->'pool'->>'issue'='pool_mixed') IS TRUE AS mixed
         FROM jobs j LEFT JOIN targets rt ON j.job_type='timeline' AND rt.handle=j.payload->>'handle'
+        LEFT JOIN LATERAL (SELECT last_at,last_route,last_ok,last_status FROM queue_job_sources
+                           WHERE job_id=j.job_id AND source='pool' OFFSET 0) q ON true
         WHERE j.job_type IN ('timeline','status') AND j.payload->>'source'='fxembed'
             -- Bound candidates by the ten-minute window plus one 15-minute lease.
             -- Only legacy jobs without a pool metric use the shared update time.
             AND j.updated_at>now()-interval '25 minutes' AND j.payload ? 'pool'
-            AND coalesce((SELECT s.last_at FROM queue_job_sources s
-                          WHERE s.job_id=j.job_id AND s.source='pool'),j.updated_at)
-                >now()-interval '10 minutes'
-        GROUP BY 1,2
+            AND coalesce(q.last_at,j.updated_at)>now()-interval '10 minutes'
+    ), recent AS MATERIALIZED (
+        SELECT kind,subject_key,bool_or(did_status) AS did_status,bool_or(did_profile) AS did_profile,
+               array_agg(tab) FILTER (WHERE checked) AS checked_tabs,
+               array_agg(tab) FILTER (WHERE paged) AS paged_tabs
+        FROM pool_reads GROUP BY 1,2
+    ), mixed_threads AS MATERIALIZED (
+        -- Local validation failures can be correlated by author even on HTTP 200.
+        -- Ignore other routes, count distinct posts, clear evidence on a clean read.
+        SELECT owner_id, max(last_at) AS latest, count(DISTINCT subject_key) AS failures
+        FROM (SELECT *, max(last_at) FILTER (WHERE NOT mixed) OVER (PARTITION BY owner_id) AS recovered
+              FROM pool_reads WHERE owner_id IS NOT NULL) s
+        WHERE mixed AND (recovered IS NULL OR recovered<last_at)
+        GROUP BY owner_id HAVING count(DISTINCT subject_key)>=3
     ), """)
 
 # As the clock crosses a quota deadline, all free readers otherwise wake

@@ -252,7 +252,10 @@ def claim(db, *, lane="all", allow_recovery=True, shared_claim=False, prefer_art
             AND jobs.run_after<=now()-interval '30 seconds' THEN least(priority,99)""")
     if lane in ("pool", "mirror", "source", "archive", "all"):
         health_rank = reply_queue.OWNER_RANK + health_rank
-    eligible = sql.SQL("FROM jobs {} WHERE {} AND attempts<max_attempts AND {}").format(
+    # Keep the partial-index predicate outside route-dependent ORs. If
+    # an early handoff references a joined reader, PostgreSQL cannot push
+    # the state test down through the join and can route the entire archive.
+    eligible = sql.SQL("FROM jobs {} WHERE jobs.state IN ('ready','leased') AND {} AND attempts<max_attempts AND {}").format(
         health_join, jobs, due
     )
     order = sql.SQL("""{}

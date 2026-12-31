@@ -210,6 +210,39 @@ class RetryScope(TestCase):
                         added,last_at,last_route,last_status,last_ok)
                         VALUES (%s,'official',31,5,0,0,0,now(),'statuses',500,false)""", (row["job_id"],))
 
+    def test_five_issuer_failures_and_a_long_replayed_peer_do_not_buy_seven_more_retries(self):
+        self.repeated_history()
+        self.db.execute("""UPDATE jobs SET state='paused', attempts=5,
+                   payload=payload||'{"sweepsQueued":true,"pool":{"uid":"9","route":"statuses",
+                        "paged":true,"listing":true,"outcome":"replayed","pages":97,"added":1119}}'""")
+        self.db.execute("""UPDATE queue_job_sources SET requests=98,failed=1,saved_pages=97,measured_pages=97,
+                            added=1119,duplicate_posts=784,empty_pages=2,last_at=now()-interval '7 minutes'
+                            WHERE source='pool'""")
+        self.db.execute("UPDATE source_progress SET pages=56,state='partial_scan',updated_at=now()")
+        for change in (
+            "UPDATE jobs SET lease_token=lease_token+1",
+            "UPDATE jobs SET payload=payload||'{\"privateUid\":\"9\"}'",
+            "UPDATE jobs SET payload=payload||'{\"forceNext\":\"single\"}'",
+            "UPDATE jobs SET payload=jsonb_set(payload,'{pool,next}','\"issuer\"')",
+            "UPDATE jobs SET payload=jsonb_set(payload,'{pool,outcome}','\"end\"')",
+            "UPDATE source_progress SET pages=99",
+            "UPDATE queue_job_sources SET last_status=429",
+            "UPDATE queue_job_sources SET duplicate_posts=0",
+            "UPDATE queue_job_sources SET added=1118 WHERE source='pool'",
+            "UPDATE queue_job_sources SET saved_pages=96",
+        ):
+            with self.subTest(change=change), self.db.transaction(force_rollback=True):
+                self.db.execute(change)
+                jobs.recover_scheduled_jobs(self.db)
+                self.assertIsNone(self.db.execute("SELECT payload->>'checkpointExhausted' v FROM jobs").fetchone()["v"])
+        for _ in range(2):
+            jobs.recover_scheduled_jobs(self.db)
+        result = self.db.execute("""SELECT j.state,j.attempts,j.max_attempts,j.payload->>'checkpointExhausted' closed,
+                  j.payload->'pool'->>'added' total,p.cursor,p.pages,t.next_sync=now()+interval '20 minutes' stable
+                  FROM jobs j CROSS JOIN source_progress p CROSS JOIN targets t""").fetchone()
+        self.assertEqual(result, {"state": "paused", "attempts": 5, "max_attempts": 5, "closed": "true",
+                                  "total": "1119", "cursor": "same-cursor", "pages": 56, "stable": True})
+
     def test_failed_checkpoint_and_exhausted_peer_stop_without_rearming_or_losing_progress(self):
         self.repeated_history()
         jobs.recover_scheduled_jobs(self.db)
