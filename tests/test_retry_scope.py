@@ -255,7 +255,7 @@ class RetryScope(TestCase):
         self.assertEqual(row, {"state": "paused", "attempts": 6, "closed": True, "cursor": "same-cursor",
                               "pages": 16, "stable": True})
 
-    def test_spent_increment_only_parks_after_newer_scans_verify_the_same_range(self):
+    def spent_increment(self):
         self.repeated_history()
         self.db.execute("""UPDATE jobs SET attempts=7,max_attempts=12,created_at=now()-interval '4 hours',
             payload=(payload-'coverageCheck')||'{"sweepsQueued":true,"matchedAnchors":false,
@@ -277,6 +277,66 @@ class RetryScope(TestCase):
                             observed_from,observed_until)
                         VALUES ('fresh:fxembed','recent_scan',2,'fxembed','timeline','folio',
                             'fxembed-v2-profile-statuses',now()-interval '6 hours',now()-interval '1 hour')""")
+
+    def test_full_later_walk_can_span_the_old_failure_without_resetting_its_timer(self):
+        self.spent_increment()
+        # A more recent independent walk began while this one was still
+        # advancing. It finished after the old marker and reached the end.
+        self.db.execute("""UPDATE source_progress SET observed_from=now()-interval '7 hours'
+                           WHERE scope='head:fxembed'""")
+        self.db.execute("""UPDATE jobs SET created_at=now()-interval '2 hours',
+            payload=payload||'{"backlog":true,"deferredRoute":"statuses",
+                                  "pageHistory":["different-one","different-two"]}'
+            WHERE dedupe_key='fresh'""")
+        self.db.execute("""UPDATE source_progress SET state='endpoint_exhausted',pages=31,
+                           observed_from=now()-interval '8 hours'
+                           WHERE scope='fresh:fxembed'""")
+        self.db.execute("""INSERT INTO queue_job_sources(job_id,source,requests,failed,limited,saved_pages,
+                               added,last_at,last_route,last_status,last_ok)
+                           SELECT job_id,'official',38,7,0,0,0,now(),'statuses',200,true
+                           FROM jobs WHERE dedupe_key='fresh'""")
+        for change in (
+            "UPDATE jobs SET created_at=now()-interval '6 hours' WHERE dedupe_key='fresh'",
+            """UPDATE jobs SET state='leased',lease_owner='active',lease_until=now()+interval '2 minutes'
+               WHERE dedupe_key='head'""",
+            "UPDATE jobs SET state='ready' WHERE dedupe_key='fresh'",
+            "UPDATE jobs SET last_error_code='http_429' WHERE dedupe_key='head'",
+            """UPDATE jobs SET payload=payload||'{"readerIssuer":"different"}' WHERE dedupe_key='fresh'""",
+            """UPDATE jobs SET payload=payload||'{"profileRoute":"replies"}' WHERE dedupe_key='fresh'""",
+            """UPDATE jobs SET payload=payload||'{"deferredRoute":"media"}' WHERE dedupe_key='fresh'""",
+            """UPDATE jobs SET payload=payload||'{"privateUid":"9"}' WHERE dedupe_key='fresh'""",
+            """UPDATE jobs SET payload=payload||'{"anchorUserId":"10"}' WHERE dedupe_key='fresh'""",
+            """UPDATE jobs SET payload=payload||'{"listingHeads":{"statuses":["94","91","91"]}}'
+               WHERE dedupe_key='fresh'""",
+            "UPDATE source_progress SET cursor='later' WHERE scope='fresh:fxembed'",
+            "UPDATE source_progress SET pages=24 WHERE scope='fresh:fxembed'",
+            "UPDATE source_progress SET state='partial_scan' WHERE scope='fresh:fxembed'",
+            "UPDATE source_progress SET state='recent_scan' WHERE scope='fresh:fxembed'",
+            "UPDATE source_progress SET updated_at=now()-interval '90 minutes' WHERE scope='fresh:fxembed'",
+            "UPDATE source_progress SET observed_from=now()-interval '6 hours' WHERE scope='fresh:fxembed'",
+            "UPDATE source_progress SET observed_until=now()-interval '6 hours' WHERE scope='fresh:fxembed'",
+            "UPDATE source_progress SET observed_from=NULL WHERE scope='head:fxembed'",
+            "UPDATE queue_job_sources SET limited=1 WHERE last_ok AND source='official'",
+            "UPDATE queue_job_sources SET last_ok=false WHERE source='official'",
+            """UPDATE targets SET capture_policy='{"scheduled":false}'""",
+            """UPDATE targets SET capture_policy='{"reply":true}'""",
+        ):
+            with self.subTest(change=change), self.db.transaction(force_rollback=True):
+                self.db.execute(change)
+                jobs.recover_scheduled_jobs(self.db)
+                current = self.db.execute("SELECT state FROM jobs WHERE dedupe_key='head'").fetchone()
+                self.assertEqual(current["state"], "leased" if "state='leased'" in change else "ready")
+        for _ in range(2):
+            jobs.recover_scheduled_jobs(self.db)
+        row = self.db.execute("""SELECT j.state,j.attempts,j.payload->'checkpointExhausted' AS spent,
+            p.cursor,p.pages,t.next_sync=now()+interval '20 minutes' AS stable FROM jobs j
+            JOIN source_progress p ON p.scope=j.dedupe_key||':fxembed' CROSS JOIN targets t
+            WHERE j.dedupe_key='head'""").fetchone()
+        self.assertEqual(row, {"state": "paused", "attempts": 7, "spent": True, "cursor": "same-cursor",
+                              "pages": 25, "stable": True})
+
+    def test_spent_increment_only_parks_after_newer_scans_verify_the_same_range(self):
+        self.spent_increment()
         for change in (
             "UPDATE source_progress SET state='in_progress' WHERE scope='head:fxembed'",
             "UPDATE source_progress SET state='posts_only' WHERE scope='fresh:fxembed'",

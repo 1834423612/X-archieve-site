@@ -73,16 +73,16 @@ _SUPERSEDED_INCREMENT = sql.SQL("""
     AND q.failed=0 AND q.requests=q.saved_pages AND q.saved_pages>=2 AND q.duplicate_posts>=2
     AND jobs.payload->'pool'->'pages'=to_jsonb(q.saved_pages)
     AND jobs.payload->'pool'->'added'=to_jsonb(q.added)
-    AND jobs.payload @> '{"recent":true,"sweepsQueued":true,"listedStatuses":true,
-                          "matchedAnchors":false,"pool":{"outcome":"known"}}'::jsonb
+    AND jobs.payload @> '{{"recent":true,"sweepsQueued":true,"listedStatuses":true,
+                          "matchedAnchors":false,"pool":{{"outcome":"known"}}}}'::jsonb
     AND jobs.payload->>'headRoute'=q.last_route AND q.last_route IN ('statuses','replies')
     AND NOT jobs.payload ?| ARRAY['recoveryRoute','recheckedPool','coverageReview','window']
     AND EXISTS (
         SELECT FROM targets t
         JOIN LATERAL (
-            SELECT n.payload,n.state,n.dedupe_key,n.parent_job_id FROM jobs n
+            SELECT n.job_id,n.created_at,n.payload,n.state,n.dedupe_key,n.parent_job_id FROM jobs n
             WHERE n.job_type='timeline' AND n.payload->>'handle'=jobs.payload->>'handle'
-              AND n.job_id>jobs.job_id AND n.created_at>p.updated_at
+              AND n.job_id>jobs.job_id AND n.created_at>jobs.created_at
             ORDER BY n.job_id DESC LIMIT 32
         ) newer ON true
         JOIN source_progress fresh ON fresh.scope=newer.dedupe_key||':fxembed'
@@ -92,21 +92,43 @@ _SUPERSEDED_INCREMENT = sql.SQL("""
           AND t.last_success>=fresh.updated_at AND fresh.updated_at>p.updated_at
           AND newer.state='succeeded' AND newer.parent_job_id IS NULL
           AND newer.dedupe_key=newer.payload->>'scope' AND NOT starts_with(newer.dedupe_key,'enrich:')
-          AND newer.payload @> '{"recent":true,"source":"fxembed","listedStatuses":true}'::jsonb
+          AND newer.payload @> '{{"recent":true,"source":"fxembed","listedStatuses":true}}'::jsonb
           AND newer.payload->>'headRoute'=q.last_route AND newer.payload->>'profileRoute'=q.last_route
           AND newer.payload->>'anchorUserId'=t.user_id AND newer.payload->>'userId'=t.user_id
           AND NOT newer.payload ?| ARRAY['privateUid','recoveryRoute','publicReview','mark','resumedCheckpoint',
-                    'byHandle','backlog','coverageFollowup','anchorPostId','window','skippedAnchor']
+                    'byHandle','coverageFollowup','anchorPostId','window','skippedAnchor']
           AND fresh.mode='timeline' AND fresh.provider='fxembed' AND fresh.target=t.handle
-          AND fresh.endpoint=p.endpoint AND fresh.state='recent_scan' AND fresh.pages>=2
+          AND fresh.endpoint=p.endpoint AND fresh.pages>=2
           AND p.observed_until BETWEEN fresh.observed_from AND fresh.observed_until
+          -- A later walk can finish after the old marker even if it
+          -- started earlier than that marker. A reduced or joined scan
+          -- is never sufficient in that case. Require the same issuer,
+          -- a clean final read, and coverage through *both* endpoints.
+          AND ((fresh.state='recent_scan' AND newer.created_at>p.updated_at
+                AND NOT newer.payload ? 'backlog') OR (
+              fresh.state='endpoint_exhausted' AND fresh.cursor IS NULL
+              AND fresh.pages>=p.pages AND fresh.observed_from<=p.observed_from
+              AND p.observed_from<=p.observed_until
+              AND (newer.payload->'readerIssuer') IS NOT DISTINCT FROM (jobs.payload->'readerIssuer')
+              AND NOT newer.payload ?| ARRAY['mirrorIssuer','forceNext','requiresLogin','loginRequired',
+                   'reviewParked','coverageReview','coverageCheck','sourceRefused','articleHead']
+              AND (NOT newer.payload ? 'deferredRoute' OR newer.payload->>'deferredRoute'=q.last_route)
+              AND newer.payload->'pageHistory'->>-1 IS NOT NULL
+              AND q.last_route=({listing})
+              AND EXISTS (
+                  SELECT FROM queue_job_sources proof
+                  WHERE proof.job_id=newer.job_id AND proof.source=s.source
+                    AND proof.last_ok AND proof.last_status=200 AND proof.limited=0
+                    AND proof.last_route=q.last_route AND proof.last_at>p.updated_at
+              )
+          ))
           AND jsonb_typeof(newer.payload->'listingHeads'->q.last_route)='array'
           AND (SELECT count(DISTINCT event) FROM (
                   SELECT jobs.payload->'listingHeads'->q.last_route->>idx AS event
                   FROM generate_series(0,5) AS idx
                ) old WHERE newer.payload->'listingHeads'->q.last_route ? old.event)>=2
     )
-""")
+""").format(listing=source_admission.initial_listing_sql("t"))
 
 
 def stop_replayed_history(db):
