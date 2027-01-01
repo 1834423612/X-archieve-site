@@ -151,6 +151,8 @@ DATABASE_URL='postgresql://user:password@db.example.com:5432/archive?sslmode=ver
 
 ### 公开来源
 
+[统一抓取源与队列调度](docs/source-scheduling.md)介绍 `.state/sources.json` 的操作权限、并发、速率、来源交接、断点、长连接成本和排查方式。新增兼容 FxEmbed 的匿名公开来源可以直接配置。省略该文件时沿用原有配置。
+
 推荐使用官方直连和已启用的[独立小号池](docs/fxembed-pool.md)。在 `.env` 设置 `FXEMBED_MIRROR_ENABLED=0` 可同时停用普通自建抓取和资料回退，保留限流协调。旧部署未设置此开关时沿用原配置。
 
 官方直连与小号池共享公开任务。双方都有空位时尽量均分新任务。一方忙碌或限流时，另一方可接手符合条件的任务。两边都能翻页读取公开评论，各自保留断点，按回复 ID 去重。旧版号池只返回评论首屏时，系统先保存已读内容，再由官方核对有后续页的会话。明确要求等待的目标和已知私密账号不会通过切换公开来源重试。
@@ -206,7 +208,7 @@ DATABASE_URL='postgresql://user:password@db.example.com:5432/archive?sslmode=ver
 
 单帖任务优先使用 FxEmbed 的 `/2/conversation/{id}`。会话第一页返回 404、服务错误或内容不可用时，可依次尝试 `/2/status/{id}` 和 `/status/{id}`。这些都是 FxEmbed 公开端点。后两者只能保存单帖。账号时间线的评论按独立低优先级队列补抓。也可手动提交单帖，已有快照可在帖子菜单更新。程序不读浏览器登录信息。
 
-[FxEmbed v2](https://docs.fxembed.com/api/introduction/#rate-limiting) 每个出口 IP 每分钟最多请求 1,000 次。示例用 `ARCHIVE_SOURCE_WORKERS=24` 同时处理至多 24 项公开任务，可按需调到 28 项。`ARCHIVE_FXEMBED_RPM=1000` 对全部线程合计生效，请求起始间隔至少 60 毫秒。共用出口的多个实例应分摊额度。未配置速率时沿用 `ARCHIVE_PAGE_INTERVAL`。自建匿名源独立使用 `ARCHIVE_MIRROR_INTERVAL=6`。上游要求等待时自动降速，同一作者按顺序处理，个人会话保持串行。
+[FxEmbed v2](https://docs.fxembed.com/api/introduction/#rate-limiting) 每个出口 IP 每分钟最多请求 1,000 次。示例用 `ARCHIVE_SOURCE_WORKERS=24` 同时处理至多 24 项公开任务，可按需调到 28 项。`ARCHIVE_FXEMBED_RPM=1000` 对全部线程合计生效，请求起始间隔至少 60 毫秒。共用出口的多个实例应分摊额度。未配置速率时沿用 `ARCHIVE_PAGE_INTERVAL`。自建匿名源独立使用 `ARCHIVE_MIRROR_INTERVAL=6`。上游要求等待时自动降速。同一作者默认顺序处理，仅已核实且不冲突的公开自动评论可并行两条。个人会话保持串行。
 
 抓取队列的「来源表现」按分钟显示堆叠柱。蓝色代表官方直连，绿色代表小号池，橙色代表自建镜像。各色柱段中的红色斜纹代表失败请求。悬停或点按某一分钟可查看各来源请求总数和失败数。
 
@@ -320,7 +322,7 @@ npx playwright install chromium
 npm test
 ```
 
-后端验证使用一次性 PostgreSQL 数据库。浏览器测试覆盖桌面和手机操作。另可运行 `./scripts/test --readers`，在隔离库中用 300 个测试账号、900 条样例帖子验证翻页、详情、作者列表、本地媒体分段读取及点赞落库。此测试不测公网或 R2 吞吐。归档只保存实际读到的数据。已封禁账号此前没有存档的帖子、受保护内容和端点未返回的历史，都不会被计作已保存。
+后端验证使用一次性 PostgreSQL 数据库。`./scripts/test --queue` 检查批量领取和数据库竞争，`./scripts/test --transport` 在本地验证号池长连接的成本模型和断线行为。浏览器测试覆盖桌面和手机操作。另可运行 `./scripts/test --readers`，在隔离库中用 300 个测试账号、900 条样例帖子验证翻页、详情、作者列表、本地媒体分段读取及点赞落库。此测试不测公网或 R2 吞吐。归档只保存实际读到的数据。已封禁账号此前没有存档的帖子、受保护内容和端点未返回的历史，都不会被计作已保存。
 
 ## 管理离线阅读包
 
