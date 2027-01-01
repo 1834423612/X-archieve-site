@@ -44,7 +44,7 @@ class PoolLane(TestCase):
             else:
                 jobs.process(self.db, task)
 
-    def article_sweep(self):
+    def fresh_article_sweep(self):
         self.enterContext(patch.dict("os.environ", ARCHIVE_POOL_ARTICLES="1"))
         self.db.execute("INSERT INTO targets(handle,user_id,source,state) VALUES ('folio','9','fxembed','syncing')")
         queue(self.db, "timeline", "articles", {
@@ -52,6 +52,9 @@ class PoolLane(TestCase):
             "profileRoute": "articles", "recoveryRoute": "articles", "scope": "articles",
             "backlog": True,
         })
+
+    def article_sweep(self):
+        self.fresh_article_sweep()
         self.db.execute("""INSERT INTO source_progress(scope,state,cursor,pages)
             VALUES ('articles:fxembed','in_progress','official-only',2)""")
         self.db.execute("UPDATE jobs SET last_error_code='http_500' WHERE dedupe_key='articles'")
@@ -279,6 +282,78 @@ class PoolLane(TestCase):
         self.assertIsNotNone(jobs.claim(self.db, lane="source"))
         self.assertEqual(self.db.execute("SELECT count(*) n FROM captured_items").fetchone()["n"], 5)
         self.assertEqual(self.db.execute("SELECT cursor FROM source_progress").fetchone()["cursor"], "official-only")
+
+    def test_complete_empty_article_sweep_uses_two_peer_reads_and_no_anonymous_replay(self):
+        self.fresh_article_sweep()
+        self.db.execute("""UPDATE targets SET state='waiting',next_sync=now()+interval '30 minutes',
+                            head_ids=ARRAY['555']""")
+        ticket = "p1." + "s" * 54
+        for tail in ({"results": []}, {"results": [], "poolPage": "p1." + "t" * 54},
+                     {"results": [ARTICLE]}):
+            with self.subTest(empty=not tail["results"], ticket="poolPage" in tail), self.db.transaction(force_rollback=True):
+                self.transport.reset_mock()
+                self.transport.side_effect = [{"results": [], "poolPage": ticket}, tail]
+                self.run_lease(self.take())
+                self.assertIsNone(self.db.execute("SELECT 1 FROM source_progress").fetchone())
+                self.assertIsNone(jobs.claim(self.db, lane="source"))
+                self.run_lease(self.take())
+                self.assertEqual(self.transport.call_count, 2)
+                self.assertEqual(self.transport.call_args.args[1], {"count": 20, "pool_page": ticket})
+                self.assertIsNone(jobs.claim(self.db, lane="source"))
+                self.assertIsNone(jobs.claim(self.db, lane="pool"))
+                row = self.db.execute("""SELECT j.state, p.state AS coverage,p.pages,p.cursor,t.state AS owner,
+                                           t.head_ids,t.next_sync=now()+interval '30 minutes' AS preserved
+                                         FROM jobs j JOIN source_progress p ON p.scope=j.dedupe_key||':fxembed'
+                                         CROSS JOIN targets t WHERE j.dedupe_key='articles'""").fetchone()
+                self.assertEqual(row, {"state": "succeeded", "coverage": "endpoint_exhausted", "pages": 2,
+                                       "cursor": None, "owner": "waiting", "head_ids": ["555"], "preserved": True})
+                self.assertEqual(bool(self.db.execute("SELECT 1 FROM posts WHERE post_id='10'").fetchone()),
+                                 bool(tail["results"]))
+
+    def test_article_sweep_requires_an_unfiltered_chain_and_never_overwrites_another_cursor(self):
+        self.fresh_article_sweep()
+        ticket = "p1." + "a" * 54
+        head = {"results": [], "poolPage": ticket}
+        for first, tail in (
+            ({**head, "partial": True}, None),
+            ({**head, "cursor": {"bottom": "raw"}}, None),
+            ({**head, "results": [POST]}, None),
+            ({"results": []}, None),
+            (head, head),
+            (head, {"results": [], "partial": True}),
+            (head, {"results": [POST]}),
+            (head, {"results": [{**ARTICLE, "article": {"preview_text": "no body"}}]}),
+        ):
+            with self.subTest(first=first, tail=tail), self.db.transaction(force_rollback=True):
+                self.transport.side_effect = [first, tail]
+                self.run_lease(self.take())
+                if tail is not None:
+                    self.run_lease(self.take())
+                self.assertIsNone(jobs.claim(self.db, lane="pool"))
+                self.assertIsNotNone(jobs.claim(self.db, lane="source"))
+                self.assertIsNone(self.db.execute("SELECT 1 FROM source_progress").fetchone())
+
+        self.transport.side_effect = [head, {"results": []}]
+        self.run_lease(self.take())
+        lease = self.take()
+        self.db.execute("""INSERT INTO source_progress(scope,state,cursor,pages)
+                           VALUES ('articles:fxembed','in_progress','different-issuer',1)""")
+        self.run_lease(lease)
+        self.assertEqual(self.db.execute("SELECT cursor FROM source_progress").fetchone()["cursor"], "different-issuer")
+        self.assertIsNotNone(jobs.claim(self.db, lane="source"))
+
+    def test_article_sweep_never_certifies_a_filtered_or_conflicting_first_page(self):
+        self.fresh_article_sweep()
+        self.db.execute("INSERT INTO exclusions(post_id) VALUES ('15')")
+        ticket = "p1." + "a" * 54
+        for extra in (POST, ARTICLE, {**ARTICLE, "id": "15"}):
+            with self.subTest(extra=extra), self.db.transaction(force_rollback=True):
+                self.transport.side_effect = [{"results": [ARTICLE, extra], "poolPage": ticket}, {"results": []}]
+                self.run_lease(self.take())
+                self.run_lease(self.take())
+                self.assertIsNone(self.db.execute("SELECT 1 FROM source_progress").fetchone())
+                self.assertIsNotNone(jobs.claim(self.db, lane="source"))
+                self.assertEqual(self.db.execute("SELECT post_id FROM posts").fetchall(), [{"post_id": "10"}])
 
     def test_article_pool_empty_page_hands_back_without_retry(self):
         self.article_sweep()

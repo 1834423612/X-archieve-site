@@ -125,7 +125,8 @@ def page(saved):
     return PoolPage(saved["uid"], saved["route"], saved["next"])
 
 
-def advance(saved, uid, route, items, token, added, budget, *, known_page=False, park_known=False):
+def advance(saved, uid, route, items, token, added, budget, *, known_page=False, park_known=False,
+            article_sweep=False):
     # Tickets are randomized. Repeated *content* is the reliable cycle signal.
     state = {"uid": uid, "route": route, "paged": True, "added": added}
     if saved.get("profile"):
@@ -135,8 +136,8 @@ def advance(saved, uid, route, items, token, added, budget, *, known_page=False,
     signature = digest(events)
     prior = saved.get("seen", [])
     repeated = signature in prior if events else saved.get("empty")
-    # An empty or fully archived article page belongs back on the official
-    # route. Other lists may include a pinned item or a filtered first page.
+    # A fresh, verified article sweep can check one gap on its own ticket.
+    # When supplementing another issuer's cursor, hand control straight back.
     overlap = known_page and saved.get("knownPage")
     # A scheduled peer may finish its two-page check before the direct
     # reader even starts. Only park a verified, distinct, unbroken pair.
@@ -145,7 +146,8 @@ def advance(saved, uid, route, items, token, added, budget, *, known_page=False,
             and valid_ticket(saved.get("next")) and len(prior) == 1)
     if (
         not valid_ticket(token) or repeated or token == saved.get("next")
-        or (overlap and not park) or (route == "articles" and (not events or known_page))
+        or (overlap and not park)
+        or (route == "articles" and (known_page or (not events and not article_sweep)))
     ):
         if repeated or (token and token == saved.get("next")):
             outcome = "replayed"
@@ -330,7 +332,7 @@ def recent_head(previous, current, items, token, anchors, *, matched=False, term
     return None
 
 
-def verified_tail(previous, current, items, token):
+def verified_tail(previous, current, items, token, *, article_sweep=False):
     """Certify only one uninterrupted, unfiltered walk from a public listing's head."""
     if previous.get("pages") and ("walkData" not in previous or not previous.get("next")):
         return False
@@ -344,7 +346,15 @@ def verified_tail(previous, current, items, token):
             current["gapOrigin"] = digest(previous["next"])
         return False
     if not found:
-        return False
+        # Only an independent side sweep may end after two clean empty
+        # pages. Do not infer anything about the user's main timeline.
+        return bool(
+            article_sweep and not items and previous.get("empty") is True
+            and previous.get("walkData") is False and previous.get("pages") == 1
+            and previous.get("route") == current.get("route") == "articles"
+            and previous.get("uid") == current.get("uid") and valid_ticket(previous.get("next"))
+            and (token is None or (valid_ticket(token) and token != previous["next"]))
+        )
     if rows and token is None:
         # A replay remains a replay if the response drops its next ticket.
         events = {row.get("eventId") or row["id"] for row in items if not row.get("_context")}

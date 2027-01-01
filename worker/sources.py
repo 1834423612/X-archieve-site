@@ -1899,6 +1899,10 @@ def fetch_page(
             )
     if failures:
         raise PartialPage(items, failures, next_cursor or None, profile)
+    if pool_listing and profile == "articles" and listing_info is not None:
+        # A missing body or a promoted post can be removed during conversion,
+        # after the ownership check. Never certify such a page as empty.
+        listing_info["verified"] = listing_info["verified"] and len(items) == len(data["results"])
     if (
         mode == "status"
         and not conversation

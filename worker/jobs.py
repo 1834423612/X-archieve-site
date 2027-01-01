@@ -1960,7 +1960,8 @@ def _commit_pool_head(db, job, payload, route, items, head_ids, *, state="recent
     return _finish_pool_listing(db, job, payload, route, items, saved["pages"], state=state, matched=matched)
 
 
-def _first_pool_listing(db, job, payload, uid, route, items, token, saved, previous, verified, current, *, matched=False):
+def _first_pool_listing(db, job, payload, uid, route, items, token, saved, previous, verified, current, *,
+                        matched=False, article_sweep=False):
     """A peer can certify an independent walk or confirm an already matched incremental head."""
     policy = current["capture_policy"]
     # A failed head without an official checkpoint may finish on a verified
@@ -1975,9 +1976,9 @@ def _first_pool_listing(db, job, payload, uid, route, items, token, saved, previ
         return False
     if not verified or payload.get("publicReview") or payload.get("anchorPostId"):
         return False
-    terminal = pool_transfer.verified_tail(previous, saved, items, token)
-    if (route == "articles" and payload.get("articleHead") and capture_plan.article_only(policy)
-            and payload.get("anchorUserId") == uid and terminal):
+    terminal = pool_transfer.verified_tail(previous, saved, items, token, article_sweep=article_sweep)
+    if (route == "articles" and terminal and payload.get("anchorUserId") == uid
+            and (article_sweep or (payload.get("articleHead") and capture_plan.article_only(policy)))):
         return _finish_pool_listing(db, job, payload, route, items, saved["pages"])
     if (route == "statuses" and payload.get("backlog") and payload.get("repliesScope")
             and payload.get("mediaSweepQueued") and not payload.get("recoveryRoute")
@@ -2293,11 +2294,25 @@ def process_mirror(db, j, *, pool=False, reviewed=None):
         state = "supplement"
     if pool:
         if uid and state == "supplement":
+            verified = listing_info.get("verified")
+            if variant == "articles":
+                # An omitted, repeated or excluded entry invalidates the proof
+                # for the entire walk. Useful bodies are still stored above.
+                verified = verified and not excluded and len(listed) == len(items)
+            article_sweep = (
+                verified and variant == "articles" and p.get("recoveryRoute") == "articles"
+                and p.get("backlog") and p.get("anchorUserId") == uid
+                and capture_plan.enabled(current["capture_policy"], "article")
+                and not current["has_progress"] and not j["last_error_code"]
+                and not previous.get("priorPages") and not previous.get("failures")
+                and not any(k in p for k in ("recent", "publicReview", "anchorPostId", "articleHead", "privateUid"))
+            )
             p["pool"] = pool_transfer.advance(
                 previous, uid, variant, items, next_token, added, source_schedule.quantum(),
                 park_known=bool(listing_info.get("verified") and variant in ("replies", "statuses")
                                 and p.get("refreshProfile") and p.get("userId") == p.get("anchorUserId") == uid),
-                known_page=not new_count if variant == "articles" else bool(
+                article_sweep=article_sweep,
+                known_page=bool(items) and not new_count if variant == "articles" else bool(
                     p.get("recent") and not current["walking"]
                     and not p.get("backlog") and not p.get("recoveryRoute")
                     and not p.get("publicReview")
@@ -2325,7 +2340,6 @@ def process_mirror(db, j, *, pool=False, reviewed=None):
             if previous.get("priorPages"):
                 p["pool"]["priorPages"] = previous["priorPages"]
             can_finish = not current["has_progress"] or matched
-            verified = listing_info.get("verified")
             if (not verified and listing_info.get("comparePage") and current["active_listing"]
                     and variant == "replies" and next_token):
                 # Independent corroboration is scoped to this exact archived
@@ -2346,7 +2360,7 @@ def process_mirror(db, j, *, pool=False, reviewed=None):
                     return
             if can_finish and _first_pool_listing(
                 db, j, p, uid, variant, items, next_token, p["pool"], previous, verified,
-                current, matched=matched,
+                current, matched=matched, article_sweep=article_sweep,
             ):
                 return
         else:
