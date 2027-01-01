@@ -512,10 +512,22 @@ def schedule(db, *, maintenance=True, timers=None):
         )
         SELECT due.*, prior.route AS previous_route, prior.heads AS listing_heads,
                sp.state AS previous_coverage,
+               CASE WHEN sp.target=due.handle AND sp.provider='fxembed' AND sp.mode='timeline'
+                         AND sp.endpoint='fxembed-v2-profile-'||prior.route
+                   THEN prior.complete_peer END AS complete_peer,
                {cold} AS head_cooling
         FROM due
         LEFT JOIN LATERAL (
             SELECT payload->>'headRoute' AS route, payload->'listingHeads' AS heads,
+                   CASE WHEN state='succeeded' AND parent_job_id IS NULL AND dedupe_key=payload->>'scope'
+                             AND NOT payload ?| ARRAY['privateUid','backlog','byHandle','coverageFollowup']
+                             AND payload->>'userId'=due.user_id AND payload->'pool'->>'uid'=due.user_id
+                             AND payload->'pool' @> '{{"paged":true,"listing":true,"outcome":"end"}}'::jsonb
+                             AND payload->'pool'->>'route' IN ('statuses','replies')
+                             AND payload->'pool'->>'pages' IN ('2','3')
+                             AND payload->'pool'->>'terminalHead' ~ '^[0-9a-f]{{64}}$'
+                        THEN jsonb_build_object(payload->'pool'->>'route',payload->'pool'->>'terminalHead')
+                   END AS complete_peer,
                    coalesce(payload->>'scope',job_id::text)||':fxembed' AS scope
             FROM jobs
             WHERE due.source='fxembed' AND due.user_id IS NOT NULL
@@ -556,6 +568,10 @@ def schedule(db, *, maintenance=True, timers=None):
                     # Start on the richest available route, keeping the
                     # fallback's anchors for its next independent head.
                     p["coverageCheck"] = target["previous_coverage"]
+                    # The same indexed lookup supplies a full-page digest.
+                    # No earlier ticket, request body or extra query.
+                    if p.get("refreshProfile") and target.get("complete_peer"):
+                        p["priorTerminal"] = target["complete_peer"]
         if target["source"] == "fxembed" and target["user_id"] and capture_plan.article_only(target["capture_policy"]):
             _article_head(p, target["user_id"])
         if timers is not None and target["source"] == "fxembed":
@@ -1971,6 +1987,7 @@ def _first_pool_listing(db, job, payload, uid, route, items, token, saved, previ
         else:
             head_ids = anchors if witnessed else pool_transfer.recent_head(
                 previous, saved, items, token, anchors, matched=matched, terminal=terminal,
+                prior_terminal=payload.get("priorTerminal", {}).get(route) if restored else None,
             )
         gap = None
         if (not matched and not head_ids and previous.get("walkData") and saved.get("recentHead")

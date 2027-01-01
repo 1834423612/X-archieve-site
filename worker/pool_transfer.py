@@ -266,7 +266,7 @@ def replacement_pair(job_id, uid, route, anchors, previous, saved):
             "until": int(time()) + 300}
 
 
-def recent_head(previous, current, items, token, anchors, *, matched=False, terminal=False):
+def recent_head(previous, current, items, token, anchors, *, matched=False, terminal=False, prior_terminal=None):
     """Require an unbroken walk, all anchors, and a distinct page or corroborated end."""
     events = [r.get("eventId") or r["id"] for r in items if not r.get("_context")]
     if token is not None and (not valid_ticket(token) or token == previous.get("next")):
@@ -284,13 +284,12 @@ def recent_head(previous, current, items, token, anchors, *, matched=False, term
             if remaining or not previous.get("walkData"):
                 return None
             if not matched:
-                # An archived head can also corroborate a tiny listing. The
-                # first page must be the *whole*, unchanged ordered head.
-                # Carry that proof across one gap. save_terminal_head checks
-                # ticket continuity, including a cycle back to page one.
+                # The ordered anchors must match. For a page larger than
+                # the stored six, require the exact full-page signature of
+                # an earlier verified end on this tab. Carry across one gap.
                 if head != anchors:
                     return None
-                signature = digest(sorted(anchors))
+                signature = prior_terminal or digest(sorted(anchors))
                 if current.get("next"):
                     if previous.get("pages") != 1 or previous.get("seen") != [signature]:
                         return None

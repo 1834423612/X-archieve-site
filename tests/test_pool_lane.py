@@ -2184,6 +2184,52 @@ class PoolLane(TestCase):
                     self.assertEqual(task["state"], "ready")
                     self.assertIsNone(self.db.execute("SELECT FROM source_progress WHERE scope='head:fxembed'").fetchone())
 
+    def test_timer_reuses_a_complete_prior_peer_page_beyond_the_six_saved_ids(self):
+        for case in ("end", "gap", "different", "shorter", "missing", "swapped", "other-tab", "other-owner",
+                     "foreign", "prior-failure", "partial", "moved", "ticket-cycle"):
+            with self.subTest(case=case), self.db.transaction(force_rollback=True):
+                first = [str(i) for i in range(48, 40, -1)]
+                ingest_page(self.db, {"posts": [{**POST, "id": pid} for pid in first]})
+                peer = {"uid": "7" if case == "other-owner" else "9", "pages": 3,
+                        "route": "statuses" if case == "other-tab" else "replies",
+                        "listing": True, "paged": True, "outcome": "end",
+                        "terminalHead": jobs.digest(sorted(first))}
+                if case == "missing":
+                    peer.pop("terminalHead")
+                self.recent_head("media", pool=peer, listingHeads={"media": ["10", "11"], "replies": first[:6]})
+                self.db.execute("""UPDATE jobs SET state=%s,created_at=now()-interval '65 minutes',
+                    updated_at=now()-interval '1 hour' WHERE dedupe_key='head'""",
+                                ("paused" if case == "prior-failure" else "succeeded",))
+                self.db.execute("""INSERT INTO source_progress(scope,state,pages,provider,mode,target,endpoint,updated_at)
+                    VALUES ('head:fxembed','media_only',2,'fxembed','timeline',%s,'fxembed-v2-profile-media',now()-interval '1 hour')""",
+                                ("other" if case == "foreign" else "folio",))
+                self.db.execute("UPDATE targets SET state='waiting',last_success=now()-interval '2 hours',next_sync=now()")
+                jobs.schedule(self.db, maintenance=False)
+                if case == "different":
+                    first[-1] = "40"
+                if case == "shorter":
+                    first = first[:6]
+                if case == "swapped":
+                    first[0], first[1] = first[1], first[0]
+                self.recent_page(first, "x")
+                if case == "moved":
+                    self.db.execute("UPDATE targets SET head_ids=ARRAY['18']")
+                if case in ("gap", "ticket-cycle"):
+                    self.recent_page([], "y")
+                    self.recent_page([], "x" if case == "ticket-cycle" else "z")
+                else:
+                    self.transport.return_value = {"results": [], "partial": case == "partial"}
+                    self.run_lease(self.take())
+                row = self.db.execute("""SELECT j.state,j.payload->>'headRoute' AS route,p.state coverage
+                    FROM jobs j LEFT JOIN source_progress p ON p.scope=j.dedupe_key||':fxembed'
+                    WHERE j.job_type='timeline' AND j.dedupe_key<>'head'""").fetchone()
+                if case in ("gap", "end"):
+                    self.assertEqual(row, {"state": "succeeded", "route": "replies", "coverage": "recent_scan"})
+                    self.assertIsNone(jobs.claim(self.db, lane="source"))
+                else:
+                    self.assertEqual(row["state"], "ready")
+                    self.assertIsNone(row["coverage"])
+
     def test_exact_archived_head_can_confirm_a_verified_empty_peer_tail(self):
         for route in ("statuses", "replies"):
             for case in ("end", "gap", "live", "partial", "changed", "extra", "reordered", "cycle",
