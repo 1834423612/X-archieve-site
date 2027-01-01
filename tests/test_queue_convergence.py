@@ -175,6 +175,33 @@ class TimelineConvergence(TestCase):
                 jobs.schedule(self.db)
                 self.assertNotIn("backlog", self.row("held")["payload"])
 
+    def test_due_timer_conflict_does_not_orphan_a_syncing_account(self):
+        self.db.execute("""INSERT INTO targets(handle,source,state,next_sync)
+                     VALUES ('timer1','fxembed','ready',now()), ('timer2','fxembed','ready',now())""")
+        with patch("worker.jobs.uuid.uuid4") as new_id:
+            new_id.return_value.hex = "same-run"
+            jobs.schedule(self.db, maintenance=False, timers=[])
+        self.assertEqual(self.row("same-run")["payload"]["handle"], "timer1")
+        self.assertEqual(self.db.execute("SELECT state FROM targets WHERE handle='timer2'").fetchone()["state"], "ready")
+        jobs.schedule(self.db, maintenance=False, timers=[])
+        self.assertEqual(self.db.execute("SELECT state FROM targets WHERE handle='timer2'").fetchone()["state"], "syncing")
+        self.assertEqual(self.db.execute("SELECT count(*) n FROM jobs WHERE payload->>'handle'='timer2'").fetchone()["n"], 1)
+
+    def test_due_timer_writes_are_bounded_per_tick_in_arrival_order(self):
+        self.db.execute("""INSERT INTO targets(handle,source,state,next_sync)
+                     SELECT 'timer'||i,'fxembed','ready',now() - i * interval '1 second'
+                     FROM generate_series(1,33) i""")
+        timers = []
+        with patch.object(self.db, "execute", wraps=self.db.execute) as queries:
+            jobs.schedule(self.db, maintenance=False, timers=timers)
+            self.assertLessEqual(queries.call_count, 5)
+        rows = self.db.execute("""SELECT dedupe_key, priority, payload FROM jobs
+                                   WHERE job_type='timeline' ORDER BY job_id""").fetchall()
+        self.assertEqual([r["dedupe_key"] for r in rows], timers)
+        self.assertEqual([r["payload"]["handle"] for r in rows], [f"timer{i}" for i in range(33, 1, -1)])
+        self.assertTrue(all(r["priority"] == 100 and r["payload"]["scope"] == r["dedupe_key"] for r in rows))
+        self.assertEqual(self.db.execute("SELECT state FROM targets WHERE handle='timer1'").fetchone()["state"], "ready")
+
     def test_ordinary_poll_does_not_repeat_writer_recovery_scans(self):
         self.outage()
         with patch.object(jobs.pending, "retire", wraps=jobs.pending.retire) as retired, \

@@ -263,6 +263,42 @@ def sweep_pressure(db):
     report("sweep-lookup", times, timelines=24000, recent=2000)
 
 
+def timer_pressure(db):
+    """Hundreds of owners becoming eligible together after a quiet period."""
+    db.execute("""INSERT INTO targets(handle,source,state,next_sync)
+                  SELECT 'tm'||lpad(i::text,3,'0'),'fxembed','ready',now()
+                  FROM generate_series(1,384) i""")
+    db.commit()
+    times = []
+    calls = []
+
+    def tick():
+        timers = []
+        with db.transaction(), db.pipeline(), patch.object(db, "execute", wraps=db.execute) as queries:
+            jobs.schedule(db, maintenance=False, timers=timers)
+            calls.append(queries.call_count)
+        check(len(timers) == 32, "Missed timer wave")
+
+    # Contention on one owner must not affect any others. Roll back this
+    # trial, then check that the same batch can be scheduled from scratch.
+    with open_db() as blocker, db.transaction(force_rollback=True):
+        blocker.execute("SELECT handle FROM targets WHERE handle='tm001' FOR UPDATE")
+        tick()
+        first = db.execute("""SELECT payload->>'handle' AS handle FROM jobs
+                               WHERE job_type='timeline' AND state='ready' ORDER BY job_id""").fetchall()
+        check([r["handle"] for r in first] == [f"tm{i:03d}" for i in range(2, 34)], "Locked owner not skipped")
+    calls.clear()
+    for _ in range(12):
+        times.append(timed(tick)[1])
+    rows = db.execute("""SELECT payload->>'handle' AS handle FROM jobs
+                          WHERE job_type='timeline' AND state='ready' ORDER BY job_id""").fetchall()
+    check([r["handle"] for r in rows] == [f"tm{i:03d}" for i in range(1, 385)], "Missing or reordered timer")
+    check(db.execute("SELECT count(*) n FROM targets WHERE state='syncing' AND handle LIKE 'tm%'").fetchone()["n"] == 384,
+          "Timer did not start")
+    report("timer-wave", times, owners=384, batch=32, queries_per_tick=max(calls))
+    finish(db)
+
+
 def run():
     with ExitStack() as stack:
         db = stack.enter_context(open_db())
@@ -341,6 +377,7 @@ def run():
         check(not db.execute("SELECT FROM jobs WHERE state<>'succeeded' LIMIT 1").fetchone(), "Run unfinished")
         report("rollback-expiry-skip-locked", [elapsed])
         sweep_pressure(db)
+        timer_pressure(db)
 
 
 if __name__ == "__main__":

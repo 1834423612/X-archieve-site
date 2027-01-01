@@ -491,6 +491,7 @@ def schedule(db, *, maintenance=True, timers=None):
         recover_scheduled_jobs(db)
     # Older workers detached even a failed first page. Let its retry budget
     # finish before launching another scheduled head for the same account.
+    planned = []
     for target in db.execute(sql.SQL("""
         WITH due AS MATERIALIZED (
         SELECT * FROM targets t WHERE t.state IN ('ready','waiting') AND t.next_sync<=now()
@@ -580,8 +581,21 @@ def schedule(db, *, maintenance=True, timers=None):
             if turn:
                 p["timerTurn"] = turn
             timers.append(run)
-        queue(db, "timeline", run, p)
-        db.execute("UPDATE targets SET state='syncing' WHERE handle=%s", (target["handle"],))
+        planned.append(p)
+    if planned:
+        # The ordered, locked targets above stay locked through this write.
+        # Only owners whose timer was actually enqueued may enter syncing.
+        db.execute("""
+            WITH enqueued AS (
+                INSERT INTO jobs(job_type, dedupe_key, payload)
+                SELECT 'timeline', item->>'scope', item
+                FROM jsonb_array_elements(%s::jsonb) WITH ORDINALITY AS batch(item, pos)
+                ORDER BY pos
+                ON CONFLICT (job_type, dedupe_key) DO NOTHING
+                RETURNING payload->>'handle' AS handle
+            )
+            UPDATE targets t SET state='syncing' FROM enqueued e WHERE t.handle=e.handle
+        """, (Jsonb(planned),))
     if maintenance:
         schedule_healthy_media(db)
         reply_branches.expire(db)
