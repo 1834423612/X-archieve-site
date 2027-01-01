@@ -159,6 +159,28 @@ def simultaneous(label, workers, *, mixed=False, expect=None):
     report(label, [ms for _, ms in results], leased=len(items))
 
 
+def quiet_service(db):
+    """Model out-of-phase readers after a burst without sleeping between polls."""
+    stop = Event()
+    times = []
+    with (patch.dict(os.environ, ARCHIVE_SOURCE_WORKERS="16"),
+          patch.object(jobs, "_next_schedule", 0), patch.object(jobs, "_next_maintenance", float("inf")),
+          patch.object(jobs, "_source_idle", None), patch.object(jobs, "monotonic") as clock,
+          patch.object(jobs, "connect", side_effect=open_db) as checkout):
+        for i in range(16 * 10):
+            clock.return_value = 1000 + i * 3 / 16
+            job, elapsed = timed(lambda: jobs._take_job("source", stop, False, True)[0])
+            check(job is None, "Nonempty quiet lane")
+            times.append(elapsed)
+        scans = checkout.call_count
+        report("quiet-service", times, seconds=30, checkouts=scans)
+        seed(db, "awaken", 1)
+        jobs.queue_wakeup.notify()
+        check(jobs._take_job("source", stop, False, True)[0] is not None, "Missed idle submission")
+        check(scans <= 13, f"Excess quiet scans: {scans}")
+    finish(db)
+
+
 def service_wave(count=24):
     """Same direct + pool worker entry points as production, without upstream I/O."""
     started = Barrier(count, timeout=15)
@@ -315,6 +337,7 @@ def run():
         db.commit()
         for lane in ("source", "pool"):
             report("idle-" + lane, [timed(lambda lane=lane: claim(db, lane))[1] for _ in range(10)], completed=60000)
+        quiet_service(db)
         seed(db, "lone", 1)
         simultaneous("single", 8, mixed=True, expect=1)
         finish(db)

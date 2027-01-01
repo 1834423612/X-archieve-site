@@ -1377,6 +1377,7 @@ def collect_page(db, j, *, early_profile=False):
                 _save_anchor(db, j, p, uid, anchor_items)
             db.execute("UPDATE jobs SET payload=%s WHERE job_id=%s", (Jsonb(p), j["job_id"]))
             release(db, j, "ready", reset=True, keep_first=True, update_target=False)
+            j["_listingReady"] = operation
             return
     # Never forward an opaque cursor across issuers, even if a deployment
     # reuses a node ID. A removed issuer restarts only its own pagination.
@@ -2394,6 +2395,8 @@ def process_mirror(db, j, *, pool=False, reviewed=None):
                   WHERE job_id=%s""",
         (Jsonb(p), int(reviewed is not None), FIRST_CAPTURE, first_done, j["job_id"]),
     )
+    if state == "profile":
+        j["_listingReady"] = p.get("profileRoute") or capture_plan.initial_listing(current["capture_policy"])
     if pool and state == "supplement":
         page = p["pool"]
         if page.get("next") and not page.get("retryAt") and not page.get("matchedOverlap"):
@@ -3000,6 +3003,22 @@ def _deadline_due(lane):
             _source_idle = None
 
 
+def _listing_ready(lane, operation):
+    """A newly verified owner can change the set of eligible readers.
+
+    Invalidate the returning reader's cached miss or signal one compatible
+    lane. Nothing is assigned here: the next claim must recheck all gates.
+    """
+    direct = any(node.permits(operation) for node in source_registry.direct())
+    pool = pool_client.enabled() and pool_client.listing_allowed(operation)
+    if lane == "pool" and pool:
+        _pool_page_committed()
+    elif lane in ("source", "archive", "all") and direct:
+        _deadline_due(lane)
+    elif direct or pool:
+        queue_wakeup.after("source" if direct else "pool", 0)
+
+
 def _deliver_claims(waiters, batch, error, *, pool=False):
     """Publish a committed wave once. An ambiguous commit needs one recovery per lease."""
     for i, waiting in enumerate(waiters):
@@ -3127,6 +3146,16 @@ def _take_job(lane, stopped, edge, allow_recovery):
         return job, variant
 
 
+def _source_checkout_slot(stopped):
+    # After a miss, one reader can confirm an idle queue for the group.
+    # A fresh submission still uses both checkout slots (except a small
+    # shared wave). Do not hold the condition while waiting on PostgreSQL.
+    with _maintenance_lock:
+        previous = _source_idle
+    quiet = previous and previous[:2] == (stopped, queue_wakeup.generation())
+    return _shared_source_claim if quiet or queue_wakeup.sharing() else nullcontext()
+
+
 def _take_source_wave(stopped, allow_recovery):
     """Combine only contended direct checkouts. Never wait to fill a wave."""
     global _source_idle
@@ -3135,7 +3164,7 @@ def _take_source_wave(stopped, allow_recovery):
         _source_waiters[ticket] = stopped
         _pending_claims.notify_all()
 
-    with _source_claims, _shared_source_claim if queue_wakeup.sharing() else nullcontext():
+    with _source_claims, _source_checkout_slot(stopped):
         generation = queue_wakeup.generation()
         with _pending_claims:
             if _source_waiters.pop(ticket, None) is None:
@@ -3146,6 +3175,9 @@ def _take_source_wave(stopped, allow_recovery):
                 return None, None
             else:
                 revision = _source_commits
+                # Keep a single miss brief while a burst drains. A second
+                # miss can cover staggered polls up to the usual 3s tick.
+                cold = _source_idle and _source_idle[:2] == (stopped, generation)
                 group = [ticket]
                 limit = queue_wakeup.direct_capacity(source_admission.MAX_DIRECT_BATCH)
                 if len(_source_waiters) >= 2 and limit > 1:
@@ -3164,10 +3196,14 @@ def _take_source_wave(stopped, allow_recovery):
                         rows.append(job)
                 else:
                     _claim_job("source", stopped, False, allow_recovery, wave=(len(group), rows))
-                if not rows and not stopped.is_set():
+                if rows:
+                    # An empty result from the other checkout can arrive
+                    # late. It must not park this reader's next refill.
+                    _deadline_due("source")
+                elif not stopped.is_set():
                     with _maintenance_lock:
                         if revision == _source_commits:
-                            _source_idle = (stopped, generation, monotonic() + 0.5)
+                            _source_idle = (stopped, generation, monotonic() + (2.5 if cold else 0.5))
             except BaseException as exc:
                 error = exc
             _deliver_claims(group, rows, error)
@@ -3320,6 +3356,8 @@ def tick(*, lane="all", stopped=None, window=None, allow_recovery=True):
             with connect() as db, _page_pipeline(db) if job.get("job_type") in ("timeline", "status") else nullcontext():
                 handle_failure(db, job, exc)
         else:
+            if "_listingReady" in job and stopped is not None:
+                _listing_ready(lane, job["_listingReady"])
             if "_pageWake" in job and stopped is not None:
                 queue_wakeup.after(lane, max(0, job["_pageWake"] - monotonic()))
             if job.get("_poolContinuation"):

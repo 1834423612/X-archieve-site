@@ -817,6 +817,57 @@ class PoolLane(TestCase):
                 SELECT job_id,'pool',3,0,0,3,1,now()-interval '30 minutes',%s,200,true FROM jobs""", (route,))
         self.db.execute("UPDATE jobs SET payload=payload||%s, attempts=2,last_error_code='http_500'", (Jsonb(evidence),))
 
+    def test_identity_commit_reopens_one_compatible_lane_even_after_quiet_polls(self):
+        from contextlib import contextmanager, nullcontext
+        from threading import Event
+
+        from worker import queue_wakeup, source_registry
+
+        @contextmanager
+        def lost_after_write():
+            with self.db.transaction():
+                yield
+                raise jobs.LostLease()
+
+        for mode in ("same", "split", "disabled", "lost"):
+            settings = source_registry.validate({"version": 1, "sources": [
+                {"id": "pool", "operations": ["profile", "replies"] if mode == "same" else ["profile"]},
+                {"id": "official", "enabled": mode != "disabled"},
+            ]})
+            with (self.subTest(mode=mode), self.db.transaction(force_rollback=True),
+                  patch.object(source_registry, "installed", return_value=settings),
+                  patch.object(jobs, "connect", return_value=nullcontext(self.db)),
+                  patch.object(jobs, "_page_pipeline", return_value=lost_after_write() if mode == "lost" else nullcontext()),
+                  patch.object(jobs.queue_metrics, "track", return_value=nullcontext()),
+                  patch.object(jobs, "pool_workers", return_value=1),
+                  patch.object(jobs, "_pool_idle_until", 0),
+                  patch.object(jobs, "monotonic", return_value=400.0),
+                  patch.object(queue_wakeup, "_deadlines", {}),
+                  patch.object(queue_wakeup, "monotonic", return_value=400.0)):
+                enqueue(self.db, [("handle", "folio")])
+                jobs.schedule(self.db)
+                lease = self.take()
+                stop = Event()
+                self.assertIsNone(jobs._take_pool_job(stop))
+                generation = queue_wakeup.generation()
+                self.transport.reset_mock()
+                self.transport.return_value = {"user": {**AUTHOR, "statuses": 2}}
+                with patch.object(jobs, "_take_job", return_value=(lease, None)):
+                    jobs.tick(lane="pool", stopped=stop)
+                self.transport.assert_called_once()
+                self.assertEqual(queue_wakeup.generation(), generation)
+                with patch.object(jobs, "claim", wraps=jobs.claim) as scan:
+                    owned = jobs._take_pool_job(stop)
+                    self.assertEqual(scan.call_count, int(mode == "same"))
+                    self.assertEqual(owned is not None, mode == "same")
+                self.assertEqual(queue_wakeup.wait(generation, stop, 0, lane="source"), mode == "split")
+                self.assertFalse(queue_wakeup.wait(generation, stop, 0, lane="source"))
+                if mode == "split":
+                    owned = jobs.claim(self.db, lane="source")
+                if mode in ("same", "split"):
+                    self.assertEqual(owned["job_id"], lease["job_id"])
+                    self.assertEqual(self.db.execute("SELECT user_id FROM targets").fetchone()["user_id"], "9")
+
     def test_commit_reopens_an_idle_pool_for_the_next_page_without_dropping_pacing(self):
         from contextlib import contextmanager, nullcontext
         from threading import Event

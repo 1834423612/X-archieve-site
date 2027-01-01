@@ -62,6 +62,34 @@ class SourceWakeup(TestCase):
             claim.return_value = {"job_id": 19}
             self.assertEqual(self.take("source")["job_id"], 19)
 
+    def test_profile_only_reader_wakes_a_supported_listing_after_commit(self):
+        from worker import source_registry
+
+        with (patch.object(queue_wakeup, "_deadlines", {}),
+              patch.object(queue_wakeup, "monotonic", return_value=400.0),
+              patch.object(jobs.pool_client, "enabled", return_value=True),
+              patch.dict(os.environ, ARCHIVE_POOL_ARTICLES="0")):
+            generation = queue_wakeup.generation()
+            restricted = source_registry.validate({"version": 1, "sources": [
+                {"id": "official", "operations": ["profile"]},
+            ]})
+            with patch.object(source_registry, "installed", return_value=restricted):
+                jobs._listing_ready("source", "articles")
+                self.assertFalse(queue_wakeup.wait(generation, self.stop, 0, lane="pool"))
+                for _ in range(50):
+                    jobs._listing_ready("source", "replies")
+                self.assertTrue(queue_wakeup.wait(generation, self.stop, 0, lane="pool"))
+                self.assertFalse(queue_wakeup.wait(generation, self.stop, 0, lane="pool"))
+                self.assertFalse(queue_wakeup.wait(generation, self.stop, 0, lane="source"))
+
+            with patch.object(jobs, "claim", return_value=None) as scan:
+                self.assertIsNone(self.take("source"))
+                scan.return_value = {"job_id": 3}
+                # A second direct reader can now take the listing.
+                jobs._listing_ready("source", "statuses")
+                self.assertEqual(self.take("source")["job_id"], 3)
+            self.assertEqual(queue_wakeup.generation(), generation)
+
     def test_sparse_checkpoint_reawakens_before_the_normal_idle_poll(self):
         for lane in ("source", "pool", "archive", "mirror"):
             stopped = threading.Event()
@@ -219,6 +247,54 @@ class SourceWakeup(TestCase):
         with queue_wakeup.available("source"), queue_wakeup.available("pool"):
             self.assertFalse(queue_wakeup.sharing())
             self.assertFalse(queue_wakeup.claim_first())
+
+    def test_staggered_misses_share_cold_polls_but_commit_hints_and_first_reads_cut_in(self):
+        # After a burst the readers can be nearly uniformly spread across
+        # their three-second fallback interval. Only the first miss is hot.
+        with patch.object(jobs, "claim", return_value=None) as claims:
+            for n in range(30):
+                jobs.monotonic.return_value = 1250 + n / 10
+                self.assertIsNone(self.take("source"))
+            self.assertEqual(claims.call_count, 2)
+            # A timer from another process is discovered within one normal poll.
+            jobs.monotonic.return_value = 1253
+            claims.return_value = {"job_id": 1}
+            self.assertEqual(self.take("source")["job_id"], 1)
+            claims.return_value = None
+            self.assertIsNone(self.take("source"))
+            jobs.monotonic.return_value += 0.51
+            self.assertIsNone(self.take("source"))
+            self.assertEqual(claims.call_count, 5)
+            jobs._deadline_due("source")
+            claims.return_value = {"job_id": 2}
+            self.assertEqual(self.take("source")["job_id"], 2)
+            claims.return_value = None
+            self.assertIsNone(self.take("source"))
+            jobs.monotonic.return_value += 0.51
+            self.assertIsNone(self.take("source"))
+            queue_wakeup.notify()
+            claims.return_value = {"job_id": 3}
+            self.assertEqual(self.take("source")["job_id"], 3)
+
+    def test_late_empty_direct_scan_cannot_park_a_successful_burst(self):
+        entered, release = threading.Event(), threading.Event()
+
+        def lease(*args, **kwargs):
+            if not entered.is_set():
+                entered.set()
+                self.assertTrue(release.wait(4))
+                return None
+            return {"job_id": 1}
+
+        with patch.object(jobs, "claim", side_effect=lease), ThreadPoolExecutor(2) as workers:
+            first = workers.submit(self.take, "source")
+            try:
+                self.assertTrue(entered.wait(4))
+                self.assertTrue(workers.submit(self.take, "source").result(3))
+            finally:
+                release.set()
+            self.assertIsNone(first.result(3))
+            self.assertTrue(self.take("source"))
 
     def test_announcement_invalidates_every_empty_lane_without_hiding_another_job(self):
         with patch.object(jobs, "claim", return_value=None) as claims:
