@@ -177,8 +177,13 @@ function jobStatus(job, providerUntil, now) {
   return "ready";
 }
 
-function MirrorResult({ mirror }) {
+function MirrorResult({ mirror, requestSource = "official" }) {
   if (!mirror) return null;
+  const next = requestSource === "official"
+    ? "交由官方来源"
+    : requestSource && requestSource !== "mirror"
+      ? `由${sourceName(requestSource)} 接手`
+      : "待其他来源";
   const label = {
     profile: "已读取账号资料",
     supplement:
@@ -186,8 +191,8 @@ function MirrorResult({ mirror }) {
         ? "核对时间线，新增 " + mirror.added + " 条主帖"
         : "已核对时间线，没有新增主帖",
     handoff: "已接手单帖",
-    unconfirmed: "账号状态未核实，交由官方来源核对",
-    unavailable: "未取得有效结果，交由官方来源处理",
+    unconfirmed: `账号状态未核实，${next}核对`,
+    unavailable: `未取得有效结果，${next}处理`,
     limited: "上次请求受限",
   }[mirror.state];
   if (!label) return null;
@@ -364,7 +369,7 @@ function JobDetails({ job, status, providerUntil, tracking, children }) {
             )}
           </p>
           <RequestStats stats={job.requestStats} />
-          <MirrorResult mirror={job.mirror} />
+          <MirrorResult mirror={job.mirror} requestSource={job.requestSource} />
           {job.mode === "timeline" && job.archivedPosts != null && (
             <p>
               本站已存 {job.archivedPosts} 条
@@ -386,7 +391,7 @@ function JobDetails({ job, status, providerUntil, tracking, children }) {
           {job.state === "ready" &&
             Date.parse(job.routeCoolingUntil) > Date.now() && (
               <p>
-                官方接口连续出错，最早于 {localTime(job.routeCoolingUntil)}{" "}
+                {sourceName(job.requestSource)} 接口连续出错，最早于 {localTime(job.routeCoolingUntil)}{" "}
                 自动检查是否恢复。
               </p>
             )}
@@ -769,7 +774,7 @@ export function JobRow({
   act,
   providerUntil,
   openPrivate,
-  dualSource,
+  showSource,
   tracking,
 }) {
   const active = ["ready", "leased"].includes(job.state);
@@ -841,7 +846,7 @@ export function JobRow({
           <State
             value={status}
             source={
-              dualSource && job.provider === "fxembed"
+              showSource && job.provider === "fxembed"
                 ? sourceName(job.requestSource)
                 : null
             }

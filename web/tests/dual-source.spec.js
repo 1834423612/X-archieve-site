@@ -37,6 +37,73 @@ async function openCrawl(page, dualSource, snapshots, limits = {}) {
   return page.getByRole("main");
 }
 
+for (const width of [320, 1400]) {
+  test("并行来源计数只包括启用的公开节点 " + width, async ({ page }) => {
+    await page.setViewportSize({ width, height: 854 });
+    const limits = {
+      officialEnabled: false,
+      sourceWorkers: 7,
+      officialInterval: 0.25,
+      providerCoolingUntil: "2099-01-01T00:00:00Z",
+      poolEnabled: true,
+      poolWorkers: 3,
+      peerSources: {
+        node_123456abcdef: { until: null },
+        node_abcdef123456: { until: "2099-01-01T00:00:00Z" },
+        "https://untrusted.invalid": { until: null },
+      },
+    };
+    const main = await openCrawl(page, false, [null], limits);
+    const pane = main.getByRole("region", { name: "添加抓取任务" }).locator("details");
+    await expect(pane.locator("summary")).toContainText("三源并行");
+    await pane.locator("summary").click();
+    await expect(pane).toContainText("2 个扩展节点");
+    await expect(pane).toContainText("直连合计并发上限 7 路");
+    await expect(pane).not.toContainText(/官方并发|官方最短间隔|api\.fxtwitter|官方和小号池|untrusted/);
+    await expect(main.getByRole("group", { name: "公开来源状态" })).toContainText("官方 · 未启用");
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
+    Object.assign(limits, { officialEnabled: true, dualSource: true });
+    await main.getByRole("button", { name: "刷新抓取状态" }).click();
+    await expect(pane.locator("summary")).toContainText("5 源并行");
+    await expect(pane).toContainText("官方最短间隔 0.25 秒");
+    await expect(pane).not.toContainText("官方并发上限 7 路");
+    Object.assign(limits, { officialEnabled: false, dualSource: false, peerSources: {} });
+    await main.getByRole("button", { name: "刷新抓取状态" }).click();
+    await expect(pane.locator("summary")).not.toContainText("并行");
+    await expect(pane).not.toContainText(/直连合计|官方并发|官方和小号池|双方空闲/);
+    await expect(pane).toContainText("小号池并发上限 3 路");
+    Object.assign(limits, { poolEnabled: false });
+    await main.getByRole("button", { name: "刷新抓取状态" }).click();
+    await expect(pane).toContainText("未启用公开抓取源");
+    await expect(pane).not.toContainText(/并发上限|等待恢复|最短间隔/);
+  });
+}
+
+test("任务详情跟随实际接手节点，忽略已关闭来源的冷却", async ({ page }) => {
+  const until = "2099-01-01T00:00:00Z";
+  const key = "node_cba3210f1234";
+  const main = await openCrawl(page, false, [], {
+    officialEnabled: false, poolEnabled: false, providerCoolingUntil: until,
+    peerSources: { [key]: { until: null } },
+    routeCooldowns: [
+      { source: "official", route: "statuses", until },
+      { source: key, route: "replies", until },
+      { source: "__proto__", route: "status", until },
+    ],
+    jobs: [{
+      id: "101", target: "a", provider: "fxembed", mode: "timeline",
+      state: "ready", pages: 1, requestSource: key, routeCoolingUntil: until,
+      mirror: { state: "unavailable" },
+    }],
+  });
+  await expect(main).toContainText("本站暂缓 1 类请求");
+  const row = main.getByRole("listitem").filter({ hasText: "任务 #101" });
+  await row.locator("summary").filter({ hasText: "任务详情" }).click();
+  await expect(row).toContainText("节点 CBA321 接手");
+  await expect(row).toContainText("节点 CBA321 接口连续出错");
+  await expect(row).not.toContainText(/官方|__proto__/);
+});
+
 test("双源显示每个来源的间隔与补抓结果，任务进度保持独立", async ({ page }) => {
   await page.setViewportSize({ width: 320, height: 760 });
   const main = await openCrawl(page, true, [

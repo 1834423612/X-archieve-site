@@ -272,19 +272,13 @@ function SourceState(props) {
   );
 }
 
-export function Cooldowns({
-  until,
-  routes,
-  dualSource,
-  mirrorUntil,
-  poolEnabled,
-  poolUntil,
-  runningSources,
-  currentWork,
-  peerSources = {},
-  officialEnabled = true,
-}) {
-  const peers = Object.keys(peerSources).filter(isPeer).sort();
+export function Cooldowns({ data, deadlines }) {
+  const {
+    dualSource, poolEnabled, runningSources, currentWork,
+    officialEnabled = true, routeCooldowns: routes,
+  } = data;
+  const { official: until, mirror: mirrorUntil, pool: poolUntil } = deadlines;
+  const peers = Object.keys(deadlines).filter(isPeer);
   if (until && !dualSource && poolEnabled == null && !peers.length)
     return (
       <div
@@ -309,26 +303,23 @@ export function Cooldowns({
         </div>
       </div>
     );
-  const future = (routes ?? []).filter((r) => Date.parse(r.until) > Date.now());
+  const future = (routes ?? []).filter(
+    (r) => Object.hasOwn(deadlines, r.source) && Date.parse(r.until) > Date.now(),
+  );
   const poolWaits = future.filter((r) => r.source === "pool");
   const active = future
     .filter((r) => r.source !== "pool")
     .map((r) => {
-      const limit = isPeer(r.source)
-        ? peerSources[r.source]?.until
-        : r.source === "mirror" ? mirrorUntil : until;
+      const limit = deadlines[r.source];
       return Date.parse(limit) > Date.parse(r.until)
         ? { ...r, until: limit }
         : r;
     })
     .sort((a, b) => Date.parse(a.until) - Date.parse(b.until));
   const hasPool = poolEnabled != null;
-  const deadlines = officialEnabled ? [until] : [];
-  peers.forEach((key) => deadlines.push(peerSources[key]?.until));
-  if (dualSource) deadlines.push(mirrorUntil);
-  if (poolEnabled) deadlines.push(poolUntil);
-  const cooling = deadlines.filter(Boolean).length;
-  const available = deadlines.length - cooling;
+  const limits = Object.values(deadlines);
+  const cooling = limits.filter(Boolean).length;
+  const available = limits.length - cooling;
   const sources = (dualSource || hasPool || peers.length > 0) && (
     <div
       role="group"
@@ -380,7 +371,7 @@ export function Cooldowns({
           live={!!currentWork}
           work={currentWork?.[key]}
           count={runningSources?.[key]}
-          until={peerSources[key].until}
+          until={deadlines[key]}
           waiting={active.some((r) => r.source === key)}
         />
       ))}

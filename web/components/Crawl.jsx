@@ -6,6 +6,7 @@ import { useEffect, useRef, useState } from "react";
 import { Cooldowns, QueueActivity, TimelineRequests } from "./QueueActivity";
 import { useQueueData } from "./useQueueData";
 import { QueuePerformance } from "./QueuePerformance";
+import { futureDeadline, isPeer, publicDeadlines } from "./queue-sources.mjs";
 import { api } from "./client";
 import { usePanelTabs, useViewState } from "./useViewMemory";
 import { useSession } from "./SessionGate";
@@ -60,15 +61,17 @@ function PoolCapacity({ capacity }) {
   );
 }
 
-function SourceLimits({ data }) {
+function SourceLimits({ data, peers }) {
   const { sourceWorkers, poolEnabled, poolWorkers, poolRpm, officialInterval } = data;
+  const official = data.officialEnabled !== false;
   const limits = [
-    sourceWorkers > 0 && `官方并发上限 ${sourceWorkers} 路`,
+    (peers || official) && sourceWorkers > 0 &&
+      `${peers ? "直连合计" : "官方"}并发上限 ${sourceWorkers} 路`,
     poolEnabled && poolWorkers > 0 && `小号池并发上限 ${poolWorkers} 路`,
     poolEnabled && poolRpm > 0 && `全池每分钟最多 ${poolRpm} 次请求`,
   ].filter(Boolean);
   const intervals = [
-    Number.isFinite(officialInterval) && officialInterval > 0 &&
+    official && Number.isFinite(officialInterval) && officialInterval > 0 &&
       `官方最短间隔 ${Number(officialInterval.toFixed(3))} 秒`,
     data.dualSource && data.mirrorInterval > 0 &&
       `自建最短间隔 ${data.mirrorInterval} 秒`,
@@ -79,14 +82,18 @@ function SourceLimits({ data }) {
       {limits.length > 0 && <p>{limits.join("，")}。</p>}
       {intervals.length > 0 ? (
         <p>FxEmbed {intervals.join("，")}。剩余额度偏低时自动放慢。</p>
-      ) : data.dualSource && data.interval > 0 ? (
+      ) : official && data.dualSource && data.interval > 0 ? (
         <p>FxEmbed 官方与自建来源各自间隔 {data.interval} 秒。</p>
       ) : null}
     </>
   );
 }
 
-function Intake({ data, busy, submit }) {
+function Intake({ data, enabled, busy, submit }) {
+  const peers = enabled.filter(isPeer).length;
+  const official = enabled.includes("official");
+  const parallel = enabled.length > 1;
+  const sourceCount = enabled.length === 2 ? "双" : enabled.length === 3 ? "三" : `${enabled.length} `;
   const [text, setText] = useState("");
   const [plan, setPlan] = useState(null);
   const [planError, setPlanError] = useState("");
@@ -195,36 +202,39 @@ function Intake({ data, busy, submit }) {
       >
         <summary className="flex min-h-10 w-fit list-none items-center gap-1.5 hover:text-link">
           <Icon icon="lucide:globe-2" size={15} />
-          {(data?.dualSource || data?.poolEnabled) && (
+          {parallel && (
             <span className="shrink-0 font-medium text-link">
-              {data.dualSource && data.poolEnabled ? "三源" : "双源"}并行
+              {sourceCount}源并行
             </span>
           )}
-          <span
-            className={
-              data?.dualSource || data?.poolEnabled ? "hidden sm:inline" : ""
-            }
-          >
+          <span className={parallel ? "hidden sm:inline" : ""}>
             公开来源与隐私
           </span>
           <Icon icon="lucide:chevron-down" size={14} />
         </summary>
         <div className="space-y-1.5 py-2">
-          <p>
-            公开抓取会向 FxEmbed 提交帖子 ID 或账号。官方直连使用
-            api.fxtwitter.com。启用限流协调后，会另向 Worker 查询冷却状态。
-            媒体来源会收到下载端的 IP。查看本页只读取本地记录。
-          </p>
+          {data && !enabled.length ? (
+            <p>未启用公开抓取源。已归档的内容仍可查看。</p>
+          ) : (
+            <p>
+              公开抓取会向启用的来源提交帖子 ID 或账号。
+              {official && "官方直连使用 api.fxtwitter.com。启用限流协调后，会另向 Worker 查询冷却状态。"}
+              {peers > 0 && `已启用 ${peers} 个扩展节点。`}
+              媒体来源会收到下载端的 IP。查看本页只读取本地记录。
+            </p>
+          )}
           {data?.paidFallback && (
             <p>公开来源持续出错时，服务器可能改用 TwitterAPI.io，产生费用。</p>
           )}
-          {data && <SourceLimits data={data} />}
-          {data?.dualSource && (
+          {data && <SourceLimits data={data} peers={peers} />}
+          {parallel && (peers > 0 || !official) ? (
+            <p>各来源按支持的接口分配任务，分别限流。接手时先核对已保存的进度，各自使用自己的翻页断点。</p>
+          ) : data?.dualSource && official && (
             <p>
               官方与自建来源可同时抓取不同账号，分别限流。每个来源沿自己的断点翻页，同一账号按顺序处理。
             </p>
           )}
-          {data?.poolEnabled && (
+          {data?.poolEnabled && official && !peers ? (
             <>
               <p>
                 官方和小号池共享公开任务。双方空闲时尽量平分新任务，一方忙碌或限流时，另一方可接手符合条件的任务。
@@ -235,6 +245,11 @@ function Intake({ data, busy, submit }) {
                 单个接口冷却时，其他可用接口仍可接单。
               </p>
             </>
+          ) : data?.poolEnabled && (
+            <p>
+              小号池只处理公开内容。{data.poolArticles === true && "小号池也可补抓公开文章。"}
+              单个接口冷却时，其他可用接口仍可接单。
+            </p>
           )}
           {data && (
             <p>
@@ -487,31 +502,12 @@ export function Crawl({ onChange }) {
           : filter === "first"
             ? dashboard?.breakdown?.first
             : (dashboard?.activity?.[filter] ?? dashboard?.counts?.[filter]);
-  const providerUntil =
-    Date.parse(dashboard?.providerCoolingUntil) > Date.now()
-      ? dashboard.providerCoolingUntil
-      : null;
-  const mirrorUntil =
-    dashboard?.dualSource &&
-    Date.parse(dashboard.mirrorCoolingUntil) > Date.now()
-      ? dashboard.mirrorCoolingUntil
-      : null;
-  const poolUntil =
-    dashboard?.poolEnabled &&
-    Date.parse(dashboard.poolCoolingUntil) > Date.now()
-      ? dashboard.poolCoolingUntil
-      : null;
-  const peerSources = Object.fromEntries(
-    Object.entries(dashboard?.peerSources ?? {}).map(([key, { until }]) => [
-      key, { until: Date.parse(until) > Date.now() ? until : null },
-    ]),
-  );
-  const publicCooldowns = [
-    ...Object.values(peerSources).map(({ until }) => until),
-    ...(dashboard?.officialEnabled === false ? [] : [providerUntil]),
-    ...(dashboard?.dualSource ? [mirrorUntil] : []),
-    ...(dashboard?.poolEnabled ? [poolUntil] : []),
-  ];
+  // Personal sessions also honour the upstream's gate, independently of public routing.
+  const providerUntil = futureDeadline(dashboard?.providerCoolingUntil);
+  const deadlines = publicDeadlines(dashboard);
+  const enabled = Object.keys(deadlines);
+  const showSource = enabled.some((key) => key !== "official");
+  const publicCooldowns = Object.values(deadlines);
   const allWaiting = publicCooldowns.length && publicCooldowns.every(Boolean)
     ? publicCooldowns.reduce((a, b) => Date.parse(a) < Date.parse(b) ? a : b)
     : null;
@@ -524,6 +520,7 @@ export function Crawl({ onChange }) {
       <section className="border-b border-line" aria-label="添加抓取任务">
         <Intake
           data={dashboard}
+          enabled={enabled}
           busy={busy}
           submit={(payload) => act("/crawl", null, payload)}
         />
@@ -680,19 +677,8 @@ export function Crawl({ onChange }) {
               toggle={() => switchTo(retrying ? "all" : "retry")}
             />
           )}
-        {dashboard && filter !== "done" && (
-          <Cooldowns
-            until={providerUntil}
-            dualSource={dashboard.dualSource && !privateOnly}
-            mirrorUntil={mirrorUntil}
-            poolEnabled={privateOnly ? undefined : dashboard.poolEnabled}
-            poolUntil={privateOnly ? null : poolUntil}
-            runningSources={dashboard.runningSources}
-            officialEnabled={dashboard.officialEnabled}
-            peerSources={privateOnly ? undefined : peerSources}
-            currentWork={privateOnly ? null : dashboard.currentWork}
-            routes={privateOnly ? [] : dashboard.routeCooldowns}
-          />
+        {dashboard && !privateOnly && filter !== "done" && (
+          <Cooldowns data={dashboard} deadlines={deadlines} />
         )}
         <QueuePerformance data={dashboard} stale={!!error}>
           {!privateOnly && (
@@ -774,20 +760,16 @@ export function Crawl({ onChange }) {
                     job={job}
                     filter={filter}
                     tracking={track(job)}
-                    dualSource={data.dualSource || data.poolEnabled}
+                    showSource={showSource}
                     openPrivate={openPrivate(job)}
                     busy={busy}
                     act={act}
                     providerUntil={
                       job.readySources?.length
                         ? null
-                        : job.requestSource === "pool"
-                          ? poolUntil
-                          : job.requestSource === "mirror"
-                            ? mirrorUntil
-                            : Object.hasOwn(peerSources, job.requestSource)
-                              ? peerSources[job.requestSource].until
-                              : providerUntil
+                        : Object.hasOwn(deadlines, job.requestSource ?? "official")
+                          ? deadlines[job.requestSource ?? "official"]
+                          : null
                     }
                   />
                 ))}

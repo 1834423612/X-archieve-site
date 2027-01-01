@@ -18,7 +18,30 @@ export function publicSeries(counts) {
 export function sourceEnabled(key, data) {
   if (isPeer(key)) return !!data.peerSources?.[key];
   if (key === "official") return data.officialEnabled !== false;
-  return key === "mirror" ? data.dualSource : data.poolEnabled;
+  if (key === "mirror") return !!data.dualSource;
+  return key === "pool" && !!data.poolEnabled;
+}
+
+export function futureDeadline(value, now = Date.now()) {
+  return Date.parse(value) > now ? value : null;
+}
+
+// Use only enabled readers for availability. History may still include retired nodes.
+export function publicDeadlines(data, now = Date.now()) {
+  if (!data) return {};
+  const legacy = {
+    official: data.providerCoolingUntil,
+    mirror: data.mirrorCoolingUntil,
+    pool: data.poolCoolingUntil,
+  };
+  return Object.fromEntries(
+    publicSeries(data.peerSources)
+      .filter((key) => sourceEnabled(key, data))
+      .map((key) => [
+        key,
+        futureDeadline(isPeer(key) ? data.peerSources[key].until : legacy[key], now),
+      ]),
+  );
 }
 
 // Keep series independent of theme accents and of which sources are active.
