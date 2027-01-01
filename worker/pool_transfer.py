@@ -281,10 +281,21 @@ def recent_head(previous, current, items, token, anchors, *, matched=False, term
         # page may never stand in for that second read, even on a new ticket.
         head, remaining = previous["recentHead"], previous["remaining"]
         if not events:
-            # Once both readers found the same head, preserve proof over
-            # one gap. Only verified_tail can certify an empty last page.
-            if not matched or remaining or not previous.get("walkData"):
+            if remaining or not previous.get("walkData"):
                 return None
+            if not matched:
+                # An archived head can also corroborate a tiny listing. The
+                # first page must be the *whole*, unchanged ordered head.
+                # Carry that proof across one gap. save_terminal_head checks
+                # ticket continuity, including a cycle back to page one.
+                if head != anchors:
+                    return None
+                signature = digest(sorted(anchors))
+                if current.get("next"):
+                    if previous.get("pages") != 1 or previous.get("seen") != [signature]:
+                        return None
+                elif not terminal or current.get("terminalHead") != signature:
+                    return None
         elif not current.get("next") and digest(sorted(set(events))) in previous.get("seen", []):
             return None
     else:

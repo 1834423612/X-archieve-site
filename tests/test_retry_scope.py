@@ -255,6 +255,64 @@ class RetryScope(TestCase):
         self.assertEqual(row, {"state": "paused", "attempts": 6, "closed": True, "cursor": "same-cursor",
                               "pages": 16, "stable": True})
 
+    def test_spent_increment_only_parks_after_newer_scans_verify_the_same_range(self):
+        self.repeated_history()
+        self.db.execute("""UPDATE jobs SET attempts=7,max_attempts=12,created_at=now()-interval '4 hours',
+            payload=(payload-'coverageCheck')||'{"sweepsQueued":true,"matchedAnchors":false,
+            "listingHeads":{"statuses":["91","89","88"]},"pool":{"uid":"9","route":"statuses","pages":3,
+            "paged":true,"listing":true,"outcome":"known","added":1}}'""")
+        self.db.execute("""UPDATE source_progress SET state='partial_scan',observed_until=now()-interval '5 hours'""")
+        self.db.execute("""UPDATE queue_job_sources SET failed=7,last_at=now() WHERE source='official'""")
+        self.db.execute("""UPDATE queue_job_sources SET requests=3,saved_pages=3,measured_pages=3,added=1,
+            empty_pages=0,duplicate_posts=58,last_at=now()-interval '2 hours' WHERE source='pool'""")
+        self.db.execute("""UPDATE targets SET last_success=now(),head_ids=ARRAY['94','91','89']""")
+        queue(self.db, "timeline", "fresh", {
+            "source": "fxembed", "handle": "folio", "scope": "fresh", "anchorUserId": "9", "userId": "9",
+            "listedStatuses": True, "recent": True, "profileRoute": "statuses", "headRoute": "statuses",
+            "listingHeads": {"statuses": ["94", "91", "89"]}, "anchors": [], "matchedAnchors": True,
+        })
+        self.db.execute("""UPDATE jobs SET state='succeeded',created_at=now()-interval '25 minutes'
+                            WHERE dedupe_key='fresh'""")
+        self.db.execute("""INSERT INTO source_progress(scope,state,pages,provider,mode,target,endpoint,
+                            observed_from,observed_until)
+                        VALUES ('fresh:fxembed','recent_scan',2,'fxembed','timeline','folio',
+                            'fxembed-v2-profile-statuses',now()-interval '6 hours',now()-interval '1 hour')""")
+        for change in (
+            "UPDATE source_progress SET state='in_progress' WHERE scope='head:fxembed'",
+            "UPDATE source_progress SET state='posts_only' WHERE scope='fresh:fxembed'",
+            "UPDATE source_progress SET observed_from=now() WHERE scope='fresh:fxembed'",
+            "UPDATE source_progress SET updated_at=now() WHERE scope='head:fxembed'",
+            "UPDATE jobs SET attempts=5 WHERE dedupe_key='head'",
+            "UPDATE jobs SET state='ready' WHERE dedupe_key='fresh'",
+            "UPDATE jobs SET created_at=now()-interval '3 hours' WHERE dedupe_key='fresh'",
+            """UPDATE jobs SET payload=payload||'{"anchorUserId":"8"}' WHERE dedupe_key='fresh'""",
+            """UPDATE jobs SET payload=payload||'{"headRoute":"replies"}' WHERE dedupe_key='fresh'""",
+            """UPDATE jobs SET payload=payload||'{"coverageFollowup":true}' WHERE dedupe_key='head'""",
+            """UPDATE jobs SET payload=payload||'{"recent":false}' WHERE dedupe_key='head'""",
+            """UPDATE jobs SET payload=payload||'{"listingHeads":{"statuses":["91","91"]}}'
+                WHERE dedupe_key='head'""",
+            """UPDATE jobs SET payload=payload||'{"forceNext":"single"}' WHERE dedupe_key='head'""",
+            """UPDATE targets SET capture_policy='{"scheduled":false}'""",
+            "UPDATE targets SET state='syncing'",
+            "UPDATE queue_job_sources SET limited=1 WHERE source='official'",
+            "UPDATE queue_job_sources SET limited=1 WHERE source='pool'",
+            "UPDATE queue_job_sources SET failed=1 WHERE source='pool'",
+            "UPDATE queue_job_sources SET added=2 WHERE source='pool'",
+        ):
+            with self.subTest(change=change), self.db.transaction(force_rollback=True):
+                self.db.execute(change)
+                jobs.recover_scheduled_jobs(self.db)
+                self.assertEqual(self.db.execute(
+                    "SELECT state FROM jobs WHERE dedupe_key='head'").fetchone()["state"], "ready")
+        for _ in range(2):
+            jobs.recover_scheduled_jobs(self.db)
+        row = self.db.execute("""SELECT j.state,j.attempts,j.payload->'checkpointExhausted' AS spent,
+            p.cursor,p.pages,t.next_sync=now()+interval '20 minutes' AS stable FROM jobs j
+            JOIN source_progress p ON p.scope=j.dedupe_key||':fxembed' CROSS JOIN targets t
+            WHERE j.dedupe_key='head'""").fetchone()
+        self.assertEqual(row, {"state": "paused", "attempts": 7, "spent": True, "cursor": "same-cursor",
+                              "pages": 25, "stable": True})
+
     def test_replayed_history_must_use_the_same_issuer_for_hold_and_diagnostics(self):
         from test_source_manager import replica
 

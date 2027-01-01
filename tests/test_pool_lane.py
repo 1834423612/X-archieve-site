@@ -1129,6 +1129,32 @@ class PoolLane(TestCase):
                 jobs.public_recovery.reconcile_failed_listings(self.db)
                 self.assertIsNone(self.db.execute("SELECT payload->'mergedInto' m FROM jobs WHERE job_id=%s",
                                                   (jid,)).fetchone()["m"])
+        # The peer can finish the requested tab before the main reader
+        # falls back to replies. A completed matching sweep is still
+        # authoritative. Do not relax the route fence for unfinished reads.
+        for change in (
+            "",
+            """UPDATE targets SET capture_policy='{"reply":true}'""",
+            """UPDATE targets SET capture_policy='{"reply":false,"repost":true}'""",
+            """UPDATE jobs SET payload=payload||'{"pageHistory":["different"]}' WHERE dedupe_key='side:sweep:statuses'""",
+            """UPDATE jobs SET payload=payload #- '{pool,terminalHead}' WHERE dedupe_key='side'""",
+            """UPDATE jobs SET payload=jsonb_set(payload,'{pool,uid}','"8"') WHERE dedupe_key='side'""",
+            """UPDATE jobs SET payload=jsonb_set(payload,'{pool,next}','"ticket"') WHERE dedupe_key='side'""",
+            """UPDATE jobs SET payload=jsonb_set(payload,'{pool,issue}','"pool_mixed"') WHERE dedupe_key='side'""",
+            """UPDATE jobs SET payload=jsonb_set(payload,'{pool,outcome}','"interrupted"') WHERE dedupe_key='side'""",
+            "UPDATE source_progress SET state='partial_scan' WHERE scope='side:sweep:statuses:fxembed'",
+        ):
+            with self.subTest(change=change), self.db.transaction(force_rollback=True):
+                self.db.execute("""UPDATE jobs SET payload=jsonb_set(payload,'{pool}',
+                    '{"uid":"9","route":"statuses","listing":true,"paged":true,"outcome":"end",
+                      "pages":3,"terminalHead":"matching"}') WHERE dedupe_key='side'""")
+                self.db.execute("""UPDATE jobs SET payload=payload||'{"pageHistory":["matching"]}'
+                    WHERE dedupe_key='side:sweep:statuses'""")
+                if change:
+                    self.db.execute(change)
+                jobs.public_recovery.reconcile_failed_listings(self.db)
+                merged = self.db.execute("SELECT payload->'mergedInto' m FROM jobs WHERE job_id=%s", (jid,)).fetchone()
+                self.assertEqual(merged["m"], None if change else other["job_id"])
         jobs.public_recovery.reconcile_failed_listings(self.db)
         self.assertEqual(self.db.execute("""SELECT j.state,last_error_code,j.payload->'mergedInto' m,
             p.state proof,p.cursor FROM jobs j JOIN source_progress p ON p.scope='side:fxembed' WHERE job_id=%s""",
@@ -2157,6 +2183,46 @@ class PoolLane(TestCase):
                 else:
                     self.assertEqual(task["state"], "ready")
                     self.assertIsNone(self.db.execute("SELECT FROM source_progress WHERE scope='head:fxembed'").fetchone())
+
+    def test_exact_archived_head_can_confirm_a_verified_empty_peer_tail(self):
+        for route in ("statuses", "replies"):
+            for case in ("end", "gap", "live", "partial", "changed", "extra", "reordered", "cycle",
+                         "replayed", "moved", "stale", "missing", "same"):
+                with self.subTest(route=route, case=case), self.db.transaction(force_rollback=True):
+                    if case == "same":
+                        self.recent_head(route)
+                    else:
+                        heads = {"media": ["12"], route: ["10", "11"]}
+                        self.recent_head("media", listingHeads=heads, anchors=["12"], coverageCheck="media_only")
+                        self.db.execute("UPDATE targets SET head_ids=ARRAY['12']")
+                    if route == "statuses":
+                        self.db.execute("""UPDATE targets SET capture_policy='{"reply":false}'""")
+                    if case == "stale":
+                        self.db.execute("UPDATE users SET fx_profile_checked_at=NULL")
+                    first = {"changed": [10, 14], "extra": [13, 10, 11], "reordered": [11, 10]}.get(case, [10, 11])
+                    self.recent_page(first, "x")
+                    if case == "end":
+                        self.transport.return_value = {"results": []}
+                        self.run_lease(self.take())
+                    else:
+                        self.recent_page([], "y", partial=case == "partial")
+                        if case == "moved":
+                            self.db.execute("UPDATE targets SET head_ids=ARRAY['19']")
+                        if case == "missing":
+                            self.db.execute("""UPDATE jobs SET payload=payload #- '{pool,gapOrigin}'""")
+                        if case != "live":
+                            self.recent_page([], {"cycle": "x", "replayed": "y"}.get(case, "z"))
+                    row = self.db.execute("""SELECT j.state,t.head_ids,p.state AS coverage,p.pages,p.endpoint
+                        FROM targets t CROSS JOIN jobs j LEFT JOIN source_progress p ON p.scope='head:fxembed'
+                        WHERE j.dedupe_key='head'""").fetchone()
+                    if case in ("gap", "end", "same"):
+                        self.assertEqual(row, {"state": "succeeded", "head_ids": ["10", "11"],
+                            "coverage": "recent_scan", "pages": 2 if case == "end" else 3,
+                            "endpoint": "fxembed-v2-profile-" + route})
+                        self.assertIsNone(jobs.claim(self.db, lane="source"))
+                    else:
+                        self.assertEqual(row["state"], "ready")
+                        self.assertIsNone(row["coverage"])
 
     def test_scheduled_pool_recovers_richer_increment_without_replaying_official_media(self):
         # The latest official run fell back to media; its head is not a

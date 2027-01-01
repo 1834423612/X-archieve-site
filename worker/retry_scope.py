@@ -60,6 +60,55 @@ def retry_payload(expr, *, job_id=_JOB_ID, automatic=False):
     return sql.SQL("({}-'unreadExhausted'-'poolReprobe'-'checkpointExhausted')").format(retry)
 
 
+# A failed incremental cursor may survive several successful timers. Two
+# consecutive archived pages on the peer ("known") are not an end. Only
+# park it after a newer completed scan covers its high watermark, shares
+# two different events and the issuer has failed again without advancing.
+# Bound the correlated lookup by jobs_timeline_target and the six head IDs.
+_SUPERSEDED_INCREMENT = sql.SQL("""
+    jobs.state='ready' AND jobs.attempts>=6 AND s.failed>=6 AND s.limited=0
+    AND p.state='partial_scan' AND p.pages>=2 AND p.updated_at<=now()-interval '15 minutes'
+    AND s.last_at>p.updated_at AND q.last_at<=p.updated_at
+    AND q.empty_pages=0 AND q.excluded_posts=0 AND q.last_ok AND q.last_status=200
+    AND q.failed=0 AND q.requests=q.saved_pages AND q.saved_pages>=2 AND q.duplicate_posts>=2
+    AND jobs.payload->'pool'->'pages'=to_jsonb(q.saved_pages)
+    AND jobs.payload->'pool'->'added'=to_jsonb(q.added)
+    AND jobs.payload @> '{"recent":true,"sweepsQueued":true,"listedStatuses":true,
+                          "matchedAnchors":false,"pool":{"outcome":"known"}}'::jsonb
+    AND jobs.payload->>'headRoute'=q.last_route AND q.last_route IN ('statuses','replies')
+    AND NOT jobs.payload ?| ARRAY['recoveryRoute','recheckedPool','coverageReview','window']
+    AND EXISTS (
+        SELECT FROM targets t
+        JOIN LATERAL (
+            SELECT n.payload,n.state,n.dedupe_key,n.parent_job_id FROM jobs n
+            WHERE n.job_type='timeline' AND n.payload->>'handle'=jobs.payload->>'handle'
+              AND n.job_id>jobs.job_id AND n.created_at>p.updated_at
+            ORDER BY n.job_id DESC LIMIT 32
+        ) newer ON true
+        JOIN source_progress fresh ON fresh.scope=newer.dedupe_key||':fxembed'
+        WHERE t.handle=jobs.payload->>'handle' AND t.user_id=jobs.payload->>'anchorUserId'
+          AND t.user_id=jobs.payload->>'userId' AND t.state='waiting' AND t.source='fxembed'
+          AND t.capture_policy->>'scheduled' IS DISTINCT FROM 'false' AND t.next_sync IS NOT NULL
+          AND t.last_success>=fresh.updated_at AND fresh.updated_at>p.updated_at
+          AND newer.state='succeeded' AND newer.parent_job_id IS NULL
+          AND newer.dedupe_key=newer.payload->>'scope' AND NOT starts_with(newer.dedupe_key,'enrich:')
+          AND newer.payload @> '{"recent":true,"source":"fxembed","listedStatuses":true}'::jsonb
+          AND newer.payload->>'headRoute'=q.last_route AND newer.payload->>'profileRoute'=q.last_route
+          AND newer.payload->>'anchorUserId'=t.user_id AND newer.payload->>'userId'=t.user_id
+          AND NOT newer.payload ?| ARRAY['privateUid','recoveryRoute','publicReview','mark','resumedCheckpoint',
+                    'byHandle','backlog','coverageFollowup','anchorPostId','window','skippedAnchor']
+          AND fresh.mode='timeline' AND fresh.provider='fxembed' AND fresh.target=t.handle
+          AND fresh.endpoint=p.endpoint AND fresh.state='recent_scan' AND fresh.pages>=2
+          AND p.observed_until BETWEEN fresh.observed_from AND fresh.observed_until
+          AND jsonb_typeof(newer.payload->'listingHeads'->q.last_route)='array'
+          AND (SELECT count(DISTINCT event) FROM (
+                  SELECT jobs.payload->'listingHeads'->q.last_route->>idx AS event
+                  FROM generate_series(0,5) AS idx
+               ) old WHERE newer.payload->'listingHeads'->q.last_route ? old.event)>=2
+    )
+""")
+
+
 def stop_replayed_history(db):
     """Bound a detached, failing cursor after an exhausted independent check.
 
@@ -152,14 +201,15 @@ def stop_replayed_history(db):
                    AND EXISTS (SELECT FROM targets t WHERE t.handle=jobs.payload->>'handle'
                        AND t.user_id=jobs.payload->>'anchorUserId' AND t.state='waiting'
                        AND t.last_success IS NOT NULL AND t.next_sync IS NOT NULL)
-              ))
+              ) OR ({superseded}))
               AND {subject}
             ORDER BY jobs.updated_at,jobs.job_id LIMIT 8 FOR UPDATE OF jobs SKIP LOCKED
         )
         UPDATE jobs j SET state='paused',updated_at=clock_timestamp(),
                payload=j.payload||jsonb_build_object('checkpointExhausted',true)
         FROM stale WHERE j.job_id=stale.job_id
-    """).format(subject=handoff.PUBLIC_SUBJECT, series=source_admission.issuer_key(series=True),
+    """).format(superseded=_SUPERSEDED_INCREMENT, subject=handoff.PUBLIC_SUBJECT,
+                 series=source_admission.issuer_key(series=True),
                 fenced_failure=source_admission.failed_here("jobs")))
 
 

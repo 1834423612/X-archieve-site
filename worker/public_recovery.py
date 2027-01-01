@@ -330,7 +330,15 @@ def reconcile_failed_listings(db):
               AND (j.payload->'pool' ?| ARRAY['next','retryAt','holdUntil','failures']) IS NOT TRUE
               AND ((j.payload->'pool' ? 'standby') IS NOT TRUE OR j.payload->'pool'->>'issue'='pool_mixed')
               AND (NOT j.payload ? 'pool' OR (j.payload->'pool'->>'uid'=t.user_id
-                   AND j.payload->'pool'->>'route'=j.payload->>'profileRoute'))
+                   AND (j.payload->'pool'->>'route'=j.payload->>'profileRoute' OR (
+                       -- The peer read the requested posts before this timer
+                       -- fell back to replies. Only a matching completed
+                       -- sweep below may retire the failed fallback.
+                       j.payload->>'profileRoute'='replies' AND t.capture_policy->'reply'='false'::jsonb
+                       AND j.payload->'pool' @> '{{"route":"statuses","paged":true,"listing":true,"outcome":"end"}}'::jsonb
+                       AND NOT j.payload->'pool' ?| ARRAY['issue','priorPages','standby']
+                       AND j.payload->'pool'->>'pages' IN ('2','3')
+                       AND j.payload->'pool'->>'terminalHead' IS NOT NULL))))
               AND ((j.payload->>'recoveryRoute'=j.payload->>'profileRoute'
                     AND j.payload->>'profileRoute' IN ('statuses','media')
                     AND j.payload->'backlog'='true'::jsonb AND j.payload->>'recent' IS DISTINCT FROM 'true') OR
@@ -379,6 +387,9 @@ def reconcile_failed_listings(db):
                       AND coalesce(n.payload->>'userId',n.payload->>'anchorUserId')=f.payload->>'anchorUserId'
                       AND n.payload->>'scope'=n.dedupe_key AND NOT starts_with(n.dedupe_key,'enrich:')
                       AND n.payload->>'recoveryRoute'=needed.route AND n.payload->>'profileRoute'=needed.route
+                      AND (f.saved IS NULL OR f.saved->>'route'=f.route OR (
+                          f.route<>f.required_route AND needed.route=f.saved->>'route'
+                          AND n.payload->'pageHistory'->>0=f.saved->>'terminalHead'))
                       AND n.payload->'backlog'='true'::jsonb AND n.payload->>'recent' IS DISTINCT FROM 'true'
                       AND NOT n.payload ?| ARRAY['mark','privateUid','requiresLogin','loginRequired',
                                                  'anchorPostId','byHandle','window','cursor','resumedCheckpoint','retiredReason']
