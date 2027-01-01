@@ -3,6 +3,7 @@
 import json
 from contextlib import nullcontext
 from datetime import UTC, datetime
+from pathlib import Path
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
@@ -21,6 +22,25 @@ def response(status=200, data=None, headers=None):
 
 
 class QueueMetrics(TestCase):
+    def test_transport_report_models_shared_and_independent_lanes_without_open_minutes(self):
+        self.db.execute("""
+            INSERT INTO queue_source_minutes(minute,source,requests,failed,limited,saved_pages,added,
+                                            last_at,last_route,last_ok)
+            SELECT date_trunc('minute',now())-age*interval '1 minute',source,calls,0,0,0,0,now(),'statuses',true
+            FROM (VALUES ('pool',0,1000),('pool',1,1),('pool',2,7),('pool',3,8),('pool',4,16),
+                  ('pool',5,17),('pool',6,127),('pool',7,128),('pool',1440,129),('pool',1441,5000),
+                  ('official',1,200)) AS sample(source,age,calls)
+        """)
+        report = (Path(__file__).resolve().parents[1] / "scripts/source-usage.sql").read_text()
+        rows = {r["source"]: r for r in self.db.execute(report)}
+        pool = rows["pool"]
+        self.assertEqual((pool["active_minutes"], pool["reads"], pool["peak_per_minute"]), (8, 433, 129))
+        self.assertEqual(pool["estimated_upgrades"], 31)
+        self.assertEqual(pool["estimated_upgrades_8_lanes"], 57)
+        self.assertAlmostEqual(float(pool["estimated_savings_8_lanes_pct"]), 86.84, places=2)
+        self.assertIsNone(rows["official"]["estimated_upgrades_8_lanes"])
+        self.assertIsNone(rows["official"]["estimated_savings_8_lanes_pct"])
+
     def setUp(self):
         self.db = connect()
         self.addCleanup(self.db.close)
