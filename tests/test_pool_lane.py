@@ -2668,6 +2668,245 @@ class PoolLane(TestCase):
                                        "state": "succeeded", "ticket": False, "coverage": "recent_scan",
                                        "pages": 2, "cursor": None, "endpoint": "fxembed-v2-profile-" + route})
 
+    def test_waiting_for_an_issuer_wakes_the_compatible_lane_only_after_commit(self):
+        from contextlib import contextmanager, nullcontext
+        from threading import Event
+
+        from worker import queue_wakeup, source_registry
+
+        for mode in ("profile", "reordered", "peer", "fresh", "lost", "cold"):
+            configuration = [{"id": "official", "enabled": mode != "peer"}]
+            if mode == "peer":
+                configuration.append({"id": "north", "driver": "fxembed", "origin": "https://north.example.org"})
+            installed = source_registry.validate({"version": 1, "sources": configuration})
+            with (self.subTest(mode=mode), self.db.transaction(force_rollback=True),
+                  patch.dict("os.environ", FXEMBED_MIRROR_ENABLED="1"),
+                  patch.object(source_registry, "installed", return_value=installed),
+                  patch.object(jobs, "connect", return_value=nullcontext(self.db)),
+                  patch.object(jobs.queue_metrics, "track", return_value=nullcontext()),
+                  patch.object(jobs, "monotonic", return_value=400.0),
+                  patch.object(jobs, "pool_workers", return_value=1),
+                  patch.object(jobs, "_pool_idle_until", 0),
+                  patch.object(queue_wakeup, "_deadlines", {}),
+                  patch.object(queue_wakeup, "monotonic", return_value=400.0)):
+                self.recent_head()
+                if mode != "fresh":
+                    self.db.execute("UPDATE users SET fx_profile_checked_at=NULL WHERE user_id='9'")
+                self.recent_page((11, 10) if mode == "reordered" else (10, 11), "x")
+                lease = self.take()
+                stop = Event()
+                self.assertIsNone(jobs._take_pool_job(stop))  # another claimant cached a miss
+                generation = queue_wakeup.generation()
+
+                @contextmanager
+                def commit(db):
+                    with db.transaction():
+                        yield
+                        self.assertFalse(queue_wakeup._deadlines)
+                        if mode == "lost":
+                            raise jobs.LostLease()
+
+                self.transport.return_value = {"results": [{**POST, "id": "12"}], "poolPage": "p1." + "y" * 66}
+                with (patch.object(jobs, "_take_job", return_value=(lease, None)),
+                      patch.object(jobs, "_page_pipeline", side_effect=commit)):
+                    self.assertTrue(jobs.tick(lane="pool", stopped=stop))
+                self.assertEqual(queue_wakeup.generation(), generation)
+                if mode == "cold":
+                    self.db.execute("""INSERT INTO provider_cooldowns(provider,retry_at)
+                                       VALUES ('fxembed', now()+interval '1 hour')""")
+                # A local hint cannot override cooldowns, rewrite a ticket or re-read the pool.
+                expected = mode not in ("fresh", "lost")
+                self.assertEqual(queue_wakeup.wait(generation, stop, 0, lane="source"), expected)
+                self.assertFalse(queue_wakeup.wait(generation, stop, 0, lane="source"))
+                self.assertFalse(queue_wakeup.wait(generation, stop, 0, lane="pool"))
+                with patch.object(jobs, "claim", wraps=jobs.claim) as read:
+                    self.assertIsNone(jobs._take_pool_job(stop))
+                    read.assert_not_called()
+                owner = jobs.claim(self.db, lane="source")
+                if expected and mode != "cold":
+                    self.assertEqual(owner["job_id"], lease["job_id"])
+                    self.assertEqual("awaitProfile" in owner["payload"]["pool"], mode != "reordered")
+                else:
+                    self.assertIsNone(owner)
+
+    def test_pending_daily_profile_uses_the_profile_capability_without_a_third_listing(self):
+        from worker import source_registry
+
+        for mode in ("direct", "peer", "pool"):
+            with self.subTest(mode=mode), self.db.transaction(force_rollback=True):
+                config = [{"id": "official", "enabled": mode == "direct", "operations": ["profile"]},
+                          {"id": "pool", "operations": ["profile", "replies"] if mode == "pool" else ["replies"]}]
+                if mode == "peer":
+                    config.append({"id": "north", "driver": "fxembed", "origin": "https://north.example.org",
+                                   "operations": ["profile"]})
+                self.transport.reset_mock()
+                with (patch.dict("os.environ", FXEMBED_MIRROR_ENABLED="1"),
+                      patch.object(source_registry, "installed",
+                                   return_value=source_registry.validate({"version": 1, "sources": config}))):
+                    self.recent_head()
+                    self.db.execute("UPDATE users SET fx_profile_checked_at=NULL WHERE user_id='9'")
+                    self.recent_page((10, 11), "x")
+                    self.recent_page((12,), "y")
+                    self.transport.return_value = {"user": {**AUTHOR, "name": "current"}}
+                    if mode == "pool":
+                        self.assertIsNone(jobs.claim(self.db, lane="source"))
+                        self.run_lease(self.take())
+                    else:
+                        self.assertIsNone(jobs.claim(self.db, lane="pool"))
+                        job = jobs.claim(self.db, lane="source")
+                        self.assertIsNotNone(job)
+                        jobs.process(self.db, job)
+                    self.assertEqual(self.transport.call_count, 3)
+                    url = self.transport.call_args.args[0]
+                    expected = source_registry.source({"pool": "pool", "direct": "official", "peer": "north"}[mode])
+                    self.assertEqual(url, expected.origin + "/2/profile/id:9")
+                    self.assertNotIn("pool_page", self.transport.call_args.args[1])
+                    result = self.db.execute("""SELECT j.state, p.state AS coverage, p.pages,
+                            u.fx_profile_checked_at IS NOT NULL AS fresh, j.payload->'pool'?'next' AS unspent
+                            FROM jobs j CROSS JOIN source_progress p CROSS JOIN targets t JOIN users u
+                            ON u.user_id=t.user_id WHERE j.dedupe_key='head'""").fetchone()
+                    self.assertEqual(result, {"state": "succeeded", "coverage": "recent_scan", "pages": 2,
+                                              "fresh": True, "unspent": False})
+
+    def test_profile_only_turn_rechecks_permission_expiry_and_proof_without_looping(self):
+        from worker import source_registry
+
+        for change in ("expired", "protected", "owner", "policy", "stale", "disconnected",
+                       "cooldown", "mismatch", "fresh", "midflight", "quota", "server", "refused", "locked_in_flight"):
+            with self.subTest(change=change), self.db.transaction(force_rollback=True):
+                config = source_registry.validate({"version": 1, "sources": [
+                    {"id": "official", "enabled": False}, {"id": "pool", "operations": ["profile", "replies"]},
+                ]})
+                with (patch.object(source_registry, "installed", return_value=config),
+                      patch.dict("os.environ", FXEMBED_MIRROR_ENABLED="0")):
+                    self.transport.reset_mock(side_effect=True)
+                    self.recent_head()
+                    self.db.execute("UPDATE users SET fx_profile_checked_at=NULL WHERE user_id='9'")
+                    self.recent_page((10, 11), "x")
+                    self.recent_page((12,), "y")
+                    if change == "cooldown":
+                        self.db.execute("""INSERT INTO provider_cooldowns(provider,retry_at)
+                                           VALUES ('fxembed_pool:profile', now()+interval '10 minutes')""")
+                        self.assertIsNone(jobs.claim(self.db, lane="pool"))
+                        self.db.execute("DELETE FROM provider_cooldowns")
+                    self.db.execute("""INSERT INTO provider_cooldowns(provider,retry_at)
+                                       VALUES ('fxembed_pool:replies', now()+interval '10 minutes')""")
+                    if change == "expired":
+                        self.db.execute("""UPDATE jobs SET payload=jsonb_set(payload,'{pool,awaitHead}','1')""")
+                    job = self.take()
+                    if change == "protected":
+                        self.db.execute("INSERT INTO protected_authors(user_id,handle) VALUES ('9','folio')")
+                    if change == "owner":
+                        self.db.execute("UPDATE targets SET user_id='7' WHERE handle='folio'")
+                    if change == "policy":
+                        self.db.execute("""UPDATE targets SET capture_policy='{"repost":false}'""")
+                    if change == "fresh":
+                        self.db.execute("UPDATE users SET fx_profile_checked_at=now() WHERE user_id='9'")
+                    if change == "stale":
+                        self.db.execute("UPDATE jobs SET lease_token=lease_token+1 WHERE dedupe_key='head'")
+
+                    def response(*args):
+                        if change == "midflight":
+                            self.db.execute("""UPDATE targets SET head_ids=ARRAY['14'] WHERE handle='folio'""")
+                        if change == "locked_in_flight":
+                            self.db.execute("INSERT INTO protected_authors(user_id,handle) VALUES ('9','folio')")
+                        if change == "disconnected":
+                            raise ConnectionResetError()
+                        if change == "server":
+                            raise UpstreamError(502)
+                        if change == "refused":
+                            raise UpstreamError(403)
+                        if change == "quota":
+                            raise UpstreamError(429, 65)
+                        return {"user": {**AUTHOR, "id": "7" if change == "mismatch" else "9"}}
+
+                    self.transport.reset_mock()
+                    self.transport.side_effect = response
+                    try:
+                        self.run_lease(job)
+                    except jobs.LostLease:
+                        self.assertEqual(change, "stale")
+                    except (UpstreamError, sources.SourceError, OSError) as error:
+                        jobs.handle_failure(self.db, job, error)
+                    self.assertLessEqual(self.transport.call_count, 1)
+                    if change in ("expired", "protected", "owner", "policy", "fresh"):
+                        self.transport.assert_not_called()
+                    saved = self.db.execute("""SELECT j.state,j.last_error_code,j.payload->'pool'?'next' AS ticket,
+                            t.state AS account,t.last_success IS NOT NULL AS synced FROM jobs j CROSS JOIN targets t
+                            WHERE j.dedupe_key='head'""").fetchone()
+                    self.assertEqual(saved["synced"], change in ("fresh", "cooldown"))
+                    if change in ("fresh", "cooldown"):
+                        self.assertEqual(saved["state"], "succeeded")
+                    elif change == "stale":
+                        self.assertEqual(saved["state"], "leased")
+                    elif change == "quota":
+                        self.assertEqual(saved["state"], "ready")
+                        self.assertTrue(saved["ticket"])
+                    else:
+                        self.assertEqual(saved["state"], "paused")
+                        if change in ("protected", "locked_in_flight"):
+                            self.assertEqual(saved["account"], "paused")
+                        elif change == "owner":
+                            self.assertEqual(saved["account"], "syncing")
+                        else:
+                            self.assertNotEqual(saved["account"], "syncing")
+                        self.assertFalse(self.db.execute("SELECT 1 FROM source_progress").fetchone())
+                    self.assertIsNone(jobs.claim(self.db, lane="pool"))
+                    if change == "quota":
+                        self.db.execute("DELETE FROM provider_cooldowns")
+                        self.transport.side_effect = None
+                        self.transport.return_value = {"user": {**AUTHOR, "id": "9"}}
+                        self.run_lease(self.take())
+                        self.assertEqual(self.transport.call_count, 2)
+                        self.assertEqual(self.db.execute("SELECT state FROM jobs WHERE dedupe_key='head'")
+                                         .fetchone()["state"], "succeeded")
+
+    def test_bound_refresh_uses_an_open_profile_route_even_when_the_direct_reader_is_cooling(self):
+        self.recent_head()
+        self.db.execute("UPDATE users SET fx_profile_checked_at=NULL WHERE user_id='9'")
+        self.recent_page((10, 11), "x")
+        self.recent_page((12,), "y")
+        self.db.execute("""INSERT INTO provider_cooldowns(provider,retry_at)
+                           VALUES ('fxembed', now()+interval '5 minutes'),
+                                  ('fxembed_pool:profile', now()+interval '1 minute')""")
+        self.assertIsNone(jobs.claim(self.db, lane="pool"))
+        self.assertIsNone(jobs.claim(self.db, lane="source"))
+        self.db.execute("DELETE FROM provider_cooldowns WHERE provider='fxembed_pool:profile'")
+        self.transport.return_value = {"user": {**AUTHOR, "name": "verified"}}
+        self.run_lease(self.take())
+        self.assertEqual(self.transport.call_count, 3)
+        self.assertEqual(self.transport.call_args.args[0], pool_client.ORIGIN + "/2/profile/id:9")
+        self.assertEqual(self.db.execute("SELECT state FROM jobs WHERE dedupe_key='head'").fetchone()["state"],
+                         "succeeded")
+
+    def test_parked_pair_without_a_compatible_issuer_does_not_strand_the_timer(self):
+        from worker import source_registry
+
+        for mode in ("changed", "no_profile", "manual"):
+            settings = source_registry.validate({"version": 1, "sources": [
+                {"id": "official", "enabled": False},
+                {"id": "pool", "operations": ["replies"] if mode == "no_profile" else ["profile", "replies"]},
+            ]})
+            with (self.subTest(mode=mode), self.db.transaction(force_rollback=True),
+                  patch.object(source_registry, "installed", return_value=settings),
+                  patch.dict("os.environ", FXEMBED_MIRROR_ENABLED="0")):
+                self.transport.reset_mock()
+                self.recent_head()
+                if mode == "manual":
+                    self.db.execute("""UPDATE targets SET capture_policy='{"scheduled":false}'""")
+                self.db.execute("UPDATE users SET fx_profile_checked_at=NULL WHERE user_id='9'")
+                self.recent_page((10, 11) if mode == "no_profile" else (11, 10), "x")
+                self.recent_page((12,), "y")
+                self.assertIsNone(jobs.claim(self.db, lane="source"))
+                self.assertIsNone(jobs.claim(self.db, lane="pool"))
+                self.assertEqual(self.transport.call_count, 2)
+                row = self.db.execute("""SELECT j.state,j.payload->'pool'?'next' AS ticket,
+                    t.state AS owner,t.last_success IS NOT NULL AS success,t.next_sync>now() AS later
+                    FROM jobs j CROSS JOIN targets t WHERE j.dedupe_key='head'""").fetchone()
+                self.assertEqual(row, {"state": "paused", "ticket": True,
+                                       "owner": "paused" if mode == "manual" else "waiting",
+                                       "success": False, "later": True})
+
     def test_unchanged_verified_pair_before_daily_profile_avoids_an_extra_walk(self):
         self.recent_head()
         self.db.execute("UPDATE users SET fx_profile_checked_at=now()-interval '2 days' WHERE user_id='9'")

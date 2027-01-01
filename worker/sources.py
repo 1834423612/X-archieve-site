@@ -862,7 +862,11 @@ def _read_profile(origin, name, expected=None, *, by_handle=False):
 
 
 def refresh_profile(name, uid):
-    """One direct read. Only an unbound target may start with a handle lookup."""
+    """Refresh by the bound numeric ID, using the admitted public adapter."""
+    if _pool_mode.get() == "primary":
+        path = "/2/profile/id:" + identifier(uid)
+        with _public_origin(pool_client.ORIGIN):
+            return _parse_profile(_read_pool(path, {}), path, handle(name), uid)
     with _public_origin(source_manager.primary().origin):
         return _read_profile(source_manager.primary().origin, handle(name), identifier(uid) if uid is not None else None)
 

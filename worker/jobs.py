@@ -1139,6 +1139,63 @@ def _save_anchor(db, j, p, uid, anchor_items):
     )
 
 
+_PROFILE_PUBLIC = """NOT EXISTS (SELECT FROM protected_authors a WHERE a.user_id=t.user_id OR a.handle=t.handle)
+    AND NOT EXISTS (SELECT FROM remote_accounts a WHERE a.resolved_at IS NULL
+                    AND (a.user_id=t.user_id OR a.handle=t.handle))"""
+
+
+def _park_profile_check(db, job, error="checkpoint_scope_changed"):
+    """Keep failed optional checks inspectable without reusing or advancing either ticket."""
+    guard(db)
+    release(db, job, "paused", error=error, update_target=False)
+    p = job["payload"]
+    # A failed optional read cannot prove a suspension or complete a scan.
+    # Only a matching scheduled owner can start a new run at its usual time.
+    db.execute(f"""UPDATE targets t SET
+                  state=CASE WHEN capture_policy->>'scheduled'='false' OR NOT ({_PROFILE_PUBLIC})
+                             THEN 'paused' ELSE 'waiting' END,
+                  next_sync=now()+make_interval(secs=>%s)
+                  WHERE handle=%s AND user_id=%s AND source='fxembed' AND state='syncing'""",
+               (max(60, int(os.getenv("ARCHIVE_SYNC_SECONDS", "3600"))), p["handle"], p["anchorUserId"]))
+
+
+def _pending_profile(db, job):
+    """Consume a verified pair on a reader allowed to do only the identity step."""
+    p = job["payload"]
+    uid = p["anchorUserId"]
+    job["_profileCheck"] = True
+    job["_poolStage"] = "profile"
+    # Pipeline non-locking checks before I/O. A queued receipt never grants
+    # access to a changed, removed or protected subject.
+    if not p.get("scope") or p.get("privateUid") or p.get("loginRequired") or p.get("requiresLogin"):
+        return _park_profile_check(db, job)
+    lease = _lease_check(db, job, lock=False)
+    public = db.execute(f"""SELECT t.user_id,t.state,t.source,t.capture_policy,t.head_ids,false AS protected,
+            EXISTS(SELECT FROM source_progress WHERE scope=%s) AS has_progress,
+            u.fx_profile_checked_at>=now()-interval '1 day' AS fresh
+        FROM targets t LEFT JOIN users u ON u.user_id=t.user_id
+        WHERE t.handle=%s AND t.user_id=%s AND t.source='fxembed'
+          AND {_PROFILE_PUBLIC}""",
+                        (p["scope"] + ":fxembed", p["handle"], uid)).fetchone()
+    if not lease.fetchone():
+        raise LostLease()
+    receipt = p["pool"]["awaitProfile"]
+    if not receipt or receipt != pool_transfer.profile_receipt(job, public):
+        return _park_profile_check(db, job)
+    profile = None if public["fresh"] else sources.refresh_profile(p["handle"], uid)
+    stopped, current, _ = _lock_page(db, job, listing_items=())
+    if stopped:
+        return
+    if (receipt != pool_transfer.profile_receipt(job, current) or not (profile or current["identity_fresh"])
+            or db.execute("""SELECT FROM remote_accounts WHERE resolved_at IS NULL
+                             AND (user_id=%s OR handle=%s)""", (uid, p["handle"])).fetchone()):
+        return _park_profile_check(db, job)
+    if profile:
+        save_public_profile(db, p["handle"], profile)
+    p.pop("refreshProfile", None)
+    return _commit_pool_head(db, job, p, p["headRoute"], (), p["anchors"])
+
+
 def collect_page(db, j, *, early_profile=False):
     profile = None
     p = j["payload"].copy()
@@ -1286,6 +1343,10 @@ def collect_page(db, j, *, early_profile=False):
                     and not getattr(exc, "pool_blocked", False)
                 )
                 p["byHandle"] = True
+        if (uid and (p.get("pool") or {}).get("awaitProfile") and not progress
+                and not source_manager.primary().permits(p.get("headRoute"))
+                and source_manager.primary().permits("profile")):
+            return _pending_profile(db, j)
         if uid and source_manager.primary().permits("profile") and account_review.due(j, progress):
             reviewing = j.get("last_error_code") in account_review.CODES or p.get("reviewParked")
             try:
@@ -2055,7 +2116,9 @@ def _first_pool_listing(db, job, payload, uid, route, items, token, saved, previ
                 or current["head_ids"] != expected):
             return False
         if not current["identity_fresh"]:
-            if head_ids == expected and not gap and (receipt := pool_transfer.profile_receipt(job, current)):
+            if (head_ids == expected and not gap
+                    and (source_admission.direct_permits("profile") or source_registry.source("pool").permits("profile"))
+                    and (receipt := pool_transfer.profile_receipt(job, current))):
                 saved["awaitProfile"] = receipt
             return False
         if gap:
@@ -2130,6 +2193,8 @@ def process_mirror(db, j, *, pool=False, reviewed=None):
                 variant = capture_plan.initial_listing(target["capture_policy"])
         elif route == "replies":
             variant = "replies"
+        if previous.get("awaitProfile") and not route and p.get("anchorUserId"):
+            return _pending_profile(db, j)
         if previous.get("route") and previous["route"] != variant:
             # Official finished the prior listing. Drop its ticket and cycle
             # history even on failure, but preserve cumulative accounting.
@@ -2387,6 +2452,28 @@ def process_mirror(db, j, *, pool=False, reviewed=None):
             listing_info.get("verified") and not next_token and p.get("reportedStatuses") == 0
         )))
     )
+    if pool and state == "supplement":
+        page = p["pool"]
+        # A parked pair cannot be paged again before the other reader
+        # starts a cursor. Its remaining operation can now be just a profile.
+        if page.get("awaitHead") and not current["has_progress"]:
+            operation = "profile" if page.get("awaitProfile") else page["route"]
+            if source_admission.direct_permits(operation):
+                if not page.get("retryAt") and not j["last_error_code"]:
+                    j["_issuerReady"] = operation
+            elif operation == "profile" and source_registry.source("pool").permits(operation):
+                if not page.get("retryAt"):
+                    j["_poolContinuation"] = True
+            elif (p.get("recent") and not p.get("backlog") and p.get("anchorUserId") == uid
+                  and current["state"] == "syncing" and not j.get("last_error_code")):
+                # A disabled capability is not a temporary cooldown. Keep
+                # the last two pages and stop a permanently unclaimable job.
+                db.execute("UPDATE jobs SET payload=%s WHERE job_id=%s", (Jsonb(p), j["job_id"]))
+                return _park_profile_check(db, j, "source_disabled")
+        elif page.get("next") and not page.get("retryAt") and not page.get("matchedOverlap"):
+            j["_poolContinuation"] = True
+        elif page.get("next") and page.get("retryAt") and not page.get("standby"):
+            j["_pageWake"] = monotonic() + max(0, page["retryAt"] - time())
     # The primary still owns the retry budget, timestamps, error and cursor.
     db.execute(
         """UPDATE jobs SET state='ready', lease_owner=NULL,lease_until=NULL,
@@ -2397,12 +2484,6 @@ def process_mirror(db, j, *, pool=False, reviewed=None):
     )
     if state == "profile":
         j["_listingReady"] = p.get("profileRoute") or capture_plan.initial_listing(current["capture_policy"])
-    if pool and state == "supplement":
-        page = p["pool"]
-        if page.get("next") and not page.get("retryAt") and not page.get("matchedOverlap"):
-            j["_poolContinuation"] = True
-        elif page.get("next") and page.get("retryAt") and not page.get("standby"):
-            j["_pageWake"] = monotonic() + max(0, page["retryAt"] - time())
 
 
 def _save_download(db, job, variant, path):
@@ -2682,6 +2763,15 @@ def handle_failure(db, j, exc):
         return
     if j["job_type"] == "status" and reply_queue.missing(db, j, exc, release):
         return
+    if (j.get("_profileCheck") and not isinstance(exc, (provider_limit.Waiting, route_health.Cooling))
+            and not getattr(exc, "retry_after", 0) and getattr(exc, "status", None) not in (401, 402, 403, 429)
+            and getattr(exc, "code", None) not in ("profile_protected", "profile_login_required",
+                                                   "profile_restricted", "profile_suspended")):
+        # A supplemental reader has no independent retry budget for a
+        # parked listing. Never reissue an already consumed profile turn.
+        status = getattr(exc, "status", None)
+        error = f"http_{status}" if status else getattr(exc, "code", None) or type(exc).__name__
+        return _park_profile_check(db, j, error)
     if source_review.review_failure(db, j, exc, release):
         return
     if (
@@ -3003,14 +3093,14 @@ def _deadline_due(lane):
             _source_idle = None
 
 
-def _listing_ready(lane, operation):
-    """A newly verified owner can change the set of eligible readers.
+def _listing_ready(lane, operation, *, direct_only=False):
+    """A verified owner or parked proof can change the eligible readers.
 
     Invalidate the returning reader's cached miss or signal one compatible
     lane. Nothing is assigned here: the next claim must recheck all gates.
     """
-    direct = any(node.permits(operation) for node in source_registry.direct())
-    pool = pool_client.enabled() and pool_client.listing_allowed(operation)
+    direct = source_admission.direct_permits(operation)
+    pool = not direct_only and pool_client.enabled() and pool_client.listing_allowed(operation)
     if lane == "pool" and pool:
         _pool_page_committed()
     elif lane in ("source", "archive", "all") and direct:
@@ -3358,6 +3448,8 @@ def tick(*, lane="all", stopped=None, window=None, allow_recovery=True):
         else:
             if "_listingReady" in job and stopped is not None:
                 _listing_ready(lane, job["_listingReady"])
+            elif "_issuerReady" in job and stopped is not None:
+                _listing_ready(lane, job["_issuerReady"], direct_only=True)
             if "_pageWake" in job and stopped is not None:
                 queue_wakeup.after(lane, max(0, job["_pageWake"] - monotonic()))
             if job.get("_poolContinuation"):

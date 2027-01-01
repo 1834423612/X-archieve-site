@@ -34,7 +34,8 @@ _SUBJECT = sql.SQL(""" LEFT JOIN targets pt ON jobs.job_type='timeline' AND pt.h
     CROSS JOIN LATERAL (SELECT
         -- The official reader can finish a tab while the pool is cold.
         -- Admit only a forward transition for the verified same owner.
-        CASE WHEN jobs.job_type='timeline' AND jobs.payload->'pool'->'uid'=to_jsonb(pt.user_id)
+        CASE WHEN {profile} AND pc.scope IS NULL THEN NULL
+             WHEN jobs.job_type='timeline' AND jobs.payload->'pool'->'uid'=to_jsonb(pt.user_id)
              -- Earlier workers also saved a route-scoped listing flag without a page count.
              AND ((jobs.payload->'pool'->'paged'='true'::jsonb AND jobs.payload->'pool' ? 'pages')
                   OR (jobs.payload->'pool'->'listing'='true'::jsonb
@@ -47,12 +48,12 @@ _SUBJECT = sql.SQL(""" LEFT JOIN targets pt ON jobs.job_type='timeline' AND pt.h
                       THEN jobs.payload->'pool'->>'route' END,
                  {listing}) AS route,
         CASE WHEN jobs.job_type='status' THEN 'status'
-             WHEN pt.user_id IS NULL THEN 'profile' ELSE 'listing' END AS stage,
+             WHEN pt.user_id IS NULL OR ({profile} AND pc.scope IS NULL) THEN 'profile' ELSE 'listing' END AS stage,
         CASE WHEN jobs.job_type='timeline' THEN pt.user_id
              ELSE coalesce(pp.author_user_id,jobs.payload->>'userId',jobs.payload->>'checkpointOwner',
                  jobs.payload->>'replyOwnerId') END AS uid,
         coalesce(jobs.payload->>'handle',jobs.payload->>'replyHandle') AS handle) subject""").format(
-        listing=source_admission.initial_listing_sql("pt", verified=True))
+        profile=source_admission.PENDING_PROFILE, listing=source_admission.initial_listing_sql("pt", verified=True))
 JOINS = _SUBJECT + sql.SQL("""
     LEFT JOIN recent ON recent.kind=jobs.job_type
         AND recent.subject_key=CASE WHEN jobs.job_type='status' THEN jobs.payload->>'id'
@@ -238,6 +239,10 @@ def eligible():
         ticket_due=sql.SQL(pool_limits.ticket_due("jobs")), handoff_ready=sql.SQL(pool_limits.handoff_ready("jobs")),
         issuer=source_admission.issuer_key(), series=source_admission.issuer_key(series=True),
     )
+    # A bound refresh has already used two pool calls. Use another only
+    # if every compatible direct reader is absent or actually cooling.
+    conditions += sql.SQL(" AND (subject.stage<>'profile' OR pt.user_id IS NULL OR {})").format(
+        source_admission.direct_blocked(sql.Literal("profile")))
     if not articles_enabled():
         return conditions + sql.SQL(" AND subject.route<>'articles'")
     return conditions + sql.SQL(""" AND (subject.route<>'articles' OR

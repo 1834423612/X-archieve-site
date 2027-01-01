@@ -124,6 +124,20 @@ def mixed_threads(alternatives):
                          AND live.payload->>'userId'=m.owner_id)))""").format(sql.Literal(alternatives))
 
 
+# A parked, verified pair may only lack today's public profile. This
+# predicate chooses the operation, never certifies the pages. Before using
+# them the worker rechecks the owner, policy, scope, lease and receipt.
+PENDING_PROFILE = sql.SQL("""(jobs.job_type='timeline' AND jobs.payload->'pool' ? 'awaitProfile'
+    AND jobs.payload->'refreshProfile'='true'::jsonb AND jobs.payload->'recent'='true'::jsonb
+    AND NOT jobs.payload ?| ARRAY['profileRoute','privateUid','loginRequired','requiresLogin',
+                                  'backlog','recoveryRoute','anchorPostId','publicReview']
+    AND jobs.payload->'pool'->>'uid'=jobs.payload->>'anchorUserId')""")
+
+
+def direct_permits(operation):
+    return any(node.permits(operation) for node in registry.direct())
+
+
 def customized():
     first = registry.source("official")
     paid = registry.source("twitterapi")
@@ -271,6 +285,7 @@ def plan(default_provider, *, spread=False):
           THEN 'status' ELSE 'conversation' END
         WHEN jobs.job_type='window' THEN 'window'
         WHEN jobs.payload ? 'anchorPostId' AND NOT jobs.payload ? 'anchorUserId' THEN 'status'
+        WHEN {profile} AND cursor_state.scope IS NULL THEN 'profile'
         WHEN jobs.last_error_code IN ('profile_suspected','profile_suspended')
               OR jobs.payload ? 'reviewParked' THEN 'profile'
         WHEN binding.user_id IS NULL AND coalesce(jobs.payload->>'userId',jobs.payload->>'anchorUserId') IS NULL
@@ -306,5 +321,5 @@ def plan(default_provider, *, spread=False):
         ELSE {unpinned}
         END AS provider OFFSET 0) dispatch
     """).format(provider=default_provider, listing=initial_listing_sql("binding"), unpinned=unpinned,
-                paid=sql.Literal(sorted(paid.operations) if paid.enabled else []))
+                profile=PENDING_PROFILE, paid=sql.Literal(sorted(paid.operations) if paid.enabled else []))
     return catalogue, join, sql.SQL("dispatch.provider")
