@@ -2229,6 +2229,93 @@ class PoolLane(TestCase):
                 self.assertEqual(self.db.execute("SELECT head_ids FROM targets").fetchone()["head_ids"],
                                  ["51", "50", "49", "47", "46", "45"])
 
+    def test_unidentified_old_repost_needs_an_exact_previously_finished_second_page(self):
+        for pool in (False, True):
+            for case in ("match", "different", "wrong-owner", "stale", "partial", "new", "excluded",
+                         "unverified", "reordered", "pinned", "disabled", "missing", "other-tab", "manual",
+                         "unmatched", "cross-scope", "other-owner", "extra-page", "late-progress", "side-job"):
+                with self.subTest(pool=pool, case=case), self.db.transaction(force_rollback=True):
+                    head = list(map(str, range(50, 44, -1)))
+                    second = list(map(str, range(44, 38, -1)))
+                    old = {
+                        "source": "fxembed", "scope": "prior", "handle": "folio", "userId": "9",
+                        "anchorUserId": "8" if case == "wrong-owner" else "9", "recent": True,
+                        "profileRoute": "media" if case == "other-tab" else "replies", "headRoute": "replies",
+                        "listingHeads": {"replies": head}, "listedStatuses": True, "anchors": [],
+                        "matchedAnchors": case != "unmatched",
+                        "pageHistory": [jobs.digest(sorted(head)), jobs.digest(sorted(second))],
+                    }
+                    if case == "stale":
+                        old["listingHeads"] = {"replies": ["990", *head[1:]]}
+                    if case == "other-owner":
+                        old["checkpointOwner"] = "8"
+                    if case == "side-job":
+                        old["coverageFollowup"] = True
+                    if case == "extra-page":
+                        old["pageHistory"].append(jobs.digest(["120"]))
+                    queue(self.db, "timeline", "other" if case == "cross-scope" else "prior", old)
+                    self.db.execute("""UPDATE jobs SET state='succeeded',updated_at=now()-interval '1 hour',
+                        created_at=now()-interval '2 hours' WHERE dedupe_key IN ('other','prior')""")
+                    self.db.execute("""INSERT INTO source_progress(scope,state,pages,provider,mode,target,endpoint,updated_at)
+                        VALUES ('prior:fxembed',%s,2,'fxembed','timeline','folio','fxembed-v2-profile-replies',
+                            now() + %s * interval '1 hour')""",
+                        ("partial_scan" if case == "partial" else "recent_scan", 1 if case == "late-progress" else -1))
+                    self.recent_head(anchors=head, listingHeads={"replies": head})
+                    self.db.execute("UPDATE targets SET head_ids=%s", (head,))
+                    if case == "disabled":
+                        self.db.execute("""UPDATE targets SET capture_policy='{"repost":false}'""")
+                    def post(pid, pinned=case == "pinned"):
+                        sec = "30" if pinned and pid == "51" else pid
+                        return {**POST, "id": pid, "createdAt": f"2026-01-01T10:00:{sec}Z"}
+
+                    records = [post(pid) for pid in head + second if pid != "48"]
+                    if case != "missing":
+                        records.append({**post("48"), "author": {"id": "8"}, "kind": "repost", "owner": AUTHOR})
+                    ingest_page(self.db, {"posts": records})
+                    self.db.execute("UPDATE timeline_events SET first_observed_at=now()-interval '2 hours'")
+                    if case == "new":
+                        self.db.execute("UPDATE timeline_events SET first_observed_at=now() WHERE source_event_id='42'")
+                    if case == "excluded":
+                        self.db.execute("INSERT INTO exclusions(post_id) VALUES ('48')")
+                    first = ["51", "50", "49", "47", "46", "45"]
+                    if case == "reordered":
+                        first[2:4] = reversed(first[2:4])
+                    if case == "different":
+                        second[-1] = "38"
+                    for ids, token in ((first, "a"), (second, "b")):
+                        self.db.execute("UPDATE jobs SET run_after=now() WHERE dedupe_key='head'")
+                        self.transport.return_value = {
+                            "results": list(map(post, ids)),
+                            **({"poolPage": "p1." + token * 66} if pool else {"cursor": {"bottom": token}}),
+                            **({"partial": True} if case == "unverified" and token == "b" else {}),
+                        }
+                        if case == "manual" and token == "b":
+                            self.db.execute("""UPDATE jobs SET payload=payload||'{"forceNext":"single"}'
+                                WHERE dedupe_key='head'""")
+                        if pool:
+                            self.run_lease(self.take())
+                        else:
+                            task = jobs.claim(self.db, lane="source")
+                            if case == "manual":
+                                self.assertNotIn("forceNext", task["payload"])
+                            if case == "unverified" and token == "b":
+                                with self.assertRaises(sources.SourceError) as error:
+                                    jobs.process(self.db, task)
+                                self.assertEqual(error.exception.code, "invalid_response")
+                                jobs.handle_failure(self.db, task, error.exception)
+                            else:
+                                jobs.process(self.db, task)
+                    row = self.db.execute("""SELECT j.state,p.state coverage,j.payload->>'skippedAnchor' AS skipped
+                        FROM jobs j LEFT JOIN source_progress p ON p.scope='head:fxembed'
+                        WHERE dedupe_key='head'""").fetchone()
+                    if case in ("match", "manual"):
+                        self.assertEqual(row, {"state": "succeeded", "coverage": "recent_scan", "skipped": "48"})
+                        self.assertEqual(self.db.execute("SELECT availability FROM posts WHERE post_id='48'").fetchone(),
+                                         {"availability": "available"})
+                    else:
+                        self.assertEqual(row["state"], "ready")
+                        self.assertIsNone(row["skipped"])
+
     def test_increment_replaces_a_missing_newest_event_only_with_two_matching_walks(self):
         from datetime import datetime, timedelta, timezone
 

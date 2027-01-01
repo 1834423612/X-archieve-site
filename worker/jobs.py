@@ -1977,7 +1977,7 @@ def _first_pool_listing(db, job, payload, uid, route, items, token, saved, previ
                 and saved.get("remaining") == previous.get("remaining") and saved["pages"] <= 6
                 and listing_boundary.crossed(db, job, uid, route, anchors, saved["remaining"], [
                     row.get("eventId") or row["id"] for row in items if not row.get("_context")
-                ])):
+                ], history=saved.get("seen"), peer_head=saved["recentHead"])):
             head_ids = saved["recentHead"]
             gap = saved["remaining"][0]
         if not matched and not head_ids and not restored and not history and saved.get("pages") == 2:
