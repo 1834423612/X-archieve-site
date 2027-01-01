@@ -201,7 +201,7 @@ class CoverageReview(TestCase):
             calls[1].args[:2],
             (
                 pool_client.ORIGIN + "/2/profile/id:9/statuses",
-                {"count": 20, "with_replies": "true"},
+                {"count": 20},
             ),
         )
         self.assertEqual(payload["coverageReview"]["added"], 1)
@@ -228,6 +228,27 @@ class CoverageReview(TestCase):
             "saved",
         )
         self.assertIsNone(self.db.execute("SELECT FROM reply_candidates").fetchone())
+
+    def test_supplement_follows_the_same_scope_without_a_new_pool_walk(self):
+        for prior in (None, "statuses"):
+            with self.subTest(prior=prior), self.db.transaction(force_rollback=True):
+                self.transport.reset_mock(side_effect=True)
+                job = self.timeline(**({"pool": {
+                    "uid": "9", "route": prior, "paged": True, "listing": True, "pages": 2, "added": 3,
+                }} if prior else {}))
+                self.db.execute("""UPDATE targets SET capture_policy='{"reply":false,"repost":false}'""")
+                self.transport.side_effect = [
+                    UpstreamError(500),
+                    *([] if prior else [{"results": [post("19")]}]),
+                    {"results": [post("20")]},
+                ]
+                payload = self.process(job)
+                calls = [c for c in self.transport.call_args_list if c.args[0].startswith(pool_client.ORIGIN)]
+                self.assertEqual(len(calls), 0 if prior else 1)
+                if calls:
+                    self.assertNotIn("with_replies", calls[0].args[1])
+                self.assertEqual(payload["coverageReview"]["route"], "statuses")
+                self.assertEqual(payload["coverageReview"]["added"], 3 if prior else 1)
 
     def test_previous_pool_listing_counts_once_without_another_pool_read(self):
         job = self.timeline(

@@ -67,7 +67,9 @@ def prepare(db, job, payload, progress, uid, policy):
             and original.get("anchors") and original.get("listingHeads")
         ))
     )
-    route = capture_plan.initial_listing(policy) if walk else "replies"
+    # A one-page supplement has the same scope as a new walk. It cannot
+    # promote a ticket, but an identical prior read is still reusable.
+    route = capture_plan.initial_listing(policy)
     return Review(db, job["job_id"], uid, payload, route, walk)
 
 
@@ -134,12 +136,12 @@ class Review:
             raise exc
         if (
             prior.get("uid", self.uid) == self.uid
-            and prior.get("route", "replies") == "replies"
+            and prior.get("route", "replies") == self.route
             and (prior.get("listing") or prior.get("paged"))
         ):
             self.evidence = {
                 "source": "pool",
-                "route": "replies",
+                "route": self.route,
                 "added": prior.get("added", 0),
                 "outcome": "verified" if prior.get("pages") else "inconclusive",
             }

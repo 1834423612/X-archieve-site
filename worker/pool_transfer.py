@@ -234,6 +234,29 @@ def confirms_head(saved, uid, route, signature):
             and len(seen) == 2 and seen[0] == signature and seen[1] != signature)
 
 
+def profile_receipt(job, current):
+    """Bind an unchanged, already stored two-page check to a pending profile refresh."""
+    p = job["payload"]
+    saved = p["pool"]
+    route, uid, seen = saved.get("route"), saved.get("uid"), saved.get("seen") or []
+    if (not current or current["state"] != "syncing" or current["protected"] or current["has_progress"]
+            or current["source"] != "fxembed" or p.get("source") != current["source"]
+            or not uid or uid != current["user_id"] or uid != p.get("anchorUserId") or uid != p.get("userId")
+            or route != p.get("headRoute") or route not in ("replies", "statuses")
+            or not p.get("refreshProfile") or not p.get("recent") or not p.get("anchors")
+            or p["anchors"] != current["head_ids"] or p.get("listingHeads", {}).get(route) != p["anchors"]
+            or job.get("last_error_code") or job.get("parent_job_id")
+            or any(p.get(k) for k in ("profileRoute", "coverageCheck", "coverageReview", "coverageFollowup",
+                                      "privateUid", "byHandle", "forceNext", "publicReview", "anchorPostId",
+                                      "backlog", "recoveryRoute", "pageHistory"))
+            or saved.get("added") != 0 or saved.get("pages") != 2 or not saved.get("knownPage")
+            or saved.get("priorPages") or saved.get("failures") or not saved.get("standby")
+            or len(seen) != 2 or not confirms_head(saved, uid, route, seen[0])):
+        return None
+    return digest([job["job_id"], p["scope"], p["handle"], uid, route, p["anchors"],
+                   current["capture_policy"], seen, saved["awaitHead"]])
+
+
 def confirms_between_pages(previous, saved, signature):
     """The issuer matched its anchors between two verified, distinct peer pages."""
     seen = saved.get("seen", [])

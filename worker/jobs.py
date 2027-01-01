@@ -1338,10 +1338,29 @@ def collect_page(db, j, *, early_profile=False):
             except (UpstreamError, SourceError, OSError, urllib3.exceptions.HTTPError) as exc:
                 if not can_try_alternative(exc) or getattr(exc, "pool_blocked", False):
                     raise
-            guard(db)
-            fence(db, j)
+            receipt = (p.get("pool") or {}).get("awaitProfile") if profile else None
+            if receipt:
+                stopped, current, _ = _lock_page(db, j)
+                if stopped:
+                    return
+                if not current or current["protected"] or current["user_id"] != uid:
+                    raise SourceError("Account identity changed", "profile_mismatch")
+            else:
+                guard(db)
+                fence(db, j)
             if profile:
                 save_public_profile(db, target, profile)
+                if receipt and current["has_progress"]:
+                    # A cursor appeared during the profile read. Yield to the
+                    # current checkpoint without issuing a stale first page.
+                    db.execute("""UPDATE jobs SET payload=(payload-'refreshProfile') #- '{pool,awaitProfile}'
+                                  WHERE job_id=%s""", (j["job_id"],))
+                    release(db, j, "ready", keep_first=True, update_target=False)
+                    return
+                if receipt and receipt == pool_transfer.profile_receipt(j, current):
+                    # The only missing prerequisite was today's identity check.
+                    # Both pages and their metrics were committed by the peer.
+                    return _commit_pool_head(db, j, p, p["headRoute"], (), p["anchors"])
             elif readers:
                 db.execute("UPDATE users SET fx_profile_checked_at=now() WHERE user_id=%s", (uid,))
             if early_profile:
@@ -1933,6 +1952,14 @@ def _checkpoint_listing(db, job, payload, current, previous, items, token):
     return _finish_pool_listing(db, job, payload, route, items, saved["pages"], state=proof, matched=True)
 
 
+def _commit_pool_head(db, job, payload, route, items, head_ids, *, state="recent_scan", matched=False):
+    saved = payload["pool"]
+    remember_head(db, payload, route, head_ids)
+    payload.update(profileRoute=route, headRoute=route, listedStatuses=True, anchors=[])
+    payload["pool"] = {k: saved[k] for k in ("uid", "route", "paged", "pages", "added", "observed") if k in saved}
+    return _finish_pool_listing(db, job, payload, route, items, saved["pages"], state=state, matched=matched)
+
+
 def _first_pool_listing(db, job, payload, uid, route, items, token, saved, previous, verified, current, *, matched=False):
     """A peer can certify an independent walk or confirm an already matched incremental head."""
     policy = current["capture_policy"]
@@ -2023,16 +2050,16 @@ def _first_pool_listing(db, job, payload, uid, route, items, token, saved, previ
         # before ingestion of the listing. A post is not a profile refresh.
         expected = payload["anchors"] if restored else anchors
         if (not head_ids or current["state"] != "syncing" or current["user_id"] != uid
-                or current["head_ids"] != expected or not current["identity_fresh"]):
+                or current["head_ids"] != expected):
+            return False
+        if not current["identity_fresh"]:
+            if head_ids == expected and not gap and (receipt := pool_transfer.profile_receipt(job, current)):
+                saved["awaitProfile"] = receipt
             return False
         if gap:
             payload["skippedAnchor"] = gap
-        remember_head(db, payload, route, head_ids)
-        payload.update(profileRoute=route, headRoute=route, listedStatuses=True, anchors=[])
-        payload["pool"] = {k: saved[k] for k in ("uid", "route", "paged", "pages", "added", "observed") if k in saved}
-        payload["pool"]["listing"] = True
         state = "endpoint_exhausted" if full_restore else "recent_scan"
-        return _finish_pool_listing(db, job, payload, route, items, saved["pages"], state=state, matched=matched)
+        return _commit_pool_head(db, job, payload, route, items, head_ids, state=state, matched=matched)
     if (route not in ("replies", "statuses", "media")
             or payload.get("recent") or payload.get("backlog") or payload.get("recoveryRoute")
             or (job["priority"] != FIRST_CAPTURE and not previous.get("primary"))):

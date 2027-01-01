@@ -2542,6 +2542,93 @@ class PoolLane(TestCase):
                                        "state": "succeeded", "ticket": False, "coverage": "recent_scan",
                                        "pages": 2, "cursor": None, "endpoint": "fxembed-v2-profile-" + route})
 
+    def test_unchanged_verified_pair_before_daily_profile_avoids_an_extra_walk(self):
+        self.recent_head()
+        self.db.execute("UPDATE users SET fx_profile_checked_at=now()-interval '2 days' WHERE user_id='9'")
+        self.recent_page((10, 11), "x")
+        self.recent_page((12,), "y")
+        pending = self.db.execute("SELECT state, payload->'pool' AS proof FROM jobs WHERE dedupe_key='head'").fetchone()
+        self.assertEqual(pending["state"], "ready")
+        self.assertTrue(pending["proof"]["standby"])
+        self.assertFalse(self.db.execute("SELECT 1 FROM source_progress").fetchone())
+        self.transport.side_effect = [{"user": {**AUTHOR, "name": "current"}},
+                                      {"results": [POST], "cursor": {"bottom": "should-not-read"}}]
+        task = jobs.claim(self.db, lane="source")
+        with self.db.transaction(), self.db.pipeline():
+            jobs.process(self.db, task, early_profile=True)
+        self.assertEqual(self.transport.call_count, 3)
+        self.assertTrue(self.transport.call_args.args[0].endswith("/profile/id:9"))
+        row = self.db.execute("""SELECT j.state,j.payload->'pool'->>'outcome' AS outcome,
+                     j.payload->'pool' ? 'next' AS ticket, p.state AS coverage, p.pages, p.cursor,
+                     t.state AS target,t.last_success IS NOT NULL AS done, u.fx_profile_checked_at=now() AS fresh
+                FROM jobs j CROSS JOIN source_progress p CROSS JOIN targets t
+                JOIN users u ON u.user_id=t.user_id WHERE j.dedupe_key='head'""").fetchone()
+        self.assertEqual(row, {"state": "succeeded", "outcome": "recent_scan", "ticket": False,
+                               "coverage": "recent_scan", "pages": 2, "cursor": None,
+                               "target": "waiting", "done": True, "fresh": True})
+
+    def test_awaited_profile_can_only_complete_the_unchanged_pending_run(self):
+        for change in ("expired", "policy", "checkpoint", "anchor", "page", "failed", "protection", "owner", "lease"):
+            with self.subTest(change=change), self.db.transaction(force_rollback=True):
+                self.transport.reset_mock(side_effect=True)
+                self.recent_head()
+                self.db.execute("UPDATE users SET fx_profile_checked_at=NULL WHERE user_id='9'")
+                self.recent_page((10, 11), "x")
+                self.recent_page((12,), "y")
+                task = jobs.claim(self.db, lane="source")
+                saved = task["payload"]["pool"]
+                self.assertIn("awaitProfile", saved)
+                if change == "page":
+                    saved["seen"][0] = "different"
+
+                def profile(*args, change=change):
+                    # Simulate updates while the original request was outside the fence.
+                    if change == "policy":
+                        self.db.execute("""UPDATE targets SET capture_policy='{"repost":false}'""")
+                    if change == "checkpoint":
+                        self.db.execute("""INSERT INTO source_progress(scope,state,cursor,pages)
+                                           VALUES ('head:fxembed','in_progress','unrelated',1)""")
+                    if change == "anchor":
+                        self.db.execute("UPDATE targets SET head_ids=ARRAY['14']")
+                    if change == "protection":
+                        self.db.execute("INSERT INTO protected_authors(user_id,handle) VALUES ('9','folio')")
+                    if change == "owner":
+                        self.db.execute("UPDATE targets SET user_id='7' WHERE handle='folio'")
+                    if change == "lease":
+                        self.db.execute("UPDATE jobs SET lease_token=lease_token+1")
+                    if change == "failed":
+                        raise UpstreamError(503)
+                    return AUTHOR
+
+                clock = saved["awaitHead"] + (1 if change == "expired" else -1)
+                with (patch.object(jobs.sources, "refresh_profile", side_effect=profile) as refresh,
+                      patch.object(jobs, "anchored_page", side_effect=OSError("normal walk")),
+                      patch("worker.pool_transfer.time", return_value=clock)):
+                    expected = {"lease": jobs.LostLease, "protection": sources.SourceError,
+                                "owner": sources.SourceError}.get(change, OSError)
+                    if change == "checkpoint":
+                        jobs.process(self.db, task)
+                        self.assertEqual(self.db.execute("SELECT state FROM jobs WHERE dedupe_key='head'").fetchone()["state"], "ready")
+                    else:
+                        with self.assertRaises(expected):
+                            jobs.process(self.db, task)
+                    refresh.assert_called_once()
+                self.assertFalse(self.db.execute("SELECT FROM jobs WHERE state='succeeded'").fetchone())
+                self.assertFalse(self.db.execute("SELECT FROM source_progress WHERE state='recent_scan'").fetchone())
+                if change == "checkpoint":
+                    self.assertEqual(self.db.execute("SELECT cursor FROM source_progress").fetchone()["cursor"], "unrelated")
+
+    def test_new_or_reordered_peer_content_cannot_issue_an_unchanged_profile_receipt(self):
+        for first in ((11, 10), (13, 10, 11), (10,)):
+            with self.subTest(first=first), self.db.transaction(force_rollback=True):
+                self.recent_head()
+                self.db.execute("UPDATE users SET fx_profile_checked_at=NULL WHERE user_id='9'")
+                self.recent_page(first, "x")
+                self.recent_page((12,), "y")
+                row = self.db.execute("SELECT payload->'pool' AS saved,state FROM jobs WHERE dedupe_key='head'").fetchone()
+                self.assertNotIn("awaitProfile", row["saved"])
+                self.assertEqual(row["state"], "ready")
+
     def test_incremental_proof_rejects_stale_or_replayed_data(self):
         for case in ("same page", "same ticket", "unverified", "missed anchor", "stale profile", "checkpoint",
                      "other listing", "orphan", "moved", "coverage"):
