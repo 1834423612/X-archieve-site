@@ -195,7 +195,7 @@ def execute(handle, section, *, expected_uid=None, authorize=None):
                     "fxembed", "timeline", "id:" + uid, None, profile=route,
                     secondary=provider != provider_limit.OFFICIAL,
                 ),
-                subject={"handle": name, "userId": uid},
+                operation=route, subject={"handle": name, "userId": uid},
             )
         posts = _selected(items, section, name, uid)
         with connect() as db:

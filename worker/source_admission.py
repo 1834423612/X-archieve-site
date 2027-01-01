@@ -211,9 +211,7 @@ def _choices(*, spread):
     nodes = registry.direct()
     values = []
     for operation in sorted(registry.OPERATIONS):
-        choices = [(n, source_manager.score(n, operation)) for n in nodes if n.permits(operation)]
-        choices.sort(key=lambda item: item[1])
-        for rank, (node, score) in enumerate(choices):
+        for rank, (node, score) in enumerate(source_manager.ranked(nodes, operation)):
             seats = 0
             if spread and not any(score[:2]):
                 seats = min(MAX_DIRECT_BATCH, source_manager.room(node, operation))

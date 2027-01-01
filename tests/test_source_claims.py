@@ -250,6 +250,83 @@ class SourceClaims(TestCase):
             self.assertIsNone(capture_plan.preview("handle", "folio", [registry.OFFICIAL]))
         self.network.assert_not_called()
 
+    def test_previews_and_manual_heads_share_busy_reader_state(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+
+        from worker import capture_plan, public_once, source_manager
+
+        settings = self.use({"id": "official", "enabled": False}, replica("north"), replica("south"))
+        self.enterContext(patch.object(source_manager, "_gates", {}))
+        self.enterContext(patch.object(public_sources, "_turn", iter([0, 0])))
+        self.enterContext(patch.object(public_once, "connect", return_value=nullcontext(self.db)))
+        self.add()
+        arrived, finish = Event(), Event()
+
+        def hold():
+            arrived.set()
+            return finish.wait(10)
+
+        seen = []
+
+        def lookup(*args, **kwargs):
+            seen.append(source_manager.primary().id)
+            return {"id": "87", "screen_name": "folio", "name": "Folio"}
+
+        with (ThreadPoolExecutor(1) as workers,
+              patch.object(sources, "public_profile", side_effect=lookup),
+              patch.object(sources, "check_bound_profile", side_effect=lookup)):
+            running = workers.submit(source_manager.run, settings["north"], "media", hold, scope="public")
+            try:
+                self.assertTrue(arrived.wait(2))
+                readers = capture_plan.preview_readers(self.db, "handle", "folio")
+                self.assertEqual(capture_plan.preview("handle", "folio", readers)["name"], "Folio")
+                self.assertEqual(public_once.execute("folio", "profile")["saved"], 1)
+                self.assertEqual(seen, ["south", "south"])
+                self.assertIsNone(capture_plan.preview("handle", "folio", [settings["north"].provider]))
+                self.assertEqual(seen, ["south", "south"])
+            finally:
+                finish.set()
+            self.assertTrue(running.result(2))
+
+    def test_optional_profile_saturation_never_delays_a_different_listing(self):
+        from worker import source_manager
+
+        self.use({"id": "official", "enabled": False}, replica("lookup", operations=["profile"]),
+                 replica("lists", operations=["replies"]))
+        self.add(userId="87", refreshProfile=True)
+        self.network.return_value = {"results": [row("99")]}
+        actual = source_manager.score
+
+        def score(node, operation):
+            return (True, False, 1, 0) if node.id == "lookup" else actual(node, operation)
+
+        with (patch.object(source_manager, "score", side_effect=score),
+              patch.object(sources, "refresh_profile", return_value=None) as read):
+            jobs.process(self.db, jobs.claim(self.db, lane="source"))
+            read.assert_not_called()
+        self.assertEqual([c.args[0] for c in self.network.call_args_list],
+                         ["https://lists.example.org/2/profile/id:87/statuses"])
+
+    def test_head_ranking_is_route_specific_and_never_expands_the_shortlist(self):
+        from worker import source_manager
+
+        settings = self.use(replica("north"), replica("south"), replica("other", operations=["articles"]))
+        self.enterContext(patch.object(source_manager, "_gates", {}))
+        self.enterContext(patch.object(public_sources, "_turn", iter([0, 0])))
+        north, south = settings["north"], settings["south"]
+        for _ in range(3):
+            source_manager.run(north, "profile", lambda: {"code": 503}, scope="public")
+        candidates = (north.provider, south.provider)
+        self.assertEqual(public_sources.head_order(candidates, "profile"), candidates[::-1])
+        self.assertEqual(public_sources.head_order(candidates, "status"), candidates)
+        self.assertEqual(public_sources.head_order([north.provider], "profile"), (north.provider,))
+        for name in ("private", "private_x", "twitterapi", "other"):
+            with self.subTest(name=name):
+                with self.assertRaisesRegex(sources.SourceError, "No source"):
+                    public_sources.read_head([settings[name].provider], self.fail)
+        self.network.assert_not_called()
+
     def test_periodic_profile_and_list_are_dispatched_separately_at_most_once(self):
         self.use({"id": "official", "enabled": False}, replica("lookup", operations=["profile"]),
                  replica("lists", operations=["replies"]))

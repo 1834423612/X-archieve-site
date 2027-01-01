@@ -1320,13 +1320,15 @@ def collect_page(db, j, *, early_profile=False):
                                      AND (a.user_id=t.user_id OR a.handle=t.handle))""",
                 (target, uid),
             ).fetchone()
-            and (readers := public_sources.optional_readers(db, "profile", direct_only=True))
+            and (readers := public_sources.head_order(
+                public_sources.optional_readers(db, "profile", direct_only=True), "profile",
+                optional=True, preferred=source_manager.primary().provider,
+            ))
         ):
             # One bounded refresh per ordinary scheduled head. A transient
             # miss should not discard the timeline or overwrite good metadata.
             try:
-                preferred = source_manager.primary().provider
-                with source_manager.select(preferred if preferred in readers else readers[0]):
+                with source_manager.select(readers[0]):
                     profile = sources.refresh_profile(target, uid)
             except (provider_limit.Waiting, route_health.Cooling) as exc:
                 if getattr(exc, "previous", None) is not None:

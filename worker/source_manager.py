@@ -158,9 +158,17 @@ def room(node, operation):
     return max(0, min(state["capacity"] - state["active"], state["limit"] - state["inFlight"]))
 
 
+def ranked(nodes, operation, *, preserve_ties=False):
+    """Score admitted candidates only. Caller order can rotate ties for explicit reads."""
+    choices = [(n, score(n, operation)) for n in nodes if n.permits(operation)]
+    choices.sort(key=lambda item: item[1][:3] if preserve_ties else item[1])
+    return choices
+
+
 def choose(nodes, operation):
     """Choose among equivalent, already authorized, unpinned work only."""
-    return min((n for n in nodes if n.permits(operation)), key=lambda n: score(n, operation), default=None)
+    choices = ranked(nodes, operation)
+    return choices[0][0] if choices else None
 
 
 def _outcome(status):

@@ -11,6 +11,9 @@ from worker.database import connect
 
 class PublicReaderTests(TestCase):
     def setUp(self):
+        # The production ranker keeps transient route health across reads.
+        # Each scenario starts with two healthy candidates unless set below.
+        self.enterContext(patch("worker.source_manager._gates", {}))
         self.db = connect()
         self.addCleanup(self.db.close)
         self.addCleanup(self.db.rollback)
@@ -104,6 +107,25 @@ class PublicReaderTests(TestCase):
             official.assert_not_called()
             self.assertEqual(pool.call_count, 2)
         self.assertFalse(self.db.execute("SELECT FROM jobs").fetchall())
+
+    def test_rotation_resumes_after_a_source_recovers_without_restarting(self):
+        from worker import source_manager, source_registry
+
+        candidates = public_sources.available(self.db, "profile")
+        first = source_registry.source("official")
+        # Emulate a prior request in the same process, including the window
+        # where the other reader should take the next eligible head.
+        with patch.object(source_manager, "monotonic", return_value=100):
+            source_manager.run(first, "profile", lambda: {"code": 503}, scope="public")
+            for _ in range(2):
+                self.assertEqual(public_sources.read_head(candidates, str), provider_limit.POOL)
+            # A different operation is unaffected.
+            self.assertCountEqual([public_sources.read_head(candidates, str, operation="status") for _ in range(2)],
+                                  candidates)
+        with patch.object(source_manager, "monotonic", return_value=109):
+            self.assertCountEqual([public_sources.read_head(candidates, str) for _ in range(2)], candidates)
+            source_manager.run(first, "profile", lambda: {"code": 200}, scope="public")
+            self.assertEqual(source_manager.snapshot(first, "profile")["failures"], 0)
 
     def test_fair_rotation_and_late_fence_before_io(self):
         seen = []

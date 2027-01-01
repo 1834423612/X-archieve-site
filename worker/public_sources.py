@@ -95,15 +95,35 @@ def available(db, route, *, direct_only=False):
     raise provider_limit.Waiting(first["retry_at"], first["provider"], shared=True)
 
 
-def read_head(readers, read, *, subject=None):
-    """Rotate candidates, capping real failures even for a large directory."""
+def head_order(readers, operation, *, optional=False, preferred=None):
+    """Rank only the durable, authorized shortlist just before a fresh head."""
     readers = tuple(dict.fromkeys(readers))
     if not readers:
-        return None
+        return ()
+    if preferred is not None:
+        readers = sorted(readers, key=lambda provider: provider != preferred)
+    elif len(readers) > 1:
+        start = next(_turn) % len(readers)
+        readers = readers[start:] + readers[:start]
+    nodes = {n.provider: n for n in source_registry.direct()}
+    nodes[provider_limit.POOL] = source_registry.source("pool")
+    if provider_limit.MIRROR in readers:
+        nodes.update((n.provider, n) for n in source_registry.mirrors(operation))
+    ranked = source_manager.ranked((nodes[p] for p in readers if p in nodes), operation, preserve_ties=True)
+    # An optional lookup must not occupy a preview slot or hold up a page
+    # waiting for a busy reader. A manual read keeps bounded admission.
+    return tuple(node.provider for node, score in ranked if not optional or not score[0])
+
+
+def read_head(readers, read, *, subject=None, operation="profile", optional=False):
+    """Rotate equal candidates, capping real failures even for a large directory."""
+    readers = head_order(readers, operation, optional=optional)
+    if not readers:
+        if optional:
+            return None
+        raise sources.SourceError("No source permits this operation", "source_disabled")
     failures = 0
-    start = next(_turn) % len(readers) if len(readers) > 1 else 0
-    for index in range(len(readers)):
-        provider = readers[(start + index) % len(readers)]
+    for index, provider in enumerate(readers):
         try:
             with source_manager.select(provider), (
                 sources.pool_primary()

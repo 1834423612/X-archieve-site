@@ -181,7 +181,9 @@ def preview(kind, target, readers):
 
         with provider_limit.monitor():
             subject = {"handle": target} if kind == "handle" else {"id": target}
-            author = public_sources.read_head(readers, read, subject=subject)
+            author = public_sources.read_head(
+                readers, read, operation="profile" if kind == "handle" else "status", subject=subject, optional=True,
+            )
         if not author:
             return None
         avatar = author.pop("avatar", None)
